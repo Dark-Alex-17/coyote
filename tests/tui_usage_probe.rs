@@ -1952,9 +1952,10 @@ mod main_screen_popups_and_chrome {
         let (mut pty, _guard, _dir) = boot_dry_run("probe-alt-s", "");
         let idle = frame_where(&mut pty, |f| f.contains("Alt+S=threads"));
         assert!(
-            squeezed(&idle)
-                .contains("?=keysAlt+T=tasksAlt+S=threadsAlt+R=runsAlt+X=todoAlt+O=manage"),
-            "the idle hints do not read `? = keys  Alt+T = tasks  Alt+S = threads  Alt+R = runs  Alt+X = todo  Alt+O = manage`:\n{idle}"
+            squeezed(&idle).contains(
+                "?=keysAlt+T=tasksAlt+S=threadsAlt+R=runsAlt+X=todoAlt+M=meshAlt+O=manage"
+            ),
+            "the idle hints do not read `? = keys  Alt+T = tasks  Alt+S = threads  Alt+R = runs  Alt+X = todo  Alt+M = mesh  Alt+O = manage`:\n{idle}"
         );
 
         pty.send(ALT_S).unwrap();
@@ -4577,12 +4578,12 @@ mod prompt_look_math_and_placeholders {
         }
 
         pty.read_for(HOTKEY_GAP);
-        pty.send(b"\x1bm").unwrap();
+        pty.send(b"\x1bu").unwrap();
         pty.read_for(Duration::from_millis(800));
         let source = squeezed(&dump(&frame(&mut pty, 30, 100, &["today."])));
         assert!(
             source.contains("$E=mc^2$") && source.contains("$\\frac{a+b}{2}$"),
-            "Alt+M did not show the source:\n{source}"
+            "Alt+U did not show the source:\n{source}"
         );
         quit_and_check(&mut pty);
     }
@@ -5003,8 +5004,9 @@ mod popup_leader {
     const ALT_O: &[u8] = b"\x1bo";
     /// The leader row at full width, whitespace squeezed out.
     const LEADER_ROW: &str =
-        "aagentsssessionsomodelsrrolesgRAGsttoolskskillsmMCPvvaultcclientsAlt+OlastEsccancel";
-    const IDLE_ROW: &str = "?=keysAlt+T=tasksAlt+S=threadsAlt+R=runsAlt+X=todoAlt+O=manage";
+        "aagentsssessionsomodelsrrolesgRAGsttoolskskillsmMCPvvaultcclientsemeshAlt+OlastEsc";
+    const IDLE_ROW: &str =
+        "?=keysAlt+T=tasksAlt+S=threadsAlt+R=runsAlt+X=todoAlt+M=meshAlt+O=manage";
     const EMPTY_COMPOSER: &str = "Typeapromptora.command";
     /// The title of the MCP pop-up that Alt+O `m` opens.
     const MCP_POPUP: &str = "MCPservers";
@@ -5028,8 +5030,8 @@ mod popup_leader {
     }
 
     /// Alt+O at 120 columns lists every letter with its name, `Alt+O
-    /// last` and `Esc cancel` in place of the idle chords; Esc puts the
-    /// idle row back and opens nothing.
+    /// last` and `Esc` in place of the idle chords; Esc puts the idle row
+    /// back and opens nothing.
     #[test]
     fn alt_o_lists_the_letters_and_esc_disarms_with_nothing_opened() {
         let (mut pty, _guard) = boot("probe-leader-row");
@@ -5050,7 +5052,7 @@ mod popup_leader {
             "Esc did not put the idle row and the empty composer back:\n{back}"
         );
         assert!(
-            !back.contains("Esccancel") && !back.contains(MCP_POPUP),
+            !back.contains(LEADER_ROW) && !back.contains(MCP_POPUP),
             "Esc after Alt+O left the leader armed or opened a pop-up:\n{back}"
         );
         quit_and_check(&mut pty);
@@ -5065,7 +5067,7 @@ mod popup_leader {
         key(&mut pty, ALT_O);
         let armed = frame(&mut pty, 24, 80, |f| f.contains("Esccancel"));
         assert!(
-            armed.contains("asorgtkmvcAlt+OlastEsccancel") || armed.contains(LEADER_ROW),
+            armed.contains("asorgtkmvceAlt+OlastEsccancel") || armed.contains(LEADER_ROW),
             "the leader row at 80 columns lost a letter or a chord:\n{armed}"
         );
         key(&mut pty, ESC);
@@ -5187,9 +5189,9 @@ mod popup_leader {
 
         key(&mut pty, ALT_O);
         key(&mut pty, b"x");
-        let after_other = frame(&mut pty, 36, 120, |f| !f.contains("Esccancel"));
+        let after_other = frame(&mut pty, 36, 120, |f| !f.contains(LEADER_ROW));
         assert!(
-            !after_other.contains("Esccancel") && !after_other.contains(MCP_POPUP),
+            !after_other.contains(LEADER_ROW) && !after_other.contains(MCP_POPUP),
             "a key that names no pop-up left the leader armed or opened one:\n{after_other}"
         );
         assert!(
@@ -8954,7 +8956,8 @@ mod runs_screen_beside_the_popups {
     const RUNS_GROUPS: &str = "GROUPS";
     const MCP_POPUP: &str = "MCPservers";
     const EMPTY_COMPOSER: &str = "Typeapromptora";
-    const IDLE_ROW: &str = "?=keysAlt+T=tasksAlt+S=threadsAlt+R=runsAlt+X=todoAlt+O=manage";
+    const IDLE_ROW: &str =
+        "?=keysAlt+T=tasksAlt+S=threadsAlt+R=runsAlt+X=todoAlt+M=meshAlt+O=manage";
 
     /// Opening the runs screen starts the runs daemon under the config
     /// dir's cache, and the daemon outlives the TUI by design. Dropped

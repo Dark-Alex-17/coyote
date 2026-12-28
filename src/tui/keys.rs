@@ -83,7 +83,8 @@ pub(crate) enum NoticeFocus {
 }
 
 /// The part of a pop-up that has the focus. A filter or form field types
-/// the letters the other panes take as actions.
+/// the letters the other panes take as actions. A page shows no list, so
+/// `j` and `k` are actions there rather than moves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PopupPane {
     List,
@@ -91,6 +92,7 @@ pub(crate) enum PopupPane {
     Form,
     Dialog,
     Filter,
+    Page,
 }
 
 /// The layer that takes the keys: whichever of these is open first, in
@@ -447,6 +449,8 @@ pub(crate) enum Action {
     DisarmLeader,
     /// Open an area's pop-up.
     OpenPopup(PopupId),
+    /// Close the pop-up when it is on top, else open it.
+    TogglePopup(PopupId),
     /// Open the area pop-up opened last, if there was one.
     OpenLastPopup,
     Nothing,
@@ -628,7 +632,7 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
         ),
         row(
             Transcript,
-            "Alt+M",
+            "Alt+U",
             "Show diagrams, charts and math as their source, or drawn again",
         ),
         row(
@@ -672,6 +676,12 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
             "Alt+X",
             "Open the todo list in a pop-up; a click on the todo panel's title does the same",
             Action::ToggleTodoPopup,
+        ),
+        bound(
+            Composer,
+            "Alt+M",
+            "Show or hide the mesh screen",
+            toggle_mesh(),
         ),
         row(Composer, "Alt+Z", "Mute or unmute notifications"),
         row(Composer, "Alt+A", "Open the notifications list"),
@@ -1037,6 +1047,7 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
         row(Leader, "m", "Open the MCP servers pop-up"),
         row(Leader, "v", "Open the vault pop-up"),
         row(Leader, "c", "Open the clients pop-up"),
+        row(Leader, "e", "Open the mesh screen"),
         row(Leader, "Alt+O", "Open the pop-up opened last"),
         row(Leader, "Esc", "Cancel; any other key cancels too"),
         row(
@@ -1072,11 +1083,21 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
         row(Popups, "/", "Filter the list"),
         row(
             Popups,
+            "v/1-9",
+            "Switch to the next view or filter, or to the numbered one, where the pop-up has them",
+        ),
+        row(
+            Popups,
             "c",
             "Put the highlighted action's command in the composer, without running it",
         ),
         row(Popups, "r", "Load a pop-up that failed to load again"),
         row(Popups, "?", "Show this help, outside a filter or field"),
+        row(
+            Popups,
+            "Alt+M",
+            "Close the mesh screen, or open it in place of another pop-up",
+        ),
         row(
             Popups,
             "Esc",
@@ -1330,7 +1351,7 @@ pub(crate) fn map_key(key: KeyEvent, ctx: &KeyContext) -> Action {
             return Action::CopyComposerSelection;
         }
         KeyCode::Char('c') if alt && !ctrl => return Action::CopyToolOutput,
-        KeyCode::Char('m') if alt && !ctrl => return Action::ToggleRichView,
+        KeyCode::Char('u') if alt && !ctrl => return Action::ToggleRichView,
         KeyCode::PageUp if alt => return Action::TodoPage(-1),
         KeyCode::PageDown if alt => return Action::TodoPage(1),
         KeyCode::PageUp => return Action::ScrollPage(-1),
@@ -1421,6 +1442,7 @@ pub(crate) fn map_key(key: KeyEvent, ctx: &KeyContext) -> Action {
             KeyCode::Char('s') if alt && !ctrl => Action::OpenThreads,
             KeyCode::Char('r') if alt && !ctrl => Action::ToggleRuns,
             KeyCode::Char('x') if alt && !ctrl => Action::ToggleTodoPopup,
+            KeyCode::Char('m') if alt && !ctrl => toggle_mesh(),
             KeyCode::Char('z') if alt && !ctrl => Action::ToggleNoticeMute,
             KeyCode::Char('a') if alt && !ctrl => Action::OpenNotices,
             KeyCode::Char('o') if alt && !ctrl => Action::ArmLeader,
@@ -1710,24 +1732,27 @@ fn notice_key(key: KeyEvent, code: KeyCode, focus: NoticeFocus) -> Action {
 
 /// A pop-up's keys: Ctrl+C and Alt+Q close it from any pane, and a
 /// lower-case `q` closes it too unless a filter or form field has the
-/// focus, which types it. Esc goes to the pop-up from any pane, so it can
-/// clear a filter or leave a field before it closes. `?` opens the key
-/// help outside a field. A field also gets the Ctrl chords, Ctrl+S for a
-/// form's save among them. Outside a field, `j` and `k` move down and up
-/// like the arrows. The rest, a capital `Q` included, go to the pop-up,
-/// and nothing under it is reached. A letter keeps its case, told by the
-/// key as typed or by Shift.
+/// focus, which types it. Alt+M toggles the mesh screen from any pane.
+/// Esc goes to the pop-up from any pane, so it can clear a filter or
+/// leave a field before it closes. `?` opens the key help outside a
+/// field. A field also gets the Ctrl chords, Ctrl+S for a form's save
+/// among them. Outside a field, `j` and `k` move down and up like the
+/// arrows, but on a page, which has no list, they are actions. The rest,
+/// a capital `Q` included, go to the pop-up, and nothing under it is
+/// reached. A letter keeps its case, told by the key as typed or by Shift.
 fn popup_key(key: KeyEvent, code: KeyCode, pane: PopupPane) -> Action {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     let upper = key.modifiers.contains(KeyModifiers::SHIFT)
         || matches!(key.code, KeyCode::Char(c) if c.is_ascii_uppercase());
     let typing = matches!(pane, PopupPane::Filter | PopupPane::Form);
+    let moves = pane != PopupPane::Page;
     let popup_key = match code {
         KeyCode::Esc => PopupKey::Esc,
         KeyCode::F(_) => return Action::Nothing,
         KeyCode::Char('c') if ctrl => return Action::PopupClose,
         KeyCode::Char('q') if alt && !ctrl => return Action::PopupClose,
+        KeyCode::Char('m') if alt && !ctrl => return toggle_mesh(),
         _ if alt || (ctrl && !typing) => return Action::Nothing,
         KeyCode::Char('q') if !typing && !upper => return Action::PopupClose,
         KeyCode::Char('?') if !typing => return Action::ToggleHelp,
@@ -1741,8 +1766,8 @@ fn popup_key(key: KeyEvent, code: KeyCode, pane: PopupPane) -> Action {
         KeyCode::Tab => PopupKey::Tab,
         KeyCode::BackTab => PopupKey::BackTab,
         _ if typing => PopupKey::Text(key),
-        KeyCode::Char('j') if !upper => PopupKey::Down,
-        KeyCode::Char('k') if !upper => PopupKey::Up,
+        KeyCode::Char('j') if moves && !upper => PopupKey::Down,
+        KeyCode::Char('k') if moves && !upper => PopupKey::Up,
         KeyCode::Char(' ') => PopupKey::Space,
         KeyCode::Char('/') => PopupKey::Filter,
         KeyCode::Char(c) if upper => PopupKey::Act(c.to_ascii_uppercase()),
@@ -1750,6 +1775,11 @@ fn popup_key(key: KeyEvent, code: KeyCode, pane: PopupPane) -> Action {
         _ => return Action::Nothing,
     };
     Action::PopupInput(popup_key)
+}
+
+/// Alt+M's action, from the composer and from inside any pop-up.
+const fn toggle_mesh() -> Action {
+    Action::TogglePopup(PopupId::Mesh)
 }
 
 /// The key after Alt+O: an area's letter opens its pop-up, Alt+O again
@@ -1771,6 +1801,7 @@ fn leader_key(key: KeyEvent, code: KeyCode) -> Action {
         KeyCode::Char('m') => PopupId::Mcp,
         KeyCode::Char('v') => PopupId::Vault,
         KeyCode::Char('c') => PopupId::Clients,
+        KeyCode::Char('e') => PopupId::Mesh,
         _ => return Action::Nothing,
     };
     Action::OpenPopup(id)
@@ -3957,10 +3988,10 @@ mod tests {
             ),
             (
                 H::Transcript,
-                "Alt+M",
+                "Alt+U",
                 vec![
-                    (alt(KeyCode::Char('m')), TYPING, Action::ToggleRichView),
-                    (alt(KeyCode::Char('m')), CONFIRM, Action::ToggleRichView),
+                    (alt(KeyCode::Char('u')), TYPING, Action::ToggleRichView),
+                    (alt(KeyCode::Char('u')), CONFIRM, Action::ToggleRichView),
                 ],
             ),
             (
@@ -4056,6 +4087,14 @@ mod tests {
                 vec![
                     (alt(KeyCode::Char('x')), IDLE, Action::ToggleTodoPopup),
                     (alt(KeyCode::Char('x')), TYPING, Action::ToggleTodoPopup),
+                ],
+            ),
+            (
+                H::Composer,
+                "Alt+M",
+                vec![
+                    (alt(KeyCode::Char('m')), IDLE, toggle_mesh()),
+                    (alt(KeyCode::Char('m')), TYPING, toggle_mesh()),
                 ],
             ),
             (
@@ -4987,6 +5026,7 @@ mod tests {
             (H::Leader, "m", vec![opens('m', PopupId::Mcp)]),
             (H::Leader, "v", vec![opens('v', PopupId::Vault)]),
             (H::Leader, "c", vec![opens('c', PopupId::Clients)]),
+            (H::Leader, "e", vec![opens('e', PopupId::Mesh)]),
             (
                 H::Leader,
                 "Alt+O",
@@ -5058,6 +5098,13 @@ mod tests {
                 "/",
                 vec![(letter('/'), POPUP_LIST, to_popup(PopupKey::Filter))],
             ),
+            (
+                H::Popups,
+                "v/1-9",
+                ['v', '1', '2', '3', '4', '5', '6', '7', '8', '9']
+                    .map(acts)
+                    .to_vec(),
+            ),
             (H::Popups, "c", vec![acts('c')]),
             (H::Popups, "r", vec![acts('r')]),
             (
@@ -5066,6 +5113,14 @@ mod tests {
                 vec![
                     (letter('?'), POPUP_LIST, Action::ToggleHelp),
                     (letter('?'), SIGN_IN, Action::ToggleHelp),
+                ],
+            ),
+            (
+                H::Popups,
+                "Alt+M",
+                vec![
+                    (alt(KeyCode::Char('m')), POPUP_LIST, toggle_mesh()),
+                    (alt(KeyCode::Char('m')), POPUP_FILTER, toggle_mesh()),
                 ],
             ),
             (
@@ -5439,6 +5494,10 @@ mod tests {
         for token in label.split(" / ") {
             match token {
                 "1-9" => keys.extend(('1'..='9').map(|c| (KeyCode::Char(c), KeyModifiers::NONE))),
+                "v/1-9" => keys.extend(
+                    ['v', '1', '2', '3', '4', '5', '6', '7', '8', '9']
+                        .map(|c| (KeyCode::Char(c), KeyModifiers::NONE)),
+                ),
                 "dd" => keys.push((KeyCode::Char('d'), KeyModifiers::NONE)),
                 "Shift+Tab" => keys.push((KeyCode::BackTab, KeyModifiers::NONE)),
                 _ => {
@@ -6257,6 +6316,60 @@ mod tests {
         }
     }
 
+    /// A page has no list, so bare `j` and `k` reach the pop-up as
+    /// actions while the arrows still move and the shared keys still work.
+    #[test]
+    fn a_popup_page_takes_j_and_k_as_actions() {
+        let ctx = KeyContext {
+            overlay: Some(OverlayKind::Popup(PopupPane::Page)),
+            ..IDLE
+        };
+        let cases = [
+            (
+                plain(KeyCode::Char('j')),
+                Action::PopupInput(PopupKey::Act('j')),
+            ),
+            (
+                plain(KeyCode::Char('k')),
+                Action::PopupInput(PopupKey::Act('k')),
+            ),
+            (
+                plain(KeyCode::Char('J')),
+                Action::PopupInput(PopupKey::Act('J')),
+            ),
+            (plain(KeyCode::Down), Action::PopupInput(PopupKey::Down)),
+            (plain(KeyCode::Up), Action::PopupInput(PopupKey::Up)),
+            (plain(KeyCode::Char('q')), Action::PopupClose),
+            (ctrl('c'), Action::PopupClose),
+            (plain(KeyCode::Char('?')), Action::ToggleHelp),
+            (plain(KeyCode::Esc), Action::PopupInput(PopupKey::Esc)),
+        ];
+        for (key, expected) in cases {
+            assert_eq!(map_key(key, &ctx), expected, "{key:?}");
+        }
+    }
+
+    /// Every pane but a page and the typing fields moves on `j` and `k`.
+    #[test]
+    fn j_and_k_move_on_every_pane_with_a_list() {
+        for pane in [PopupPane::List, PopupPane::Detail, PopupPane::Dialog] {
+            let ctx = KeyContext {
+                overlay: Some(OverlayKind::Popup(pane)),
+                ..IDLE
+            };
+            assert_eq!(
+                map_key(plain(KeyCode::Char('j')), &ctx),
+                Action::PopupInput(PopupKey::Down),
+                "{pane:?}"
+            );
+            assert_eq!(
+                map_key(plain(KeyCode::Char('k')), &ctx),
+                Action::PopupInput(PopupKey::Up),
+                "{pane:?}"
+            );
+        }
+    }
+
     /// A form or filter field gets the Ctrl chords, so a form can save on
     /// Ctrl+S, and `?`; a list ignores the chords and opens the help on
     /// `?`. Ctrl+C closes from both.
@@ -6379,6 +6492,54 @@ mod tests {
         for (key, expected) in &cases {
             assert_eq!(map_key(*key, &LEADER), *expected, "{key:?}");
         }
+    }
+
+    /// Alt+M toggles the mesh screen from the composer, under a band and
+    /// from every pane of a pop-up, the mesh screen's own included; the
+    /// leader's `e` opens it.
+    #[test]
+    fn alt_m_and_the_leader_e_reach_the_mesh_screen() {
+        let alt_m = press(KeyCode::Char('m'), KeyModifiers::ALT);
+        let toggle = Action::TogglePopup(PopupId::Mesh);
+        for ctx in [
+            IDLE,
+            TYPING,
+            RUNNING,
+            PALETTE,
+            POPUP_LIST,
+            POPUP_DETAIL,
+            POPUP_FILTER,
+            POPUP_FORM,
+            POPUP_DIALOG,
+            SIGN_IN,
+        ] {
+            assert_eq!(map_key(alt_m, &ctx), toggle, "{ctx:?}");
+        }
+        assert_eq!(
+            map_key(plain(KeyCode::Char('e')), &LEADER),
+            Action::OpenPopup(PopupId::Mesh)
+        );
+    }
+
+    /// Alt+U flips the rich view on the composer and under a question; Alt+M does not.
+    #[test]
+    fn alt_u_toggles_the_rich_view_and_alt_m_does_not() {
+        let alt_u = press(KeyCode::Char('u'), KeyModifiers::ALT);
+        let alt_m = press(KeyCode::Char('m'), KeyModifiers::ALT);
+        for ctx in [IDLE, TYPING, CONFIRM, INPUT] {
+            assert_eq!(map_key(alt_u, &ctx), Action::ToggleRichView, "{ctx:?}");
+            assert_ne!(map_key(alt_m, &ctx), Action::ToggleRichView, "{ctx:?}");
+        }
+    }
+
+    #[test]
+    fn alt_m_opens_the_mesh_screen_and_alt_m_again_closes_it() {
+        let mut harness = crate::tui::tests::Harness::with_control(120, 36);
+        let alt_m = press(KeyCode::Char('m'), KeyModifiers::ALT);
+        harness.app.handle_key(alt_m);
+        assert_eq!(harness.app.top_popup(), Some(PopupId::Mesh));
+        harness.app.handle_key(alt_m);
+        assert_eq!(harness.app.top_popup(), None);
     }
 
     /// The todo pop-up moves its highlight, folds, scrolls and closes; no

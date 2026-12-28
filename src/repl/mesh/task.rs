@@ -1,6 +1,6 @@
 use super::*;
 use crate::mesh::CorrelationOpen;
-use crate::mesh::pending::DEFAULT_COLLECT_TIMEOUT;
+use crate::mesh::pending::{DEFAULT_COLLECT_TIMEOUT, SentBy};
 use crate::mesh::work::constants::WORK_PROFILE_MAX_CHARS;
 use crate::mesh::work::fields::{FailureReason, FieldsRefusal, ParamDescriptor, ParamType};
 use crate::mesh::work::requester::{
@@ -90,7 +90,7 @@ pub(super) async fn task_send(
         .iter()
         .map(|path| {
             attachment(
-                ctx,
+                &ctx.app,
                 path,
                 false,
                 &runtime.part_limits(),
@@ -162,10 +162,12 @@ pub(super) async fn task_send(
                     now: SystemTime::now(),
                     timeout: DEFAULT_COLLECT_TIMEOUT,
                     profile: args.profile.as_deref(),
+                    sent_by: SentBy::Human,
                 })),
                 to: &destination,
                 out: &out,
                 thread: Some(thread),
+                sent_by: SentBy::Human,
             },
             |_| (),
             |()| None,
@@ -308,6 +310,7 @@ pub(super) async fn task_cancel(ctx: &RequestContext, rest: Option<&str>) -> Res
                 to: &destination,
                 out: &out,
                 thread: out.thread.as_deref(),
+                sent_by: SentBy::Human,
             },
             |_| (),
             |()| None,
@@ -436,6 +439,7 @@ mod tests {
                 reply: reply.clone(),
                 kind: CorrelationKind::Task,
                 profile: None,
+                sent_by: SentBy::Human,
             },
             reply,
         }

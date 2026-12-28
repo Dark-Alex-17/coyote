@@ -2,10 +2,23 @@ use super::*;
 
 pub(super) const STATUS_REFUSAL_TAIL: &str = "Status is only requested from sessions you trust.";
 
-pub(super) const INFO_REFUSAL_TAIL: &str = "You are not asking the mesh about a session you blocked and have not heard; `.mesh access unblock session <who>` lifts the block.";
+pub(super) const INFO_REFUSAL_TAIL: &str = "You are not asking the mesh about a session you blocked and have not seen; `.mesh access unblock session <who>` lifts the block.";
 
 pub(super) async fn peers(ctx: &RequestContext) -> Result<()> {
-    let runtime = live(ctx)?;
+    let abort = crate::utils::create_abort_signal();
+    let cx = CoreCx {
+        app: &ctx.app,
+        abort: &abort,
+        prompter: ctx.prompter.as_ref(),
+    };
+    say_outcome_skipping_default(people_list_core(&cx).await?);
+    Ok(())
+}
+
+/// `.mesh people list`: every heard session and marked trust record as a table, or, when
+/// there is none and nothing can be heard, the note that says why.
+async fn people_list_core(cx: &CoreCx<'_>) -> Result<CoreOutcome> {
+    let runtime = live_runtime(cx.app)?;
     let mut records = runtime.listed_peers();
     records.sort_by_key(|peer| std::cmp::Reverse(peer.last_seen));
     let sessions = runtime.registered_sessions();
@@ -63,14 +76,20 @@ pub(super) async fn peers(ctx: &RequestContext) -> Result<()> {
         && let Some(note) = runtime.silent_lan_note_now(now).await
     {
         // Nobody heard, no peer on disk and no relay: the empty list says why it may be.
-        out_text(note);
-        return Ok(());
+        return Ok(outcome_of(note));
     }
-    out_path_text(&render_peers(&rows, &namer, now, prefix).render(prefix));
-    if let Some(line) = work_footer(&trust, ctx.app.config.mesh.worker.enabled) {
-        out_text(&line);
+    let mut text = render_peers(&rows, &namer, now, prefix);
+    if let Some(line) = work_footer(&trust, cx.app.config.mesh.worker.enabled) {
+        text = text.frame("\n").frame(line);
     }
-    Ok(())
+    Ok(outcome_of(text))
+}
+
+fn outcome_of(text: impl Into<NoticeText>) -> CoreOutcome {
+    CoreOutcome {
+        text: text.into(),
+        warnings: Vec::new(),
+    }
 }
 
 /// The trust column for a record no heard peer announces from: the store's verdict for the
@@ -157,7 +176,7 @@ fn people_subject(
     }
     Err(QuotingError::wrap(
         NoticeText::default().frame("'").peer(token).frame(
-            "' is not a user or session you have heard of, so there is nothing to name yet. `.mesh people list` lists the users and sessions you know.",
+            "' is not a user or session you have seen, so there is nothing to name yet. `.mesh people list` lists the users and sessions you know.",
         ),
     ))
 }
@@ -209,12 +228,35 @@ pub(super) fn people_name(ctx: &RequestContext, rest: Option<&str>) -> Result<()
         PeopleSubject::User(identity) => identity,
         PeopleSubject::Session { .. } => bail!(PEOPLE_NAME_NAMES_USERS),
     };
-    if same_hash(&identity, runtime.fingerprint()) {
+    let abort = crate::utils::create_abort_signal();
+    let cx = CoreCx {
+        app: &ctx.app,
+        abort: &abort,
+        prompter: ctx.prompter.as_ref(),
+    };
+    say_outcome_skipping_default(people_name_apply(&cx, &identity, alias.as_deref())?);
+    Ok(())
+}
+
+/// Names the user `identity`, or with `None` clears their name, and says what they read
+/// as now. Your own user is refused. A screen awaits this; the sync REPL arm calls
+/// `people_name_apply`, the same body.
+pub(crate) async fn people_name_core(
+    cx: &CoreCx<'_>,
+    identity: &str,
+    alias: Option<&str>,
+) -> Result<CoreOutcome> {
+    people_name_apply(cx, identity, alias)
+}
+
+fn people_name_apply(cx: &CoreCx<'_>, identity: &str, alias: Option<&str>) -> Result<CoreOutcome> {
+    let runtime = live_runtime(cx.app)?;
+    if same_hash(identity, runtime.fingerprint()) {
         bail!(
             "That is you: you are always `you`, and `.mesh session name <session> \"label\"` labels one of your sessions; nothing was changed."
         );
     }
-    write_name(&runtime, &identity, None, alias.as_deref())
+    Ok(outcome_of(write_name(&runtime, identity, None, alias)?))
 }
 
 /// `.mesh session name <session> "label"` gives one session, another user's or one of
@@ -245,30 +287,55 @@ pub(super) fn session_name(ctx: &RequestContext, rest: Option<&str>) -> Result<(
             ));
         }
     };
-    if same_hash(&identity, runtime.fingerprint())
-        && let Some(alias) = &alias
+    let abort = crate::utils::create_abort_signal();
+    let cx = CoreCx {
+        app: &ctx.app,
+        abort: &abort,
+        prompter: ctx.prompter.as_ref(),
+    };
+    say_outcome_skipping_default(session_name_apply(
+        &cx,
+        &identity,
+        &destination,
+        alias.as_deref(),
+    )?);
+    Ok(())
+}
+
+/// Labels the session `destination` of the user `identity`, or with `None` clears its
+/// label, and says what it reads as now. One of your own sessions may not take a label
+/// another of yours has.
+fn session_name_apply(
+    cx: &CoreCx<'_>,
+    identity: &str,
+    destination: &str,
+    alias: Option<&str>,
+) -> Result<CoreOutcome> {
+    let runtime = live_runtime(cx.app)?;
+    if same_hash(identity, runtime.fingerprint())
+        && let Some(alias) = alias
         && runtime.own_sessions().iter().any(|(at, session)| {
-            !same_hash(at, &destination)
+            !same_hash(at, destination)
                 && session.trim().to_lowercase() == alias.trim().to_lowercase()
         })
     {
         bail!(NAME_TAKEN);
     }
-    write_name(&runtime, &identity, Some(&destination), alias.as_deref())?;
+    let text = write_name(&runtime, identity, Some(destination), alias)?;
     // The brief's card names this session by its label, so the envoy speaks under the
     // new one before the next turn republishes.
-    ctx.app.mesh.reassemble_brief();
-    Ok(())
+    cx.app.mesh.reassemble_brief();
+    Ok(outcome_of(text))
 }
 
 /// Sets, or with `None` clears, the name of the user `identity` or, given `destination`,
-/// the label of that session of theirs, then says what it reads as now.
+/// the label of that session of theirs, and returns what it reads as now.
 fn write_name(
     runtime: &MeshRuntime,
     identity: &str,
     destination: Option<&str>,
     alias: Option<&str>,
-) -> Result<()> {
+) -> Result<NoticeText> {
     let before = runtime.namer();
     let shown = |namer: &Namer| match destination {
         None => namer.user(Some(identity)),
@@ -307,8 +374,7 @@ fn write_name(
             .peer(now)
             .frame("."),
     };
-    MeshOutput.say(text);
-    Ok(())
+    Ok(text)
 }
 
 /// `.mesh people info <user>`: the user's name and where it comes from, their hash in full,
@@ -337,7 +403,7 @@ fn render_user_detail(
         NoticeText::from("user: ")
             .peer(user)
             .frame(format!(" ({source})")),
-        format!("user hash: {identity}").into(),
+        format!("user ID: {identity}").into(),
     ];
     let store = runtime.trust();
     let standing = store.identity_standing(identity);
@@ -348,7 +414,7 @@ fn render_user_detail(
         .map(|(_, destination)| destination)
         .collect();
     if sessions.is_empty() {
-        lines.push("sessions: none heard yet".into());
+        lines.push("sessions: none seen yet".into());
     } else {
         lines.push("sessions:".into());
     }
@@ -357,7 +423,7 @@ fn render_user_detail(
         let heard = runtime
             .peer_row(destination)
             .map(|peer| format!("last seen {}", age_text(now, peer.last_seen)))
-            .unwrap_or_else(|| "not heard this run".to_string());
+            .unwrap_or_else(|| "not seen this run".to_string());
         lines.push(
             NoticeText::from("  ")
                 .peer(namer.who(Some(identity), destination).to_string())
@@ -383,22 +449,54 @@ pub(super) async fn info(
     };
     let runtime = live(ctx)?;
     let token = rest.trim();
-    if !token.contains('/')
+    let subject = if !token.contains('/')
         && let Ok(PeopleSubject::User(identity)) = people_subject(ctx, &runtime, token)
     {
-        let work = work_status_line(&runtime, ctx.app.config.mesh.worker.enabled, &identity);
-        MeshOutput.say(render_user_detail(
-            &runtime,
-            &identity,
-            work,
-            SystemTime::now(),
-        ));
-        return Ok(());
-    }
-    let destination = destination_hash(ctx, token)?;
-    refuse_own_session(&runtime, &destination)?;
+        InfoSubject::User(identity)
+    } else {
+        InfoSubject::Session(destination_hash(ctx, token)?)
+    };
+    let cx = CoreCx {
+        app: &ctx.app,
+        abort: abort_signal,
+        prompter: ctx.prompter.as_ref(),
+    };
+    say_outcome_skipping_default(people_info_core(&cx, &subject).await?);
+    Ok(())
+}
+
+/// Who `.mesh people info` describes: a user by identity hash, or a session by
+/// destination hash.
+pub(crate) enum InfoSubject {
+    User(String),
+    Session(String),
+}
+
+/// `.mesh people info`: a user's name and sessions, or one session in full; this
+/// session's own hash is refused. A session not heard yet is asked for through
+/// `heard_or_asked`, which reports a wait that ends unanswered itself, so the text is
+/// then empty. When the list of requests to be trusted cannot be read for a heard
+/// session, that is a warning beside the detail.
+pub(crate) async fn people_info_core(
+    cx: &CoreCx<'_>,
+    subject: &InfoSubject,
+) -> Result<CoreOutcome> {
+    let runtime = live_runtime(cx.app)?;
+    let destination = match subject {
+        InfoSubject::User(identity) => {
+            let work = work_status_line(&runtime, cx.app.config.mesh.worker.enabled, identity);
+            return Ok(outcome_of(render_user_detail(
+                &runtime,
+                identity,
+                work,
+                SystemTime::now(),
+            )));
+        }
+        InfoSubject::Session(destination) => destination.as_str(),
+    };
+    refuse_own_session(&runtime, destination)?;
     let now = SystemTime::now();
-    let mut peer = runtime.listed_peer(&destination);
+    let mut peer = runtime.listed_peer(destination);
     let knock = match runtime.pending_knocks(now) {
         Ok(knocks) => match knocks
             .into_iter()
@@ -421,9 +519,9 @@ pub(super) async fn info(
         (None, KnockLookup::Knocked(knock)) => knock.identity_hash.clone(),
         (None, _) => {
             let Some(contact) =
-                heard_or_asked(&runtime, &destination, INFO_REFUSAL_TAIL, abort_signal).await?
+                heard_or_asked(&runtime, destination, INFO_REFUSAL_TAIL, cx.abort).await?
             else {
-                return Ok(());
+                return Ok(outcome_of(NoticeText::default()));
             };
             let identity = contact.peer.identity_hash.clone();
             peer = Some(contact.peer);
@@ -440,18 +538,18 @@ pub(super) async fn info(
     };
     let store = runtime.trust();
     let trust = trust_label(
-        store.authorize(&identity, &destination),
+        store.authorize(&identity, destination),
         store.identity_standing(&identity),
     );
-    MeshOutput.say(
+    let mut outcome = outcome_of(
         NoticeText::from("who: ")
             .peer(
                 // Named by the identity the row proves, never the one it only claims.
-                runtime.who_at(&destination).to_string(),
+                runtime.who_at(destination).to_string(),
             )
             .frame("\n")
             .then(render_peer_detail(
-                &destination,
+                destination,
                 peer.as_ref(),
                 hops,
                 successor,
@@ -461,11 +559,11 @@ pub(super) async fn info(
             )),
     );
     if matches!(knock, KnockLookup::Unreadable) {
-        MeshOutput.warn(
+        outcome.warnings.push(NoticeText::from(
             "The list of requests to be trusted could not be read, so whether this session asked is unknown; `.mesh access requests` reports the error.",
-        );
+        ));
     }
-    Ok(())
+    Ok(outcome)
 }
 
 /// Only a single unquoted word names a peer; anything `classify_status` reads as this
@@ -479,7 +577,7 @@ pub(super) async fn peer_status(
         MeshOutput.usage("people", "status");
         return Ok(());
     };
-    let runtime = live(ctx)?;
+    live(ctx)?;
     let destination = destination_hash(ctx, token).map_err(|err| {
         if is_hash_prefix(token) {
             err
@@ -487,55 +585,71 @@ pub(super) async fn peer_status(
             QuotingError::followed_by(err, quote_status_tail(token))
         }
     })?;
-    if runtime.own_session_ended(&destination) {
+    let cx = CoreCx {
+        app: &ctx.app,
+        abort: abort_signal,
+        prompter: ctx.prompter.as_ref(),
+    };
+    say_outcome_skipping_default(people_status_core(&cx, token, &destination).await?);
+    Ok(())
+}
+
+/// `.mesh people status`: asks the session `destination`, typed as `token`, for its
+/// status card and returns the card. The waits for an announce and a route, and the
+/// request itself, print their progress as they go; a Ctrl-C during the route or the
+/// request returns that the request was interrupted.
+pub(crate) async fn people_status_core(
+    cx: &CoreCx<'_>,
+    token: &str,
+    destination: &str,
+) -> Result<CoreOutcome> {
+    let runtime = live_runtime(cx.app)?;
+    if runtime.own_session_ended(destination) {
         return Err(QuotingError::wrap(
             NoticeText::default()
-                .peer(runtime.who_at(&destination).to_string())
+                .peer(runtime.who_at(destination).to_string())
                 .frame(" ended (its process on this computer is gone), so it cannot answer; .mesh people list shows your running sessions."),
         ));
     }
     let Some(Contact { peer, asked }) =
-        peer_for_contact(&runtime, &destination, STATUS_REFUSAL_TAIL, abort_signal).await?
+        peer_for_contact(&runtime, destination, STATUS_REFUSAL_TAIL, cx.abort).await?
     else {
-        return Ok(());
+        return Ok(outcome_of(NoticeText::default()));
     };
-    let who = runtime.who_at(&destination).to_string();
-    let route = match route_to(&runtime, &destination, asked, abort_signal).await {
+    let who = runtime.who_at(destination).to_string();
+    let route = match route_to(&runtime, destination, asked, cx.abort).await {
         Ok(route) => route,
         Err(Unrouted::NoAnswer) => {
             let text = format!(
                 "{}{} {STATUS_UNREACHABLE_TAIL}",
-                unreachable_head(&destination),
+                unreachable_head(destination),
                 left_mesh_hint(Some(&peer), SystemTime::now())
             );
-            return Err(session_led_or_plain(text, &who, &destination));
+            return Err(session_led_or_plain(text, &who, destination));
         }
         Err(Unrouted::Interrupted) => {
-            out_text("Status request interrupted.");
-            return Ok(());
+            return Ok(outcome_of("Status request interrupted."));
         }
     };
-    say_status_progress(&who, &destination);
+    say_status_progress(&who, destination);
     result_follows();
     let card = tokio::select! {
         outcome = runtime.request_status(route) => outcome.map_err(|err| match err {
             StatusError::Transport(RequestError::LinkDropped) => link_dropped_failure(
                 NoticeText::from("The answer from"),
-                &with_hash(&who, &destination),
+                &with_hash(&who, destination),
                 NoticeText::from(format!(
                     ".mesh people status {}",
-                    typed_session(token, &destination)
+                    typed_session(token, destination)
                 )),
             ),
             err => quoted_status_failure(err, &who),
         })?,
-        _ = wait_user_interrupt(Some(abort_signal)) => {
-            out_text("Status request interrupted.");
-            return Ok(());
+        _ = wait_user_interrupt(Some(cx.abort)) => {
+            return Ok(outcome_of("Status request interrupted."));
         }
     };
-    out_text(&render_for_human(&card, SystemTime::now()));
-    Ok(())
+    Ok(outcome_of(render_for_human(&card, SystemTime::now())))
 }
 
 fn say_status_progress(who: &str, destination: &str) {
@@ -550,7 +664,7 @@ pub(crate) const STATUS_PROGRESS_TEMPLATE: &str =
     "Asking {who}{hash} for its status card; Ctrl-C cancels...";
 /// Follows `unreachable_head` and the left-the-mesh hint when `.mesh people status` finds
 /// no route.
-pub(crate) const STATUS_UNREACHABLE_TAIL: &str = "A status request is answered live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last heard.";
+pub(crate) const STATUS_UNREACHABLE_TAIL: &str = "A status request is answered live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last seen.";
 
 /// A status failure as the REPL shows it: a peer-side refusal or silence quoted as
 /// `quoted_peer_side` quotes it, the session named `who`, its `<user> / <session>`
@@ -597,7 +711,6 @@ pub(super) struct HeardFacts {
     pub(super) hops: Option<u8>,
 }
 
-/// A hop count as the listings show it: `-` when no path is held.
 fn hops_cell(hops: Option<u8>) -> String {
     hops.map_or_else(|| "-".to_string(), |hops| hops.to_string())
 }
@@ -667,7 +780,7 @@ pub(super) fn render_peers(
     prefix: CommandPrefix,
 ) -> NoticeText {
     if rows.is_empty() {
-        return "No users or sessions heard yet. Sessions appear here as their announces arrive."
+        return "No users or sessions seen yet. Sessions appear here as they are seen online."
             .into();
     }
     let heard: Vec<&PeerRecord> = rows
@@ -827,7 +940,7 @@ pub(crate) const PEERS_TABLE_HEADER: [&str; 7] = [
     "hops",
     "last seen",
     "state",
-    "hashes",
+    "user ID / address",
 ];
 /// The singular the people list's count line ends on for one session.
 pub(crate) const SESSION_WORD: &str = "session";
@@ -911,7 +1024,7 @@ mod peers_route_tests {
         assert_eq!(cells[1][5], "", "{text}");
         assert!(
             people_meaning("no route").contains(
-                "You have no path to it (a relay that restarted has none until the session announces again, and a link that failed drops it until a new one is found), or the session has ended; it may have left the mesh, so wait for its next announce and run .mesh people list again."
+                "It is not reachable right now: a relay that restarted cannot reach it until the session is seen again, and a failed connection stays failed until a new one is made; or the session has ended. Wait until it is seen online again and run .mesh people list again."
             ),
             "{text}"
         );
@@ -1018,7 +1131,7 @@ mod peers_route_tests {
         );
         assert!(
             people_meaning("left").contains(
-                "The session said it was leaving the mesh, until it announces again or is heard over a link"
+                "The session said it was leaving the mesh; this clears once it is seen online again."
             ),
             "{text}"
         );
@@ -1181,7 +1294,7 @@ mod peers_you_tests {
         );
         let no_route = people_meaning("no route");
         assert!(
-            no_route.contains("You have no path to it (a relay that restarted has none until the session announces again, and a link that failed drops it until a new one is found), or the session has ended; it may have left the mesh, so wait for its next announce and run .mesh people list again."),
+            no_route.contains("It is not reachable right now: a relay that restarted cannot reach it until the session is seen again, and a failed connection stays failed until a new one is made; or the session has ended. Wait until it is seen online again and run .mesh people list again."),
             "{no_route}"
         );
     }
@@ -1210,8 +1323,8 @@ fn row_state(peer: &PeerRecord, successor: Option<&PeerRecord>, now: SystemTime)
 }
 
 pub(crate) const SUPERSEDED_STATE_LEAD: &str = "(superseded by ";
-pub(crate) const SUPERSEDED_STATE_TAIL: &str = ": same user announced a new session)";
-pub(crate) const STALE_STATE_LEAD: &str = "(stale: no announce for ";
+pub(crate) const SUPERSEDED_STATE_TAIL: &str = ": same user seen on a new session)";
+pub(crate) const STALE_STATE_LEAD: &str = "(stale: not seen for ";
 pub(crate) const STALE_STATE_FORGOTTEN: &str = " heartbeats; forgotten after ";
 pub(crate) const STALE_STATE_TAIL: &str = ")";
 
@@ -1220,7 +1333,7 @@ pub(crate) const STALE_STATE_TAIL: &str = ")";
 /// row has been silent, and yields to `superseded`, which says where the identity went. A
 /// relay that restarted holds no path to a peer until that peer announces again, so the
 /// marker does not claim the peer has left.
-pub(super) const NO_ROUTE_STATE: &str = "(no route: no path or its session ended; a restarted relay has none until the session announces; it may have left; run .mesh people list after its next announce)";
+pub(super) const NO_ROUTE_STATE: &str = "(no route: it is not reachable right now; a restarted relay cannot reach it until the session is seen again, or the session has ended; run .mesh people list again once it is seen online)";
 
 /// The `state` of a heard row whose instance said it was leaving the mesh, `left_at` by
 /// this node's clock. It outranks `no route` and `stale`, being the peer's own word, and
@@ -1242,7 +1355,7 @@ pub(crate) const LEFT_STATE_TAIL: &str = ": it said it was leaving the mesh)";
 pub(super) const ENDED_SESSION_MARK: &str = " (ended)";
 
 /// The `state` of a marked trust record no heard row announces from.
-pub(super) const NOT_HEARD_STATE: &str = "(not heard)";
+pub(super) const NOT_HEARD_STATE: &str = "(not seen)";
 
 /// The standing of a deny-only record: a block with no heard peer to judge is the
 /// `DestinationDenied` verdict whatever the identity's standing.
@@ -1286,7 +1399,7 @@ fn key_change_line(
 ) -> String {
     let trust = match &mark.new_destination {
         Some(destination) => format!(".mesh access trust session {destination}"),
-        None => ".mesh access trust session <its new session once heard>".to_string(),
+        None => ".mesh access trust session <its new session once seen>".to_string(),
     };
     let (standing, old_key) = if mark.denied {
         (
@@ -1324,10 +1437,10 @@ pub(super) fn render_peer_detail(
     trust: &str,
     now: SystemTime,
 ) -> NoticeText {
-    let mut lines = vec![NoticeText::from(format!("session hash: {destination}"))];
+    let mut lines = vec![NoticeText::from(format!("session address: {destination}"))];
     let name_row = |name: Option<&str>| NoticeText::from("name: ").peer(name_label(name));
     if let Some(peer) = peer {
-        lines.push(format!("user hash: {}", peer.identity_hash).into());
+        lines.push(format!("user ID: {}", peer.identity_hash).into());
         lines.push(name_row(peer.display_name.as_deref()));
         lines.push(format!("trust: {trust}").into());
         lines.push(format!("protocol: {}", peer.protocol_version).into());
@@ -1350,7 +1463,7 @@ pub(super) fn render_peer_detail(
     match knock {
         KnockLookup::Knocked(knock) => {
             if peer.is_none() {
-                lines.push(format!("user hash: {}", knock.identity_hash).into());
+                lines.push(format!("user ID: {}", knock.identity_hash).into());
                 lines.push(name_row(knock.display_name.as_deref()));
                 lines.push(
                     format!("trust: {trust} (seen only in its request to be trusted)").into(),
@@ -1428,7 +1541,7 @@ mod session_hash_once_tests {
                 "Sent 01234567 to Ann / laptop (5e6f7a8b, via direct).",
             ),
             (
-                reply_sent_line("0123456789abcdef", DEST, UNNAMED, "q1", "direct").plain(),
+                reply_sent_line("0123456789abcdef", DEST, UNNAMED, "q1", "via direct").plain(),
                 "Sent 01234567 to ab12cd34 / 5e6f7a8b as a reply to q1 (via direct).",
             ),
             (

@@ -345,8 +345,7 @@ pub(crate) fn hex(node: &PropagationNode) -> String {
 /// A TCP listener that accepts every connection and holds it open until the peer hangs
 /// up, which is all a `TcpClient` needs to report itself connected. The counter is the
 /// number of accepted streams the peer has closed. Unix-only with everything below it:
-/// the loopback fixtures and the pty harness have only been run on unix so far, and
-/// lifting that gate is future work.
+/// the loopback fixtures and the pty harness have only been run on unix.
 #[cfg(unix)]
 pub(crate) async fn loopback_relay() -> (SocketAddr, JoinHandle<()>, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1061,30 +1060,6 @@ fn pool_port(start: u16, drawn: u16) -> u16 {
 fn pool_start(pid: u32) -> u16 {
     let scaled = (u64::from(pid.wrapping_mul(0x9E37_79B9)) * u64::from(pool_span())) >> 32;
     u16::try_from(scaled).unwrap()
-}
-
-#[cfg(test)]
-mod clock_tests {
-    use super::*;
-
-    #[test]
-    fn t_epoch_counts_from_the_unix_epoch() {
-        assert_eq!(t_epoch(0), UNIX_EPOCH);
-        assert_eq!(t_epoch(1_000), UNIX_EPOCH + Duration::from_secs(1_000));
-    }
-
-    #[test]
-    fn t_recent_counts_from_ten_thousand_seconds_ago() {
-        let base = t_recent(0);
-        let after = SystemTime::now();
-        let latest = after - Duration::from_secs(10_000);
-        assert!(base <= latest, "base {base:?} is later than {latest:?}");
-        // The base is fixed at the first call anywhere in this process, possibly long
-        // before this test started, so only a loose bound holds.
-        let lag = latest.duration_since(base).unwrap();
-        assert!(lag < Duration::from_secs(3_600), "base lags by {lag:?}");
-        assert_eq!(t_recent(5), t_recent(0) + Duration::from_secs(5));
-    }
 }
 
 #[cfg(all(test, unix))]
@@ -2878,4 +2853,28 @@ pub(crate) fn raw_message(kind: PeerKind, id: &str, in_reply_to: Option<&str>) -
 /// `raw_message` as it lands, through the sanitiser.
 pub(crate) fn peer_message(kind: PeerKind, id: &str, in_reply_to: Option<&str>) -> PeerMessage {
     PeerMessage::new(raw_message(kind, id, in_reply_to))
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+
+    #[test]
+    fn t_epoch_counts_from_the_unix_epoch() {
+        assert_eq!(t_epoch(0), UNIX_EPOCH);
+        assert_eq!(t_epoch(1_000), UNIX_EPOCH + Duration::from_secs(1_000));
+    }
+
+    #[test]
+    fn t_recent_counts_from_ten_thousand_seconds_ago() {
+        let base = t_recent(0);
+        let after = SystemTime::now();
+        let latest = after - Duration::from_secs(10_000);
+        assert!(base <= latest, "base {base:?} is later than {latest:?}");
+        // The base is fixed at the first call anywhere in this process, possibly long
+        // before this test started, so only a loose bound holds.
+        let lag = latest.duration_since(base).unwrap();
+        assert!(lag < Duration::from_secs(3_600), "base lags by {lag:?}");
+        assert_eq!(t_recent(5), t_recent(0) + Duration::from_secs(5));
+    }
 }

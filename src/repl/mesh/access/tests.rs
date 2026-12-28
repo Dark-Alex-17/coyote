@@ -27,7 +27,7 @@ fn knock_report_tells_a_silent_peer_apart_from_an_unreachable_one() {
     };
     assert_eq!(
         report(&unanswered),
-        "Asked Ida / abcd1234 to trust you; no answer over the link, so a propagation node holds the request until the session fetches it. A request to be trusted is heard only by a session whose user already knows you (they trusted you, or another session of yours, before); for first contact, exchange session hashes and run `.mesh access trust session <who>` on both sides."
+        "Asked Ida / abcd1234 to trust you; no answer over the connection, so a mailbox server holds the request until the session fetches it. A request to be trusted is heard only by a session whose user already knows you (they trusted you, or another session of yours, before); for first contact, exchange session addresses and run `.mesh access trust session <who>` on both sides."
     );
     assert!(!report(&unanswered).contains("unreachable"));
 
@@ -37,7 +37,7 @@ fn knock_report_tells_a_silent_peer_apart_from_an_unreachable_one() {
     };
     assert_eq!(
         report(&unreachable),
-        "Asked Ida / abcd1234 to trust you via store-and-forward; a propagation node holds the request until the session fetches it."
+        "Asked Ida / abcd1234 to trust you through a mailbox server, which holds the request until the session fetches it."
     );
 }
 

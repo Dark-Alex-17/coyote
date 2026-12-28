@@ -8,13 +8,12 @@
 use crate::mesh::access::{ACCESS_MAX_PATHS, ACCESS_REASON_MAX_CHARS};
 use crate::mesh::jsonl::{JsonlStore, KeyedRecord, LockWait, StoreOptions, StoreRecord};
 use crate::mesh::message::{Disposition, PEER_ID_MAX_CHARS, PeerMessage};
-use crate::mesh::notify::NoticeText;
+use crate::mesh::notify::{NoticeText, QuotingError};
 use crate::mesh::request::{redact_hashes, short};
 use crate::mesh::schema::{Remedy, Store};
 use crate::mesh::sent_threads::instances_holding_thread;
 use crate::mesh::wire_path::WirePath;
 use crate::mesh::{Rfc3339, canonical_hash, mesh_cache_dir};
-use crate::render::QuotingError;
 
 use anyhow::{Context, Result, bail};
 use parking_lot::Mutex;
@@ -109,6 +108,21 @@ impl CorrelationKind {
     }
 }
 
+/// Who asked for a send: the person at the prompt or the model through a tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SentBy {
+    #[default]
+    Human,
+    Model,
+}
+
+impl SentBy {
+    pub(crate) fn is_human(&self) -> bool {
+        *self == Self::Human
+    }
+}
+
 /// One line of `pending-<instance_id>.jsonl`. Unknown fields are rejected, so any layout
 /// change bumps `PENDING_RECORD_VERSION` and a reader refuses the whole file on a version
 /// it does not write. The one exception is a field added with `#[serde(default)]`, which
@@ -116,7 +130,8 @@ impl CorrelationKind {
 /// field, skipped when `None`, and a line without one loads as a question not yet
 /// answered; `kind` is another, skipped for a question, so a line without one loads as
 /// a question; `profile` is a third, skipped when `None`, so a line without one loads as
-/// a task that named no profile.
+/// a task that named no profile; `sent_by` is a fourth, skipped for a human send, so a
+/// line without one loads as sent by the human.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PendingRecord {
@@ -147,6 +162,13 @@ pub(crate) struct PendingRecord {
     /// The profile a task was sent with, when the sender named one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    /// Who asked for the send this record tracks; a line without it loads as the human's.
+    /// `Human` is never written, so a human send's line is the same bytes as one from
+    /// before the field and an older reader still loads it. An older reader refuses a
+    /// `Model` line, since unknown fields are rejected, so a downgrade refuses that record
+    /// rather than misreading it; that is why the field stays inside `PENDING_RECORD_VERSION`.
+    #[serde(default, skip_serializing_if = "SentBy::is_human")]
+    pub sent_by: SentBy,
 }
 
 pub(crate) const PENDING_STORE: Store = Store {
@@ -313,9 +335,9 @@ pub(crate) struct OtherSessionAsk {
 }
 
 /// The questions and messages every session on `cache_dir` other than `own_instance_id`
-/// sent and still has something to do with (awaiting a reply, or answered with the reply waiting
-/// to be collected), newest first. Each `pending-<instance_id>.jsonl` is read as it
-/// stands and never written: only the session that asked collects or prunes its own.
+/// sent and still has something to do with (awaiting a reply, or answered with the reply
+/// waiting to be collected), newest first. Each `pending-<instance_id>.jsonl` is read as
+/// it stands and never written: only the session that asked collects or prunes its own.
 /// A store that cannot be read contributes nothing; its own session reports it.
 pub(crate) fn other_sessions_asked(
     cache_dir: &Path,
@@ -998,13 +1020,14 @@ struct CorrelationState {
 #[cfg(test)]
 type WaitHook = Box<dyn FnOnce(&Correlations) + Send>;
 
-/// The questions and messages in flight, matched to replies by `in_reply_to`. Writes go through to the
-/// attached store on the caller's thread; the request path hands its delivery to a
-/// blocking thread first, so the file write never sits on the server's request loop. The
-/// file is a few lines and the write is the only way the question survives the process. A
-/// store write that fails is logged and the in-memory state still moves on, so a full
-/// disk never loses a reply that has already arrived. The write may wait on a file lock
-/// another process holds, so it runs with `state` let go and readers never wait on it.
+/// The questions and messages in flight, matched to replies by `in_reply_to`. Writes go
+/// through to the attached store on the caller's thread; the request path hands its
+/// delivery to a blocking thread first, so the file write never sits on the server's
+/// request loop. The file is a few lines and the write is the only way the question
+/// survives the process. A store write that fails is logged and the in-memory state
+/// still moves on, so a full disk never loses a reply that has already arrived. The
+/// write may wait on a file lock another process holds, so it runs with `state` let go
+/// and readers never wait on it.
 #[derive(Default)]
 pub(crate) struct Correlations {
     state: Mutex<CorrelationState>,
@@ -1374,6 +1397,7 @@ mod tests {
             reply: None,
             kind: CorrelationKind::Ask,
             profile: None,
+            sent_by: SentBy::Human,
         }
     }
 
@@ -4263,6 +4287,32 @@ mod tests {
             serde_json::from_str::<PendingRecord>(&line).unwrap(),
             message
         );
+    }
+
+    /// A human send's line carries no `sent_by`, so a line from before the field
+    /// existed loads as the human's; a model send names itself and loads back unchanged.
+    #[test]
+    fn only_a_model_send_writes_who_sent_it_on_the_line() {
+        let human = record("q1", t_epoch(1_000), PendingState::Open);
+        let fields = serde_json::to_value(&human).unwrap();
+        assert!(fields.get("sent_by").is_none(), "{fields}");
+        let loaded: PendingRecord = serde_json::from_value(fields).unwrap();
+        assert_eq!(loaded.sent_by, SentBy::Human);
+
+        let model = PendingRecord {
+            sent_by: SentBy::Model,
+            ..record("q2", t_epoch(1_000), PendingState::Open)
+        };
+        let mut fields = serde_json::to_value(&model).unwrap();
+        assert_eq!(fields["sent_by"], serde_json::json!("model"));
+        assert_eq!(
+            serde_json::from_value::<PendingRecord>(fields.clone()).unwrap(),
+            model
+        );
+
+        fields.as_object_mut().unwrap().remove("sent_by");
+        let without: PendingRecord = serde_json::from_value(fields).unwrap();
+        assert_eq!(without.sent_by, SentBy::Human);
     }
 
     /// A version-1 file (no `thread`) is refused whole with the `schema::version_refusal`

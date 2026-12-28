@@ -1,5 +1,6 @@
 use super::*;
 use crate::mesh::work::requester::{CANCEL_TEXT, CancelDraft, DraftError, TaskDraft};
+use crate::mesh::pending::SentBy;
 
 /// Command hints in the result's top-level prose (`message`, `next_action`) are written
 /// in the session's prefix; nested values carry peer content and are never touched. Of
@@ -151,12 +152,13 @@ pub(super) fn collect_timeout(args: &Value) -> Result<Duration> {
 /// `PATH_REQUEST_TIMEOUT` and one that files no row is an `unknown_destination`
 /// envelope, so the delay and the kind tell a caller the trust list could allow the
 /// destination. Every miss it rules out unasked is the same immediate `not_trusted`
-/// envelope, so a caller learns nothing about which; only its naming fields differ, in
-/// your own words, as `mesh__peers` already shows them. This session's own hash is an
-/// immediate `own_session` envelope, with or without a row for it. The flag returned
-/// with the row says this call sent the path request that filed it, so the link that
-/// follows is a first contact.
-async fn trusted_peer(
+/// envelope, the same kind and fields, so a caller learns nothing about which. The
+/// naming fields are in your own words, as `mesh__peers` already shows them, and the
+/// hint text says whether a well-formed session address has been heard. This session's
+/// own address is an immediate `own_session` envelope, with or without a row for it. The
+/// flag returned with the row says this call sent the path request that filed it, so
+/// the link that follows is a first contact.
+pub(super) async fn trusted_peer(
     runtime: &MeshRuntime,
     peer: &str,
 ) -> Result<(String, PeerRecord, bool), Value> {
@@ -171,6 +173,8 @@ async fn trusted_peer(
         .map_err(|refused| match refused {
             ContactRefusal::NotTrusted => refusal(SendError::NotTrusted {
                 destination: peer.to_string(),
+                heard: canonical_hash(peer)
+                    .is_none_or(|destination| runtime.peer_row(&destination).is_some()),
             }),
             ContactRefusal::Unheard { destination, miss } => {
                 refusal(SendError::Unheard { destination, miss })
@@ -488,8 +492,8 @@ pub(super) async fn handle_send(
     // reply over a fast link that beats the acknowledgement then still lands as a reply.
     let mut first_contact = false;
     if runtime.identity_at(&destination).is_none()
-        && AskPolicy::ModelCalled
-            .ask_refusal(&runtime.trust(), &destination)
+        && runtime
+            .ask_refusal(AskPolicy::ModelCalled, &destination)
             .is_none()
     {
         match runtime.peer_asking_if_unheard(&destination).await {
@@ -508,6 +512,7 @@ pub(super) async fn handle_send(
     let open = match (kind, known.as_deref()) {
         (SendKind::Task, Some(identity)) => Some(TrackedOpen::Required(CorrelationOpen {
             kind: CorrelationKind::Task,
+            sent_by: SentBy::Model,
             destination: &destination,
             identity,
             id: &out.id,
@@ -519,8 +524,9 @@ pub(super) async fn handle_send(
         })),
         // Only a session whose user is known can answer a task this node collects.
         (SendKind::Task, None) => {
+            let heard = runtime.peer_row(&destination).is_some();
             return Ok(named_send_error(
-                &SendError::NotTrusted { destination },
+                &SendError::NotTrusted { destination, heard },
                 &naming,
                 None,
             ));
@@ -537,6 +543,7 @@ pub(super) async fn handle_send(
             Background { first_contact },
             TrackedSend {
                 open,
+                sent_by: SentBy::Model,
                 to,
                 out: &out,
                 thread,
@@ -605,7 +612,7 @@ pub(super) async fn handle_send(
     }
 }
 
-/// A `to` or `peer` that is not a full session hash names no session the call could
+/// A `to` or `peer` that is not a full session address names no session the call could
 /// check trust for, so it is refused as the wrong argument rather than as an untrusted
 /// session; `nothing` says what did not happen.
 fn not_a_session_hash(field: &str, value: &str, nothing: &str) -> Value {
@@ -613,7 +620,7 @@ fn not_a_session_hash(field: &str, value: &str, nothing: &str) -> Value {
         "status": "error",
         "kind": "not_a_session_hash",
         "message": format!(
-            "'{value}' is not a full session hash; `{field}` takes the session's full session hash, its `destination` in mesh__peers, never a name or an 8-character prefix. {nothing}"
+            "'{value}' is not a full session address; `{field}` takes the full session address, its `destination` in mesh__peers, never a name or an 8-character prefix. {nothing}"
         ),
     })
 }
@@ -684,6 +691,7 @@ pub(super) async fn handle_ask(
             TrackedSend {
                 open: Some(TrackedOpen::Required(CorrelationOpen {
                     kind: CorrelationKind::Ask,
+                    sent_by: SentBy::Model,
                     destination: &destination,
                     identity: &peer.identity_hash,
                     id: &out.id,
@@ -693,6 +701,7 @@ pub(super) async fn handle_ask(
                     timeout,
                     profile: None,
                 })),
+                sent_by: SentBy::Model,
                 to: &destination,
                 out: &out,
                 thread: Some(&thread),
@@ -967,10 +976,10 @@ pub(super) fn collected_by_another_call(id: &str) -> Value {
 /// inbox for the person at the keyboard, grouped by sender and thread in first-seen
 /// order, since a thread id is the peer's own text and one peer must not file into
 /// another's conversation, and the questions of ours whose answer waits to be collected
-/// or whose peer has asked its human. A peer's `title`,
-/// `content`, `fields` and text and data parts are gathered into one fenced `text` block
-/// per message before the model reads them. Entries this node filed itself, its envoy's
-/// reply or one typed with `.mesh envoy answer`, carry `from_self: true`.
+/// or whose peer has asked its human. A peer's `title`, `content`, `fields` and text and
+/// data parts are gathered into one fenced `text` block per message before the model
+/// reads them. Entries this node filed itself, its envoy's reply or one typed with
+/// `.mesh envoy answer`, carry `from_self: true`.
 pub(super) fn handle_check_inbox(slot: &MeshSlot) -> Value {
     let (envelopes, dropped) = slot.peer_inbox().read_for_model();
     let naming = Naming::of(slot);
@@ -1065,7 +1074,7 @@ pub(super) async fn handle_broadcast(runtime: &MeshRuntime, args: &Value) -> Res
             "id": outcome.id,
             "recipients": [],
             "count": 0,
-            "message": "No session you trust has a known path right now; nothing was sent. `.mesh people list` lists the sessions you have heard.",
+            "message": "No session you trust is reachable right now; nothing was sent. mesh__peers lists the sessions you have heard.",
         }));
     }
     let tally = outcome.tally();
@@ -1190,7 +1199,9 @@ pub(super) async fn handle_request_access(slot: &MeshSlot, args: &Value) -> Resu
     if canonical_hash(peer).is_none() {
         return Ok(not_a_session_hash("peer", peer, "Nothing was requested."));
     }
-    let outcome = slot.request_access(peer, &paths, reason, None).await;
+    let outcome = slot
+        .request_access(peer, &paths, reason, None, SentBy::Model)
+        .await;
     if let Err(err) = &outcome {
         debug!(
             "Mesh tool access request to {} failed: {}",

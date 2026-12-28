@@ -29,6 +29,8 @@ pub(crate) mod mesh_config;
 pub(crate) mod mesh_digest;
 pub(crate) mod mesh_envoy;
 pub(crate) mod mesh_hooks;
+pub(crate) mod mesh_host;
+pub(crate) mod mesh_pins;
 pub(crate) mod mesh_snapshot;
 pub(crate) mod notices;
 pub(crate) mod paths;
@@ -413,6 +415,7 @@ pub struct Config {
     pub tui_chart_height: u16,
     pub tui_chart_hint: bool,
     pub tui_command_hints: bool,
+    pub tui_mesh_card_refresh_minutes: u32,
     pub tui_composer_markdown: bool,
     pub auto_expand_thinking: bool,
     pub left_prompt: Option<String>,
@@ -523,6 +526,7 @@ impl Default for Config {
             tui_chart_height: 12,
             tui_chart_hint: false,
             tui_command_hints: true,
+            tui_mesh_card_refresh_minutes: 5,
             tui_composer_markdown: true,
             auto_expand_thinking: false,
             left_prompt: None,
@@ -1745,6 +1749,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn config_template_documents_tui_mesh_card_refresh_minutes() {
+        let example = include_str!("../../config.example.yaml");
+        for text in [CONFIG_TEMPLATE, example] {
+            assert!(text.contains("\ntui_mesh_card_refresh_minutes: 5 "));
+            assert!(text.contains("0 turns the refresh off"));
+        }
+        assert_eq!(Config::default().tui_mesh_card_refresh_minutes, 5);
+        let cfg = Config::load_from_str(example).unwrap();
+        assert_eq!(cfg.tui_mesh_card_refresh_minutes, 5);
+        let cfg = Config::load_from_str("tui_mesh_card_refresh_minutes: 0\n").unwrap();
+        let app = AppConfig::from_config_lenient(cfg).unwrap();
+        assert_eq!(app.tui_mesh_card_refresh_minutes, 0);
+    }
+
+    #[test]
     fn validate_secrets_provider_rejects_template_in_field() {
         let yaml = "\
 secrets_provider:
@@ -2647,10 +2666,9 @@ clients:
         assert_eq!(cfg.mesh, MeshConfig::default());
     }
 
-    /// The `collision_protection` comment is one text in the template and the example,
-    /// and the README row says the same: the setting refuses over a record under another
-    /// identity or a peer-table row under one trusted for all destinations, and the three
-    /// places a user reads that cannot drift apart. The template wraps the comment onto
+    /// The `collision_protection` comment is one text in the template, the example and the
+    /// README row, and names the refusal over a record under another user or a people-list
+    /// row under one trusted for every session. The template wraps the comment onto
     /// continuation lines whose `#` sits under the key line's; they are read as one text.
     #[test]
     fn the_collision_protection_comment_is_one_text_across_readme_template_and_example() {
@@ -2678,19 +2696,20 @@ clients:
         let template = comment_of(CONFIG_TEMPLATE);
         let example = comment_of(CONFIG_EXAMPLE);
         assert_eq!(template, example, "the template and the example disagree");
-        let clause = "recorded under another identity, or heard in the peer table under one \
-                      trusted for all destinations";
         assert!(
-            template.contains(clause),
-            "the comment lacks {clause:?}: {template:?}"
+            template.contains(
+                "recorded under another user, or heard in the people list under one trusted \
+                 for every session"
+            ),
+            "the comment lacks the collision clause: {template:?}"
         );
         let row = README
             .lines()
             .find(|line| line.starts_with("| `mesh.collision_protection`"))
             .expect("the README has a mesh.collision_protection row");
         assert!(
-            row.contains(clause),
-            "the README row lacks {clause:?}: {row:?}"
+            row.contains(&template),
+            "the README row does not say the template's comment {template:?}: {row:?}"
         );
     }
 

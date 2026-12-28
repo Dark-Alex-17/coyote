@@ -96,6 +96,25 @@ impl NoticeSource {
             | NoticeSource::Unknown => false,
         }
     }
+
+    pub fn is_mesh(self) -> bool {
+        match self {
+            NoticeSource::Escalation
+            | NoticeSource::Mesh
+            | NoticeSource::Knock
+            | NoticeSource::Message
+            | NoticeSource::Reply
+            | NoticeSource::Propagation
+            | NoticeSource::Access
+            | NoticeSource::Relay
+            | NoticeSource::Work => true,
+            NoticeSource::Job
+            | NoticeSource::JobFailed
+            | NoticeSource::Run
+            | NoticeSource::RunFailed
+            | NoticeSource::Unknown => false,
+        }
+    }
 }
 
 /// Read back through `RawNotice`, so a loaded notice is cleaned and cut as
@@ -609,6 +628,26 @@ mod tests {
         ] {
             let wanted = matches!(source, Escalation | Knock | Access);
             assert_eq!(notice(source, 0).needs_you, wanted, "{source:?}");
+        }
+    }
+
+    #[test]
+    fn only_job_and_run_kinds_and_unknown_are_not_from_the_mesh() {
+        use NoticeSource::*;
+        for source in [
+            Message,
+            Reply,
+            Knock,
+            Access,
+            Propagation,
+            Relay,
+            Mesh,
+            Escalation,
+        ] {
+            assert!(source.is_mesh(), "{source:?}");
+        }
+        for source in [Job, JobFailed, Run, RunFailed, Unknown] {
+            assert!(!source.is_mesh(), "{source:?}");
         }
     }
 

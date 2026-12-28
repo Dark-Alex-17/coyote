@@ -299,20 +299,20 @@ impl fmt::Display for EnvoyMemoryError {
             Self::LockRefused(refusal) => f.write_str(refusal),
             Self::WrongIdentity { key, asked, found } => write!(
                 f,
-                "Mesh {STORE_NAME} record {key} belongs to identity {found}, not {asked}; refusing to hand it over"
+                "Mesh {STORE_NAME} record {key} belongs to user ID {found}, not {asked}; refusing to hand it over"
             ),
             Self::WrongDestination { key, asked, found } => write!(
                 f,
-                "Mesh {STORE_NAME} record {key} belongs to destination {}, not {asked}; refusing to hand it over",
+                "Mesh {STORE_NAME} record {key} belongs to session address {}, not {asked}; refusing to hand it over",
                 if found.is_empty() { "(none)" } else { found }
             ),
             Self::NotAnIdentity(text) => write!(
                 f,
-                "'{text}' is not a 32-hex identity hash; the envoy memory is keyed by one"
+                "'{text}' is not a 32-hex user ID; the envoy memory is keyed by one"
             ),
             Self::NotADestination(text) => write!(
                 f,
-                "'{text}' is not a 32-hex destination hash; the envoy memory is keyed by one"
+                "'{text}' is not a 32-hex session address; the envoy memory is keyed by one"
             ),
         }
     }
@@ -1486,14 +1486,12 @@ impl IndexTxn<'_> {
 }
 
 impl EnvoySessionIndex {
-    /// `store_last_used` as a time; `None` when it is absent or does not parse.
     fn store_last_used_at(&self) -> Option<SystemTime> {
         self.store_last_used.as_deref().and_then(parse_rfc3339)
     }
 }
 
 impl EnvoySessionEntry {
-    /// `last_used` as a time; `None` when it does not parse.
     fn last_used_at(&self) -> Option<SystemTime> {
         parse_rfc3339(&self.last_used)
     }

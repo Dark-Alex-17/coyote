@@ -10,6 +10,8 @@ mod output;
 mod people;
 mod task;
 mod work;
+#[cfg(test)]
+mod test_support;
 
 pub(crate) use access::*;
 pub(crate) use config::*;
@@ -20,12 +22,14 @@ pub(crate) use messaging::*;
 pub(crate) use output::*;
 pub(crate) use people::*;
 
+pub(crate) use args::ForgetScope;
+pub(crate) use args::parse_duration_text;
 use args::*;
 use task::*;
 use work::*;
 
 use crate::config::mesh_config::{MeshBrief, mesh_settings_rows};
-use crate::config::{CommandPrefix, MeshConfig, RequestContext, live_prefix, paths};
+use crate::config::{AppState, CommandPrefix, MeshConfig, RequestContext, live_prefix, paths};
 use crate::events::Origin;
 use crate::mesh::access::{
     ACCESS_MAX_PATHS, AccessError, AccessOutcome, AccessRefusal, AccessRequestOutcome, GrantKind,
@@ -57,11 +61,11 @@ use crate::mesh::message::{
     PartLimits, PeerKind, PeerMessage, PeerVia, RawPart, RecipientOutcome, Route, SendError,
     SendOutcome, held_sentence, is_wire_id, left_mesh_hint, own_session_refusal, unreachable_head,
 };
-use crate::mesh::notify::NoticeText;
+use crate::mesh::notify::{NoticeText, QuotingError, error_notice};
 use crate::mesh::pending::{
     Correlation, CorrelationKind, INBOUND_ENVOY_QUESTION_MAX_CHARS, InboundKind, InboundRecord,
-    PENDING_QUESTION_MAX_CHARS, PENDING_TTL, PendingRecord, PendingState, access_not_a_question,
-    question_not_an_access_request,
+    PENDING_QUESTION_MAX_CHARS, PENDING_TTL, PendingRecord, PendingState, SentBy,
+    access_not_a_question, question_not_an_access_request,
 };
 use crate::mesh::people::{AliasSource, NAME_TAKEN, Namer, Who, YOU, hash_after, with_hash};
 use crate::mesh::request::RequestError;
@@ -90,7 +94,6 @@ use crate::mesh::{
     session_tail, short, span_text,
 };
 use crate::prompt::{PromptAction, PromptAnswer, PromptRequest, Prompter};
-use crate::render::{QuotingError, error_notice};
 use crate::repl::printer::terminal_width;
 use crate::supervisor::mailbox::EnvelopePayload;
 use crate::utils::{
@@ -135,7 +138,7 @@ pub(crate) struct VerbSpec {
 
 /// The handler `run_verb` sends a command to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Verb {
+pub(crate) enum Verb {
     On,
     Off,
     Status,
@@ -189,7 +192,7 @@ enum Verb {
 pub(crate) const GROUPS: &[GroupSpec] = &[
     GroupSpec {
         name: "people",
-        summary: "See the users and sessions you have heard from, and what one session is doing",
+        summary: "See the users and sessions you have seen on the mesh, and what one session is doing",
     },
     GroupSpec {
         name: "access",
@@ -217,7 +220,7 @@ pub(crate) const GROUPS: &[GroupSpec] = &[
     },
     GroupSpec {
         name: "config",
-        summary: "Show your mesh settings and replace your mesh key",
+        summary: "Show your mesh settings and replace your user ID",
     },
 ];
 
@@ -245,7 +248,7 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         refused_flags: &[],
         summary: "Leave the mesh and drop the mesh__* tools",
         note: Some(
-            "Other sessions stop hearing this one until you join again; nothing you trusted or shared is forgotten.",
+            "Other sessions stop seeing this one online until you join again; nothing you trusted or shared is forgotten.",
         ),
     },
     VerbSpec {
@@ -269,7 +272,7 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         refused_flags: &[],
         summary: "Give one session the label you call it, or clear it; the user's name is `.mesh people name`",
         note: Some(
-            "The label replaces the session's name in every line you see, and you can type it, or `<user>/<label>`, in place of the hash. A label on one of your own sessions shows on all of them and, while mesh.share_session_name is on, goes on its status card as its session name.",
+            "The label replaces the session's name in every line you see, and you can type it, or `<user>/<label>`, in place of its session address. A label on one of your own sessions shows on all of them and, while mesh.share_session_name is on, goes on its status card as its session name.",
         ),
     },
     VerbSpec {
@@ -291,7 +294,7 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         usage: ".mesh people list",
         flags: &[],
         refused_flags: &[],
-        summary: "List the users and sessions you have heard, you first",
+        summary: "List the users and sessions you have seen, you first",
         note: Some(
             "Each row is one session, grouped by user; the trust and state columns say whether it may reach you and whether it is still around. `.mesh people help` says what each word in them means.",
         ),
@@ -315,9 +318,9 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         usage: ".mesh people info <who>",
         flags: &[],
         refused_flags: &[],
-        summary: "Show what you know of one user or session, with its hashes",
+        summary: "Show what you know of one user or session, with its user ID and session address",
         note: Some(
-            "It works for anyone you have heard of, trusted or not, and shows the whole hashes you can type in place of a name.",
+            "It works for anyone you have seen, trusted or not, and shows the full user ID and session address you can type in place of a name.",
         ),
     },
     VerbSpec {
@@ -351,7 +354,7 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         usage: ".mesh access revoke user <who> [--dry-run|--confirm revoke-<user-short>] | session <who> [--yes|--dry-run] | --stale [--older-than 30d] [--dry-run|--confirm prune-<N>]",
         flags: &["--yes", "--dry-run", "--confirm", "--stale", "--older-than"],
         refused_flags: &[],
-        summary: "Take that back; they can ask again and you will see the request. `--stale` drops the trusted sessions not heard from lately",
+        summary: "Take that back; they can ask again and you will see the request. `--stale` drops the trusted sessions not seen lately",
         note: Some(
             "They are refused from then on, and a request they send shows in `.mesh access requests`; revoking a user prints a token first, which you pass back with --confirm.",
         ),
@@ -363,7 +366,7 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         usage: ".mesh access block user <who> [--yes] [--note \"text\"] | session <who> [--yes] [--note \"text\"]",
         flags: &["--yes", "--note"],
         refused_flags: &[],
-        summary: "Refuse them and ignore their requests to be trusted; works before you have heard from them",
+        summary: "Refuse them and ignore their requests to be trusted; works before you have seen them",
         note: Some(
             "Their requests to be trusted are dropped without a word. A blocked session stays refused whatever its user's standing.",
         ),
@@ -431,7 +434,7 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         usage: ".mesh messaging broadcast [--yes] \"text\"",
         flags: &[],
         refused_flags: &[],
-        summary: "Send a bulletin to every trusted session with a known path",
+        summary: "Send a bulletin to every trusted session that is reachable",
         note: Some(
             "Each trusted session gets the same text; sessions you have not trusted get nothing. Replies land in your inbox.",
         ),
@@ -455,9 +458,9 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         usage: ".mesh messaging sync",
         flags: &[],
         refused_flags: &[],
-        summary: "Fetch now the messages a propagation node holds for this session",
+        summary: "Fetch now the messages a mailbox server holds for this session",
         note: Some(
-            "Messages sent while this session was away wait on a propagation node until it is asked. Joining asks once and a timer asks again; this asks now.",
+            "Messages sent while this session was away wait on a mailbox server until it is asked. Joining asks once and a timer asks again; this asks now.",
         ),
     },
     VerbSpec {
@@ -781,7 +784,7 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         refused_flags: &[],
         summary: "Show the mesh settings and this session's place on the mesh",
         note: Some(
-            "It lists every mesh setting, your interfaces and how far you are visible; config.yaml is where they change.",
+            "It lists every mesh setting, the mesh service you connect through and how far you are visible; config.yaml is where they change.",
         ),
     },
     VerbSpec {
@@ -791,9 +794,9 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         usage: ".mesh config rotate-identity [--dry-run|--confirm rotate-<key-short>]",
         flags: &["--dry-run", "--confirm"],
         refused_flags: &["--yes"],
-        summary: "Mint a new mesh key while the mesh is off; everyone who trusted you must trust the new one",
+        summary: "Get a new user ID while the mesh is off; everyone who trusted you must trust you again",
         note: Some(
-            "Everyone who trusted you must trust the new key, and your sessions get new addresses. It prints a token first, which you pass back with --confirm.",
+            "Your user ID changes with the key: everyone who trusted you must trust you again, and your sessions get new addresses. It prints a token first, which you pass back with --confirm.",
         ),
     },
 ];
@@ -816,10 +819,14 @@ pub(crate) async fn run(
     ctx: &mut RequestContext,
     abort_signal: AbortSignal,
     args: Option<&str>,
-) -> Result<()> {
+) -> Result<VerbOutcome> {
     // `out_path_text`: the line carries a session's name, which hint rendering must not
     // rewrite as a command.
-    crate::mesh::with_progress(Arc::new(out_path_text), run_verb(ctx, abort_signal, args)).await
+    crate::mesh::with_progress(
+        Arc::new(out_path_text),
+        noting_usage(run_verb(ctx, abort_signal, args)),
+    )
+    .await
 }
 
 tokio::task_local! {
@@ -835,7 +842,7 @@ pub(crate) async fn run_captured(
     ctx: &mut RequestContext,
     abort_signal: AbortSignal,
     args: Option<&str>,
-) -> (String, Result<()>) {
+) -> (String, Result<VerbOutcome>) {
     let output = Arc::new(parking_lot::Mutex::new(String::new()));
     let result = OUTPUT
         .scope(Arc::clone(&output), run(ctx, abort_signal, args))
@@ -963,8 +970,6 @@ fn unknown_command_error(group: &str, verb: &str) -> String {
 pub(crate) const UNKNOWN_COMMAND_LEAD: &str = "Unknown .mesh command '";
 pub(crate) const UNKNOWN_COMMAND_TAIL: &str = "'. Type `.mesh help` for the list.";
 
-/// The key-change mark on `peer`'s trust record, paired with the destination the same
-/// instance derives under the identity that caused the mark.
 /// Whether the list grants `identity` every destination, which makes `.mesh access revoke
 /// <destination>` of one of its instances a refusal; the lines that name what to do with
 /// an old key name `access block` instead then.
@@ -1051,8 +1056,6 @@ fn session_led(
     ))
 }
 
-/// What follows a session's `<user> / <session>` name: its short hash in parentheses,
-/// unless the name already ends on it, as a session with no name of its own does.
 /// A refusal that opens on `Session <hash>`, opened on the session's `<user> / <session>`
 /// name instead, as `session_led` writes it; `text` as it stands when it opens otherwise.
 fn session_led_or_plain(text: String, who: &str, destination: &str) -> anyhow::Error {
@@ -1112,7 +1115,9 @@ fn link_dropped_failure(what: NoticeText, named: &str, retry: NoticeText) -> any
     QuotingError::wrap(
         what.frame(" ")
             .peer(named)
-            .frame(" stopped partway: the link to that session dropped. Nothing was kept; run ")
+            .frame(
+                " stopped partway: the connection to that session dropped. Nothing was kept; run ",
+            )
             .then(retry)
             .frame(" again once .mesh people list shows it reachable."),
     )
@@ -1123,7 +1128,7 @@ fn link_dropped_failure(what: NoticeText, named: &str, retry: NoticeText) -> any
 /// how to find out before sending it again.
 fn answer_dropped_failure(what: &str, named: &str, check: &str) -> anyhow::Error {
     QuotingError::wrap(NoticeText::from_template(
-        "The answer to your {what} for {named} stopped partway: the link to that session dropped, so the {what} may have arrived. {check}",
+        "The answer to your {what} for {named} stopped partway: the connection to that session dropped, so the {what} may have arrived. {check}",
         &[("what", what), ("check", check)],
         &[("named", named)],
     ))
@@ -1176,7 +1181,7 @@ mod peer_side_refusal_tests {
         let text = err.to_string();
         assert_eq!(
             text,
-            "The transfer of `notes.md` from Maki / m (51515151) stopped partway: the link to that session dropped. Nothing was kept; run .mesh files fetch m notes.md again once .mesh people list shows it reachable."
+            "The transfer of `notes.md` from Maki / m (51515151) stopped partway: the connection to that session dropped. Nothing was kept; run .mesh files fetch m notes.md again once .mesh people list shows it reachable."
         );
         assert!(!text.contains("resource"), "{text}");
         let fallback = quoted_fetch_failure(
@@ -1195,7 +1200,7 @@ mod peer_side_refusal_tests {
         let slash = shown_as(err, None, CommandPrefix::Slash);
         assert_eq!(
             slash,
-            "Error: The transfer of `.session` from Maki / m (51515151) stopped partway: the link to that session dropped. Nothing was kept; run /mesh files fetch m .session again once /mesh people list shows it reachable."
+            "Error: The transfer of `.session` from Maki / m (51515151) stopped partway: the connection to that session dropped. Nothing was kept; run /mesh files fetch m .session again once /mesh people list shows it reachable."
         );
     }
 
@@ -1214,7 +1219,7 @@ mod peer_side_refusal_tests {
         .to_string();
         assert_eq!(
             text,
-            "The answer to your message for Maki / m (51515151) stopped partway: the link to that session dropped, so the message may have arrived. Check with that session (or wait for its reply) before you run .mesh messaging send m <text> again."
+            "The answer to your message for Maki / m (51515151) stopped partway: the connection to that session dropped, so the message may have arrived. Check with that session (or wait for its reply) before you run .mesh messaging send m <text> again."
         );
         let closed = message_send_failure(
             anyhow::Error::new(SendError::Direct(RequestError::LinkClosed)),
@@ -1246,7 +1251,7 @@ mod peer_side_refusal_tests {
         .to_string();
         assert_eq!(
             text,
-            "The answer to your access request for Maki / m (51515151) stopped partway: the link to that session dropped, so the access request may have arrived. If it did, its decision arrives as an idle line and .mesh messaging inbox lists it; run .mesh files request 51515151 <path> again only if none comes."
+            "The answer to your access request for Maki / m (51515151) stopped partway: the connection to that session dropped, so the access request may have arrived. If it did, its decision arrives as an idle line and .mesh messaging inbox lists it; run .mesh files request 51515151 <path> again only if none comes."
         );
     }
 
@@ -1300,6 +1305,7 @@ mod peer_side_refusal_tests {
         let untrusted = quoted_send_failure(
             SendError::NotTrusted {
                 destination: destination.clone(),
+                heard: true,
             }
             .into(),
             "Ann / laptop",
@@ -1307,7 +1313,7 @@ mod peer_side_refusal_tests {
         assert_eq!(
             untrusted.to_string(),
             format!(
-                "Session Ann / laptop (abababab) is not trusted for messaging. Trust it first with `.mesh access trust session {destination}`; `.mesh people list` lists the sessions you have heard."
+                "Session Ann / laptop (abababab) is not trusted for messaging. Trust it first with `.mesh access trust session {destination}`; `.mesh people list` lists the sessions you have seen."
             )
         );
         let unreachable = quoted_send_failure(
@@ -1321,7 +1327,7 @@ mod peer_side_refusal_tests {
         let text = unreachable.to_string();
         assert!(
             text.starts_with(
-                "Session unnamed / abababab could not be reached: you asked the network"
+                "Session unnamed / abababab could not be reached: no answer came within"
             ),
             "a session named by its hash is not named twice: {text}"
         );
@@ -1345,7 +1351,7 @@ mod peer_side_refusal_tests {
         );
         assert_eq!(
             left.to_string(),
-            "Ann / laptop left 8s ago and no propagation node is known to hold the message, so it was not sent. It is delivered once a propagation node is heard or that session is back; .mesh people list shows both."
+            "Ann / laptop left 8s ago and no mailbox server is known to hold the message, so it was not sent. It is delivered once a mailbox server is seen or that session is back; .mesh people list shows both."
         );
     }
 
@@ -1374,7 +1380,7 @@ mod peer_side_refusal_tests {
         let text = unreachable.to_string();
         assert!(
             text.starts_with(
-                "Session Ann / laptop (abababab) could not be reached: you asked the network"
+                "Session Ann / laptop (abababab) could not be reached: no answer came within"
             ),
             "{text}"
         );
@@ -1399,7 +1405,7 @@ mod peer_side_refusal_tests {
                     .into(),
                     "Ann / laptop",
                 ),
-                "Session Ann / laptop (abababab) could not be reached: you asked the network for a route to it and got no answer within 5 s (a relay that restarted has no path to it until it announces again). It may be offline or on a network you cannot reach. Nothing was queued for it: you hold no key for that session yet, and a propagation node can hold a message for it only once its announce has brought the key. Try again after it announces; `.mesh people list` shows when it was last heard.",
+                "Session Ann / laptop (abababab) could not be reached: no answer came within 5 s while looking for it (a relay that restarted cannot reach it until it is seen again). It may be offline or on a network you cannot reach. Nothing was queued for it: you hold no key for that session yet, and a mailbox server can hold a message for it only once the session has been seen online, which brings its key. Try again after it is seen online; `.mesh people list` shows when it was last seen.",
             ),
             (
                 quoted_access_failure(
@@ -1409,11 +1415,11 @@ mod peer_side_refusal_tests {
                     &destination,
                     "Ann / laptop",
                 ),
-                "Session Ann / laptop (abababab) could not be reached: you asked the network for a route to it and got no answer within 5 s (a relay that restarted has no path to it until it announces again). It may be offline or on a network you cannot reach. Try again in a minute; nothing was queued for it, because a request can be held on a propagation node only after the session's announce has been heard. `.mesh people list` shows when it was last heard.",
+                "Session Ann / laptop (abababab) could not be reached: no answer came within 5 s while looking for it (a relay that restarted cannot reach it until it is seen again). It may be offline or on a network you cannot reach. Try again in a minute; nothing was queued for it, because a request can be held on a mailbox server only after the session has been seen online. `.mesh people list` shows when it was last seen.",
             ),
             (
                 quoted_access_failure(AccessError::Untrusted, &destination, "Ann / laptop"),
-                "Session Ann / laptop (abababab) is not trusted for an access request. Trust it first with `.mesh access trust session abababababababababababababababab`; `.mesh people list` lists the sessions you have heard.",
+                "Session Ann / laptop (abababab) is not trusted for an access request. Trust it first with `.mesh access trust session abababababababababababababababab`; `.mesh people list` lists the sessions you have seen.",
             ),
         ];
         for (shown, expected) in cases {
@@ -1437,7 +1443,7 @@ mod peer_side_refusal_tests {
                 None,
                 CommandPrefix::Dot
             ),
-            "Error: Session cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd could not be reached: you asked the network for a route to it and got no answer within 5 s (a relay that restarted has no path to it until it announces again). It may be offline or on a network you cannot reach. A status request is answered live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last heard."
+            "Error: Session cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd could not be reached: no answer came within 5 s while looking for it (a relay that restarted cannot reach it until it is seen again). It may be offline or on a network you cannot reach. A status request is answered live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last seen."
         );
         assert_eq!(
             shown_as(
@@ -1445,7 +1451,7 @@ mod peer_side_refusal_tests {
                 None,
                 CommandPrefix::Dot
             ),
-            "Error: Ann / laptop (abababab) could not be reached: you asked the network for a route to it and got no answer within 5 s (a relay that restarted has no path to it until it announces again). It may be offline or on a network you cannot reach. A status request is answered live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last heard."
+            "Error: Ann / laptop (abababab) could not be reached: no answer came within 5 s while looking for it (a relay that restarted cannot reach it until it is seen again). It may be offline or on a network you cannot reach. A status request is answered live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last seen."
         );
     }
 
@@ -1496,7 +1502,7 @@ mod peer_side_refusal_tests {
             (
                 quoted_send_failure(SendError::Declined(silence.clone()).into(), who),
                 format!(
-                    "{silent} Nothing was queued, because no propagation node is known yet to hold the message for it; `.mesh people list` lists the sessions you have heard."
+                    "{silent} Nothing was queued, because no mailbox server is known yet to hold the message for it; `.mesh people list` lists the sessions you have seen."
                 ),
             ),
             (
@@ -1506,7 +1512,7 @@ mod peer_side_refusal_tests {
             (
                 quoted_access_failure(AccessError::Declined(silence.clone()), &destination, who),
                 format!(
-                    "{silent} Nothing was queued, because no propagation node is known yet to hold the access request for it; `.mesh people list` lists the sessions you have heard."
+                    "{silent} Nothing was queued, because no mailbox server is known yet to hold the access request for it; `.mesh people list` lists the sessions you have seen."
                 ),
             ),
             (
@@ -1745,7 +1751,7 @@ async fn heard_or_asked(
         },
         _ = wait_user_interrupt(Some(abort_signal)) => {
             out_text(&format!(
-                "Stopped waiting for {}'s announce; nothing changed. Run the command again to ask once more.",
+                "Stopped looking for {}; nothing changed. Run the command again to ask once more.",
                 short(destination)
             ));
             Ok(None)
@@ -1753,8 +1759,8 @@ async fn heard_or_asked(
     }
 }
 
-pub(crate) const ANNOUNCE_WAIT_LEAD: &str = "Asking the mesh for ";
-pub(crate) const ANNOUNCE_WAIT_TAIL: &str = "'s announce; Ctrl-C cancels...";
+pub(crate) const ANNOUNCE_WAIT_LEAD: &str = "Looking for ";
+pub(crate) const ANNOUNCE_WAIT_TAIL: &str = "; Ctrl-C cancels...";
 
 /// Why a verb that links to one session has no route to link over.
 enum Unrouted {
@@ -1897,28 +1903,6 @@ fn typed_protected_dir(pattern: &str, head: &str) -> Option<String> {
     None
 }
 
-/// Whether the share root folds case, as the rules must be judged: the node's memoised
-/// probe while the mesh is on, which is an error when the probe failed, since the node
-/// then serves nothing from the root and a verb that guessed would describe shares that
-/// do not exist. While the mesh is off, the read-only hint, since the probe writes a
-/// temp file into the root and nothing may touch the tree before the user consents to
-/// serving it; `Ok(None)` when the hint cannot tell, for the caller to say so.
-fn root_case(ctx: &RequestContext, root: &Path) -> Result<Option<bool>> {
-    match ctx.app.mesh.get() {
-        Some(runtime) => runtime
-            .serving()
-            .case_insensitive_for(root)
-            .map(Some)
-            .ok_or_else(|| {
-                anyhow!(
-                    "The share root {} could not be probed, so you serve nothing from it; fix the directory's permissions and run `.mesh off` then `.mesh on`.",
-                    root.display()
-                )
-            }),
-        None => Ok(case_folding_hint(root)),
-    }
-}
-
 /// The fewest characters of a hash a verb accepts in place of the whole thing; what
 /// `short` prints, so a row read off `.mesh people list` can be typed back as it stands.
 const HASH_PREFIX_MIN_CHARS: usize = 8;
@@ -1956,8 +1940,13 @@ impl HashKind {
         }
     }
 
-    fn article(self) -> &'static str {
-        "a"
+    fn id_noun(self) -> &'static str {
+        match self {
+            HashKind::Destination => "session address",
+            HashKind::Identity => "user ID",
+            HashKind::Peer => "user ID or session address",
+            HashKind::Message => "pending id",
+        }
     }
 
     /// The verbs whose output the user is expected to read the hash off, as a clause
@@ -1998,10 +1987,9 @@ where
     if !is_hash_prefix(token) {
         return Err(QuotingError::wrap(
             NoticeText::default().frame("'").peer(token).frame(format!(
-                "' is not {} {noun} hash: expected {} {noun} hash or a unique prefix of one {} ({HASH_PREFIX_MIN_CHARS} or more characters).",
-                kind.article(),
-                kind.article(),
-                kind.listing()
+                "' is not a {id}: expected a {id} or a unique prefix of one {} ({HASH_PREFIX_MIN_CHARS} or more characters).",
+                kind.listing(),
+                id = kind.id_noun(),
             )),
         ));
     }
@@ -2015,7 +2003,7 @@ where
     match matches.len() {
         1 => Ok(matches.remove(0)),
         0 => bail!(
-            "{} {token} has not been heard from: no {noun} you know starts with it. Give the whole hash, or check what {}.",
+            "{} {token} has not been seen: no {noun} you know starts with it. Give the whole hash, or check what {}.",
             title_case(noun),
             kind.listing()
         ),
@@ -2272,7 +2260,7 @@ fn resolve_known(
     also_known: impl FnOnce() -> Vec<String>,
 ) -> Result<String> {
     resolve_known_names(ctx, token, kind, also_known).map_err(|err| {
-        // A token that names several is no token that resolves to nobody.
+        // The silent-LAN note is for a token that names nobody, not one that names several.
         if is_ambiguity(&err) {
             return err;
         }
@@ -2644,7 +2632,7 @@ fn no_such_session(
         .frame("' names no session: ");
     if theirs.is_empty() {
         return head.frame(format!(
-            "you have heard no session of this user ({}) yet. Wait until one announces (`.mesh people list` lists it then), or type a session hash in its place.",
+            "you have seen no session of this user ({}) yet. Wait until one is seen online (`.mesh people list` lists it then), or type a session address in its place.",
             short(identity)
         ));
     }
@@ -2691,7 +2679,7 @@ fn describe_name(name: &AddressName, kind: HashKind, names: &[AddressName]) -> N
                 return text;
             }
             match sessions.as_slice() {
-                [] => text.frame(", no session heard yet"),
+                [] => text.frame(", no session seen yet"),
                 heard => {
                     let shorts: Vec<String> =
                         heard.iter().map(|hash| short(hash).to_string()).collect();
@@ -2747,7 +2735,7 @@ fn unpicked_user(name: &str, sessions: &[String], names: &[AddressName]) -> Noti
         .peer(name)
         .frame("` is a user");
     if sessions.is_empty() {
-        return head.frame(", and you have heard no session of theirs, so there is no session to use yet. Wait until one announces (`.mesh people list` lists it then), or type a session hash in its place.");
+        return head.frame(", and you have seen no session of theirs, so there is no session to use yet. Wait until one is seen online (`.mesh people list` lists it then), or type a session address in its place.");
     }
     let paths: Vec<NoticeText> = sessions
         .iter()
@@ -2770,7 +2758,7 @@ fn unpicked_user(name: &str, sessions: &[String], names: &[AddressName]) -> Noti
             };
             text.then(path)
         });
-    head.frame(format!(" with {count} sessions you have heard: "))
+    head.frame(format!(" with {count} sessions you have seen: "))
         .then(listed)
         .frame(". Type the one you mean in its place; `.mesh session name <user>/<session> \"label\"` labels a session.")
 }
@@ -2838,10 +2826,9 @@ fn unknown_name(token: &str, kind: HashKind, names: &[AddressName]) -> Option<No
     if spelled.is_empty() {
         return None;
     }
-    let noun = kind.noun();
-    let article = kind.article();
+    let id = kind.id_noun();
     let mut text = NoticeText::default().frame("'").peer(token).frame(format!(
-        "' is not {article} {noun} hash, and no user or session you know is called that."
+        "' is not a {id}, and no user or session you know is called that."
     ));
     if let Some(closest) = closest_name(token, spelled.iter().map(String::as_str)) {
         text = text
@@ -2867,7 +2854,7 @@ fn unknown_name(token: &str, kind: HashKind, names: &[AddressName]) -> Option<No
         text = text.frame(".");
     }
     Some(text.frame(format!(
-        " A name is spelled whole; otherwise give {article} {noun} hash or a unique prefix of one {} ({HASH_PREFIX_MIN_CHARS} or more characters).",
+        " A name is spelled whole; otherwise give a {id} or a unique prefix of one {} ({HASH_PREFIX_MIN_CHARS} or more characters).",
         kind.listing()
     )))
 }
@@ -3018,7 +3005,7 @@ mod name_addressing_tests {
         assert_eq!(resolved("bob", HashKind::Identity, &names), MAKI);
         let text = refusal("bob", HashKind::Destination, &names);
         assert!(
-            text.starts_with("`Bob` is a user with 2 sessions you have heard: "),
+            text.starts_with("`Bob` is a user with 2 sessions you have seen: "),
             "{text}"
         );
     }
@@ -3045,7 +3032,7 @@ mod name_addressing_tests {
         ];
         let text = refusal("maki", HashKind::Destination, &names);
         assert!(
-            text.starts_with("`maki` is a user with 2 sessions you have heard: "),
+            text.starts_with("`maki` is a user with 2 sessions you have seen: "),
             "{text}"
         );
         assert!(text.contains("`maki/laptop` (22222222)"), "{text}");
@@ -3062,7 +3049,7 @@ mod name_addressing_tests {
 
         let names = vec![user("maki", &[])];
         let text = refusal("maki", HashKind::Destination, &names);
-        assert!(text.contains("heard no session of theirs"), "{text}");
+        assert!(text.contains("seen no session of theirs"), "{text}");
     }
 
     /// Each refusal a name meets says what was typed, why it does not serve, and the
@@ -3106,7 +3093,10 @@ mod name_addressing_tests {
             quote_status_tail(".info"),
         );
         let text = shown_as(refused, None, CommandPrefix::Slash);
-        assert!(text.contains("'working' is not a session hash"), "{text}");
+        assert!(
+            text.contains("'working' is not a session address"),
+            "{text}"
+        );
         assert!(
             text.contains("no user or session you know is called that"),
             "{text}"
@@ -3147,7 +3137,7 @@ mod name_addressing_tests {
             .plain();
         assert!(
             text.starts_with(
-                "'tmep' is not a session hash, and no user or session you know is called that."
+                "'tmep' is not a session address, and no user or session you know is called that."
             ),
             "{text}"
         );
@@ -3483,7 +3473,7 @@ mod name_addressing_tests {
                 "hops",
                 "last seen",
                 "state",
-                "hashes"
+                "user ID / address"
             ]
         );
         assert!(text.contains("\n3 users and 4 sessions.\n"), "{text}");
@@ -3587,7 +3577,12 @@ fn pending_id_among(
 }
 
 fn live(ctx: &RequestContext) -> Result<Arc<MeshRuntime>> {
-    match ctx.app.mesh.get() {
+    live_runtime(&ctx.app)
+}
+
+/// `live` for a core, which has the app's state but no request context.
+fn live_runtime(app: &AppState) -> Result<Arc<MeshRuntime>> {
+    match app.mesh.get() {
         Some(runtime) => Ok(runtime),
         None => bail!(MESH_OFF),
     }
@@ -3619,8 +3614,15 @@ fn via_text(via: PeerVia) -> &'static str {
     }
 }
 
+fn route_text(via: PeerVia) -> String {
+    match via {
+        PeerVia::Direct => format!("via {VIA_DIRECT}"),
+        PeerVia::StoreAndForward => format!("through a {VIA_STORE_AND_FORWARD}"),
+    }
+}
+
 pub(crate) const VIA_DIRECT: &str = "direct";
-pub(crate) const VIA_STORE_AND_FORWARD: &str = "store-and-forward";
+pub(crate) const VIA_STORE_AND_FORWARD: &str = "mailbox server";
 
 /// The progress line before an answer goes out, the session named `who`, its
 /// `<user> / <session>`, quoted as it stands with the short hash after it.
@@ -3656,7 +3658,7 @@ fn result_follows() {
 #[cfg(test)]
 mod verb_error_text {
     use crate::config::CommandPrefix;
-    use crate::render::{MeshVerbError, command_error_text};
+    use crate::mesh::notify::{MeshVerbError, command_error_text};
 
     pub(crate) const ENVOY_ANSWER_FAILED: &str = "`.mesh envoy answer` failed";
 
@@ -3777,7 +3779,7 @@ fn trusted_remedy(destination: &str, identity: &str, identity_grants_all: bool) 
     }
 }
 
-pub(crate) const KEY_CHANGED_LEAD: &str = "key changed: announced under the key of user ";
+pub(crate) const KEY_CHANGED_LEAD: &str = "key changed: seen under the key of user ";
 
 /// Peer-supplied text as one printable line: line breaks and tabs flattened to spaces,
 /// then cleaned and capped like every other peer string. Blank text is `None`.
@@ -4117,7 +4119,7 @@ mod tests {
         let unreachable = crate::mesh::knock::KnockError::NoPropagationNode.to_string();
         assert_eq!(
             unreachable,
-            "The session is unreachable and no propagation node is known yet to hold the request for it. Run `.mesh people list` to see which sessions you have heard from."
+            "The session is not reachable and no mailbox server is known yet to hold the request for it. Run `.mesh people list` to see which sessions you have seen."
         );
         let unanswered = crate::mesh::knock::KnockError::Unanswered {
             who: "Ida / abcd1234".to_string(),
@@ -4125,7 +4127,7 @@ mod tests {
         .to_string();
         assert_eq!(
             unanswered,
-            "Asked Ida / abcd1234 to trust you; no answer. A request to be trusted is heard only by a session whose user already knows you (they trusted you, or another session of yours, before); for first contact, exchange session hashes and run `.mesh access trust session <who>` on both sides. No propagation node is known yet to hold the request for it."
+            "Asked Ida / abcd1234 to trust you; no answer. A request to be trusted is heard only by a session whose user already knows you (they trusted you, or another session of yours, before); for first contact, exchange session addresses and run `.mesh access trust session <who>` on both sides. No mailbox server is known yet to hold the request for it."
         );
         assert!(!unanswered.contains("unreachable"));
     }
@@ -4426,7 +4428,7 @@ mod tests {
     /// takes `user` alone. The command list carries the groups, never a verb.
     #[test]
     fn help_literals_match_in_the_verb_table_and_the_command_list() {
-        const UNTRUST: &str = "Take that back; they can ask again and you will see the request. `--stale` drops the trusted sessions not heard from lately";
+        const UNTRUST: &str = "Take that back; they can ask again and you will see the request. `--stale` drops the trusted sessions not seen lately";
         const FORGET: &str =
             "Erase everything you know about them, blocks included; they become a stranger";
         const UNBLOCK: &str = "Lift a block; it grants nothing";
@@ -4547,28 +4549,28 @@ mod tests {
         );
         assert_eq!(
             err("deadbeef", HashKind::Destination),
-            "Session deadbeef has not been heard from: no session you know starts with it. Give the whole hash, or check what `.mesh people list` lists."
+            "Session deadbeef has not been seen: no session you know starts with it. Give the whole hash, or check what `.mesh people list` lists."
         );
         assert_eq!(
             err("deadbeef00", HashKind::Identity),
-            "User deadbeef00 has not been heard from: no user you know starts with it. Give the whole hash, or check what `.mesh access requests` and `.mesh people list` list."
+            "User deadbeef00 has not been seen: no user you know starts with it. Give the whole hash, or check what `.mesh access requests` and `.mesh people list` list."
         );
         assert_eq!(
             err("fedcba9", HashKind::Destination),
-            "'fedcba9' is not a session hash: expected a session hash or a unique prefix of one `.mesh people list` lists (8 or more characters)."
+            "'fedcba9' is not a session address: expected a session address or a unique prefix of one `.mesh people list` lists (8 or more characters)."
         );
         assert_eq!(
             err("fedcba9x", HashKind::Identity),
-            "'fedcba9x' is not a user hash: expected a user hash or a unique prefix of one `.mesh access requests` and `.mesh people list` list (8 or more characters)."
+            "'fedcba9x' is not a user ID: expected a user ID or a unique prefix of one `.mesh access requests` and `.mesh people list` list (8 or more characters)."
         );
         assert_eq!(
             err("bob", HashKind::Peer),
-            "'bob' is not a user or session hash: expected a user or session hash or a unique prefix of one `.mesh people list` lists (8 or more characters)."
+            "'bob' is not a user ID or session address: expected a user ID or session address or a unique prefix of one `.mesh people list` lists (8 or more characters)."
         );
         assert_eq!(
             err(&format!("{gamma}0"), HashKind::Destination),
             format!(
-                "'{gamma}0' is not a session hash: expected a session hash or a unique prefix of one `.mesh people list` lists (8 or more characters)."
+                "'{gamma}0' is not a session address: expected a session address or a unique prefix of one `.mesh people list` lists (8 or more characters)."
             ),
             "33 characters is not a prefix of anything"
         );
@@ -4576,7 +4578,7 @@ mod tests {
             resolve_hash("fedcba98", HashKind::Destination, Vec::new())
                 .unwrap_err()
                 .to_string(),
-            "Session fedcba98 has not been heard from: no session you know starts with it. Give the whole hash, or check what `.mesh people list` lists.",
+            "Session fedcba98 has not been seen: no session you know starts with it. Give the whole hash, or check what `.mesh people list` lists.",
             "nothing is known while the mesh is off"
         );
     }
@@ -4671,22 +4673,22 @@ mod tests {
         Namer::new(People::new(&entries, &[]), Some(&"8b9c0d1e".repeat(4)), own)
     }
 
-    pub(super) const PEERS_SNAPSHOT: &str = r#"┌────────────┬────────────────┬───────────┬──────┬───────────┬───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┬─────────────────────┐
-│ user       ┆ session        ┆ trust     ┆ hops ┆ last seen ┆ state                                                                                                                                                             ┆ hashes              │
-╞════════════╪════════════════╪═══════════╪══════╪═══════════╪═══════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════╪═════════════════════╡
-│ you        ┆ test-session-2 ┆ trusted   ┆    1 ┆ 3s ago    ┆                                                                                                                                                                   ┆ 8b9c0d1e / 2c3d4e5f │
+    pub(super) const PEERS_SNAPSHOT: &str = r#"┌────────────┬────────────────┬───────────┬──────┬───────────┬────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┬─────────────────────┐
+│ user       ┆ session        ┆ trust     ┆ hops ┆ last seen ┆ state                                                                                                                                                                                      ┆ user ID / address   │
+╞════════════╪════════════════╪═══════════╪══════╪═══════════╪════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════╪═════════════════════╡
+│ you        ┆ test-session-2 ┆ trusted   ┆    1 ┆ 3s ago    ┆                                                                                                                                                                                            ┆ 8b9c0d1e / 2c3d4e5f │
 {row separator}
-│ you        ┆ temp (ended)   ┆ trusted   ┆    1 ┆ 5m ago    ┆ (no route: no path or its session ended; a restarted relay has none until the session announces; it may have left; run .mesh people list after its next announce) ┆ 8b9c0d1e / 6a7b8c9d │
+│ you        ┆ temp (ended)   ┆ trusted   ┆    1 ┆ 5m ago    ┆ (no route: it is not reachable right now; a restarted relay cannot reach it until the session is seen again, or the session has ended; run .mesh people list again once it is seen online) ┆ 8b9c0d1e / 6a7b8c9d │
 {row separator}
-│ Bob        ┆ 7c8d9e0f       ┆ trusted   ┆    - ┆ 40s ago   ┆ (no route: no path or its session ended; a restarted relay has none until the session announces; it may have left; run .mesh people list after its next announce) ┆ 4a5b6c7d / 7c8d9e0f │
+│ Bob        ┆ 7c8d9e0f       ┆ trusted   ┆    - ┆ 40s ago   ┆ (no route: it is not reachable right now; a restarted relay cannot reach it until the session is seen again, or the session has ended; run .mesh people list again once it is seen online) ┆ 4a5b6c7d / 7c8d9e0f │
 {row separator}
-│ Bob        ┆ 3b4c5d6e       ┆ trusted   ┆    1 ┆ 2h ago    ┆ (superseded by 7c8d9e0f: same user announced a new session)                                                                                                       ┆ 4a5b6c7d / 3b4c5d6e │
+│ Bob        ┆ 3b4c5d6e       ┆ trusted   ┆    1 ┆ 2h ago    ┆ (superseded by 7c8d9e0f: same user seen on a new session)                                                                                                                                  ┆ 4a5b6c7d / 3b4c5d6e │
 {row separator}
-│ Coworker A ┆ review         ┆ trusted   ┆    1 ┆ 12s ago   ┆                                                                                                                                                                   ┆ 9f8e7d6c / 1a2b3c4d │
+│ Coworker A ┆ review         ┆ trusted   ┆    1 ┆ 12s ago   ┆                                                                                                                                                                                            ┆ 9f8e7d6c / 1a2b3c4d │
 {row separator}
-│ 0c1d2e3f   ┆ 5e6f7a8b       ┆ untrusted ┆    2 ┆ 2h ago    ┆ (stale: no announce for 2 heartbeats; forgotten after about 3 h)                                                                                                  ┆ 0c1d2e3f / 5e6f7a8b │
-└────────────┴────────────────┴───────────┴──────┴───────────┴───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┴─────────────────────┘
-1a2b3c4d key changed: announced under the key of user 2b3c4d5e 5m ago; the grant stays with user 9f8e7d6c. If they changed their key, verify out of band, then .mesh access trust session 6d7e8f9a6d7e8f9a6d7e8f9a6d7e8f9a; otherwise .mesh access block user 2b3c4d5e2b3c4d5e2b3c4d5e2b3c4d5e; .mesh access revoke session 1a2b3c4d1a2b3c4d1a2b3c4d1a2b3c4d stops serving the old key
+│ 0c1d2e3f   ┆ 5e6f7a8b       ┆ untrusted ┆    2 ┆ 2h ago    ┆ (stale: not seen for 2 heartbeats; forgotten after about 3 h)                                                                                                                              ┆ 0c1d2e3f / 5e6f7a8b │
+└────────────┴────────────────┴───────────┴──────┴───────────┴────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┴─────────────────────┘
+1a2b3c4d key changed: seen under the key of user 2b3c4d5e 5m ago; the grant stays with user 9f8e7d6c. If they changed their key, verify out of band, then .mesh access trust session 6d7e8f9a6d7e8f9a6d7e8f9a6d7e8f9a; otherwise .mesh access block user 2b3c4d5e2b3c4d5e2b3c4d5e2b3c4d5e; .mesh access revoke session 1a2b3c4d1a2b3c4d1a2b3c4d1a2b3c4d stops serving the old key
 4 users and 6 sessions.
 `.mesh people help` says what the columns, states and names mean."#;
 
@@ -4703,9 +4705,9 @@ mod tests {
     pub(super) const INFO_SNAPSHOT: &str = r#"┌───────────────────┬────────────────────────────┐
 │ key               ┆ value                      │
 ╞═══════════════════╪════════════════════════════╡
-│ user hash         ┆ <user hash>                │
+│ user ID           ┆ <user ID>                  │
 ├╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤
-│ session hash      ┆ <session hash>             │
+│ session address   ┆ <session address>          │
 ├╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤
 │ session id        ┆ <session id>               │
 ├╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤
@@ -4713,7 +4715,7 @@ mod tests {
 ├╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤
 │ joined            ┆ <age>                      │
 ├╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤
-│ last announce     ┆ <age> (next in <span>)     │
+│ last seen         ┆ <age> (next in <span>)     │
 ├╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤
 │ envoy memory      ┆ 0 conversations, 0 users   │
 ├╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤
@@ -4871,7 +4873,7 @@ mod tests {
             assert_eq!(
                 dot,
                 format!(
-                    "session hash: {destination}\nuser hash: {}\nname: .session\ntrust: untrusted (seen only in its request to be trusted)\nasked to be trusted: {age}, intro: .mesh access trust x\nNames and intros are those sessions' own text.",
+                    "session address: {destination}\nuser ID: {}\nname: .session\ntrust: untrusted (seen only in its request to be trusted)\nasked to be trusted: {age}, intro: .mesh access trust x\nNames and intros are those sessions' own text.",
                     "ef".repeat(16)
                 )
             );
@@ -4916,6 +4918,7 @@ mod tests {
                 reply: None,
                 kind: CorrelationKind::Ask,
                 profile: None,
+                sent_by: SentBy::Human,
             },
             reply: None,
         }
@@ -5965,8 +5968,7 @@ mod tests {
         mod command_prefix_sinks {
             use super::*;
             use crate::config::{CommandPrefix, LivePrefix, live_prefix_override};
-            use crate::mesh::notify::{Notification, NotificationSink, Source};
-            use crate::render::command_error_text;
+            use crate::mesh::notify::{Notification, NotificationSink, Source, command_error_text};
             use crate::repl::printer::{PROMPT_PRINTER_CAPACITY, PromptPrinter};
 
             /// Each prefix with the sigil a `.set command_prefix` line takes under it and
@@ -6400,7 +6402,7 @@ mod tests {
                 assert!(has_info_row(&out, present), "no {present} row: {out}");
             }
             assert_eq!(info_row(&out, "rnsd.instance"), "default", "{out}");
-            for absent in ["node", "joined", "last announce", "selection", "rnsd"] {
+            for absent in ["node", "joined", "last seen", "selection", "rnsd"] {
                 assert!(
                     !has_info_row(&out, absent),
                     "a {absent} row while off: {out}"
@@ -6431,7 +6433,7 @@ mod tests {
             assert_eq!(lines[0], "mesh: off - .mesh on joins", "{out}");
             assert_eq!(
                 info_row(&out, "reach"),
-                "via rnsd at 127.0.0.1:4242 - rnstatus shows what it reaches",
+                "via the mesh service at 127.0.0.1:4242 - rnstatus shows what it reaches",
                 "{out}"
             );
             assert_eq!(info_row(&out, "rnsd.port"), "4242", "{out}");
@@ -6561,7 +6563,7 @@ mod tests {
             let out = stdout_lines();
             assert!(
                 !out.iter().any(|line| {
-                    line.starts_with("Asking the nearest propagation node")
+                    line.starts_with("Asking the nearest mailbox server")
                         || line.starts_with("This asks ")
                         || line.ends_with(" to trust you; Ctrl-C cancels...")
                 }),
@@ -6640,7 +6642,7 @@ mod tests {
             let line = render_sync(&report);
             assert_eq!(
                 line,
-                "Fetched from propagation node deadbeef: 7 listed, 6 wanted, 5 received, 2 delivered, 1 duplicates, 1 discarded, 1 deferred.\n`.mesh messaging help` says what the sync counts mean."
+                "Fetched from mailbox server deadbeef: 7 listed, 6 wanted, 5 received, 2 delivered, 1 duplicates, 1 discarded, 1 deferred.\n`.mesh messaging help` says what the sync counts mean."
             );
             assert!(
                 !line.contains(&node),
@@ -6654,7 +6656,7 @@ mod tests {
             };
             assert_eq!(
                 render_sync(&empty),
-                "Nothing held for you at propagation node deadbeef."
+                "Nothing held for you at mailbox server deadbeef."
             );
             let none_served = FetchReport {
                 listed: 7,
@@ -6664,7 +6666,7 @@ mod tests {
             };
             assert_eq!(
                 render_sync(&none_served),
-                "Propagation node deadbeef lists 7 messages for you and 3 were asked for, but none were served; run .mesh messaging sync again or check its logs."
+                "Mailbox server deadbeef lists 7 messages for you and 3 were asked for, but none were served; run .mesh messaging sync again or check its logs."
             );
             let full_page_none_served = FetchReport {
                 listed: 100,
@@ -6682,7 +6684,7 @@ mod tests {
             };
             assert_eq!(
                 render_sync(&all_known),
-                "Nothing new held for you at propagation node deadbeef: 7 listed, all already processed."
+                "Nothing new held for you at mailbox server deadbeef: 7 listed, all already processed."
             );
             let full_page = FetchReport {
                 listed: 100,
@@ -6692,7 +6694,7 @@ mod tests {
             };
             assert_eq!(
                 render_sync(&full_page),
-                "Fetched from propagation node deadbeef: 100 listed, 64 wanted, 64 received, 2 delivered, 1 duplicates, 1 discarded, 1 deferred. More may be held; run .mesh messaging sync again.\n`.mesh messaging help` says what the sync counts mean."
+                "Fetched from mailbox server deadbeef: 100 listed, 64 wanted, 64 received, 2 delivered, 1 duplicates, 1 discarded, 1 deferred. More may be held; run .mesh messaging sync again.\n`.mesh messaging help` says what the sync counts mean."
             );
         }
 
@@ -7131,7 +7133,7 @@ mod tests {
                 let mut ctx = fresh();
                 let err = err_of(&mut ctx, ".mesh on");
                 assert!(
-                    err.contains("through the local rnsd at "),
+                    err.contains("through the mesh service at "),
                     "the question is missing: {err}"
                 );
                 assert!(err.contains("--yes"), "{err}");
@@ -7706,95 +7708,95 @@ mod tests {
         const PINNED_HELP: &[(&str, &str)] = &[
             (
                 "",
-                "ca80d6d020a6d0b5deda95489f6814c52fbd86af56f57d03789676b5408c593e",
+                "c4200ab773518499dece9d179e87ec5d55be4ee0744768789232a77177f82dac",
             ),
             (
                 "--help",
-                "ca80d6d020a6d0b5deda95489f6814c52fbd86af56f57d03789676b5408c593e",
+                "c4200ab773518499dece9d179e87ec5d55be4ee0744768789232a77177f82dac",
             ),
             (
                 "help",
-                "ca80d6d020a6d0b5deda95489f6814c52fbd86af56f57d03789676b5408c593e",
+                "c4200ab773518499dece9d179e87ec5d55be4ee0744768789232a77177f82dac",
             ),
             (
                 "people",
-                "e67c87050044187427269c20eade64a92296af16fcc963852997329a328bab16",
+                "f84c3b7206078de1b55392177f34ffc75158072843b30c68689b6401405eee55",
             ),
             (
                 "people help",
-                "e67c87050044187427269c20eade64a92296af16fcc963852997329a328bab16",
+                "f84c3b7206078de1b55392177f34ffc75158072843b30c68689b6401405eee55",
             ),
             (
                 "people --help",
-                "e67c87050044187427269c20eade64a92296af16fcc963852997329a328bab16",
+                "f84c3b7206078de1b55392177f34ffc75158072843b30c68689b6401405eee55",
             ),
             (
                 "help people",
-                "e67c87050044187427269c20eade64a92296af16fcc963852997329a328bab16",
+                "f84c3b7206078de1b55392177f34ffc75158072843b30c68689b6401405eee55",
             ),
             (
                 "access",
-                "4fb4060feb3b5817c0151df46481e97bbb5721ca8e0167aaf602b9f347d68c9e",
+                "fc5365cd92b88d961cde5ded3b68bef8d2b31a18a2f60b61bb9ebabd7dadecbf",
             ),
             (
                 "access help",
-                "4fb4060feb3b5817c0151df46481e97bbb5721ca8e0167aaf602b9f347d68c9e",
+                "fc5365cd92b88d961cde5ded3b68bef8d2b31a18a2f60b61bb9ebabd7dadecbf",
             ),
             (
                 "access --help",
-                "4fb4060feb3b5817c0151df46481e97bbb5721ca8e0167aaf602b9f347d68c9e",
+                "fc5365cd92b88d961cde5ded3b68bef8d2b31a18a2f60b61bb9ebabd7dadecbf",
             ),
             (
                 "help access",
-                "4fb4060feb3b5817c0151df46481e97bbb5721ca8e0167aaf602b9f347d68c9e",
+                "fc5365cd92b88d961cde5ded3b68bef8d2b31a18a2f60b61bb9ebabd7dadecbf",
             ),
             (
                 "messaging",
-                "543fa9b8fb6ff5fe999a5faa8b821a94f385c89e46ead9d0724b026cd2f9b02a",
+                "f8c16ce2106366fc61c93bc80e19e763d253b388ad21f99b30013051e8e06cdd",
             ),
             (
                 "messaging help",
-                "543fa9b8fb6ff5fe999a5faa8b821a94f385c89e46ead9d0724b026cd2f9b02a",
+                "f8c16ce2106366fc61c93bc80e19e763d253b388ad21f99b30013051e8e06cdd",
             ),
             (
                 "messaging --help",
-                "543fa9b8fb6ff5fe999a5faa8b821a94f385c89e46ead9d0724b026cd2f9b02a",
+                "f8c16ce2106366fc61c93bc80e19e763d253b388ad21f99b30013051e8e06cdd",
             ),
             (
                 "help messaging",
-                "543fa9b8fb6ff5fe999a5faa8b821a94f385c89e46ead9d0724b026cd2f9b02a",
+                "f8c16ce2106366fc61c93bc80e19e763d253b388ad21f99b30013051e8e06cdd",
             ),
             (
                 "envoy",
-                "4b6987233738eabab9cb901df7d9603f8a1e6df8b6716b4cec8476b50264697e",
+                "1ba90f40aeb1b5ebb8e319d975f5abce8696a00cbb7b2419d4c296ca3e603caf",
             ),
             (
                 "envoy help",
-                "4b6987233738eabab9cb901df7d9603f8a1e6df8b6716b4cec8476b50264697e",
+                "1ba90f40aeb1b5ebb8e319d975f5abce8696a00cbb7b2419d4c296ca3e603caf",
             ),
             (
                 "envoy --help",
-                "4b6987233738eabab9cb901df7d9603f8a1e6df8b6716b4cec8476b50264697e",
+                "1ba90f40aeb1b5ebb8e319d975f5abce8696a00cbb7b2419d4c296ca3e603caf",
             ),
             (
                 "help envoy",
-                "4b6987233738eabab9cb901df7d9603f8a1e6df8b6716b4cec8476b50264697e",
+                "1ba90f40aeb1b5ebb8e319d975f5abce8696a00cbb7b2419d4c296ca3e603caf",
             ),
             (
                 "files",
-                "7399ac3d1532f8d57755d0e62e36199291aa1e6ab1f4a67a61edd5a971f3cd94",
+                "53a6e7ce997bcc0dc90b309bf7350f8f2625b21fca83662c716f45542500ab64",
             ),
             (
                 "files help",
-                "7399ac3d1532f8d57755d0e62e36199291aa1e6ab1f4a67a61edd5a971f3cd94",
+                "53a6e7ce997bcc0dc90b309bf7350f8f2625b21fca83662c716f45542500ab64",
             ),
             (
                 "files --help",
-                "7399ac3d1532f8d57755d0e62e36199291aa1e6ab1f4a67a61edd5a971f3cd94",
+                "53a6e7ce997bcc0dc90b309bf7350f8f2625b21fca83662c716f45542500ab64",
             ),
             (
                 "help files",
-                "7399ac3d1532f8d57755d0e62e36199291aa1e6ab1f4a67a61edd5a971f3cd94",
+                "53a6e7ce997bcc0dc90b309bf7350f8f2625b21fca83662c716f45542500ab64",
             ),
             (
                 "work",
@@ -7830,19 +7832,19 @@ mod tests {
             ),
             (
                 "config",
-                "5048f022b08314ba6b580d3b82b09b83e90c977a0840a3e6b2dc2b33836844d1",
+                "86a56ba2d6199f50b8f5626fd758887b96939ff346c7f5b88b2d77a33b470b2d",
             ),
             (
                 "config help",
-                "5048f022b08314ba6b580d3b82b09b83e90c977a0840a3e6b2dc2b33836844d1",
+                "86a56ba2d6199f50b8f5626fd758887b96939ff346c7f5b88b2d77a33b470b2d",
             ),
             (
                 "config --help",
-                "5048f022b08314ba6b580d3b82b09b83e90c977a0840a3e6b2dc2b33836844d1",
+                "86a56ba2d6199f50b8f5626fd758887b96939ff346c7f5b88b2d77a33b470b2d",
             ),
             (
                 "help config",
-                "5048f022b08314ba6b580d3b82b09b83e90c977a0840a3e6b2dc2b33836844d1",
+                "86a56ba2d6199f50b8f5626fd758887b96939ff346c7f5b88b2d77a33b470b2d",
             ),
             (
                 "on --help",
@@ -7850,7 +7852,7 @@ mod tests {
             ),
             (
                 "off --help",
-                "a12f7ba555305c4867f41208ccea767f0669ea4835bdaa6c9a5b2056129d4eea",
+                "578608bf88a5d105a6aedd8a6b7eacc000f5181a9dc0352a37c85c612197c1e6",
             ),
             (
                 "status --help",
@@ -7858,7 +7860,7 @@ mod tests {
             ),
             (
                 "session --help",
-                "06f7622ae00d56e50e129b8ca67bcb4938a42f4d346a84106961870f0cb9b7d4",
+                "2719bfe953bddbaac568f89d40b4195d6162306f9c2eb8a07c239c33a4f17485",
             ),
             (
                 "help --help",
@@ -7866,7 +7868,7 @@ mod tests {
             ),
             (
                 "people list --help",
-                "1d0bd24c488c975199bd5042049eb52053c057018e88c8bdd83c94753ea1ad17",
+                "3d0b65660d667d31459dbce58f32ea4082eec441bb7fba2499523a51340de695",
             ),
             (
                 "people name --help",
@@ -7874,7 +7876,7 @@ mod tests {
             ),
             (
                 "people info --help",
-                "9090c120dc258d64cfeedfcc6e4df2aabf5aac1c1aac87bd342676e86fc42419",
+                "c654555ac2f477394d5fc42479dcd9fe41bc1c97d84257a7ce57c916e207406a",
             ),
             (
                 "people status --help",
@@ -7886,11 +7888,11 @@ mod tests {
             ),
             (
                 "access revoke --help",
-                "bb654b26de445bbf6cf6bc17e3e2c22da3b7249190dedcd5cbc77763735d7781",
+                "ab185621a2cb1533af8204c32a6307cdd2d96c07ba493dbeb5684f5399ea9329",
             ),
             (
                 "access block --help",
-                "e94ffc55ec677c1f1b9a5bbddd2f27cfa65406e57a221589a58646f0e76ee0d5",
+                "e1aa97f5613f08786427ef69bb8518c58898f561c8210346d7eb1e36619370f0",
             ),
             (
                 "access unblock --help",
@@ -7914,7 +7916,7 @@ mod tests {
             ),
             (
                 "messaging broadcast --help",
-                "9517180bf8870483d5cabdae94e576f0196c3dbc7b0485c71e0fc55850a238e1",
+                "90d54632df58507afb9e599c6c5a24e3a18300d3cb390c829956dba9e4ff07b5",
             ),
             (
                 "messaging inbox --help",
@@ -7922,7 +7924,7 @@ mod tests {
             ),
             (
                 "messaging sync --help",
-                "8f8f097fa3c4a5486271fb4b5c302280e461aa34639a73fcac0eb7a32bc5d334",
+                "035e2a6e2e92d7e449144d9eac7dbd0b9869a6e364268365cf609a8374fa55fb",
             ),
             (
                 "messaging sent --help",
@@ -8026,19 +8028,19 @@ mod tests {
             ),
             (
                 "config show --help",
-                "6143adfee056d9a1d4586f05fb1ba4bd10c1d978facae1351b1e2ff07fe1f708",
+                "d6d98ed97570fa2bcb5815b7413a2c52365f61795c4558fc7a10fe039248b36c",
             ),
             (
                 "config rotate-identity --help",
-                "311989c7759da47c0a6a6040e0ad304f97899410682c9927b549e5cbaece2622",
+                "49a19f246e9d49b459cca8d55e9f4244e7c74442501729ee2b4a4cedceb949fb",
             ),
             (
                 "session",
-                "06f7622ae00d56e50e129b8ca67bcb4938a42f4d346a84106961870f0cb9b7d4",
+                "2719bfe953bddbaac568f89d40b4195d6162306f9c2eb8a07c239c33a4f17485",
             ),
             (
                 "session name --help",
-                "06f7622ae00d56e50e129b8ca67bcb4938a42f4d346a84106961870f0cb9b7d4",
+                "2719bfe953bddbaac568f89d40b4195d6162306f9c2eb8a07c239c33a4f17485",
             ),
             (
                 "bogus",
@@ -8122,28 +8124,28 @@ mod tests {
             assert_eq!(
                 run_async(out_of(&mut ctx, ".mesh config")).unwrap(),
                 [
-                    "config: Show your mesh settings and replace your mesh key",
-                    "┌──────────────────────────────┬────────────────────────────────────────────────────────────────────────────────────────────┐",
-                    "│ command                      ┆ what it does                                                                               │",
-                    "╞══════════════════════════════╪════════════════════════════════════════════════════════════════════════════════════════════╡",
-                    "│ .mesh config show            ┆ Show the mesh settings and this session's place on the mesh                                │",
-                    "├╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤",
-                    "│ .mesh config rotate-identity ┆ Mint a new mesh key while the mesh is off; everyone who trusted you must trust the new one │",
-                    "└──────────────────────────────┴────────────────────────────────────────────────────────────────────────────────────────────┘",
+                    "config: Show your mesh settings and replace your user ID",
+                    "┌──────────────────────────────┬────────────────────────────────────────────────────────────────────────────────────────┐",
+                    "│ command                      ┆ what it does                                                                           │",
+                    "╞══════════════════════════════╪════════════════════════════════════════════════════════════════════════════════════════╡",
+                    "│ .mesh config show            ┆ Show the mesh settings and this session's place on the mesh                            │",
+                    "├╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤",
+                    "│ .mesh config rotate-identity ┆ Get a new user ID while the mesh is off; everyone who trusted you must trust you again │",
+                    "└──────────────────────────────┴────────────────────────────────────────────────────────────────────────────────────────┘",
                     "`.mesh config <command> --help` shows a command's usage.",
                     "",
                     "What the words mean:",
-                    "┌──────────┬──────────────────────────────────────────────────────────────────────────────────────┐",
-                    "│ word     ┆ meaning                                                                              │",
-                    "╞══════════╪══════════════════════════════════════════════════════════════════════════════════════╡",
-                    "│ settings ┆ The mesh section of config.yaml; nothing under `.mesh` changes it.                   │",
-                    "├╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤",
-                    "│ reach    ┆ How far your sessions are visible: this network, a relay, or the internet.           │",
-                    "├╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤",
-                    "│ key      ┆ What every user who trusts you knows you by; rotating it means they trust you again. │",
-                    "└──────────┴──────────────────────────────────────────────────────────────────────────────────────┘",
+                    "┌──────────┬─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐",
+                    "│ word     ┆ meaning                                                                                                                         │",
+                    "╞══════════╪═════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════╡",
+                    "│ settings ┆ The mesh section of config.yaml; nothing under `.mesh` changes it.                                                              │",
+                    "├╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤",
+                    "│ reach    ┆ How far your sessions are visible: this network, a relay, or the internet.                                                      │",
+                    "├╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤",
+                    "│ user ID  ┆ What every user who trusts you knows you by; `.mesh config rotate-identity` gives you a new one, and they must trust you again. │",
+                    "└──────────┴─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘",
                     "",
-                    "Under the hood: your key is the Reticulum identity under the mesh/ directory, and each session's address is a destination derived from it, so rotating the identity changes every destination.",
+                    "Under the hood: your user ID comes from the key under the mesh/ directory, and each session's address is derived from it, so rotating the key changes your user ID and every session address.",
                 ]
                 .join("\n")
             );
@@ -8880,10 +8882,10 @@ mod tests {
             );
             let out = stdout_lines().join("\n");
             assert!(
-                out.contains(&format!("Rotated your mesh key: {old} -> {now}.")),
+                out.contains(&format!("Rotated your user ID: {old} -> {now}.")),
                 "{out}"
             );
-            assert!(out.contains("Predecessors recorded: 1."), "{out}");
+            assert!(out.contains("Earlier user IDs recorded: 1."), "{out}");
             assert!(out.contains(".mesh on"), "{out}");
             assert!(out.contains("other users must trust it again"), "{out}");
         }
@@ -8935,7 +8937,7 @@ mod tests {
 
             let err = err_of(&mut ctx, ".mesh config rotate-identity");
 
-            assert!(err.contains("No mesh identity"), "{err}");
+            assert!(err.contains("No mesh user ID"), "{err}");
             assert!(err.contains(".mesh on"), "{err}");
             assert!(!guard.path.join("mesh").exists());
         }
@@ -8989,7 +8991,7 @@ mod tests {
                 let out = stdout_lines().join("\n");
                 assert!(
                     out.contains(&format!(
-                        "Trusted the new key {} as \"this node\", so your sessions on this config dir can message each other.",
+                        "Trusted the new user ID {} as \"this node\", so your sessions on this config dir can message each other.",
                         short(&new)
                     )),
                     "{out}"
@@ -9086,7 +9088,7 @@ mod tests {
                 let (dry_run, out) = rotate_twice(&mut ctx, &old);
 
                 assert!(
-                    dry_run.contains("retires the old key's \"this node\" grant"),
+                    dry_run.contains("retires the old user ID's \"this node\" grant"),
                     "{dry_run}"
                 );
                 let new = current();
@@ -9106,7 +9108,7 @@ mod tests {
                 );
                 assert!(
                     out.contains(&format!(
-                        "Retired the old key's \"this node\" grant and trusted the new key {} as \"this node\" in its place",
+                        "Retired the old user ID's \"this node\" grant and trusted the new user ID {} as \"this node\" in its place",
                         short(&new)
                     )),
                     "{out}"
@@ -9130,10 +9132,13 @@ mod tests {
 
                 let (dry_run, out) = rotate_twice(&mut ctx, &old);
 
-                assert!(dry_run.contains("does not trust the new key"), "{dry_run}");
+                assert!(
+                    dry_run.contains("does not trust the new user ID"),
+                    "{dry_run}"
+                );
                 assert!(dry_run.contains(".mesh access trust user"), "{dry_run}");
                 assert!(
-                    dry_run.contains("because the old key holds no \"this node\" grant; to let your sessions on this config dir message each other after rotating, run .mesh on, then .mesh access trust user <the new hash the rotation prints>"),
+                    dry_run.contains("because the old user ID holds no \"this node\" grant; to let your sessions on this config dir message each other after rotating, run .mesh on, then .mesh access trust user <the new user ID the rotation prints>"),
                     "{dry_run}"
                 );
                 let new = current();
@@ -9179,7 +9184,7 @@ mod tests {
                 assert!(out.contains("the trust list could not be read ("), "{out}");
                 assert!(
                     out.contains(&format!(
-                        "so rotating will not move the \"this node\" grant; fix or move {}, and after rotating run .mesh on, then .mesh access trust user <the new hash the rotation prints>",
+                        "so rotating will not move the \"this node\" grant; fix or move {}, and after rotating run .mesh on, then .mesh access trust user <the new user ID the rotation prints>",
                         trust_path.display()
                     )),
                     "{out}"
@@ -9231,12 +9236,12 @@ mod tests {
                 };
                 assert_eq!(
                     rotation_self_trust_preview(blocked_old),
-                    "your own trust list keeps its entries and does not trust the new key, because the old key is blocked on it and so holds no \"this node\" grant to move; to let your sessions on this config dir message each other after rotating, run .mesh on, then .mesh access trust user <the new hash the rotation prints>"
+                    "your own trust list keeps its entries and does not trust the new user ID, because the old user ID is blocked on it and so holds no \"this node\" grant to move; to let your sessions on this config dir message each other after rotating, run .mesh on, then .mesh access trust user <the new user ID the rotation prints>"
                 );
                 assert_eq!(
                     rotated_self_trust_text(&new, blocked_old),
                     format!(
-                        "The new key abababab is not trusted, because the old key was blocked on your trust list and so held no \"this node\" grant to move. To let your sessions on this config dir message each other, run .mesh on, then .mesh access trust user {new}."
+                        "The new user ID abababab is not trusted, because the old user ID was blocked on your trust list and so held no \"this node\" grant to move. To let your sessions on this config dir message each other, run .mesh on, then .mesh access trust user {new}."
                     )
                 );
                 let never_seeded = SelfTrustRotation {
@@ -9247,11 +9252,11 @@ mod tests {
                 };
                 assert_eq!(
                     rotation_self_trust_preview(never_seeded),
-                    "your own trust list keeps its entries and trusts the new key as \"this node\", so your sessions on this config dir can message each other"
+                    "your own trust list keeps its entries and trusts the new user ID as \"this node\", so your sessions on this config dir can message each other"
                 );
                 assert_eq!(
                     rotated_self_trust_text(&new, never_seeded),
-                    "Trusted the new key abababab as \"this node\", so your sessions on this config dir can message each other."
+                    "Trusted the new user ID abababab as \"this node\", so your sessions on this config dir can message each other."
                 );
                 assert_eq!(
                     rotated_self_trust_text(
@@ -9263,7 +9268,7 @@ mod tests {
                             blocked_new: false,
                         }
                     ),
-                    "Retired the old key's \"this node\" grant; the new key abababab already held a grant for every session, so your sessions on this config dir can message each other."
+                    "Retired the old user ID's \"this node\" grant; the new user ID abababab already held a grant for every session, so your sessions on this config dir can message each other."
                 );
             }
 
@@ -9282,12 +9287,12 @@ mod tests {
                     );
                     assert!(
                         text.contains(&format!(
-                            "new key abababab is blocked on your trust list, so it was not trusted. To let your sessions on this config dir message each other, run .mesh on, then .mesh access unblock user {new} --yes and .mesh access trust user {new}."
+                            "new user ID abababab is blocked on your trust list, so it was not trusted. To let your sessions on this config dir message each other, run .mesh on, then .mesh access unblock user {new} --yes and .mesh access trust user {new}."
                         )),
                         "{text}"
                     );
                     assert_eq!(
-                        text.starts_with("Retired the old key's \"this node\" grant"),
+                        text.starts_with("Retired the old user ID's \"this node\" grant"),
                         retired,
                         "{text}"
                     );
@@ -9307,7 +9312,7 @@ mod tests {
             use crate::mesh::events::RecordingHookSink;
             use crate::mesh::grants::GrantRecord;
             use crate::mesh::hex_lower;
-            use crate::mesh::idle::{IdleNotify, Origin};
+            use crate::mesh::idle::{IdleNotify, NoticeOrigin};
             use crate::mesh::limits::{PeerRefusal, RefusalReason};
             use crate::mesh::notify::{Notification, Source};
             use crate::mesh::rfc3339_utc;
@@ -9342,8 +9347,6 @@ mod tests {
                 )
             }
 
-            /// Puts a heard peer in `runtime`'s peer table, last seen `at`, and returns its
-            /// (destination, identity); nothing is trusted.
             /// Hears a peer announcing `name` and names its user `name`, as the owner would
             /// with `.mesh people name`: the announced name alone names nobody in a human
             /// line. A name another user already has is refused there, so that peer stays
@@ -9461,7 +9464,7 @@ mod tests {
                     assert!(ctx.app.mesh.push_idle(IdleNotify {
                         source: Source::Mesh,
                         text: "still routed".into(),
-                        origin: Origin::Local,
+                        origin: NoticeOrigin::Local,
                         model_note: None,
                         progress: false,
                     }));
@@ -10024,7 +10027,7 @@ mod tests {
                     assert_eq!(
                         last_seen,
                         format!(
-                            "last seen: 2h ago (superseded by {}: same user announced a new session)",
+                            "last seen: 2h ago (superseded by {}: same user seen on a new session)",
                             short(&new_dest)
                         ),
                         "{out}"
@@ -10047,7 +10050,6 @@ mod tests {
             mod peers_listing_tests {
                 use super::*;
 
-                /// A node that heard nobody, holds no peer on disk and sits on no relay
                 /// Two configured propagation nodes are filed beside a nearer stranger's and
                 /// none of them answers: a typed sync asks each configured node once, prints
                 /// one line per node, never asks the stranger, and fails once both failed.
@@ -10092,7 +10094,7 @@ mod tests {
                         let err = run(&mut ctx, ".mesh messaging sync").await.unwrap_err();
                         let out = stdout_lines()[before..].join("\n");
                         assert!(
-                            out.contains("Asking each of your 2 configured propagation nodes"),
+                            out.contains("Asking each of your 2 configured mailbox servers"),
                             "{out}"
                         );
                         for (asked, node) in [(true, &first), (true, &second), (false, &stranger)] {
@@ -10105,7 +10107,7 @@ mod tests {
                         }
                         assert!(
                             err.to_string()
-                                .contains("None of your 2 configured propagation nodes"),
+                                .contains("None of your 2 configured mailbox servers"),
                             "{err}"
                         );
                         assert_eq!(
@@ -10160,7 +10162,7 @@ mod tests {
                             .await
                             .unwrap_err()
                             .to_string();
-                        assert!(err.contains("'kim' is not a session hash"), "{err}");
+                        assert!(err.contains("'kim' is not a session address"), "{err}");
                         assert!(err.ends_with(&format!("\n{LAN_SILENT_NOTE}")), "{err}");
 
                         heard_peer(&runtime, "Tia", SystemTime::now());
@@ -10812,6 +10814,7 @@ mod tests {
                                 reply: None,
                                 kind: CorrelationKind::Ask,
                                 profile: None,
+                                sent_by: SentBy::Human,
                             })
                             .unwrap();
                         let named_temp = |ctx: &RequestContext| {
@@ -10961,6 +10964,7 @@ mod tests {
                             reply: None,
                             kind: CorrelationKind::Ask,
                             profile: None,
+                            sent_by: SentBy::Human,
                         };
                         temp_slot
                             .correlations()
@@ -11294,7 +11298,7 @@ mod tests {
                     peers.observe(sighting(0x55, 0xa4, "Moved"), now - PEER_STALE_AFTER);
 
                     let stale = format!(
-                        "(stale: no announce for {} heartbeats; forgotten after {})",
+                        "(stale: not seen for {} heartbeats; forgotten after {})",
                         PEER_STALE_AFTER.as_secs() / HEARTBEAT_PERIOD_SECS,
                         period_text(PEER_TTL)
                     );
@@ -11326,7 +11330,7 @@ mod tests {
                         (
                             "2h ago".to_string(),
                             format!(
-                                "(superseded by {}: same user announced a new session)",
+                                "(superseded by {}: same user seen on a new session)",
                                 short(&newer)
                             )
                         ),
@@ -11590,7 +11594,7 @@ mod tests {
                     assert!(ctx.app.mesh.push_idle(IdleNotify {
                         source: Source::Mesh,
                         text: "routed after on".into(),
-                        origin: Origin::Local,
+                        origin: NoticeOrigin::Local,
                         model_note: None,
                         progress: false,
                     }));
@@ -12006,10 +12010,7 @@ mod tests {
                         "{err}"
                     );
 
-                    let waiting = format!(
-                        "Asking the mesh for {}'s announce; Ctrl-C cancels...",
-                        short(&hash)
-                    );
+                    let waiting = format!("Looking for {}; Ctrl-C cancels...", short(&hash));
                     let err = run(&mut ctx, &format!(".mesh people info {hash}"))
                         .await
                         .unwrap_err()
@@ -12035,7 +12036,7 @@ mod tests {
                         .to_string();
                     assert!(err.contains("unique prefix"), "{err}");
 
-                    // A bare id is a valid form now (the text is prompted for), so an
+                    // A bare id is a valid form (the text is prompted for), so an
                     // unknown one is refused with or without text, before any prompt.
                     for line in [".mesh envoy answer nope \"yes\"", ".mesh envoy answer nope"] {
                         let err = run(&mut ctx, line).await.unwrap_err().to_string();
@@ -12079,7 +12080,7 @@ mod tests {
                     );
                     assert_eq!(row("session id"), runtime.current_instance_id(), "{out}");
                     assert_eq!(
-                        row("session hash"),
+                        row("session address"),
                         runtime.current_destination_hash(),
                         "{out}"
                     );
@@ -12094,7 +12095,9 @@ mod tests {
                     assert!(has_info_row(&out, "joined"), "{out}");
                     assert_eq!(
                         row("reach"),
-                        format!("via rnsd at 127.0.0.1:{port} - rnstatus shows what it reaches"),
+                        format!(
+                            "via the mesh service at 127.0.0.1:{port} - rnstatus shows what it reaches"
+                        ),
                         "reach follows the node's own interfaces: {out}"
                     );
                     assert!(!has_info_row(&out, "selection"), "{out}");
@@ -12107,7 +12110,7 @@ mod tests {
                         .into_iter()
                         .map(|row| (row[0].clone(), row[1].clone()))
                         .collect();
-                    let first = rows.iter().position(|(key, _)| key == "user hash").unwrap();
+                    let first = rows.iter().position(|(key, _)| key == "user ID").unwrap();
                     let last = rows
                         .iter()
                         .rposition(|(key, _)| key.starts_with("propagation_nodes"))
@@ -12117,12 +12120,12 @@ mod tests {
                         .iter()
                         .map(|(key, value)| {
                             let value = match key.as_str() {
-                                "user hash" => "<user hash>".to_string(),
-                                "session hash" => "<session hash>".to_string(),
+                                "user ID" => "<user ID>".to_string(),
+                                "session address" => "<session address>".to_string(),
                                 "session id" => "<session id>".to_string(),
                                 "rnsd" => value.replacen(&live_endpoint, "127.0.0.1:37428", 1),
                                 "joined" => "<age>".to_string(),
-                                "last announce" => "<age> (next in <span>)".to_string(),
+                                "last seen" => "<age> (next in <span>)".to_string(),
                                 _ => value.clone(),
                             };
                             (key.clone(), value)
@@ -12188,7 +12191,7 @@ mod tests {
                     let runtime = started.runtime.clone();
 
                     let out = out_of(&mut ctx, ".mesh config show").await.unwrap();
-                    assert!(!has_info_row(&out, "earlier user hashes"), "{out}");
+                    assert!(!has_info_row(&out, "earlier user IDs"), "{out}");
                     assert!(!has_info_row(&out, "key changes"), "{out}");
 
                     let path = identity::identity_path();
@@ -12211,7 +12214,7 @@ mod tests {
                     );
 
                     let out = out_of(&mut ctx, ".mesh config show").await.unwrap();
-                    let predecessors = info_row(&out, "earlier user hashes");
+                    let predecessors = info_row(&out, "earlier user IDs");
                     assert!(
                         predecessors
                             .starts_with(&format!("1 (latest {} rotated ", short(&retired))),
@@ -12220,13 +12223,13 @@ mod tests {
                     assert!(predecessors.ends_with("s ago)"), "{out}");
                     assert_eq!(
                         info_row(&out, "key changes"),
-                        "1 session(s) announced under another user's key; see .mesh people list",
+                        "1 session(s) came online under another user ID; see .mesh people list",
                         "{out}"
                     );
 
                     fs::write(identity::predecessors_path(&path), "not json\n").unwrap();
                     let out = out_of(&mut ctx, ".mesh config show").await.unwrap();
-                    let row = info_row(&out, "earlier user hashes");
+                    let row = info_row(&out, "earlier user IDs");
                     assert!(row.starts_with("unreadable: "), "{out}");
                     assert!(row.contains(identity::PREDECESSORS_FILE), "{out}");
                     assert!(
@@ -12243,7 +12246,7 @@ mod tests {
 
             /// A fresh node has no history to tell: the predecessor and key-change rows
             /// appear only once there is at least one of either, and the `node` and
-            /// `selection` rows are gone for good.
+            /// `selection` rows never appear.
             #[test]
             #[serial]
             fn info_hides_empty_history_rows() {
@@ -12259,7 +12262,7 @@ mod tests {
                     };
 
                     let rows = node_fact_rows(&runtime, Ok(&[]), now);
-                    for absent in ["earlier user hashes", "key changes", "node", "selection"] {
+                    for absent in ["earlier user IDs", "key changes", "node", "selection"] {
                         assert!(
                             !keys(&rows).iter().any(|key| key == absent),
                             "a {absent} row with nothing to say: {rows:?}"
@@ -12275,7 +12278,7 @@ mod tests {
                     let rows = node_fact_rows(&runtime, Ok(&retired), now);
                     let predecessors = rows
                         .iter()
-                        .find(|(key, _)| key == "earlier user hashes")
+                        .find(|(key, _)| key == "earlier user IDs")
                         .unwrap_or_else(|| panic!("{rows:?}"));
                     assert!(predecessors.1.starts_with("1 ("), "{rows:?}");
                     assert!(predecessors.1.ends_with("rotated 1m ago)"), "{rows:?}");
@@ -12307,7 +12310,7 @@ mod tests {
                     assert!(key_changes.1.starts_with("1 session(s)"), "{rows:?}");
                     assert!(key_changes.1.ends_with("see .mesh people list"), "{rows:?}");
                     assert!(
-                        !keys(&rows).iter().any(|key| key == "earlier user hashes"),
+                        !keys(&rows).iter().any(|key| key == "earlier user IDs"),
                         "{rows:?}"
                     );
 
@@ -12316,7 +12319,7 @@ mod tests {
                 });
             }
 
-            /// A live node's `joined` row is its age in seconds and its `last announce`
+            /// A live node's `joined` row is its age in seconds and its `last seen`
             /// row is the start announce's age with the first heartbeat tick about an
             /// hour away.
             #[test]
@@ -12333,7 +12336,7 @@ mod tests {
 
                     let joined = info_row(&out, "joined");
                     assert!(joined.ends_with("s ago"), "{out}");
-                    let last = info_row(&out, "last announce");
+                    let last = info_row(&out, "last seen");
                     let (age, next) = last
                         .split_once(" (next in ")
                         .unwrap_or_else(|| panic!("{out}"));
@@ -12357,8 +12360,8 @@ mod tests {
             }
 
             /// When both history rows have something to say they sit where the Commands
-            /// page puts them: `earlier user hashes` right after `user hash`, `key
-            /// changes` right after `last announce`, and the whole fact list reads in the
+            /// page puts them: `earlier user IDs` right after `user ID`, `key
+            /// changes` right after `last seen`, and the whole fact list reads in the
             /// fixed order. A predecessor file that cannot be read is reported in the same
             /// slot, never hidden as if nothing had been retired.
             #[test]
@@ -12403,13 +12406,13 @@ mod tests {
                     assert_eq!(
                         keys(&rows),
                         [
-                            "user hash",
-                            "earlier user hashes",
-                            "session hash",
+                            "user ID",
+                            "earlier user IDs",
+                            "session address",
                             "session id",
                             "rnsd",
                             "joined",
-                            "last announce",
+                            "last seen",
                             "key changes",
                             "envoy memory",
                             "propagation_nodes",
@@ -12423,17 +12426,17 @@ mod tests {
                     );
                     assert_eq!(
                         rows[7].1,
-                        "1 session(s) announced under another user's key; see .mesh people list",
+                        "1 session(s) came online under another user ID; see .mesh people list",
                         "{rows:?}"
                     );
 
                     let unreadable = anyhow!("permission denied");
                     let rows = node_fact_rows(&runtime, Err(&unreadable), now);
-                    assert_eq!(rows[0].0, "user hash", "{rows:?}");
+                    assert_eq!(rows[0].0, "user ID", "{rows:?}");
                     assert_eq!(
                         rows[1],
                         (
-                            "earlier user hashes".to_string(),
+                            "earlier user IDs".to_string(),
                             "unreadable: permission denied".to_string()
                         ),
                         "an unreadable predecessor file is reported in its slot: {rows:?}"
@@ -12491,7 +12494,7 @@ mod tests {
                 );
                 let silent = liveness_rows(future, None, false, now);
                 assert_eq!(silent[0].1, "0s ago", "{silent:?}");
-                assert_eq!(silent[1].1, "never (announce is off)", "{silent:?}");
+                assert_eq!(silent[1].1, "never (`announce` is off)", "{silent:?}");
             }
 
             /// The hidden rows, the `node` row and the `selection` row stay out of the
@@ -12518,12 +12521,12 @@ mod tests {
                     expected.extend(
                         [
                             "reach",
-                            "user hash",
-                            "session hash",
+                            "user ID",
+                            "session address",
                             "session id",
                             "rnsd",
                             "joined",
-                            "last announce",
+                            "last seen",
                             "envoy memory",
                             "propagation_nodes",
                         ]
@@ -13109,7 +13112,7 @@ mod tests {
                         marker.contains(&format!("then .mesh access trust session {new_dest}; ")),
                         "the marker names the heard successor: {out}"
                     );
-                    assert!(!marker.contains("<its new session once heard>"), "{out}");
+                    assert!(!marker.contains("<its new session once seen>"), "{out}");
 
                     let out = out_of(
                         &mut ctx,
@@ -13762,7 +13765,7 @@ mod tests {
                             );
                             assert!(
                                 out.lines()
-                                    .any(|line| line == format!("session hash: {dest}")),
+                                    .any(|line| line == format!("session address: {dest}")),
                                 "protection {protection}: {out}"
                             );
                         }
@@ -13922,11 +13925,14 @@ mod tests {
                     assert!(ctx.app.mesh.get().is_none());
                     assert!(
                         err.contains(&format!(
-                            "Local rnsd at 127.0.0.1:{closed} is not reachable: "
+                            "The mesh service at 127.0.0.1:{closed} is not reachable: "
                         )),
                         "{err}"
                     );
-                    assert!(err.ends_with("start rnsd or fix mesh.rnsd."), "{err}");
+                    assert!(
+                        err.ends_with("start the mesh service (`rnsd`) or fix `mesh.rnsd`."),
+                        "{err}"
+                    );
                     assert!(
                         !stderr_lines()
                             .iter()
@@ -14102,7 +14108,7 @@ mod tests {
                     let out = stdout_lines();
                     assert!(
                         !out.iter().any(|line| line.contains("delivered")
-                            || line.contains("store-and-forward")
+                            || line.contains("through a mailbox server")
                             || line.starts_with("Bulletin ")),
                         "nothing was sent: {out:?}"
                     );
@@ -14143,7 +14149,7 @@ mod tests {
                         .await
                         .unwrap();
                     let out = stdout_lines();
-                    index_of(&out, "No trusted session has a known path right now");
+                    index_of(&out, "No trusted session is reachable right now");
                     let before = out.len();
 
                     let err = run(&mut ctx, ".mesh messaging broadcast hi --yes")
@@ -14201,6 +14207,7 @@ mod tests {
                             reply: None,
                             kind: CorrelationKind::Ask,
                             profile: None,
+                            sent_by: SentBy::Human,
                         })
                         .unwrap();
                     let store = ctx
@@ -14316,6 +14323,7 @@ mod tests {
                             reply: None,
                             kind: CorrelationKind::Ask,
                             profile: None,
+                            sent_by: SentBy::Human,
                         })
                         .unwrap();
                     started
@@ -14456,6 +14464,7 @@ mod tests {
                             reply: None,
                             kind: CorrelationKind::Ask,
                             profile: None,
+                            sent_by: SentBy::Human,
                         })
                         .unwrap();
                     ctx.app
@@ -14648,6 +14657,7 @@ mod tests {
                             reply: None,
                             kind: CorrelationKind::Ask,
                             profile: None,
+                            sent_by: SentBy::Human,
                         })
                         .unwrap();
                     ctx.app
@@ -15773,7 +15783,7 @@ mod tests {
                         .await
                         .unwrap_err()
                         .to_string();
-                    assert!(err.contains("knock cache"), "{err}");
+                    assert!(err.contains("cache of requests to be trusted"), "{err}");
                     assert!(
                         !err.contains(" did not answer within "),
                         "an unreadable cache is reported, not read as silence: {err}"
@@ -15849,7 +15859,7 @@ mod tests {
                         let err = run(&mut ctx, &line).await.unwrap_err().to_string();
                         assert!(
                             err.starts_with(&format!(
-                                "Tia / {dest8} could not be reached: you asked the network for a route to it"
+                                "Tia / {dest8} could not be reached: no answer came within"
                             )),
                             "{line}: {err}"
                         );
@@ -15913,8 +15923,8 @@ mod tests {
                         .map(|err| err.to_string())
                         .unwrap_or_default();
                     assert!(
-                        !err.contains("is not a user or session hash")
-                            && !err.contains("has not been heard"),
+                        !err.contains("is not a user ID or session address")
+                            && !err.contains("has not been seen"),
                         "{err}"
                     );
 
@@ -15966,7 +15976,7 @@ mod tests {
                         .to_string();
                     assert_eq!(
                         err,
-                        "Session deadbeef has not been heard from: no session you know starts with it. Give the whole hash, or check what `.mesh people list` lists."
+                        "Session deadbeef has not been seen: no session you know starts with it. Give the whole hash, or check what `.mesh people list` lists."
                     );
                     let err = run(&mut ctx, &format!(".mesh access ask {}", &dest8[..7]))
                         .await
@@ -15975,7 +15985,7 @@ mod tests {
                     assert_eq!(
                         err,
                         format!(
-                            "'{}' is not a session hash, and no user or session you know is called that. Users: `Tia`. A name is spelled whole; otherwise give a session hash or a unique prefix of one `.mesh people list` lists (8 or more characters).",
+                            "'{}' is not a session address, and no user or session you know is called that. Users: `Tia`. A name is spelled whole; otherwise give a session address or a unique prefix of one `.mesh people list` lists (8 or more characters).",
                             &dest8[..7]
                         )
                     );
@@ -15985,7 +15995,7 @@ mod tests {
                         .to_string();
                     assert_eq!(
                         err,
-                        "'nothex00' is not a user hash, and no user or session you know is called that. Users: `Tia`. A name is spelled whole; otherwise give a user hash or a unique prefix of one `.mesh access requests` and `.mesh people list` list (8 or more characters)."
+                        "'nothex00' is not a user ID, and no user or session you know is called that. Users: `Tia`. A name is spelled whole; otherwise give a user ID or a unique prefix of one `.mesh access requests` and `.mesh people list` list (8 or more characters)."
                     );
 
                     assert!(ctx.app.mesh.stop().await.unwrap());
@@ -16356,10 +16366,7 @@ mod tests {
 
                     // Not heard, not denied: asked for, then the unanswered error, no notice,
                     // no prompt.
-                    let waiting = format!(
-                        "Asking the mesh for {}'s announce; Ctrl-C cancels...",
-                        short(&unheard)
-                    );
+                    let waiting = format!("Looking for {}; Ctrl-C cancels...", short(&unheard));
                     for line in [
                         format!(".mesh messaging send {unheard} hello"),
                         format!(".mesh messaging send --yes {unheard} hello"),
@@ -16446,7 +16453,7 @@ mod tests {
                         .await
                         .unwrap_err()
                         .to_string();
-                    assert!(err.contains("is not a session hash"), "{err}");
+                    assert!(err.contains("is not a session address"), "{err}");
 
                     let long = "x".repeat(KNOCK_INTRO_MAX_CHARS + 1);
                     let err = run(
@@ -16510,7 +16517,7 @@ mod tests {
                     assert!(out[notice].contains("with intro \"hello\""), "{out:?}");
                     assert!(
                         out[notice].ends_with(
-                            "; if the session is unreachable the request is held on a propagation node. Only a session whose user already knows you hears it (they trusted you, or another session of yours, before); for first contact use `.mesh access trust` on both sides."
+                            "; if the session is not reachable the request is held on a mailbox server. Only a session whose user already knows you hears it (they trusted you, or another session of yours, before); for first contact use `.mesh access trust` on both sides."
                         ),
                         "the preview says up front what a request to be trusted can do: {}",
                         out[notice]
@@ -16540,10 +16547,7 @@ mod tests {
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let unheard = hex_lower(&[0x77; 16]);
 
-                    let waiting = format!(
-                        "Asking the mesh for {}'s announce; Ctrl-C cancels...",
-                        short(&unheard)
-                    );
+                    let waiting = format!("Looking for {}; Ctrl-C cancels...", short(&unheard));
                     for line in [
                         format!(".mesh access ask {unheard}"),
                         format!(".mesh access ask {unheard} --yes --intro \"hi\""),
@@ -16671,10 +16675,7 @@ mod tests {
                         );
                     }
                     let out = stdout_lines();
-                    let waiting = format!(
-                        "Asking the mesh for {}'s announce; Ctrl-C cancels...",
-                        short(&unheard)
-                    );
+                    let waiting = format!("Looking for {}; Ctrl-C cancels...", short(&unheard));
                     assert!(
                         !out.iter()
                             .any(|line| (line.contains("Asking") && *line != waiting)
@@ -17212,7 +17213,7 @@ mod tests {
                     assert!(out.contains("every session of Tia, now and later"), "{out}");
                     assert!(out.contains("added"), "{out}");
                     assert!(
-                        out.contains("Should Tia ever change keys, you are told when a session is heard under the new one, but nothing is marked"),
+                        out.contains("Should Tia ever change keys, you are told when a session is seen under the new one, but nothing is marked"),
                         "{out}"
                     );
                     assert!(
@@ -17477,7 +17478,7 @@ mod tests {
                     // The mark and the render read the clock separately, so
                     // the age is seconds, not a fixed count of them.
                     let mark = marked_row
-                        .split_once("key changed: heard under user ")
+                        .split_once("key changed: seen under user ")
                         .and_then(|(_, rest)| rest.strip_suffix(marked.as_str()))
                         .map(str::trim_end)
                         .unwrap_or_else(|| panic!("{out}"));
@@ -17725,11 +17726,11 @@ mod tests {
                         let err =
                             refusal(&mut ctx, &format!(".mesh access block user nothex{flag}"))
                                 .await;
-                        assert!(err.contains("is not a user hash"), "{err}");
+                        assert!(err.contains("is not a user ID"), "{err}");
                         for verb in ["access revoke session", "access block session"] {
                             let err =
                                 refusal(&mut ctx, &format!(".mesh {verb} nothex{flag}")).await;
-                            assert!(err.contains("is not a session hash"), "{verb}: {err}");
+                            assert!(err.contains("is not a session address"), "{verb}: {err}");
                         }
                     }
                     assert_eq!(prompt_script::prompts_asked(), 0);
@@ -18656,7 +18657,7 @@ mod tests {
                     .await
                     .unwrap();
                     let standing = format!(
-                        "its user is not known yet; once it is heard or asks to be trusted, trusting every session of that user covers it, otherwise .mesh access trust session {unheard} does."
+                        "its user is not known yet; once it is seen or asks to be trusted, trusting every session of that user covers it, otherwise .mesh access trust session {unheard} does."
                     );
                     assert_eq!(
                         out,
@@ -19274,6 +19275,7 @@ mod tests {
                                 reply: None,
                                 kind: CorrelationKind::Ask,
                                 profile: None,
+                                sent_by: SentBy::Human,
                             })
                             .unwrap();
                         memory.remember_pending_access(
@@ -22213,7 +22215,7 @@ mod tests {
                         )
                     );
                     assert!(
-                        !err.contains("belongs to identity"),
+                        !err.contains("belongs to user ID"),
                         "the pasted identity's grant is no reason to refuse: {err}"
                     );
                     assert_eq!(trust_file(&trust), before);
@@ -23497,7 +23499,7 @@ mod tests {
                     let lines = stdout_lines();
                     let asking = index_of(
                         &lines,
-                        "Asking the nearest propagation node for held messages; Ctrl-C cancels...",
+                        "Asking the nearest mailbox server for held messages; Ctrl-C cancels...",
                     );
                     assert_eq!(
                         lines[asking + 1],
@@ -23507,7 +23509,7 @@ mod tests {
                     let nothing = index_of(
                         &lines,
                         &format!(
-                            "Nothing held for you at propagation node {}.",
+                            "Nothing held for you at mailbox server {}.",
                             short(&fake.hex())
                         ),
                     );
@@ -23565,10 +23567,7 @@ mod tests {
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
 
                     let err = refusal(&mut ctx, ".mesh messaging sync").await;
-                    assert!(
-                        err.starts_with("No LXMF propagation node has announced itself"),
-                        "{err}"
-                    );
+                    assert!(err.starts_with("No mailbox server has been seen"), "{err}");
 
                     assert!(ctx.app.mesh.stop().await.unwrap());
                     started.relay_handle.abort();
@@ -23599,7 +23598,7 @@ mod tests {
                     index_of(
                         &lines,
                         &format!(
-                            "Nothing held for you at propagation node {}.",
+                            "Nothing held for you at mailbox server {}.",
                             short(&fake.hex())
                         ),
                     );
@@ -23635,7 +23634,7 @@ mod tests {
                     index_of(
                         &lines,
                         &format!(
-                            "Nothing held for you at propagation node {}.",
+                            "Nothing held for you at mailbox server {}.",
                             short(&fake.hex())
                         ),
                     );
@@ -23697,7 +23696,7 @@ mod tests {
                     index_of(
                         &lines,
                         &format!(
-                            "Nothing held for you at propagation node {}.",
+                            "Nothing held for you at mailbox server {}.",
                             short(&fake.hex())
                         ),
                     );
@@ -23861,7 +23860,7 @@ mod tests {
                             "{standing}: {err}"
                         );
                         assert!(
-                            !err.contains("has not been heard"),
+                            !err.contains("has not been seen"),
                             "{standing}: the deny is named, not the missing peer row: {err}"
                         );
                         assert!(err.contains(tail), "{standing}: {err}");
@@ -24073,6 +24072,7 @@ mod tests {
                             reply: None,
                             kind: CorrelationKind::Ask,
                             profile: None,
+                            sent_by: SentBy::Human,
                         })
                         .unwrap();
                     assert_eq!(
@@ -24122,7 +24122,7 @@ mod tests {
                     assert!(
                         err.starts_with(&format!("{who} left "))
                             && err.contains(
-                                " ago and no propagation node is known to hold the message, so it was not sent. It is delivered once a propagation node is heard or that session is back; .mesh people list shows both."
+                                " ago and no mailbox server is known to hold the message, so it was not sent. It is delivered once a mailbox server is seen or that session is back; .mesh people list shows both."
                             ),
                         "{err}"
                     );
@@ -24135,7 +24135,7 @@ mod tests {
                     .to_string();
                     assert!(
                         err.contains(
-                            "That session is unreachable and no propagation node is known yet to hold the access request for it."
+                            "That session is not reachable and no mailbox server is known yet to hold the access request for it."
                         ),
                         "{err}"
                     );
@@ -24292,7 +24292,7 @@ mod tests {
                     let held_for = |text: &str, name: &str, user: &str| {
                         let head = format!("{name} left ");
                         let tail = format!(
-                            "s ago; held at the propagation node, delivered to any of {user}'s sessions when one syncs"
+                            "s ago; held at the mailbox server, delivered to any of {user}'s sessions when one syncs"
                         );
                         let Some(start) = text.find(&head) else {
                             return false;
@@ -24394,7 +24394,7 @@ mod tests {
                     assert!(
                         message.starts_with(&format!("Tia / {} left ", short(&peer)))
                             && message.ends_with(
-                                "s ago; held at the propagation node, delivered to the session that asked when it syncs"
+                                "s ago; held at the mailbox server, delivered to the session that asked when it syncs"
                             ),
                         "{result}"
                     );
@@ -24491,13 +24491,13 @@ mod tests {
                     .unwrap();
                     assert!(
                         out.contains(&format!(
-                            "Tia / {} has no route (its last link failed and it has not announced since, and a relay that restarted has no path to it until it announces again; last heard ",
+                            "Tia / {} has no route (its last connection failed and it has not been seen since, and a relay that restarted cannot reach it until it is seen again; last seen ",
                             short(&peer)
                         )),
                         "{out}"
                     );
                     assert!(
-                        out.contains("; held at the propagation node, delivered to any of Tia's sessions when one syncs."),
+                        out.contains("; held at the mailbox server, delivered to any of Tia's sessions when one syncs."),
                         "{out}"
                     );
                     pn.next_received().await;
@@ -24598,6 +24598,7 @@ mod tests {
                             reply: None,
                             kind: CorrelationKind::Ask,
                             profile: None,
+                            sent_by: SentBy::Human,
                         })
                         .unwrap();
                     assert_eq!(
@@ -24830,7 +24831,7 @@ mod tests {
                         assert_eq!(
                             err,
                             format!(
-                                "{no_answer} Nothing was queued, because no propagation node is known yet to hold the message for it; `.mesh people list` lists the sessions you have heard."
+                                "{no_answer} Nothing was queued, because no mailbox server is known yet to hold the message for it; `.mesh people list` lists the sessions you have seen."
                             )
                         );
 
@@ -25061,7 +25062,7 @@ mod tests {
                     assert!(
                         lines.iter().any(|line| line.starts_with("Bulletin ")
                             && line.ends_with(
-                                ": 1 delivered, 0 store-and-forward, 0 unreachable, 1 refused."
+                                ": 1 delivered, 0 through a mailbox server, 0 unreachable, 1 refused."
                             )),
                         "{out}"
                     );
@@ -25597,10 +25598,7 @@ mod tests {
                     }
 
                     fn waiting_line(&self) -> String {
-                        format!(
-                            "Asking the mesh for {}'s announce; Ctrl-C cancels...",
-                            short(&self.to_a)
-                        )
+                        format!("Looking for {}; Ctrl-C cancels...", short(&self.to_a))
                     }
 
                     /// Runs `line` on B, which must ask for A once, within the path-request
@@ -25752,10 +25750,10 @@ mod tests {
                             .await
                             .unwrap();
                         assert!(out.contains(&fx.waiting_line()), "{out}");
-                        assert!(out.contains(&format!("session hash: {to_a}")), "{out}");
+                        assert!(out.contains(&format!("session address: {to_a}")), "{out}");
                         assert!(
                             out.contains(&format!(
-                                "user hash: {}",
+                                "user ID: {}",
                                 fx.b.runtime.peers().get(&to_a).unwrap().identity_hash
                             )),
                             "{out}"
@@ -25882,7 +25880,7 @@ mod tests {
                         assert_eq!(
                             unanswered_path_request(&unheard),
                             format!(
-                                "Session {} did not answer within 5 s: it may not be running, it may be on a network you have not joined, or it may not have announced itself yet (after a relay restart nothing can reach it until it does). Check the hash, or wait until it shows in `.mesh people list`.",
+                                "Session {} did not answer within 5 s: it may not be running, it may be on a network you have not joined, or it may not have been seen online yet (after a relay restart nothing can reach it until it is). Check the address, or wait until it shows in `.mesh people list`.",
                                 short(&unheard)
                             )
                         );
@@ -25990,7 +25988,7 @@ mod tests {
                         let out = stdout_lines()[before..].join("\n");
                         assert!(
                             out.contains(&format!(
-                                "Stopped waiting for {}'s announce; nothing changed. Run the command again to ask once more.",
+                                "Stopped looking for {}; nothing changed. Run the command again to ask once more.",
                                 short(&unheard)
                             )),
                             "{out}"
@@ -26315,10 +26313,7 @@ mod tests {
                                 asked.elapsed()
                             );
                             let printed = stdout_lines()[before..].join("\n");
-                            assert!(
-                                !printed.contains("Asking the mesh for"),
-                                "{line}: {printed}"
-                            );
+                            assert!(!printed.contains(ANNOUNCE_WAIT_LEAD), "{line}: {printed}");
                             assert!(!err.contains(" did not answer within "), "{line}: {err}");
                         }
                         assert!(ctx.app.mesh.stop().await.unwrap());
@@ -26345,7 +26340,7 @@ mod tests {
                             .await
                             .unwrap();
                         assert!(out.contains(&fx.waiting_line()), "{out}");
-                        assert!(out.contains(&format!("session hash: {to_a}")), "{out}");
+                        assert!(out.contains(&format!("session address: {to_a}")), "{out}");
 
                         let peers = out_of(&mut fx.ctx, ".mesh people list").await.unwrap();
                         assert!(peers.contains(short(&to_a)), "{peers}");
@@ -26362,7 +26357,7 @@ mod tests {
                                 asked.elapsed()
                             );
                             assert!(
-                                !out.contains("Asking the mesh for"),
+                                !out.contains(ANNOUNCE_WAIT_LEAD),
                                 "{line} asked again for a filed peer: {out}"
                             );
                         }
@@ -26382,7 +26377,7 @@ mod tests {
             mod command_prefix_refusals {
                 use super::*;
                 use crate::config::{CommandPrefix, live_prefix_override};
-                use crate::render::command_error_text;
+                use crate::mesh::notify::command_error_text;
 
                 const PREFIXES: [(CommandPrefix, char, &str); 3] = [
                     (CommandPrefix::Dot, '.', ".mesh"),
@@ -26494,7 +26489,7 @@ mod tests {
             mod typed_token_refusals {
                 use super::*;
                 use crate::config::{CommandPrefix, live_prefix_override};
-                use crate::render::command_error_text;
+                use crate::mesh::notify::command_error_text;
 
                 /// `.mesh people info .vault` and `.mesh access ask .vault` refuse the token as the
                 /// human typed it under either prefix, while the listing hint after it
@@ -26524,7 +26519,7 @@ mod tests {
                                     .unwrap_err();
                                 let text = command_error_text(&err, live.load());
                                 assert!(
-                                    text.contains("'.vault' is not a session hash"),
+                                    text.contains("'.vault' is not a session address"),
                                     "{prefix} {verb}: {text}"
                                 );
                                 assert!(
@@ -27077,8 +27072,12 @@ mod tests {
                         assert!(!listed.iter().any(|path| path == absent), "{absent}: {out}");
                     }
                     assert!(
-                        listing.lines().any(|line| line.starts_with("│ .mesh messaging sync ")
-                            && line.contains("Fetch now the messages a propagation node holds for this session")),
+                        listing
+                            .lines()
+                            .any(|line| line.starts_with("│ .mesh messaging sync ")
+                                && line.contains(
+                                    "Fetch now the messages a mailbox server holds for this session"
+                                )),
                         "{listing}"
                     );
                     assert!(
@@ -28112,15 +28111,15 @@ mod tests {
 
                         assert_eq!(
                             refusal(&mut fx.ctx, ".mesh files allow dlink").await,
-                            "`dlink` is a link to `docs`; share what is under it with `docs/**`, or one file by its path."
+                            "`dlink` is a symlink to `docs`; share what is under it with `docs/**`, or one file by its path."
                         );
                         assert_eq!(
                             refusal(&mut fx.ctx, ".mesh files allow dlink/**").await,
-                            "`dlink` is a link to `docs`; name the path through it as `docs/**`."
+                            "`dlink` is a symlink to `docs`; name the path through it as `docs/**`."
                         );
                         assert_eq!(
                             refusal(&mut fx.ctx, ".mesh files deny dlink/*.md").await,
-                            "`dlink` is a link to `docs`; name the path through it as `docs/*.md`."
+                            "`dlink` is a symlink to `docs`; name the path through it as `docs/*.md`."
                         );
                         assert!(stdout_lines().is_empty(), "{:?}", stdout_lines());
                         assert!(fx.entries().is_empty());
@@ -28159,7 +28158,7 @@ mod tests {
                         ] {
                             assert_eq!(
                                 refusal(&mut fx.ctx, line).await,
-                                "`.env` is a link to nothing, so no rule through it can share a file; nothing was written.",
+                                "`.env` is a symlink to nothing, so no rule through it can share a file; nothing was written.",
                                 "{line}"
                             );
                         }
@@ -28172,7 +28171,7 @@ mod tests {
                         ] {
                             assert_eq!(
                                 refusal(&mut fx.ctx, line).await,
-                                "`.env` is a link that leaves the share root, so no rule through it can share a file; nothing was written.",
+                                "`.env` is a symlink that leaves the share root, so no rule through it can share a file; nothing was written.",
                                 "{line}"
                             );
                         }
@@ -28200,11 +28199,11 @@ mod tests {
 
                         assert_eq!(
                             refusal(&mut fx.ctx, ".mesh files allow readme-link").await,
-                            "`readme-link` is a link to `README.md`; `.mesh files allow README.md` names that file."
+                            "`readme-link` is a symlink to `README.md`; `.mesh files allow README.md` names that file."
                         );
                         assert_eq!(
                             refusal(&mut fx.ctx, ".mesh files deny readme-link").await,
-                            "`readme-link` is a link to `README.md`; `.mesh files deny README.md` names that file."
+                            "`readme-link` is a symlink to `README.md`; `.mesh files deny README.md` names that file."
                         );
                         assert!(stdout_lines().is_empty(), "{:?}", stdout_lines());
                         assert!(fx.entries().is_empty());
@@ -28657,11 +28656,11 @@ mod tests {
 
                         assert_eq!(
                             refusal(&mut fx.ctx, ".mesh files deny s").await,
-                            "`s` is a link to `secrets/id_rsa`, which the built-in deny already holds back; nothing to deny."
+                            "`s` is a symlink to `secrets/id_rsa`, which the built-in deny already holds back; nothing to deny."
                         );
                         assert_eq!(
                             refusal(&mut fx.ctx, ".mesh files deny certs/server.pem").await,
-                            "`certs/server.pem` is a link to `docs/a.txt`; `.mesh files deny docs/a.txt` keeps that file back."
+                            "`certs/server.pem` is a symlink to `docs/a.txt`; `.mesh files deny docs/a.txt` keeps that file back."
                         );
                         assert!(stdout_lines().is_empty(), "{:?}", stdout_lines());
                         assert!(fx.entries().is_empty());
@@ -28697,7 +28696,7 @@ mod tests {
                         ] {
                             assert_eq!(
                                 refusal(&mut fx.ctx, line).await,
-                                "`flink` is a link to the file `docs/a.md`, so nothing is under it; nothing was written.",
+                                "`flink` is a symlink to the file `docs/a.md`, so nothing is under it; nothing was written.",
                                 "{line}"
                             );
                         }
@@ -28829,7 +28828,7 @@ mod tests {
                         assert_eq!(
                             refusal(&mut fx.ctx, ".mesh files allow docs/** --peer bob").await,
                             format!(
-                                "'bob' is not a user or session hash: expected a user or session hash or a unique prefix of one `.mesh people list` lists (8 or more characters).\n{}",
+                                "'bob' is not a user ID or session address: expected a user ID or session address or a unique prefix of one `.mesh people list` lists (8 or more characters).\n{}",
                                 crate::mesh::test_support::LAN_SILENT_NOTE
                             )
                         );
@@ -29151,7 +29150,7 @@ mod tests {
                                 .unwrap_err();
 
                             assert_eq!(
-                                crate::render::command_error_text(&err, live.load()),
+                                crate::mesh::notify::command_error_text(&err, live.load()),
                                 "Error: `.vault/server.key` is under the built-in deny, so an allow alone would share nothing; `/mesh files allow .vault/server.key --force --global` lifts it for this one file."
                             );
                             fx.stop().await;
@@ -29806,7 +29805,7 @@ mod tests {
                                     "allow",
                                     "etc/**",
                                     "global",
-                                    "scoped to no user or session (`nobody` is not a user or session hash)"
+                                    "scoped to no user or session (`nobody` is not a user ID or session address)"
                                 ],
                                 ["deny", "secrets/**", "global", ""],
                                 [
@@ -30060,7 +30059,7 @@ mod tests {
                         assert_eq!(
                             footer,
                             [format!(
-                                "listing capped at {LIST_PAGE_SIZE} entries; narrow the patterns, or pass `--peer <hash>` to see what one user or session can fetch."
+                                "listing capped at {LIST_PAGE_SIZE} entries; narrow the patterns, or pass `--peer <who>` to see what one user or session can fetch."
                             )],
                             "the cap is one plain line under the table: {footer:?}"
                         );
@@ -30271,7 +30270,7 @@ mod tests {
                         ),
                         (
                             ".mesh files allow x --peer bob",
-                            "'bob' is not a user or session hash",
+                            "'bob' is not a user ID or session address",
                         ),
                         (".mesh files deny docs/", "`docs/` names a directory"),
                         (".mesh files unshare docs/", "`docs/` names a directory"),
@@ -30927,7 +30926,6 @@ mod tests {
                     assert_eq!(prompt_script::prompts_asked(), 2);
                 }
 
-                /// Checked on without a snapshot, then on with one.
                 #[test]
                 #[serial]
                 fn bare_share_verbs_print_usage_while_on_with_or_without_a_root() {
@@ -30992,7 +30990,7 @@ mod tests {
                     publish_root(&ctx, &root.path);
                     let err = err_of(&mut ctx, ".mesh files list --peer bob");
                     assert!(err.contains("'bob'"), "{err}");
-                    assert!(err.contains("user or session hash"), "{err}");
+                    assert!(err.contains("user ID or session address"), "{err}");
                     assert!(stdout_lines().is_empty(), "{:?}", stdout_lines());
                 }
 
@@ -32473,7 +32471,7 @@ mod tests {
                         assert!(!out.contains('\u{1b}'), "shares: raw escape in: {out:?}");
                         assert!(out.contains("scoped to no user or session"), "{out}");
                         assert!(
-                            out.contains("(`nobody` is not a user or session hash)"),
+                            out.contains("(`nobody` is not a user ID or session address)"),
                             "the text survives, cleaned: {out}"
                         );
 
@@ -32589,7 +32587,7 @@ mod tests {
                     });
                 }
 
-                /// The three new mutators and `files list` each have a usage line,
+                /// The three mutators and `files list` each have a usage line,
                 /// an unknown flag is a usage error that acts on nothing, and `--dry-run`
                 /// with `--yes` is refused as a usage error before the mesh gate on every
                 /// mutator (not just `files allow`).
@@ -36951,7 +36949,7 @@ mod tests {
                         assert!(gate.heard.lock().is_empty(), "{:?}", gate.heard.lock());
                         // A request that is pending again has not been granted; a one-off
                         // grant the peer never heard of would outlive the human's next
-                        // decision. Recorded here, asserted below with its consequence.
+                        // decision.
                         let orphan_after_failed_grant = fx.grants();
 
                         // The records came back whole: the human refuses a-1 and the peer
@@ -37673,6 +37671,7 @@ mod tests {
                             reply: None,
                             kind: CorrelationKind::Ask,
                             profile: None,
+                            sent_by: SentBy::Human,
                         })
                         .unwrap();
                 }
@@ -37925,6 +37924,7 @@ mod tests {
                         reply: None,
                         kind: CorrelationKind::Ask,
                         profile: None,
+                        sent_by: SentBy::Human,
                     };
                     let row = QuestionRow::outbound(&record, "bob".to_string());
                     let listing = |at: SystemTime| {
@@ -37971,6 +37971,7 @@ mod tests {
                             reply: None,
                             kind: CorrelationKind::Ask,
                             profile: None,
+                            sent_by: SentBy::Human,
                         })
                         .unwrap();
                 }
@@ -39931,6 +39932,7 @@ mod tests {
                                     reply: None,
                                     kind: CorrelationKind::Ask,
                                     profile: None,
+                                    sent_by: SentBy::Human,
                                 })
                                 .unwrap();
                         };
@@ -40952,6 +40954,7 @@ mod tests {
                             reply: None,
                             kind: crate::mesh::pending::CorrelationKind::Message,
                             profile: None,
+                            sent_by: crate::mesh::pending::SentBy::Human,
                         })
                         .unwrap();
                     PeerMessage::fixture()
@@ -41479,6 +41482,7 @@ mod tests {
                                 reply: None,
                                 kind: CorrelationKind::Ask,
                                 profile: None,
+                                sent_by: SentBy::Human,
                             })
                             .unwrap();
 
@@ -41658,6 +41662,7 @@ mod tests {
                                 reply: None,
                                 kind: CorrelationKind::Ask,
                                 profile: None,
+                                sent_by: SentBy::Human,
                             })
                             .unwrap();
                         let envoy = RecordingEnvoy::new(true, true);
@@ -41753,6 +41758,7 @@ mod tests {
                                 reply: None,
                                 kind: CorrelationKind::Ask,
                                 profile: None,
+                                sent_by: SentBy::Human,
                             })
                             .unwrap();
                         let envoy = RecordingEnvoy::new(true, true);
@@ -42237,7 +42243,7 @@ mod tests {
 
                 /// A reference is only as good as the fetch behind it: a file above the
                 /// limit this node serves is refused before any grant is written, and
-                /// one exactly at it goes by reference as before.
+                /// one exactly at it goes by reference.
                 #[test]
                 #[serial]
                 fn an_attached_reference_above_the_serving_limit_is_refused_and_nothing_is_sent() {
@@ -42993,7 +42999,7 @@ mod tests {
                         assert_eq!(
                             err,
                             format!(
-                                "`escape/secret.txt` lies outside {shown_root} once its links are followed; nothing was sent."
+                                "`escape/secret.txt` lies outside {shown_root} once its symlinks are followed; nothing was sent."
                             ),
                             "{line}"
                         );
@@ -44842,7 +44848,7 @@ mod tests {
                             ),
                             (
                                 ".mesh files fetch stub docs/a.md".to_string(),
-                                "'stub' is not a session hash, and no user or session you know is called that. Users: `Uma`. A name is spelled whole; otherwise give a session hash or a unique prefix of one `.mesh people list` lists (8 or more characters)."
+                                "'stub' is not a session address, and no user or session you know is called that. Users: `Uma`. A name is spelled whole; otherwise give a session address or a unique prefix of one `.mesh people list` lists (8 or more characters)."
                                     .to_string(),
                             ),
                             (
@@ -44881,7 +44887,7 @@ mod tests {
                         assert_eq!(
                             stdout_lines()[printed..].first(),
                             Some(&format!(
-                                "Asking the mesh for {}'s announce; Ctrl-C cancels...",
+                                "Looking for {}; Ctrl-C cancels...",
                                 short(&unheard)
                             ))
                         );
@@ -45230,7 +45236,7 @@ mod tests {
                                 ),
                                 format!("  {PEER_DIR}/b.bin"),
                                 format!("  {PEER_DIR}/docs/a.md"),
-                                format!("  {PEER_DIR}/link.txt (link)"),
+                                format!("  {PEER_DIR}/link.txt (symlink)"),
                                 DRY_RUN_NOTHING_CHANGED.to_string(),
                             ],
                             "{out}"
@@ -45923,7 +45929,7 @@ mod tests {
                 let err = err_of(&mut ctx, ".mesh envoy memory forget 00000000 --yes");
                 assert_eq!(
                     err,
-                    "User 00000000 has not been heard from: no user you know starts with it. Give the whole hash, or check what `.mesh access requests` and `.mesh people list` list."
+                    "User 00000000 has not been seen: no user you know starts with it. Give the whole hash, or check what `.mesh access requests` and `.mesh people list` list."
                 );
                 let out = env
                     .run(out_of(
@@ -46054,7 +46060,7 @@ mod tests {
                 );
                 assert_eq!(
                     err_of(&mut ctx, ".mesh envoy memory forget nope"),
-                    "'nope' is not a user hash: expected a user hash or a unique prefix of one `.mesh access requests` and `.mesh people list` list (8 or more characters)."
+                    "'nope' is not a user ID: expected a user ID or a unique prefix of one `.mesh access requests` and `.mesh people list` list (8 or more characters)."
                 );
                 assert_eq!(
                     err_of(

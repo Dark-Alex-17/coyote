@@ -125,7 +125,7 @@ fn access_reach_values(verb: &str) -> Vec<(String, Option<String>)> {
             session,
             (
                 "--stale".to_string(),
-                Some("trusted sessions not heard from lately".to_string()),
+                Some("trusted sessions not seen lately".to_string()),
             ),
         ],
         _ => vec![user, session],
@@ -4613,7 +4613,7 @@ mod tests {
         use crate::mesh::hex_lower;
         use crate::mesh::pending::{
             CorrelationKind, InboundKind, InboundRecord, PENDING_RECORD_VERSION, PendingRecord,
-            PendingState,
+            PendingState, SentBy,
         };
         use crate::mesh::test_support::{PeerSighting, derived_sighting};
         use crate::mesh::trust::TrustOptions;
@@ -4719,6 +4719,7 @@ mod tests {
                 reply: None,
                 kind: CorrelationKind::Ask,
                 profile: None,
+                sent_by: SentBy::Human,
             })
             .unwrap();
         ctx.app
@@ -6429,7 +6430,7 @@ mod tests {
     /// grammar, which still admits a variation selector. A path that would not display
     /// as the peer spelled it is not offered at all: the cleaned spelling is one the peer
     /// never named, so a fetch of it would be refused. The clean paths beside them are
-    /// offered as before.
+    /// still offered.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]

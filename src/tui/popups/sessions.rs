@@ -13,7 +13,7 @@ use super::run::{PopupJob, detached_blocked, result_banner, stay_blocked};
 use super::{OpenOpts, PopupCx, PopupKey, PopupOutcome, RunResult};
 use crate::config::{RequestContext, SessionScope, live_prefix};
 use crate::hooks::SessionDeletedHooks;
-use crate::mesh::{age_text, span_text};
+use crate::tui::cells::{age_text, span_text};
 use crate::tui::help::MARGIN;
 use crate::tui::keys::PopupPane;
 use crate::tui::notice_center::side_by_side;
@@ -989,6 +989,7 @@ mod tests {
             .map(|item| match item {
                 ListItem::Group(name) => format!("-- {name}"),
                 ListItem::Row(row) => row.key,
+                ListItem::Styled(row) => row.key,
             })
             .collect()
     }

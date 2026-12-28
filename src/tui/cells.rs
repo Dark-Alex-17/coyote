@@ -1999,6 +1999,8 @@ fn first_line(text: &str) -> &str {
     text.lines().next().unwrap_or_default()
 }
 
+pub(super) use crate::mesh::{age_text, span_text};
+
 /// An elapsed time in whole seconds: `42s`, `1m 3s`, `2h 36m 5s`. Hours
 /// are the largest unit, and every smaller unit shows once a larger does.
 pub(super) fn elapsed_text(elapsed: Duration) -> String {

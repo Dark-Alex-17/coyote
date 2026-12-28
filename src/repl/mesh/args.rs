@@ -280,7 +280,7 @@ pub(super) fn parse_task_send_args(rest: &str) -> Result<TaskSendArgs> {
     Ok(args)
 }
 
-pub(super) enum ForgetScope {
+pub(crate) enum ForgetScope {
     All,
     Identity(String),
     Thread { identity: String, thread: String },
@@ -396,8 +396,8 @@ pub(super) struct MutationArgs {
 }
 
 /// The trust verbs take one hash and valued flags, so every token is parsed and a flag may
-/// sit anywhere; `messaging send` differs, honouring `--yes` as the leading word only, because the
-/// rest of its line is free text. The flags read are the verb's `flags` and `refused_flags`.
+/// sit anywhere; `messaging send` differs because the rest of its line is free text. The
+/// flags read are the verb's `flags` and `refused_flags`.
 pub(super) fn parse_mutation_args(rest: &str, group: &str, verb: &str) -> Result<MutationArgs> {
     let spec = verb_spec(group, verb);
     let allowed = |token: &str| {
@@ -544,7 +544,7 @@ pub(super) fn split_tokens(rest: &str) -> Vec<String> {
 }
 
 /// `<N>d`, `<N>h` or `<N>m` (minutes), N a whole number above zero.
-fn parse_duration_text(text: &str) -> Result<Duration> {
+pub(crate) fn parse_duration_text(text: &str) -> Result<Duration> {
     let teaching = || {
         anyhow!(
             "'{text}' is not a duration: use a whole number of days, hours or minutes, such as 30d, 12h or 90m."

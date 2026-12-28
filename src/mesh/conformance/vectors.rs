@@ -52,7 +52,7 @@ use crate::mesh::peers::{
 };
 use crate::mesh::pending::{
     CorrelationKind, INBOUND_RECORD_VERSION, InboundKind, InboundRecord, PENDING_RECORD_VERSION,
-    PendingRecord, PendingState,
+    PendingRecord, PendingState, SentBy,
 };
 use crate::mesh::propagation::{
     MAX_ACCEPTED_STAMP_COST, OutboundMessage, PropagationError, PropagationNode,
@@ -4254,6 +4254,7 @@ fn code_vectors() -> Vec<Vector> {
                         reply: None,
                         kind: CorrelationKind::Ask,
                         profile: None,
+                        sent_by: SentBy::Human,
                     },
                 )?;
                 refuses_an_unknown_key(
@@ -11007,6 +11008,7 @@ fn question(id: &str, thread: &str) -> PendingRecord {
         reply: None,
         kind: CorrelationKind::Ask,
         profile: None,
+        sent_by: SentBy::Human,
     }
 }
 

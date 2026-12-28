@@ -981,8 +981,6 @@ mod tests {
         assert_eq!(store.recipient("m-2"), None);
     }
 
-    /// A failed threads write is the caller's error, and the lists in memory keep the
-    /// change.
     #[test]
     fn a_failed_threads_write_is_returned_and_the_change_kept() {
         let tmp = TempDir::new("sent-threads-write-fails");
@@ -999,8 +997,6 @@ mod tests {
         assert!(store.contains("m-1"));
     }
 
-    /// A failed recipients write is only warned about, and the recipient is kept in
-    /// memory.
     #[test]
     fn a_failed_recipients_write_is_warned_about_and_the_recipient_kept() {
         install_log_collector();
@@ -1090,7 +1086,6 @@ mod tests {
         );
     }
 
-    /// The warning a recipients file set aside at `path` is reported with.
     fn recipients_set_aside_warning(path: &Path, cause: &str, error: &str) -> String {
         format!(
             "Mesh sent-recipients list '{}' {cause} ({error}). Starting with an empty list, so a follow-up on an earlier thread goes to the one session that replied in it, and is refused when none or several did. Nothing else needs to be done; delete '{}' once you no longer need it.",
@@ -1099,7 +1094,6 @@ mod tests {
         )
     }
 
-    /// The warning a threads file set aside at `path` is reported with.
     fn threads_set_aside_warning(path: &Path, cause: &str, error: &str) -> String {
         format!(
             "Mesh sent-threads list '{}' {cause} ({error}). Starting with an empty list, so mesh__send and mesh__ask refuse an earlier thread until the peer writes in it again; omit thread to start a new conversation. Nothing else needs to be done; delete '{}' once you no longer need it.",
@@ -1116,7 +1110,6 @@ mod tests {
         );
     }
 
-    /// The parser's account of why `bytes` is not a `T`.
     fn parse_error<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> String {
         match serde_json::from_slice::<T>(bytes) {
             Ok(_) => panic!("{} parses", String::from_utf8_lossy(bytes)),

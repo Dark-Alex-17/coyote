@@ -27,7 +27,8 @@ use crate::mesh::message::{
     decode_received_peer_lxmf, from_received_body, from_request_body, is_wire_id, to_request_body,
 };
 use crate::mesh::pending::{
-    CorrelationKind, PENDING_RECORD_VERSION, PENDING_TTL, PendingRecord, PendingState, PendingStore,
+    CorrelationKind, PENDING_RECORD_VERSION, PENDING_TTL, PendingRecord, PendingState,
+    PendingStore, SentBy,
 };
 use crate::mesh::propagation::lxmf_delivery_hash;
 use crate::mesh::propagation_fetch::{
@@ -1579,7 +1580,7 @@ impl ReceiptFixture {
         if !built.prefix_ok {
             return (
                 BodyOutcome::Discarded(Discard::Undecryptable(
-                    "destination is not ours".to_string(),
+                    "addressed to another session".to_string(),
                 )),
                 Stage::Prefix,
             );
@@ -4485,6 +4486,7 @@ impl RecordGen {
             reply,
             kind: CorrelationKind::Ask,
             profile: None,
+            sent_by: SentBy::Human,
         }
     }
 }
