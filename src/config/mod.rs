@@ -17,6 +17,8 @@ mod input;
 mod install_remote;
 pub(crate) mod instructions;
 mod macro_policy;
+#[cfg(test)]
+pub(crate) mod macro_secret_tests;
 mod macros;
 mod mcp_factory;
 mod mcp_tool_policy;
@@ -158,7 +160,8 @@ pub use macros::macro_execute;
 use crate::config::macros::Macro;
 use crate::hooks;
 use crate::vault::{
-    GlobalVault, Vault, create_vault_password_file, interpolate_secrets, prompt_provider_choice,
+    GlobalVault, SECRET_RE, Vault, create_vault_password_file, interpolate_secrets,
+    interpolate_secrets_marking_missing, prompt_provider_choice,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use fancy_regex::Regex;
@@ -949,6 +952,92 @@ pub fn maybe_spawn_models_refresh(app: &AppConfig) {
     });
 }
 
+/// The vault-secret pass over the global config.yaml `content`. A worker profile's
+/// `macro` steps use `{{param}}` for task params, so when any step has one the text pass
+/// leaves a placeholder with no vault secret as written, and every profile's `macro` is
+/// then restored from the original document so no vault value reaches a step. A name is
+/// reported missing only when the text pass misses it more often than the steps use it.
+/// Everything outside the steps resolves before parsing, exactly as `interpolate_secrets`.
+fn interpolate_config_secrets(content: &str, vault: &Vault) -> Result<(String, Vec<String>)> {
+    let Ok(mut original) = serde_yaml::from_str::<serde_yaml::Value>(content) else {
+        return interpolate_secrets(content, vault);
+    };
+    let macros: Vec<Option<serde_yaml::Value>> = worker_profiles(&mut original)
+        .map(|profile| profile.get("macro").cloned())
+        .collect();
+    let mut placeholders = false;
+    let mut macro_uses: HashMap<String, usize> = HashMap::new();
+    for text in macros
+        .iter()
+        .flatten()
+        .filter_map(serde_yaml::Value::as_sequence)
+        .flatten()
+        .filter_map(serde_yaml::Value::as_str)
+    {
+        placeholders |= SECRET_RE.is_match(text)?;
+        for line in text.lines().filter(|line| !line.trim_start().starts_with('#')) {
+            for caps in SECRET_RE.captures_iter(line) {
+                *macro_uses.entry(caps?[1].trim().to_string()).or_default() += 1;
+            }
+        }
+    }
+    if !placeholders {
+        return interpolate_secrets(content, vault);
+    }
+    let (interpolated, reported) =
+        interpolate_secrets_marking_missing(content, vault, |_, line, start| {
+            let placeholder = &line[start..];
+            let end = placeholder.find("}}").map_or(placeholder.len(), |end| end + 2);
+            placeholder[..end].to_string()
+        })?;
+    let missing_secrets = reported
+        .into_iter()
+        .filter(|name| match macro_uses.get_mut(name) {
+            Some(uses) if *uses > 0 => {
+                *uses -= 1;
+                false
+            }
+            _ => true,
+        })
+        .collect();
+    let Some(doc) = restore_macros(&interpolated, macros) else {
+        return Ok((interpolated, missing_secrets));
+    };
+    let parsed = serde_yaml::to_string(&doc).context("Failed to serialize the global config")?;
+    Ok((parsed, missing_secrets))
+}
+
+/// `None` when `interpolated` does not parse or its profiles no longer line up with
+/// `macros`; load_from_str then reports the textual result as it would without macros.
+fn restore_macros(
+    interpolated: &str,
+    macros: Vec<Option<serde_yaml::Value>>,
+) -> Option<serde_yaml::Value> {
+    let mut doc: serde_yaml::Value = serde_yaml::from_str(interpolated).ok()?;
+    let profiles: Vec<&mut serde_yaml::Mapping> = worker_profiles(&mut doc).collect();
+    if profiles.len() != macros.len() {
+        return None;
+    }
+    for (profile, original) in profiles.into_iter().zip(macros) {
+        match (profile.get_mut("macro"), original) {
+            (Some(slot), Some(original)) => *slot = original,
+            (None, None) => {}
+            _ => return None,
+        }
+    }
+    Some(doc)
+}
+
+fn worker_profiles(doc: &mut serde_yaml::Value) -> impl Iterator<Item = &mut serde_yaml::Mapping> {
+    doc.get_mut("mesh")
+        .and_then(|mesh| mesh.get_mut("worker"))
+        .and_then(|worker| worker.get_mut("profiles"))
+        .and_then(serde_yaml::Value::as_sequence_mut)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_yaml::Value::as_mapping_mut)
+}
+
 impl Config {
     pub async fn load_with_interpolation(
         skip_interpolation: bool,
@@ -998,7 +1087,7 @@ impl Config {
             ..AppConfig::default()
         };
         let vault = Vault::init(&bootstrap_app)?;
-        let (parsed_config, missing_secrets) = interpolate_secrets(&content, &vault)?;
+        let (parsed_config, missing_secrets) = interpolate_config_secrets(&content, &vault)?;
         if !missing_secrets.is_empty() {
             debug!(
                 "Global config references secrets that are missing from the vault: {missing_secrets:?}"
