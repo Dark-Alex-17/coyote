@@ -207,6 +207,8 @@ fn record_script_help_lists_every_tape_and_exits_zero() {
         "\"peer\"",
         "\"mesh\"",
         ".mesh messaging send",
+        "\"mode\": \"worker\"",
+        "coyote --worker",
     ] {
         assert!(
             intro.contains(needle),
@@ -273,14 +275,16 @@ const PLANTED_HOME: &str = "/opt/quokka-home";
 #[cfg(unix)]
 const PLANTED_SECRET: (&str, &str) = ("DEMO_ACCESS_TOKEN", "Zp9vQ2mXr7Lw");
 
-/// Sources leak_scan.sh the way record.sh does and scans the dump in `$2`
+/// Sources leak_scan.sh the way record.sh does and scans the dump in `$2`,
+/// with the demo ids in `$3` and the resolved demo HOME in `$4` taken out,
 /// and its whitespace-free copy, printing one finding per line.
 #[cfg(unix)]
 const LEAK_SCAN: &str = r#"set -euo pipefail
-here="$1" demo=/tmp/demo run=/tmp/coyote-demo.planted
+here="$1" demo=/tmp/demo run=/tmp/coyote-demo.planted demo_ids="$3" demo_real="$4"
 source "$here/leak_scan.sh"
-LC_ALL=C tr -d '[:space:]' < "$2" > "$2.squashed"
-dump_leaks "$2" "$2.squashed"
+demo_names_dropped "$2" > "$2.scanned"
+LC_ALL=C tr -d '[:space:]' < "$2.scanned" > "$2.squashed"
+dump_leaks "$2.scanned" "$2.squashed"
 "#;
 
 /// A clean environment with only the planted values and a PATH of `bin`,
@@ -304,6 +308,11 @@ fn planted_bash(bin: &Path, user: &str) -> process::Command {
 
 #[cfg(unix)]
 fn run_leak_scan(dump: &str, user: &str) -> process::Output {
+    run_leak_scan_with(dump, user, "", "/tmp/demo")
+}
+
+#[cfg(unix)]
+fn run_leak_scan_with(dump: &str, user: &str, demo_ids: &str, demo_real: &str) -> process::Output {
     let dir = TempDir::new("leak-scan");
     let file = dir.0.join("dump.txt");
     fs::write(&file, dump).unwrap();
@@ -311,6 +320,7 @@ fn run_leak_scan(dump: &str, user: &str) -> process::Output {
         .args(["-c", LEAK_SCAN, "leak-scan"])
         .arg(demos())
         .arg(&file)
+        .args([demo_ids, demo_real])
         .output()
         .expect("run the leak scan");
     assert!(out.status.success(), "the leak scan failed: {out:?}");
@@ -431,6 +441,50 @@ fn leak_scan_skips_a_user_name_the_fixtures_show_and_says_so() {
     );
 }
 
+/// A worker tape shows the task ids and hashes its own mesh minted, and an
+/// inbox path under the demo HOME as macOS resolves it; nothing else of
+/// either shape gets through.
+#[cfg(unix)]
+#[test]
+fn leak_scan_passes_the_ids_the_demo_mesh_minted_and_the_resolved_demo_home_only() {
+    let task = "e9515f299db241a0962541899eef1dad";
+    let worker = "63a07f3c14c4aa74911af2cc5d985928";
+    let ids = format!("{task}\n{worker}\n");
+    let resolved = "/private/tmp/demo";
+    let findings = |dump: &str| {
+        String::from_utf8(run_leak_scan_with(dump, PLANTED_USER, &ids, resolved).stdout).unwrap()
+    };
+    let shown = format!(
+        "Task {task}: `.mesh task list` follows it\n\
+         file: notes.md (94 B) -> {resolved}/.cache/coyote/mesh/inbox/{worker}/notes.md\n"
+    );
+    let found = findings(&shown);
+    assert!(
+        found.is_empty(),
+        "the demo's own ids or home were refused: {found:?}"
+    );
+    for (dump, finding) in [
+        (
+            format!("Task {}\n", "0123456789abcdef".repeat(2)),
+            "a long key-like string",
+        ),
+        ("cd /private/tmp/notes\n".to_string(), "/private/tmp"),
+    ] {
+        let found = findings(&dump);
+        assert!(
+            found.lines().any(|line| line == finding),
+            "the leak scan let {dump:?} through without {finding:?}; it found: {found:?}"
+        );
+    }
+    let found = leak_findings(&shown);
+    for finding in ["/private/tmp", "a long key-like string"] {
+        assert!(
+            found.lines().any(|line| line == finding),
+            "with no demo ids or resolved home the scan let {shown:?} through without {finding:?}"
+        );
+    }
+}
+
 #[test]
 fn launcher_passes_only_the_pinned_env_and_demo_dirs() {
     let script = read(demos().join("record.sh"));
@@ -512,6 +566,9 @@ fn mesh_tape_processes_stay_in_the_demo_home_and_off_the_network() {
         "COYOTE_CONFIG_DIR=\"$conf\"",
         "COYOTE_CACHE_DIR=\"$demo/.cache/coyote\"",
         "--model peer:demo-model",
+        "peer_args=\"$binary --worker\"",
+        "--mode worker",
+        "\"${coyote[@]}\" \"$binary\" --worker)",
     ] {
         assert!(
             peer.contains(needle),
@@ -613,24 +670,25 @@ fn mesh_config_adds_the_scenario_mesh_keys_and_a_peer_client_only_for_a_peer() {
 
 #[cfg(unix)]
 #[test]
-fn only_a_scenario_with_a_peer_object_gets_a_hidden_peer() {
+fn the_scenario_peer_object_picks_the_hidden_peer_and_its_mode() {
     let dir = TempDir::new("scenario-peer");
-    let has_peer = |scenario: &Path| {
+    let peer_mode = |scenario: &Path| {
         run_record_functions(
-            &["die", "scenario_has_peer"],
+            &["die", "scenario_peer"],
             &dir.0,
-            "scenario_has_peer",
+            "scenario_peer",
             &[scenario.as_os_str()],
         )
     };
     for (name, expected) in [
-        ("mesh--envoy-question--repl", "yes\n"),
+        ("mesh--envoy-question--repl", "repl\n"),
         ("mesh--work-grants", "no\n"),
+        ("mesh--work-task", "worker\n"),
     ] {
-        let out = has_peer(&demos().join("scenarios").join(format!("{name}.json")));
+        let out = peer_mode(&demos().join("scenarios").join(format!("{name}.json")));
         assert!(
             out.status.success(),
-            "scenario_has_peer failed on {name}: {out:?}"
+            "scenario_peer failed on {name}: {out:?}"
         );
         assert_eq!(
             String::from_utf8_lossy(&out.stdout),
@@ -640,7 +698,7 @@ fn only_a_scenario_with_a_peer_object_gets_a_hidden_peer() {
     }
     let broken = dir.0.join("broken.json");
     fs::write(&broken, "{\"peer\": ").unwrap();
-    let out = has_peer(&broken);
+    let out = peer_mode(&broken);
     assert_eq!(
         out.status.code(),
         Some(1),
@@ -651,18 +709,172 @@ fn only_a_scenario_with_a_peer_object_gets_a_hidden_peer() {
             .ends_with("record.sh: broken.json is not readable JSON\n"),
         "an unreadable scenario is not named: {out:?}"
     );
+    let unknown = dir.0.join("unknown.json");
+    fs::write(&unknown, r#"{"peer": {"mode": "relay"}}"#).unwrap();
+    let out = peer_mode(&unknown);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "an unknown peer mode passed: {out:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .ends_with("record.sh: unknown.json has peer.mode relay, not repl or worker\n"),
+        "an unknown peer mode is not named: {out:?}"
+    );
 
     let record = shell_function(&read(demos().join("record.sh")), "record");
     for needle in [
-        "peer=\"$(scenario_has_peer \"$scenario\")\"",
-        "[[ $peer == no ]] || start_peer \"$name\"",
-        "if [[ $peer == yes ]]; then\n    [[ -z \"$peer_failed\" ]]",
+        "peer=\"$(scenario_peer \"$scenario\")\"",
+        "if [[ $peer == repl ]]; then\n      mkdir -p \"$meta/peer\"",
+        "[[ $peer == no ]] || start_peer \"$name\" \"$peer\"",
+        "if [[ $peer != no ]]; then\n    [[ -z \"$peer_failed\" ]]",
+        "if [[ $peer == worker ]]; then\n    grep -qx joined",
+        "elif [[ $peer == repl ]]; then\n    grep -qx sent",
     ] {
         assert!(
             record.contains(needle),
             "record.sh does not tie the hidden peer and its checks to the scenario's peer object ({needle:?}):\n{record}"
         );
     }
+}
+
+/// The ids the leak check lets through come from the tape's own mesh state:
+/// the worker's start line, the work queue and the inbox dirs, and nothing
+/// else the peer printed or the mesh cache holds.
+#[cfg(unix)]
+#[test]
+fn leak_check_lets_through_only_the_ids_the_tape_mesh_minted() {
+    let dir = TempDir::new("demo-ids");
+    let tape = dir.0.join("tape");
+    let mesh = tape.join(".cache").join("coyote").join("mesh");
+    let [worker, user, task, instance, other] =
+        ["a", "b", "c", "d", "e"].map(|digit| digit.repeat(32));
+    fs::create_dir_all(tape.join(".demo")).unwrap();
+    fs::create_dir_all(mesh.join("work")).unwrap();
+    fs::create_dir_all(mesh.join("inbox").join(&instance).join(&worker)).unwrap();
+    fs::write(
+        tape.join(".demo").join("peer.log"),
+        format!("seen {other}\nWorker node up as {worker} (identity {user}); SIGTERM or Ctrl-C stops it.\n"),
+    )
+    .unwrap();
+    fs::write(
+        mesh.join("work").join("queue.json"),
+        format!("{{\"tasks\": [{{\"id\": \"{task}\"}}]}}"),
+    )
+    .unwrap();
+    fs::write(
+        mesh.join("peers.json"),
+        format!("{{\"peer\": \"{other}\"}}"),
+    )
+    .unwrap();
+    let ids = |tape: &Path| {
+        let out = run_record_functions(
+            &["demo_mesh_ids"],
+            &dir.0,
+            "demo_mesh_ids",
+            &[tape.as_os_str()],
+        );
+        assert!(out.status.success(), "demo_mesh_ids failed: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    let mut expected = [&worker, &user, &task, &instance];
+    expected.sort();
+    assert_eq!(
+        ids(&tape),
+        expected.map(|id| format!("{id}\n")).concat(),
+        "demo_mesh_ids did not print exactly the worker's hashes, the task and the inbox dirs"
+    );
+    assert_eq!(
+        ids(&dir.0.join("no-mesh")),
+        "",
+        "a tape with no mesh state has ids to let through"
+    );
+
+    let check = shell_function(&read(demos().join("record.sh")), "check_leaks");
+    for needle in [
+        "demo_ids=\"$(demo_mesh_ids \"$run/$name\")\"",
+        "demo_names_dropped \"$dump\" > \"$scanned\"",
+        "tr -d '[:space:]' < \"$scanned\"",
+        "dump_leaks \"$scanned\" \"$squashed\"",
+    ] {
+        assert!(
+            check.contains(needle),
+            "check_leaks does not scan the dump with the demo's own names taken out ({needle:?}):\n{check}"
+        );
+    }
+}
+
+/// In worker mode mesh_peer.py types nothing: it starts the worker once the
+/// screen log shows the start text, notes `joined` when the worker says it
+/// is up, and stops it with SIGTERM, which a REPL peer never gets.
+#[cfg(unix)]
+#[test]
+fn mesh_peer_runs_a_worker_until_sigterm_and_types_nothing() {
+    let dir = TempDir::new("mesh-peer-worker");
+    let path = |name: &str| dir.0.join(name);
+    fs::write(path("screen.log"), "Granted you work\n").unwrap();
+    fs::write(
+        path("worker.sh"),
+        format!(
+            "trap 'echo stopped > {}; exit 0' TERM\necho 'Worker node up as 1234 (identity 5678)'\nwhile read -r -t 1 line || true; do\n  [[ -z \"$line\" ]] || echo \"typed $line\" >> {}\ndone\n",
+            path("stopped").display(),
+            path("typed").display()
+        ),
+    )
+    .unwrap();
+    let peer = |extra: &[&str]| {
+        let mut command = process::Command::new("python3");
+        command
+            .arg(demos().join("mesh_peer.py"))
+            .args(["--mode", "worker", "--log"])
+            .arg(path("peer.log"))
+            .arg("--status")
+            .arg(path("peer.status"))
+            .arg("--watch")
+            .arg(path("screen.log"))
+            .args(["--start-after", "Granted", "--joined", "Worker node up as "])
+            .args(extra)
+            .args(["--", "/bin/bash"])
+            .arg(path("worker.sh"));
+        command
+    };
+
+    let out = peer(&["--send", "hello"])
+        .output()
+        .expect("run mesh_peer.py");
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "worker mode took a send line: {out:?}"
+    );
+
+    let mut child = peer(&[]).spawn().expect("start mesh_peer.py");
+    let joined = (0..200).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        fs::read_to_string(path("peer.status")).is_ok_and(|status| status == "joined\n")
+    });
+    assert!(joined, "mesh_peer.py never noted the worker joined");
+    let pid = child.id().to_string();
+    let killed = process::Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .unwrap();
+    assert!(killed.success(), "could not signal mesh_peer.py");
+    let status = child.wait().unwrap();
+    assert!(
+        status.success(),
+        "mesh_peer.py did not stop its worker cleanly: {status:?}"
+    );
+    assert!(
+        path("stopped").exists(),
+        "the worker was not stopped with SIGTERM"
+    );
+    assert!(
+        !path("typed").exists(),
+        "mesh_peer.py typed into the worker"
+    );
 }
 
 #[test]

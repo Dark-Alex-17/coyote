@@ -33,6 +33,12 @@ set -euo pipefail
 # types. The tape fails when its peer never joins or never sends, when the
 # peer's mock got a request, or when that rnsd ignored SIGTERM or left a
 # process behind.
+# A "peer" object with "mode": "worker" starts `coyote --worker` instead,
+# once the filmed session draws the "trigger" text, with no mock of its own:
+# its runs use the demo model, so the scenario's replies script them. That
+# tape fails when the worker never comes up or ignores SIGTERM. The leak scan
+# lets through the ids its mesh minted (the worker's hashes, its task ids
+# and inbox dirs) and the demo HOME spelled as a resolved path.
 #
 # Each tape runs against a scripted model (mock_llm.py replaying
 # scenarios/<tape>.json) with HOME set to a fresh /tmp/demo, the config dir at
@@ -108,6 +114,9 @@ usage() {
   echo "  .mesh messaging send <filmed session> --yes \"<text>\""
   echo "Start the filmed session with --session, and have the tape wait for what"
   echo "the peer's message causes."
+  echo "With \"mode\": \"worker\" the peer is coyote --worker, started once the filmed"
+  echo "session shows the \"trigger\" text; it takes no \"session\" or \"send\", and its"
+  echo "runs use the demo model, so the scenario's replies script them."
   echo
   echo "Tapes:"
   for tape in "$here"/tapes/*.tape; do
@@ -246,8 +255,8 @@ rnsd_leftovers() {
   [[ -z "$pids" ]] || ps -o pid=,args= -p "$pids" 2> /dev/null | sed 's/^ *//'
 }
 
-# Prints the pid of every process whose command line is exactly the peer
-# REPL's. The comparison is literal because that line is not a safe regex.
+# Prints the pid of every process whose command line is exactly the peer's.
+# The comparison is literal because that line is not a safe regex.
 peer_pids() {
   local pid args
   [[ -n "$peer_args" ]] || return 0
@@ -257,7 +266,7 @@ peer_pids() {
 }
 
 # Prints the pid and command line of every process of the tape still
-# running, one per line: its mocks, its peer helper and peer REPL, and
+# running, one per line: its mocks, its peer helper and peer, and
 # anything on its rnsd config dir.
 tape_leftovers() {
   local pid args
@@ -273,14 +282,14 @@ tape_leftovers() {
 }
 
 # Stops the hidden peer of a mesh tape and returns mesh_peer.py's exit
-# status. mesh_peer.py quits its REPL on SIGTERM; if mesh_peer.py itself
-# needs SIGKILL, that REPL is killed by its exact command line, which no
-# Coyote of yours has.
+# status. mesh_peer.py stops its peer on SIGTERM, giving a worker up to 25 s,
+# so it is waited on for 30 s; if mesh_peer.py itself needs SIGKILL, the peer
+# is killed by its exact command line, which no Coyote of yours has.
 stop_peer() {
   local rc=0 pid _
   [[ -n "$peer_pid" ]] || return 0
   kill "$peer_pid" 2> /dev/null || true
-  for _ in $(seq 100); do
+  for _ in $(seq 300); do
     kill -0 "$peer_pid" 2> /dev/null || break
     sleep 0.1
   done
@@ -347,10 +356,10 @@ stop_daemon() {
 cleanup() {
   local rc=$? leftover
   set +e
+  stop_peer
   if [[ -n "$current" ]] && ! stop_daemon; then
     echo "record.sh: a process still holds $demo/.cache/coyote/runs open: ${held_by:-unknown}" >&2
   fi
-  stop_peer
   stop_mocks
   stop_rnsd
   if [[ -n "$current" ]]; then
@@ -495,10 +504,14 @@ with open(path, "w", encoding="utf-8") as f:
 EOF
 }
 
-# Prints yes when scenario $1 has a "peer" object, else no.
-scenario_has_peer() {
-  python3 -c 'import json, sys; print("yes" if "peer" in json.load(open(sys.argv[1])) else "no")' "$1" \
+# Prints the mode of scenario $1's "peer" object, repl unless it says worker,
+# or no when it has none.
+scenario_peer() {
+  local mode
+  mode="$(python3 -c 'import json, sys; s = json.load(open(sys.argv[1])); print(s["peer"].get("mode", "repl") if "peer" in s else "no")' "$1")" \
     || die "${1##*/} is not readable JSON"
+  [[ $mode == no || $mode == repl || $mode == worker ]] || die "${1##*/} has peer.mode $mode, not repl or worker"
+  echo "$mode"
 }
 
 # Prints the "peer" object's $2 from scenario $1.
@@ -507,23 +520,33 @@ peer_setting() {
     || die "${1##*/} has no peer.$2"
 }
 
-# Starts the hidden peer of a mesh tape, which joins the mesh once the filmed
-# session has. It runs under the launcher's pinned env with the peer client's
-# model.
+# Starts the hidden peer of a mesh tape in mode $2. A repl peer joins the
+# mesh once the filmed session has and runs with the peer client's model. A
+# worker peer starts once the filmed session shows the trigger, so a grant
+# made before it is in place; its runs use the demo config's own model. Both
+# run under the launcher's pinned env.
 start_peer() {
-  local meta="$demo/.demo" scenario="$here/scenarios/$1.json" session trigger send
-  session="$(peer_setting "$scenario" session)"
+  local meta="$demo/.demo" scenario="$here/scenarios/$1.json" mode="$2" session trigger send
+  local helper=(env -i PATH="$PATH" HOME="$demo" python3 "$here/mesh_peer.py"
+    --log "$meta/peer.log" --status "$meta/peer.status" --watch "$meta/screen.log")
+  local coyote=(env -i PATH="$(pinned_path git sqlite3 python3 jq)" HOME="$demo" TERM=xterm-256color
+    LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 TZ=UTC SHELL=/bin/bash EDITOR=vi VISUAL=vi
+    COYOTE_CONFIG_DIR="$conf" COYOTE_CACHE_DIR="$demo/.cache/coyote")
   trigger="$(peer_setting "$scenario" trigger)"
-  send="$(peer_setting "$scenario" send)"
-  peer_args="$binary --repl --session $session --model peer:demo-model"
-  (cd "$demo/work" && exec env -i PATH="$PATH" HOME="$demo" python3 "$here/mesh_peer.py" \
-    --log "$meta/peer.log" --status "$meta/peer.status" --watch "$meta/screen.log" \
-    --start-after "Joined the mesh as " --joined "Joined the mesh as " --prompt "$session) " \
-    --trigger "$trigger" --send "$send" --sent "Sent " -- \
-    env -i PATH="$(pinned_path git sqlite3 python3 jq)" HOME="$demo" TERM=xterm-256color \
-    LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 TZ=UTC SHELL=/bin/bash EDITOR=vi VISUAL=vi \
-    COYOTE_CONFIG_DIR="$conf" COYOTE_CACHE_DIR="$demo/.cache/coyote" \
-    "$binary" --repl --session "$session" --model peer:demo-model) 2> "$meta/peer.err" &
+  if [[ $mode == worker ]]; then
+    peer_args="$binary --worker"
+    (cd "$demo/work" && exec "${helper[@]}" --mode worker \
+      --start-after "$trigger" --joined "Worker node up as " -- \
+      "${coyote[@]}" "$binary" --worker) 2> "$meta/peer.err" &
+  else
+    session="$(peer_setting "$scenario" session)"
+    send="$(peer_setting "$scenario" send)"
+    peer_args="$binary --repl --session $session --model peer:demo-model"
+    (cd "$demo/work" && exec "${helper[@]}" \
+      --start-after "Joined the mesh as " --joined "Joined the mesh as " --prompt "$session) " \
+      --trigger "$trigger" --send "$send" --sent "Sent " -- \
+      "${coyote[@]}" "$binary" --repl --session "$session" --model peer:demo-model) 2> "$meta/peer.err" &
+  fi
   peer_pid=$!
   tape_pids+=" $peer_pid"
 }
@@ -954,6 +977,24 @@ EOF
     tools--prompt-modal)
       command -v jq > /dev/null || die "jq is not on PATH"
       ;;
+    # The worker's run starts in its work session's dir, so notes.md lands
+    # where the profile's outputs glob looks.
+    mesh--work-task)
+      write_tool "$conf" write_notes << 'EOF'
+#!/usr/bin/env bash
+set -e
+
+# @describe Write the notes file.
+# @option --text! The notes
+
+# @env LLM_OUTPUT=/dev/stdout The output path
+
+main() {
+    printf '%s' "$argc_text" > notes.md
+    echo "wrote notes.md" | tee -a "$LLM_OUTPUT"
+}
+EOF
+      ;;
     *) ;;
   esac
 }
@@ -1022,8 +1063,8 @@ record() {
   write_config "$conf" "$(cat "$meta/port")" "$here/scenarios/$name.json"
   if [[ $name == mesh--* ]]; then
     start_rnsd "$name"
-    peer="$(scenario_has_peer "$scenario")"
-    if [[ $peer == yes ]]; then
+    peer="$(scenario_peer "$scenario")"
+    if [[ $peer == repl ]]; then
       mkdir -p "$meta/peer"
       printf '{"replies": []}\n' > "$meta/peer/scenario.json"
       start_mock "$meta/peer" "$meta/peer/scenario.json" "the peer of $name"
@@ -1039,13 +1080,14 @@ record() {
   # environment can show in a gif.
   mkdir -p "$meta/home"
   touch "$meta/home/.bashrc" "$meta/home/.bash_profile" "$meta/home/.profile"
-  [[ $peer == no ]] || start_peer "$name"
+  [[ $peer == no ]] || start_peer "$name" "$peer"
   echo "record.sh: recording $name"
   (cd "$stage/$name" && env -i PATH="$(pinned_path vhs ttyd ffmpeg)" TERM=xterm-256color \
     LANG=en_US.UTF-8 HOME="$meta/home" vhs -q "$meta/run.tape") \
     || die "vhs failed on $name (mock log: $run/$name/.demo/mock.log${peer_pid:+, peer errors: $run/$name/.demo/peer.err})"
-  stop_daemon || held=1
+  # A worker peer stops the runs daemon it started, so it goes first.
   stop_peer || peer_failed=1
+  stop_daemon || held=1
   stop_mocks
   stop_rnsd
   leftover="$(tape_leftovers)"
@@ -1058,9 +1100,14 @@ record() {
     || die "a process of $name still held its runs dir open after the daemon stopped: ${held_by:-unknown}"
   [[ -z "$rnsd_killed" ]] || die "the rnsd of $name ignored SIGTERM and was killed"
   [[ -z "$leftover" ]] || die "processes of $name outlived it: ${leftover//$'\n'/; }"
-  if [[ $peer == yes ]]; then
+  if [[ $peer != no ]]; then
     [[ -z "$peer_failed" ]] \
       || die "the mesh peer of $name failed: $(cat "$run/$name/.demo/peer.err")"
+  fi
+  if [[ $peer == worker ]]; then
+    grep -qx joined "$run/$name/.demo/peer.status" \
+      || die "the mesh worker of $name never joined (see $run/$name/.demo/peer.log)"
+  elif [[ $peer == repl ]]; then
     grep -qx sent "$run/$name/.demo/peer.status" \
       || die "the mesh peer of $name never sent its message (see $run/$name/.demo/peer.log)"
     check_mock_log "the peer of $name" "$run/$name/.demo/peer"
@@ -1098,17 +1145,33 @@ optimise() {
   done
 }
 
+# Prints the 32 hex digit ids the mesh of the tape kept in $1 minted, one per
+# line: its worker's session and user hashes, the tasks it queued with their
+# sessions, and the inbox dirs a reply's files were staged in.
+demo_mesh_ids() {
+  local mesh="$1/.cache/coyote/mesh"
+  {
+    [[ ! -f "$1/.demo/peer.log" ]] || grep -a 'Worker node up as ' "$1/.demo/peer.log" || true
+    [[ ! -f "$mesh/work/queue.json" ]] || cat "$mesh/work/queue.json"
+    [[ ! -d "$mesh/inbox" ]] || find "$mesh/inbox"
+  } | { LC_ALL=C grep -aoE '[0-9a-f]{32}' || true; } | sort -u
+}
+
 check_leaks() {
-  local name dump found=0 leaks log squashed
+  local name dump found=0 leaks log scanned squashed demo_ids demo_real
+  demo_real="$(cd "${demo%/*}" && pwd -P)/${demo##*/}"
   for name in "${names[@]}"; do
     compgen -G "$stage/$name/*.txt" > /dev/null || die "tape $name wrote no text dump to check"
     log="$run/$name/.demo/screen.log"
     [[ -s "$log" ]] || die "tape $name left no screen log to check"
     screen_text "$log" > "$run/$name/.demo/screen.txt"
+    demo_ids="$(demo_mesh_ids "$run/$name")"
     for dump in "$stage/$name"/*.txt "$run/$name/.demo/screen.txt"; do
+      scanned="$run/$name/.demo/$(basename "$dump").scanned"
+      demo_names_dropped "$dump" > "$scanned"
       squashed="$run/$name/.demo/$(basename "$dump").squashed"
-      LC_ALL=C tr -d '[:space:]' < "$dump" > "$squashed"
-      leaks="$(dump_leaks "$dump" "$squashed")"
+      LC_ALL=C tr -d '[:space:]' < "$scanned" > "$squashed"
+      leaks="$(dump_leaks "$scanned" "$squashed")"
       if [[ -n "$leaks" ]]; then
         echo "record.sh: $name/$(basename "$dump") shows: ${leaks//$'\n'/, }" >&2
         found=1

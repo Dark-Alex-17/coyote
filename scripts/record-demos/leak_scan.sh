@@ -1,10 +1,12 @@
 # shellcheck shell=bash
 # Leak checks for the text a recording leaves behind. record.sh sources this
-# file and calls dump_leaks on each text dump before anything reaches the wiki;
-# tests/tui_docs_media.rs sources it to feed the checks planted dumps.
+# file and calls dump_leaks on each text dump, after demo_names_dropped,
+# before anything reaches the wiki; tests/tui_docs_media.rs sources it to
+# feed the checks planted dumps.
 #
 # The caller sets $here (scripts/record-demos, for the tape names), $demo (the
-# demo HOME) and $run (the run dir) before calling dump_leaks.
+# demo HOME) and $run (the run dir) before calling dump_leaks, and $demo_ids
+# and $demo_real before calling demo_names_dropped.
 
 # The text mock_llm.py answers with when no scripted reply fits.
 fallback_text="mock llm: no reply scripted"
@@ -104,6 +106,25 @@ dump_leaks() {
 # of a `.mesh envoy questions` entry, and not followed by more of a key.
 message_ids_dropped() {
   sed -E 's/(\.mesh envoy (answer|dismiss) | \. id )[0-9a-f]{32}([^A-Za-z0-9_-]|$)/\1\3/g' "$1"
+}
+
+# Prints the text in $1 without what the tape's own mesh minted, which names
+# nothing outside the demo: each 32 hex digit id in $demo_ids (whitespace
+# separated) is taken out, and the demo HOME as a resolved path, $demo_real
+# (/private/tmp/demo on macOS, where /tmp is a link), reads as $demo.
+demo_names_dropped() {
+  local id script=()
+  if [[ -n ${demo_real:-} && $demo_real != "${demo:?}" ]]; then
+    script+=(-e "s|${demo_real}/|${demo}/|g")
+  fi
+  for id in ${demo_ids:-}; do
+    [[ $id =~ ^[0-9a-f]{32}$ ]] && script+=(-e "s/$id//g")
+  done
+  if [[ ${#script[@]} -eq 0 ]]; then
+    cat "$1"
+  else
+    sed "${script[@]}" "$1"
+  fi
 }
 
 # True when dump $1 shows $3 as is or squashed dump $2 shows it with all
