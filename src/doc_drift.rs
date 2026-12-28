@@ -3372,7 +3372,7 @@ fn the_mesh_page_says_a_thread_is_omitted_to_start_and_anything_else_is_refused(
 #[test]
 fn the_pages_state_the_listed_path_cap_the_code_sets() {
     let needles = [format!(
-        "at most {LISTED_PATHS_PER_PEER} paths are kept per peer, the oldest heard going first"
+        "at most {LISTED_PATHS_PER_PEER} paths are kept per session, the oldest seen going first"
     )];
     assert_phrase_fixture(&needles);
 
@@ -3945,7 +3945,7 @@ fn the_pages_state_the_heartbeat_period_the_constants_set() {
         (
             "Mesh-Commands.md",
             vec![
-                "an hour (one peer heartbeat)".to_string(),
+                "an hour (one session heartbeat)".to_string(),
                 format!("ticks every {} minutes", HEARTBEAT_PERIOD_SECS / 60),
                 slack.clone(),
             ],
@@ -3953,7 +3953,7 @@ fn the_pages_state_the_heartbeat_period_the_constants_set() {
         (
             "Mesh.md",
             vec![
-                "one peer heartbeat (an hour)".to_string(),
+                "one session heartbeat (an hour)".to_string(),
                 new_sessions.clone(),
                 known_sessions.clone(),
             ],
@@ -3961,7 +3961,7 @@ fn the_pages_state_the_heartbeat_period_the_constants_set() {
         (
             "Mesh-Getting-Started.md",
             vec![
-                "No peers after an hour".to_string(),
+                "No other session after an hour".to_string(),
                 new_sessions,
                 known_sessions,
             ],
@@ -4005,7 +4005,7 @@ fn the_configuration_page_quotes_the_timer_refusals_ranges_and_deadlines_the_cod
             "{} s / {link} s on `/fetch`",
             FILE_FETCH_REQUEST_TIMEOUT.as_secs()
         ),
-        format!("({request} for the request, {link} for the link)"),
+        format!("({request} for the answer, {link} for the connection)"),
         format!("over one year ({MAX_TIMEOUT_SECS})"),
     ];
     assert_phrase_fixture(&refusals);
@@ -4458,7 +4458,7 @@ fn the_sync_section_quotes_the_unanswered_list_request_lines() {
     let needles: Vec<String> = list_request_lines()
         .iter()
         .map(|line| format!("`{line}`"))
-        .chain(["writes it to the log at most once an hour per node".to_string()])
+        .chain(["writes it to the log at most once an hour per mailbox server".to_string()])
         .collect();
     assert_phrase_fixture(&needles);
 
@@ -4996,10 +4996,10 @@ fn the_knock_pages_say_a_knock_is_not_first_contact_and_quote_the_reports() {
 /// whether a route is known is read from the mesh service on this machine once per
 /// listing, or from the routes this session knows itself when that service cannot be
 /// read. The people list entry, the Timers section, the Relay gotchas and Mesh.md's
-/// `mesh__peers` row say the same of rnsd's path table, and no mesh page still says a
+/// `mesh__peers` row say the same in session words, and no mesh page still says a
 /// listing only reads the paths held.
 #[test]
-fn the_mesh_pages_tell_the_restart_story_as_a_path_request_with_the_timeout_the_code_waits() {
+fn the_mesh_pages_tell_the_restart_story_with_the_timeout_the_code_waits() {
     let timeout = PATH_REQUEST_TIMEOUT.as_secs();
     let cause = unreachable_cause();
     assert!(
@@ -5048,7 +5048,7 @@ fn the_mesh_pages_tell_the_restart_story_as_a_path_request_with_the_timeout_the_
         link_timeout_line.clone(),
         format!("waits up to {timeout} s for the answer"),
         route_line.clone(),
-        "a relay gives from its path table, or the peer itself gives by announcing again"
+        "which a relay gives from what it already knows, or the session itself gives by showing itself online again"
             .to_string(),
     ];
     let ask = [
@@ -5060,42 +5060,44 @@ fn the_mesh_pages_tell_the_restart_story_as_a_path_request_with_the_timeout_the_
         format!("{named_head} {STATUS_UNREACHABLE_TAIL}"),
         "the request goes through without waiting for W1's next heartbeat".to_string(),
         route_line.clone(),
-        "With W1 alone off, W2's own `rnsd` still answers the path request from its table"
+        "With W1 alone off, W2's own mesh service still knows a way to W1 and answers from what it knows"
             .to_string(),
-        "the request fails later, at the link stage".to_string(),
+        "the request fails later, when the connection does not open".to_string(),
         format!(
-            "Only when nothing on the network holds a path for W1 (its `rnsd` gone too, or the path expired) would the request fail at the path request, and then within {timeout} s"
+            "Only when nothing on the network knows a way to W1 (its mesh service gone too, or what it knew expired) would the request fail while looking for W1, and then within {timeout} s"
         ),
-        "W2 can contact W1 right away, through the same path request as in step 10".to_string(),
+        "W2 can contact W1 right away, by asking the network for a way to it as in step 10".to_string(),
     ];
     let gotchas = [
         unknown(false),
-        format!("asks the network for a path and waits up to {timeout} s for the answer"),
-        "a request to one peer (`.mesh people status`, `.mesh messaging send`, a `mesh__ask`) from a restarted node reaches a peer it already knew at once, without waiting for a heartbeat".to_string(),
-        "A bulletin (`.mesh messaging broadcast`) and a background status card fetch go to the peers this host's rnsd holds a path to".to_string(),
-        "after a restart they reach those peers without waiting for their next heartbeat: the link asks rnsd for the path".to_string(),
-        "The answer to a path request is not a sighting: `last seen` does not move, and `mesh.peer.discovered` does not fire".to_string(),
-        "read the table and read the path table of this host's rnsd once".to_string(),
-        format!("reports a peer rnsd holds no path to unreachable at once rather than waiting {timeout} s for each"),
-        "when rnsd cannot be read, only the peers this session holds a path to itself are reached".to_string(),
+        format!("asks the network for a way to it and waits up to {timeout} s for the answer"),
+        "a request to one session (`.mesh people status`, `.mesh messaging send`, a `mesh__ask`) after a restart reaches a session it already knew at once, without waiting for a heartbeat".to_string(),
+        "A bulletin (`.mesh messaging broadcast`) and a background status card fetch go to the sessions the mesh service on this machine can reach".to_string(),
+        "after a restart they reach those sessions without waiting for their next heartbeat: the connection asks the mesh service for the way".to_string(),
+        "Finding a way to a session does not count as seeing it: `last seen` does not move, and `mesh.peer.discovered` does not fire".to_string(),
+        "read the table and ask the mesh service on this machine once which sessions it can reach".to_string(),
+        format!("reports a session the mesh service knows no way to unreachable at once rather than waiting {timeout} s for each"),
+        "when the mesh service cannot be read, only the sessions this session can reach by itself are reached".to_string(),
     ];
     let verbs = [format!("{named_head} {FETCH_UNREACHABLE_TAIL}"), route_line];
     let timers = [
         format!(
-            "waits up to {timeout} s for the network to answer a path request; that wait is fixed, and the status sweep skips it"
+            "waits up to {timeout} s for the network to say how to reach it; that wait is fixed, and the status sweep skips it"
         ),
-        "reads the path table of this host's rnsd once and waits on nothing".to_string(),
-        "when rnsd cannot be read, the paths this session holds itself are used".to_string(),
+        "asks the mesh service on this machine once which sessions it can reach and waits on nothing".to_string(),
+        "when the mesh service cannot be read, the ways to reach a session that this session knows itself are used"
+            .to_string(),
     ];
     let listing = [
-        "The listing reads the path table of this host's rnsd once and asks nothing of the network"
+        "The listing asks the mesh service on this machine once which sessions it can reach and asks nothing of the network"
             .to_string(),
-        "a row has a route when rnsd holds a path to that session".to_string(),
-        "when rnsd cannot be read, the paths this session holds itself are used".to_string(),
+        "a row has a route when the mesh service knows a way to that session".to_string(),
+        "when the mesh service cannot be read, the ways to reach a session that this session knows itself are used"
+            .to_string(),
     ];
     let peers_row = [
-        "a row is reachable when this host's rnsd holds a path to it, from one read of rnsd's path table per listing".to_string(),
-        "when rnsd cannot be read, when this session holds one itself; nothing is asked of the network".to_string(),
+        "a row is reachable when the mesh service on this machine knows a way to it, from one read of the mesh service per listing".to_string(),
+        "when the mesh service cannot be read, when this session knows one itself; nothing is asked of the network".to_string(),
     ];
     let peers_keys = ["`session_gone: true`", "`reachable`", "`left_secs_ago`"].map(String::from);
     let peers = mesh_declaration("peers").description;
@@ -5979,18 +5981,18 @@ fn the_pages_quote_the_held_for_a_departed_peer_sentence() {
 #[test]
 fn the_pages_say_a_held_reply_is_left_for_the_session_that_asked() {
     let mesh = [
-        "A propagation node keeps one mailbox per identity, not per session",
+        "A mailbox server keeps one mailbox per user, not per session",
         "A held reply is the exception: it goes only to the session whose question or thread it answers.",
-        "without telling the node it has it, and does not ask for it again until that session restarts",
-        "The question is checked first because it is tied to the sender: thread ids are chosen by whoever starts a conversation, so two peers' threads can share one",
-        "If the session that asked never syncs again, its reply ages out on the propagation node",
+        "without telling the server it has it, and does not ask for it again until that session restarts",
+        "The question is checked first because it is tied to the sender: thread ids are chosen by whoever starts a conversation, so two sessions' threads can share one",
+        "If the session that asked never syncs again, its reply ages out on the mailbox server",
     ]
     .map(String::from);
     let configuration = [
-        "except a reply to another session's question or thread, which it leaves on the node for that session".to_string(),
+        "except a reply to another session's question or thread, which it leaves on the mailbox server for that session".to_string(),
     ];
     let commands = [
-        "(presence, duplicates, discarded, deferred and left-on-the-node counts are added when non-zero".to_string(),
+        "(presence, duplicates, discarded, deferred and left-on-the-server counts are added when non-zero".to_string(),
         format!(
             "`Fetched from mailbox server <node8>: N listed, N wanted, N received, N delivered, N duplicates, N discarded, N deferred. N {LEFT_FOR_ANOTHER_SESSION}.`"
         ),
@@ -8593,8 +8595,8 @@ mod mesh_docs {
                 "collision_protection",
                 "nothing is marked",
                 "remembered for as long as your session stays on the mesh from the refusal itself",
-                "names the key first heard holding the session",
-                "`.mesh access trust session <new destination>` admits the new key and clears the memory",
+                "names the key first seen holding the session",
+                "`.mesh access trust session <new session address>` admits the new key and clears the memory",
                 "`.mesh access block` of either key clears it too",
                 "`.mesh access revoke user <old key>` admits the new key",
             ] {
@@ -8631,14 +8633,14 @@ mod mesh_docs {
 
         for phrase in [
             ".mesh envoy memory forget",
-            "identity",
+            "the proved sending user",
             "thread",
-            "the proved sending destination",
+            "the proved sending session",
             "forget every thread of the user, whichever of their sessions it was held for",
             "`mesh.envoy_memory.*`",
             "whose index cannot be read is counted and named so you can empty it with `.mesh envoy memory forget all`",
-            "256 threads across all peers",
-            "16 per identity",
+            "256 threads across all users",
+            "16 per user",
             "40 turns",
             "65536 bytes",
             "168 hours",
@@ -9934,17 +9936,17 @@ mod mesh_docs {
             ),
             (
                 "peer_status",
-                "the_mesh_pages_tell_the_restart_story_as_a_path_request_with_the_timeout_the_code_waits",
+                "the_mesh_pages_tell_the_restart_story_with_the_timeout_the_code_waits",
                 "\"{}{} {STATUS_UNREACHABLE_TAIL}\", unreachable_head(&destination), left_mesh_hint(Some(&peer), SystemTime::now())",
             ),
             (
                 "knock",
-                "the_mesh_pages_tell_the_restart_story_as_a_path_request_with_the_timeout_the_code_waits",
+                "the_mesh_pages_tell_the_restart_story_with_the_timeout_the_code_waits",
                 "\"{}{} {KNOCK_UNREACHABLE_TAIL}\", unreachable_head(&destination), left_mesh_hint(Some(&peer), SystemTime::now())",
             ),
             (
                 "fetch",
-                "the_mesh_pages_tell_the_restart_story_as_a_path_request_with_the_timeout_the_code_waits",
+                "the_mesh_pages_tell_the_restart_story_with_the_timeout_the_code_waits",
                 "\"{}{} {FETCH_UNREACHABLE_TAIL}\", unreachable_head(&destination), left_mesh_hint(Some(&record), SystemTime::now())",
             ),
             (
@@ -12230,10 +12232,10 @@ mod mesh_docs {
             "A conversation belongs to the session that had it: your other sessions on this config dir cannot continue it, a fork starts without this session's threads (it can still continue a peer's question it carried over), and this session resumed later (`.session <session>` and `.mesh on`) can.".to_string(),
             "`kind: asked_by_another_session`".to_string(),
             "a Coyote sender names only a thread its own session sent or received, so your other sessions start their own conversations".to_string(),
-            "A new conversation is keyed by the proved sending identity, the proved sending destination (the instance that sent it) and the message's own id, never by a thread the sender names".to_string(),
-            "A message resumes only when its thread names a conversation this node already holds for that identity at that destination; another instance of the same identity naming the same thread".to_string(),
-            "A record is never loaded for a run on behalf of another identity or another destination of the same identity".to_string(),
-            "A conversation remembered before the sending destination was part of the key is never resumed; it is still listed, forgotten and aged out like the rest.".to_string(),
+            "A new conversation is keyed by the proved sending user, the proved sending session and the message's own id, never by a thread the sender names".to_string(),
+            "A message resumes only when its thread names a conversation this session already holds for that user at that session; another session of the same user naming the same thread".to_string(),
+            "A record is never loaded for a run on behalf of another user or another session of the same user".to_string(),
+            "A conversation remembered before the sending session was part of the key is never resumed; it is still listed, forgotten and aged out like the rest.".to_string(),
         ] {
             assert!(prose.contains(&needle), "Mesh.md does not say {needle:?}");
         }
@@ -12788,7 +12790,7 @@ mod mesh_docs {
             "`heard never`",
             "offered once, with its newest request's age",
             "The row of a session asking to be trusted ends with its intro",
-            "a session the peer table also holds reads from the peer table and carries no intro",
+            "a session your list of seen sessions also holds reads from that list and carries no intro",
         ] {
             assert!(
                 commands[row_at..].contains(needle),
@@ -12796,7 +12798,8 @@ mod mesh_docs {
             );
         }
         let trust = flat(&section(label, &page, "### `.mesh access trust`"));
-        let proven = "each with a verifiable name hash and minus a blocked user's";
+        let proven =
+            "each whose address proves which user it belongs to and minus a blocked user's";
         assert!(
             trust.contains(proven),
             "{label}'s `.mesh access trust` TAB sentence does not say {proven:?}"
@@ -12827,8 +12830,7 @@ mod mesh_docs {
                 "{label}'s `.mesh access revoke` TAB sentence does not say {refused:?}"
             );
         }
-        let allow_peer =
-            "`--peer <TAB>` offers the destination records, then the trusted identities";
+        let allow_peer = "`--peer <TAB>` offers the session records, then the trusted users";
         assert!(
             commands.contains(allow_peer),
             "{label}'s `.mesh files allow` TAB sentence does not say {allow_peer:?}"
@@ -12845,7 +12847,7 @@ mod mesh_docs {
         let label = "Mesh-File-Sharing.md";
         let sharing_page = read(wiki.join(label));
         let sharing = flat(&sharing_page);
-        let share_peer = "`--peer <TAB>` offers trusted destinations, then trusted identities";
+        let share_peer = "`--peer <TAB>` offers trusted sessions, then trusted users";
         assert!(
             sharing.contains(share_peer),
             "{label}'s `.mesh files allow` TAB sentence does not say {share_peer:?}"
@@ -12861,7 +12863,7 @@ mod mesh_docs {
             commands_fetch.contains(tag),
             "the `fetch` TAB sentence does not spell the tag {tag}: {commands_fetch}"
         );
-        let current = "none hidden for a card not heard yet";
+        let current = "none hidden for a card not received yet";
         assert!(
             sharing.contains(current),
             "{label}'s `fetch` TAB sentence does not say {current:?}"
@@ -13388,10 +13390,10 @@ mod mesh_docs {
         }
     }
 
-    /// Every page that mentions where a propagation node comes from calls it optional and
+    /// Every page that mentions where a mailbox server comes from calls it optional and
     /// names no Coyote image for it: the relay between machines is rnsd.
     #[test]
-    fn the_mesh_pages_call_a_propagation_node_optional() {
+    fn the_mesh_pages_call_a_mailbox_server_optional() {
         let Some(wiki) = wiki_dir() else { return };
         let containers = read(wiki.join("Mesh-Containers.md"));
         for (label, text, needle) in [
@@ -13402,7 +13404,7 @@ mod mesh_docs {
                     &containers,
                     "## Propagation nodes",
                 )),
-                "Coyote ships no propagation node image, and one is optional. A container's rnsd dials your team's relay with `COYOTE_MESH_RELAY=<host>:4242`; any lxmd or public store-and-forward node reachable from there serves held messages, see [Mesh Relays and Mailboxes](Mesh-Relays-and-Mailboxes#propagation-nodes).",
+                "Coyote ships no mailbox server image, and one is optional. A container's `rnsd` dials your team's relay with `COYOTE_MESH_RELAY=<host>:4242`; any mailbox server reachable from there holds messages for it, see [Mesh Relays and Mailboxes](Mesh-Relays-and-Mailboxes#propagation-nodes).",
             ),
             (
                 "Mesh-Platform-Support.md",
@@ -13412,12 +13414,12 @@ mod mesh_docs {
             (
                 "Mesh-Commands.md",
                 flat(&read(wiki.join("Mesh-Commands.md"))),
-                "(the node's announce_interval apart, see [Mesh Relays and Mailboxes](Mesh-Relays-and-Mailboxes#propagation-nodes))",
+                "(a mailbox server shows itself online once per its own `announce_interval`, see [Mesh Relays and Mailboxes](Mesh-Relays-and-Mailboxes#propagation-nodes))",
             ),
             (
                 "Mesh-Troubleshooting.md",
                 flat(&read(wiki.join("Mesh-Troubleshooting.md"))),
-                "A propagation node is optional; if your team uses one, list its hash under",
+                "A mailbox server is optional; if your team uses one, list its address under",
             ),
         ] {
             assert!(text.contains(needle), "{label} does not say {needle:?}");
@@ -13480,9 +13482,9 @@ mod mesh_docs {
             "## `propagation_nodes`",
         ));
         for needle in [
-            "A listed node is also pinned: it is never evicted from the table and does not count against the 32 other nodes it keeps",
-            "while any listed node is filed the node posts to and fetches from listed nodes only",
-            "Nodes heard but not listed are used only when no listed node is filed",
+            "A listed server is also pinned: it is never evicted from the table and does not count against the 32 other servers it keeps",
+            "while any listed server is in the table your session leaves mail with and fetches from listed servers only",
+            "Servers seen but not listed are used only when no listed server is in the table",
         ] {
             assert!(
                 pinned.contains(needle),
@@ -13525,9 +13527,10 @@ mod mesh_docs {
     }
 
     /// The Trust Model page speaks of users and sessions; the protocol's own words (identity,
-    /// destination, instance, knock, node) appear in its prose only under its last section,
-    /// `## Under the hood`. Quoted output in code spans and fences keeps the code's wording, and
-    /// the stored grant label `"this node"` is quoted as the trust file holds it.
+    /// destination, instance, knock, node, announce, heard, peer, propagation node) appear in
+    /// its prose only under its last section, `## Under the hood`. Quoted output in code spans
+    /// and fences keeps the code's wording, and the stored grant label `"this node"` is quoted
+    /// as the trust file holds it.
     #[test]
     fn the_trust_model_keeps_protocol_words_under_the_hood() {
         let Some(wiki) = wiki_dir() else { return };
@@ -13556,6 +13559,13 @@ mod mesh_docs {
                 "knock",
                 "node's",
                 "this node",
+                "announc",
+                "heard",
+                "peer",
+                "propagation node",
+                "store-and-forward",
+                "session hash",
+                "user hash",
             ] {
                 if text.contains(word) {
                     hits.push(format!(
@@ -13651,23 +13661,23 @@ mod mesh_docs {
             (
                 "Mesh.md",
                 vec![
-                    format!("This session's own hash is not asked for: the command is refused at once with `{sentence}`"),
-                    format!("A command typed with this session's own hash asks nothing: it is refused at once with `{sentence}`"),
+                    format!("This session's own address is not looked for: the command is refused at once with `{sentence}`"),
+                    format!("A command typed with this session's own address asks nothing: it is refused at once with `{sentence}`"),
                 ],
             ),
             (
                 "Mesh-Commands.md",
                 vec![
-                    format!("This session's own hash is not asked for: the request is refused at once with `{sentence}`"),
-                    format!("This session's own hash is not asked for: the message is refused at once with `{sentence}`"),
-                    format!("This session's own hash is not asked for: the verb is refused at once with `{sentence}`"),
-                    format!("A running node refuses this session's own hash at once instead, with `{sentence}`"),
+                    format!("This session's own address is not looked for: the request is refused at once with `{sentence}`"),
+                    format!("This session's own address is not looked for: the message is refused at once with `{sentence}`"),
+                    format!("This session's own address is not looked for: the verb is refused at once with `{sentence}`"),
+                    format!("A running session refuses its own address at once instead, with `{sentence}`"),
                 ],
             ),
             (
                 "Mesh-Relays-and-Mailboxes.md",
                 vec![
-                    "A verb typed with the node's own session hash asks nothing and is refused at once: a session cannot message or ask itself.".to_string(),
+                    "A verb typed with this session's own address asks nothing and is refused at once: a session cannot message or ask itself.".to_string(),
                 ],
             ),
         ] {
@@ -13765,17 +13775,17 @@ mod mesh_docs {
         );
         for needle in [
             "`/etc/reticulum`, then `~/.config/reticulum`, then `~/.reticulum`",
-            "its `rpc_key` or the key rnsd derives from its transport identity",
+            "its `rpc_key` or the key the mesh service derives from its own key file",
             "`.mesh status` shows it as `sessions on this network: N`",
             "Coyote never raises this on its own: a session doing its own work alone sees nothing.",
             "`.mesh people list` with nobody in it or a name that resolves to nobody",
-            "when it knows peers, that is any row in its peer table heard within the last three hourly announces",
+            "when it knows other sessions, that is any row in its table of sessions seen within the last three hourly heartbeats",
             "the rows kept from an earlier run included",
-            "when it sits on a relay, that is when the local rnsd reports a `TCPClientInterface` online",
+            "when it sits on a relay, that is when the local mesh service reports a `TCPClientInterface` online",
             "A relay that is configured but not connected does not count.",
-            "one whose local rnsd runs no AutoInterface, on relays alone",
-            "A session with an empty peer table on a LAN-only rnsd, with no relay up, still gets the sentence when it asks.",
-            "files the node from a path request at join, instead of waiting for the node's next announce (up to its `announce_interval`)",
+            "one whose local mesh service runs no AutoInterface, on relays alone",
+            "A session that has seen no other session, on a LAN-only mesh service with no relay up, still gets the sentence when it asks.",
+            "finds the server by asking the network at join, instead of waiting for the server to show itself online again (up to its `announce_interval`)",
         ] {
             assert!(
                 silent.contains(needle),
@@ -13790,10 +13800,10 @@ mod mesh_docs {
         );
     }
 
-    /// The commands page says a failed sync is printed once per node, as
+    /// The commands page says a failed sync is printed once per mailbox server, as
     /// `SyncSchedule::tell_failure` keeps it.
     #[test]
-    fn the_commands_page_says_a_sync_failure_once_per_node() {
+    fn the_commands_page_says_a_sync_failure_once_per_mailbox_server() {
         let idle = production_source("src/mesh/idle.rs");
         assert!(
             idle.contains("fn tell_failure("),
@@ -13802,8 +13812,8 @@ mod mesh_docs {
         let Some(wiki) = wiki_dir() else { return };
         let commands = flat(&read(wiki.join("Mesh-Commands.md")));
         for needle in [
-            "a sync that failed prints `[mesh:propagation] sync from <node8> failed: <reason>` once per node, however the syncs alternate between nodes",
-            "not again until that node fails another way or a sync from it succeeds",
+            "a sync that failed prints `[mesh:propagation] sync from <node8> failed: <reason>` once per mailbox server, however the syncs alternate between servers",
+            "not again until that server fails another way or a sync from it succeeds",
         ] {
             assert!(
                 commands.contains(needle),
@@ -13910,7 +13920,7 @@ mod mesh_docs {
         let Some(wiki) = wiki_dir() else { return };
         let commands = flat(&read(wiki.join("Mesh-Commands.md")));
         for needle in [
-            "it is not stored with a propagation node as well (that would deliver it twice)",
+            "it is not left with a mailbox server as well (that would deliver it twice)",
             "names it as `mailbox server <hash8>`, with `(configured)` when `mesh.propagation_nodes` lists it, never by its full hash",
             "`The mesh connection failed: mailbox server 9af2fd91 (configured) is not reachable`",
         ] {
@@ -13925,11 +13935,11 @@ mod mesh_docs {
             "## Relay gotchas",
         ));
         for needle in [
-            "A public hub is a transport node you do not control, and its ingress control is on: it holds back announces from a client that connected or reconnected recently.",
+            "A public hub is a public entry you do not control, and its ingress control is on: it holds back the online notices of a client that connected or reconnected recently.",
             "Roaming through a hub you do not run is therefore best-effort.",
             "The supported roaming shape is a relay you run: `scripts/mesh-relay.sh --relay <host>:4242`",
             "sets `ingress_control = No` on the server interface that hosts dial",
-            "After your relay's connection to a hub is dropped and remade, the hub may keep routing to the old connection until it hears your next announce, so peers can see your path yet fail to bring a link up for some minutes.",
+            "After your relay's connection to a hub is dropped and remade, the hub may keep routing to the old connection until it next sees your session online, so other sessions can see you as reachable yet fail to open a connection for some minutes.",
         ] {
             assert!(
                 gotchas.contains(needle),
@@ -13981,13 +13991,13 @@ mod mesh_docs {
         );
         for needle in [
             stale,
-            "When a link fails, whether it never came up or came up and could not carry the request, Coyote drops the route",
-            "drops the route (in rnsd's table as well as its own), asks the network for a new one once, and tries the link once more before it reports anything",
+            "When a connection fails, whether it never came up or came up and could not carry the request, Coyote drops the route",
+            "drops the route (in the mesh service as well as its own), asks the network for a new one once, and tries the connection once more before it reports anything",
             "every route over that interface counts as stale before its next request",
-            "when an upstream or a LAN comes back, Coyote asks for no route of its own and leaves the routes rnsd holds alone",
-            "has come back since the route was last heard (rnsd's row or this session's own copy, whichever is later, when rnsd is the session's only way in)",
+            "when an upstream or a LAN comes back, Coyote asks for no route of its own and leaves the routes the mesh service holds alone",
+            "has come back since the route was last updated (the mesh service's copy or this session's own, whichever is later, when the mesh service is the session's only way in)",
             "`rnpath -d` is no longer needed after a move.",
-            "background requests do that at most once a minute per session (a retry inside the minute only tries the link once more), while a command you type always does",
+            "background requests do that at most once a minute per session (a retry inside the minute only tries the connection once more), while a command you type always does",
         ] {
             assert!(
                 moving.contains(needle),
@@ -14012,9 +14022,9 @@ mod mesh_docs {
         for needle in [
             stale,
             "It says the session may have left only when its row says it left",
-            "A link that fails over a held route, whether it never came up or came up and failed, is not simply reported",
-            "in the background (the model's tools, the envoy, status cards) that happens at most once a minute per session, and a retry inside that minute tries the link once more without dropping or asking. A command you type always drops and asks.",
-            "Its route has been dropped and asked for again by then, so it reads `no route` until a new path arrives.",
+            "A connection that fails over a held route, whether it never came up or came up and failed, is not simply reported",
+            "in the background (the model's tools, the envoy, status cards) that happens at most once a minute per session, and a retry inside that minute tries the connection once more without dropping or asking. A command you type always drops and asks.",
+            "Its route has been dropped and asked for again by then, so it reads `no route` until a new route arrives.",
         ] {
             assert!(
                 commands.contains(needle),
