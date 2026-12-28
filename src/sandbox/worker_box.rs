@@ -6,9 +6,9 @@ use super::mesh::MeshSandboxPlan;
 use super::mixins::{self, DiscoveredKit};
 use super::{
     AGENT_SESSIONS_DIR_NAME, AGENTS_DIR_NAME, ConfigOverride, CopyPolicy, MIN_SBX_VERSION,
-    SBX_BINARY, StdinMode, bail_if_nested, check_kits, check_sbx_version, copy_config_entries,
-    copy_host_files_with, create_sandbox_with, exec_args, exit_code, kit, parse_sbx_version,
-    resolve_kit_path, select_config_override, setup_command_for,
+    SBX_BINARY, STAGING_DIR_PREFIX, StdinMode, bail_if_nested, check_kits, check_sbx_version,
+    copy_config_entries, copy_host_files_with, create_sandbox_with, exec_args, exit_code, kit,
+    parse_sbx_version, resolve_kit_path, select_config_override, setup_command_for,
 };
 use crate::config::{AppConfig, CONFIG_FILE_NAME, VAULT_DATA_FILE_NAME, paths};
 use crate::mesh::work::isolation::{IsolationKind, WorkerBoxName, staged_config_dir};
@@ -634,7 +634,16 @@ const STAGED_OAUTH_DIR_NAME: &str = "oauth";
 /// owner's: everything but sessions and mesh state, config.yaml with the mesh off and the
 /// vault unlock pinned, and the vault data file; the OAuth tokens go to `oauth`. The run's
 /// own sessions there are kept. Nothing is staged when the owner has no config.yaml.
+/// Staging dirs a crashed or failed staging left in `state_dir` are removed before and
+/// after, since they may hold copies of owner files the run must not read.
 pub(crate) fn stage_local(state_dir: &Path) -> Result<()> {
+    sweep_staging_dirs(state_dir)?;
+    let staged = stage_local_config(state_dir);
+    let swept = sweep_staging_dirs(state_dir);
+    staged.and(swept)
+}
+
+fn stage_local_config(state_dir: &Path) -> Result<()> {
     let config_dir = paths::config_dir();
     let host_file = config_dir.join(CONFIG_FILE_NAME);
     let host = fs::read_to_string(&host_file)
@@ -665,6 +674,29 @@ pub(crate) fn stage_local(state_dir: &Path) -> Result<()> {
         &paths::oauth_tokens_dir(),
         &state_dir.join(STAGED_OAUTH_DIR_NAME),
     )
+}
+
+/// Removes each direct child of `state_dir` named like a staging dir; a symlink is
+/// removed itself, never followed.
+fn sweep_staging_dirs(state_dir: &Path) -> Result<()> {
+    let entries = match fs::read_dir(state_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(err).with_context(|| format!("Failed to read {}", state_dir.display()));
+        }
+    };
+    for entry in entries {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(STAGING_DIR_PREFIX)
+        {
+            remove_entry(&entry.path(), entry.file_type()?)?;
+        }
+    }
+    Ok(())
 }
 
 /// `config` with the vault password file made absolute, so the run, with its own cwd and
@@ -2309,6 +2341,29 @@ capabilities:
                 );
             }
             assert!(owner.staged().join(CONFIG_FILE_NAME).is_file());
+        }
+
+        #[test]
+        #[serial]
+        fn stage_local_removes_leftover_staging_dirs_without_following_links() {
+            let owner = Owner::new("stage-local-sweep");
+            let leftover = owner.state.join(format!("{STAGING_DIR_PREFIX}x"));
+            fs::create_dir(&leftover).unwrap();
+            fs::write(leftover.join(CONFIG_FILE_NAME), "api_key: secret\n").unwrap();
+            let elsewhere = owner.scratch.path.join("elsewhere");
+            fs::create_dir(&elsewhere).unwrap();
+            fs::write(elsewhere.join("keep.txt"), "keep\n").unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(
+                &elsewhere,
+                owner.state.join(format!("{STAGING_DIR_PREFIX}y")),
+            )
+            .unwrap();
+
+            owner.stage();
+
+            assert_eq!(names(&owner.state), ["coyote", "oauth"]);
+            assert_eq!(names(&elsewhere), ["keep.txt"]);
         }
     }
 }

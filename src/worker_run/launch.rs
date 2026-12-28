@@ -270,7 +270,8 @@ fn run_inner(inner: &Inner, cwd: &Path, argv: &[OsString], stdin: &[u8]) -> Resu
 /// The exec stage as a local coyote: its cache dir is the session's state dir and its
 /// config dir the owner's config the worker staged under it (`stage_local` in
 /// `src/sandbox/worker_box.rs`). `XDG_CONFIG_HOME` is the state dir too, so the vault
-/// finds the staged data file. Nothing else is added to the environment it inherits. It
+/// finds the staged data file, and the tools and MCP servers the run starts inherit it
+/// as their XDG config home. Nothing else is added to the environment it inherits. It
 /// stays in the launch stage's process group: the runs wrapper starts the launch stage in
 /// a group of its own (`process_group(0)` in `src/runs/exec.rs`) and `stop_child` there
 /// signals that whole group with `killpg`.

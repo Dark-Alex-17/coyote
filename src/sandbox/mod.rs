@@ -1661,10 +1661,13 @@ fn stage_config(content: &str, temp_root: &Path) -> Result<StagedDir> {
     stage_config_in(create_staging_dir(temp_root)?, content)
 }
 
+/// Names every staging dir `create_staging_dir` makes, so a leftover one can be found.
+pub(crate) const STAGING_DIR_PREFIX: &str = "coyote-sandbox-config-";
+
 /// A fresh owner-only dir under `temp_root`.
 fn create_staging_dir(temp_root: &Path) -> Result<StagedDir> {
     let dir = temp_root.join(format!(
-        "coyote-sandbox-config-{}-{}",
+        "{STAGING_DIR_PREFIX}{}-{}",
         std::process::id(),
         uuid::Uuid::new_v4().simple()
     ));
