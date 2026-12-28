@@ -660,37 +660,37 @@ fn refusal_phrase(reason: RefusalReason, path: RefusalPath) -> &'static str {
     use RefusalPath::{Filed, Link, Task};
     match (reason, path) {
         (RefusalReason::WorkQueueFull, Task(StoreAndForward)) => {
-            "a task was refused, the work queue is full; arrived store-and-forward, the sender is told once per window"
+            "a task was refused, the work queue is full; arrived through a mailbox server, the sender is told once per window"
         }
         (RefusalReason::WorkQueueFull, Task(Direct)) => {
             "a task was refused, the work queue is full; the sender is told by reply"
         }
         (RefusalReason::NoProfile, Task(StoreAndForward)) => {
-            "a task named a profile it may not use; arrived store-and-forward, the sender is told once per window"
+            "a task named a profile it may not use; arrived through a mailbox server, the sender is told once per window"
         }
         (RefusalReason::NoProfile, Task(Direct)) => {
             "a task named a profile it may not use; the sender is told by reply"
         }
         (RefusalReason::InvalidParams, Task(StoreAndForward)) => {
-            "a task sent parameters the profile does not accept; arrived store-and-forward, the sender is told once per window"
+            "a task sent parameters the profile does not accept; arrived through a mailbox server, the sender is told once per window"
         }
         (RefusalReason::InvalidParams, Task(Direct)) => {
             "a task sent parameters the profile does not accept; the sender is told by reply"
         }
         (RefusalReason::TokenCeiling, Task(StoreAndForward)) => {
-            "a task was refused, over its daily token ceiling; arrived store-and-forward, the sender is told once per window"
+            "a task was refused, over its daily token ceiling; arrived through a mailbox server, the sender is told once per window"
         }
         (RefusalReason::TokenCeiling, Task(Direct)) => {
             "a task was refused, over its daily token ceiling; the sender is told by reply"
         }
         (RefusalReason::CostCeiling, Task(StoreAndForward)) => {
-            "a task was refused, over its daily cost ceiling; arrived store-and-forward, the sender is told once per window"
+            "a task was refused, over its daily cost ceiling; arrived through a mailbox server, the sender is told once per window"
         }
         (RefusalReason::CostCeiling, Task(Direct)) => {
             "a task was refused, over its daily cost ceiling; the sender is told by reply"
         }
         (_, Task(StoreAndForward)) => {
-            "a task was refused; arrived store-and-forward, the sender is told once per window"
+            "a task was refused; arrived through a mailbox server, the sender is told once per window"
         }
         (_, Task(Direct)) => "a task was refused; the sender is told by reply",
         (RefusalReason::RateLimited, Filed(PeerVia::StoreAndForward)) => {
@@ -730,14 +730,16 @@ fn refusal_phrase(reason: RefusalReason, path: RefusalPath) -> &'static str {
         (RefusalReason::LoopGuard, Filed(_)) => {
             "sent a reply the envoy will not answer, filed in the inbox"
         }
-        (RefusalReason::WorkQueueFull, Link) => "the work queue is full, refused on its link",
+        (RefusalReason::WorkQueueFull, Link) => "the work queue is full, refused on its connection",
         (RefusalReason::WorkQueueFull, Filed(_)) => "the work queue is full, filed in the inbox",
-        (RefusalReason::NoProfile, Link) => "named a profile it may not use, refused on its link",
+        (RefusalReason::NoProfile, Link) => {
+            "named a profile it may not use, refused on its connection"
+        }
         (RefusalReason::NoProfile, Filed(_)) => {
             "named a profile it may not use, filed in the inbox"
         }
         (RefusalReason::InvalidParams, Link) => {
-            "sent parameters the profile does not accept, refused on its link"
+            "sent parameters the profile does not accept, refused on its connection"
         }
         (RefusalReason::InvalidParams, Filed(_)) => {
             "sent parameters the profile does not accept, filed in the inbox"

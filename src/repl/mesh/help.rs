@@ -280,7 +280,7 @@ fn group_under_the_hood(group: &str) -> &'static str {
             "Under the hood: share rules live in two files, a global one and one per workspace, which `.mesh files list` names; a fetch opens a connection to the session that shares the file, which checks its trust list first."
         }
         "work" => {
-            "Under the hood: a work grant is kept beside the identity it covers in your trust list, mesh/trust.yaml, and the worker (`coyote --worker`) reads it for every task; each task runs in the runs queue, in a run group named after the identity whose limit is the grant's concurrency."
+            "Under the hood: a work grant is kept beside the user it covers in your trust list, mesh/trust.yaml, and the worker (`coyote --worker`) reads it for every task; each task runs in the runs queue, in a run group named after the user whose limit is the grant's concurrency."
         }
         "task" => {
             "Under the hood: a task is a mesh message of kind task whose fields.work carries the profile, params and expiry, checked first against the last status card the worker's session sent; this session keeps it with the questions it asked until its result arrives, and a cancel is a message on the task with fields.work.cancel set."

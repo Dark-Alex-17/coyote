@@ -1755,7 +1755,7 @@ fn fold_lines_report_rolled_counts_then_the_first_refusal_of_the_hour() {
                 (_, RefusalPath::Filed(_)) => "filed in the inbox",
                 (_, RefusalPath::Task(PeerVia::Direct)) => "; the sender is told by reply",
                 (_, RefusalPath::Task(PeerVia::StoreAndForward)) => {
-                    "; arrived store-and-forward, the sender is told once per window"
+                    "; arrived through a mailbox server, the sender is told once per window"
                 }
             };
             assert!(lines[0].contains(became), "{}", lines[0]);
@@ -1811,7 +1811,7 @@ fn fold_lines_report_rolled_counts_then_the_first_refusal_of_the_hour() {
             &first
         ),
         [
-            "alice: a task was refused, over its daily token ceiling; arrived store-and-forward, the sender is told once per window; further token_ceiling refusals from this session are folded for the hour"
+            "alice: a task was refused, over its daily token ceiling; arrived through a mailbox server, the sender is told once per window; further token_ceiling refusals from this session are folded for the hour"
         ]
     );
 }

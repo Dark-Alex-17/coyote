@@ -7708,15 +7708,15 @@ mod tests {
         const PINNED_HELP: &[(&str, &str)] = &[
             (
                 "",
-                "c4200ab773518499dece9d179e87ec5d55be4ee0744768789232a77177f82dac",
+                "4892dde8d78fa849c33bf78f2aaf24cf3d04aa2ffb1e8826cc181f7d1168a171",
             ),
             (
                 "--help",
-                "c4200ab773518499dece9d179e87ec5d55be4ee0744768789232a77177f82dac",
+                "4892dde8d78fa849c33bf78f2aaf24cf3d04aa2ffb1e8826cc181f7d1168a171",
             ),
             (
                 "help",
-                "c4200ab773518499dece9d179e87ec5d55be4ee0744768789232a77177f82dac",
+                "4892dde8d78fa849c33bf78f2aaf24cf3d04aa2ffb1e8826cc181f7d1168a171",
             ),
             (
                 "people",
@@ -7800,19 +7800,19 @@ mod tests {
             ),
             (
                 "work",
-                "37febe897d2c9d8d34520419547bb206892999c701b652487ceabd2174e47025",
+                "3460a88b1ec85fef54cd4a25c26bd9503f24a8e9f221c220d6ee872eca28bc0d",
             ),
             (
                 "work help",
-                "37febe897d2c9d8d34520419547bb206892999c701b652487ceabd2174e47025",
+                "3460a88b1ec85fef54cd4a25c26bd9503f24a8e9f221c220d6ee872eca28bc0d",
             ),
             (
                 "work --help",
-                "37febe897d2c9d8d34520419547bb206892999c701b652487ceabd2174e47025",
+                "3460a88b1ec85fef54cd4a25c26bd9503f24a8e9f221c220d6ee872eca28bc0d",
             ),
             (
                 "help work",
-                "37febe897d2c9d8d34520419547bb206892999c701b652487ceabd2174e47025",
+                "3460a88b1ec85fef54cd4a25c26bd9503f24a8e9f221c220d6ee872eca28bc0d",
             ),
             (
                 "task",

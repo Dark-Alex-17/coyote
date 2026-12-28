@@ -264,7 +264,7 @@ impl Why {
     pub(crate) fn text(self) -> &'static str {
         match self {
             Self::WorkOff => "work is turned off here",
-            Self::DestinationNotTrusted => "the destination is not trusted",
+            Self::DestinationNotTrusted => "the session is not trusted",
             Self::NoGrant => "the identity holds no work grant",
         }
     }
