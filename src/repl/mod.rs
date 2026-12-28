@@ -16467,7 +16467,8 @@ mod steer_turn_tests {
         let flag = Arc::new(AtomicBool::new(false));
         let app = Arc::clone(&ctx.read().app);
         let watch = SteerWatch::new(Arc::clone(ctx), Arc::clone(&flag), deferred.clone(), draft);
-        let driver = crate::repl::idle::IdleDriver::start_with_steering(Arc::clone(ctx), app, watch);
+        let driver =
+            crate::repl::idle::IdleDriver::start_with_steering(Arc::clone(ctx), app, watch);
         (driver, flag)
     }
 

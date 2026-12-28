@@ -371,7 +371,10 @@ pub(crate) async fn untrust_user_core(
     let namer = trust_namer(cx.app, &store);
     let words = UserWords::of(&namer, identity);
     let UserWords {
-        user, theirs, their, ..
+        user,
+        theirs,
+        their,
+        ..
     } = &words;
     let expected = revoke_token(identity);
     let token = match consent {
@@ -905,7 +908,10 @@ pub(crate) async fn block_user_core(
     let namer = trust_namer(cx.app, &store);
     let words = UserWords::of(&namer, identity);
     let UserWords {
-        user, theirs, their, ..
+        user,
+        theirs,
+        their,
+        ..
     } = &words;
     let memory = store.remembered_envoy_threads(identity);
     let blocked = store.block_identity(mesh, identity, note, SystemTime::now())?;
