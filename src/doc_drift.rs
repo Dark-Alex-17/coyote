@@ -2552,8 +2552,8 @@ fn text_samples(section: &str) -> Vec<&str> {
 }
 
 /// `label: ...` unless the sentence of `section` explaining the `LAST_ANNOUNCE_KEY` row
-/// names the join, a reconnect and the heartbeat and no `.mesh` path the REPL refuses, and
-/// the section quotes the row a node with announce off shows.
+/// says the session `joined`, `reconnected` and sent its `heartbeat` and names no `.mesh`
+/// path the REPL refuses, and the section quotes the row a session with announce off shows.
 fn last_announce_hits(label: &str, section: &str) -> Vec<String> {
     let flattened = flat(section);
     let lead = format!("`{LAST_ANNOUNCE_KEY}` is how long ago");
@@ -4125,7 +4125,7 @@ fn the_configuration_page_quotes_the_rnsd_refusals_as_the_code_bails() {
 /// session shows itself online, names no `.mesh` path the REPL refuses there, and quotes
 /// the announce-off row.
 #[test]
-fn the_config_show_section_explains_last_announce_by_the_announces_the_node_sends() {
+fn the_config_show_section_explains_last_seen_by_the_times_the_session_shows_itself_online() {
     let dot = ".mesh";
     let fixture = format!(
         "`{LAST_ANNOUNCE_KEY}` is how long ago your session last showed itself online (when it joined, when it reconnected, or at the heartbeat), `{dot} off` then `{dot} on` shows it again. A session with announce off shows {ANNOUNCE_OFF_ROW}.\n"
@@ -4152,7 +4152,7 @@ fn the_config_show_section_explains_last_announce_by_the_announces_the_node_send
     let show = section(&wiki_page(&wiki, label), "### `.mesh config show`")
         .expect("Mesh-Commands.md has a `.mesh config show` section");
     report(
-        "`last announce` statements that differ from the code",
+        "`last seen` statements that differ from the code",
         &last_announce_hits(label, &show),
     );
 }
@@ -11357,6 +11357,53 @@ mod mesh_docs {
         }
     }
 
+    /// The two-machine walk ends with what success looks like (both sides list the other as
+    /// trusted, the card renders, a sent message fires the receive hook and its answer comes
+    /// back as a reply), and the Trust Model says the key is the `mesh/` directory under the
+    /// config dir, so copying it moves the user and sharing it makes one user.
+    #[test]
+    fn the_pages_say_what_success_looks_like_and_how_to_move_your_key() {
+        let received = HookEvent::MeshMessageReceived.as_str();
+        let mesh_dir = crate::mesh::mesh_config_dir(Path::new(""));
+        let mesh_dir = mesh_dir.display();
+        let Some(wiki) = wiki_dir() else { return };
+        let started = flat(&section(
+            "Mesh-Getting-Started.md",
+            &read(wiki.join("Mesh-Getting-Started.md")),
+            "## Two machines on one network",
+        ));
+        let keys = flat(&section(
+            "Mesh-Trust-Model.md",
+            &read(wiki.join("Mesh-Trust-Model.md")),
+            "## Moving your key to another machine",
+        ));
+        let mut hits = phrase_hits(
+            "Mesh-Getting-Started.md's Two machines on one network",
+            &started,
+            &[
+                "both sessions list each other in `.mesh people list` as `trusted`".to_string(),
+                "`.mesh people status <session>` renders the other side's card within a few seconds"
+                    .to_string(),
+                format!("a `.mesh messaging send` produces a `{received}` hook event on the receiver"),
+                "once the receiver's envoy has answered, a `[mesh:reply] <name> replies: ...` line on the sender (the answer is a reply in the message's thread)".to_string(),
+            ],
+        );
+        hits.extend(phrase_hits(
+            "Mesh-Trust-Model.md's Moving your key to another machine",
+            &keys,
+            &[
+                format!("Your key is the `{mesh_dir}/` directory under the config dir"),
+                "copy that directory to move your user to another machine".to_string(),
+                "two machines sharing one config dir are one user".to_string(),
+                "join with `.mesh on --fresh` on one side".to_string(),
+                format!(
+                    "`coyote --sandbox` without `--fresh` copies the host config dir, `{mesh_dir}/` included, into the sandbox"
+                ),
+            ],
+        ));
+        report("success and key-moving facts the pages do not carry", &hits);
+    }
+
     /// Every user-facing string the `.mesh messaging inbox` renderer, its header and
     /// disposition helpers, and the pending-lists renderer build in place is ASCII, so no glyph
     /// the wiki could not quote as prose reaches the terminal; the doc_drift page checks
@@ -13793,7 +13840,8 @@ mod mesh_docs {
             );
         }
         let status = folded_section(&read(wiki.join("Mesh-Commands.md")), "### `.mesh status`");
-        let needle = "one more line follows, `sessions on this network: N`";
+        let needle =
+            "one more line follows, `sessions on this network: N` (`sessions on this network: 1`)";
         assert!(
             status.contains(needle),
             "Mesh-Commands.md's `.mesh status` section does not say {needle:?}"

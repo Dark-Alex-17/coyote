@@ -2449,8 +2449,8 @@ fn wiki_dir() -> Option<PathBuf> {
         .filter(|value| !value.is_empty())?;
     let dir = repo_root().join(value);
     assert!(
-        dir.join("Mesh-Deployment.md").is_file(),
-        "COYOTE_WIKI_DIR={} has no Mesh-Deployment.md; point it at a coyote.wiki checkout",
+        dir.join("Mesh-Relays-and-Mailboxes.md").is_file(),
+        "COYOTE_WIKI_DIR={} has no Mesh-Relays-and-Mailboxes.md; point it at a coyote.wiki checkout",
         dir.display()
     );
     Some(dir)
