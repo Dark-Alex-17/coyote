@@ -10,10 +10,11 @@ use crate::mesh::idle::IdleNotify;
 use crate::mesh::limits::RefusalReason;
 use crate::mesh::message::is_wire_id;
 use crate::mesh::notify::{
-    Notification, work_worker_accepted, work_worker_arrived, work_worker_budget_hit,
-    work_worker_finished, work_worker_refused, work_worker_started,
+    Notification, work_worker_accepted, work_worker_arrived, work_worker_artifacts_evicted,
+    work_worker_budget_hit, work_worker_finished, work_worker_refused, work_worker_started,
 };
 use crate::mesh::periodic::{FirstTick, run_periodic};
+use crate::mesh::work::artifacts::{EarlyEviction, EvictionObserver};
 use crate::mesh::work::budget::tokens_in_window;
 use crate::mesh::work::fields::FailureReason;
 use crate::mesh::work::queue::{Committed, QueueSnapshot, TransitionObserver, WorkQueue};
@@ -78,6 +79,32 @@ impl TaskReports {
                 && let Some(note) = notice(event, &task, record, committed.queue, committed.now)
             {
                 push_notice(slot, &task, note);
+            }
+        })
+    }
+
+    /// Shows one notice per requester whose artifacts went early for the byte cap, with
+    /// the count and bytes only. Hooks are not fired.
+    pub(crate) fn eviction_observer(&self) -> EvictionObserver {
+        let notices = self.notices.clone();
+        Box::new(move |evictions: &[EarlyEviction]| {
+            let Some(slot) = &notices else {
+                return;
+            };
+            for eviction in evictions {
+                let Some(identity) = canonical_hash(&eviction.identity) else {
+                    debug!(
+                        "An early artifact eviction was not reported: its row names no identity this node passes on"
+                    );
+                    continue;
+                };
+                let peer = short(&identity);
+                let note = work_worker_artifacts_evicted(peer, eviction.count, eviction.bytes);
+                slot.push_idle(IdleNotify::from_peer(
+                    note.source,
+                    peer.to_string(),
+                    note.text,
+                ));
             }
         })
     }
@@ -817,6 +844,39 @@ mod tests {
     fn assert_silent(worker: &Worker) {
         assert!(worker.hooks.drain().is_empty());
         assert!(worker.lines().is_empty());
+    }
+
+    #[test]
+    fn early_artifact_evictions_show_one_notice_per_requester_with_only_counts() {
+        let worker = Worker::new();
+        let observer = TaskReports::worker(&worker.slot).eviction_observer();
+        let early = |identity: String, count, bytes| EarlyEviction {
+            identity,
+            count,
+            bytes,
+        };
+
+        observer(&[
+            early(requester().to_uppercase(), 2, 12),
+            early("not-a-hash/../secret.txt".to_string(), 1, 5),
+            early(destination(), 1, 8),
+        ]);
+
+        let (first, second) = (&requester()[..8], &destination()[..8]);
+        assert_eq!(
+            worker.lines(),
+            [
+                format!(
+                    "[mesh:work] removed 2 artifact files (12 bytes) of {first} early to stay within the per-requester byte cap"
+                ),
+                format!(
+                    "[mesh:work] removed 1 artifact file (8 bytes) of {second} early to stay within the per-requester byte cap"
+                ),
+            ]
+        );
+        assert!(worker.hooks.drain().is_empty());
+        observer(&[]);
+        assert_silent(&worker);
     }
 
     #[test]

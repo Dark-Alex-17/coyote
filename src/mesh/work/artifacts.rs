@@ -4,24 +4,24 @@
 //! `artifacts.lock` and writes it back before the lock is released.
 
 use crate::config::mesh_config::MAX_INLINE_FILE_TOTAL;
-use crate::mesh::fsio::read_capped_nofollow;
+use crate::mesh::fsio::{read_capped_nofollow, write_atomically};
 use crate::mesh::grants::GrantStore;
 use crate::mesh::message::{MAX_PARTS, MAX_PARTS_BYTES, PartLimits, RawPart};
 use crate::mesh::schema::Remedy;
 use crate::mesh::wire_path::WirePath;
 use crate::mesh::work::area::{Artifact, WorkArea, confine_in};
-use crate::mesh::work::constants::{
-    WORK_ARTIFACT_GRANT_USES, WORK_ARTIFACT_MAX_BYTES_PER_IDENTITY,
-};
+use crate::mesh::work::constants::WORK_ARTIFACT_MAX_BYTES_PER_IDENTITY;
 use crate::mesh::work::store::VersionedDoc;
 use crate::mesh::{decode_hex, hex_lower, mesh_cache_dir, redact_hashes};
 use crate::utils::fs::{EXCLUSIVE_LOCK_WAIT, ExclusiveLock, create_private_dir_all};
+use crate::worker_run::protocol::WorkerTaskId;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -34,8 +34,6 @@ pub(crate) const WORK_ARTIFACTS_MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 const ARTIFACTS_DOC: VersionedDoc<ArtifactIndexFile> =
     VersionedDoc::new(NOUN, NOUN, Remedy::Cache, WORK_ARTIFACTS_MAX_BYTES);
-
-const ARTIFACT_GRANT_USES: u32 = WORK_ARTIFACT_GRANT_USES as u32;
 
 /// What a file part adds to the encoded `parts` array beside its name, reference and
 /// inline bytes: its keys, size, hash and their headers, rounded up.
@@ -66,6 +64,12 @@ pub(crate) struct ArtifactRow {
     pub grant_id: Option<String>,
     /// Unix seconds.
     pub expires_at: u64,
+    /// Whether this file is the manifest listing the task's rows marked `in_manifest`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub manifest: bool,
+    /// Whether the reply names this file only in its manifest.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_manifest: bool,
 }
 
 impl ArtifactRow {
@@ -107,6 +111,8 @@ pub(crate) enum Placement {
     Reference,
     /// Granted and named in the reply's content, with no part of its own.
     Listed,
+    /// Granted and named only in the manifest file the reply's content names.
+    Manifest,
     Left,
 }
 
@@ -115,18 +121,31 @@ pub(crate) struct Plan {
     /// One per offered file, in offer order.
     pub placements: Vec<Placement>,
     pub listed: Vec<WirePath>,
+    /// Set when any file is placed `Manifest`.
+    pub manifest: Option<Manifest>,
+}
+
+/// The file, under the session dir as `name` and on the wire as `path`, that lists the
+/// `count` granted files a reply's content had no room to name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Manifest {
+    pub name: WirePath,
+    pub path: WirePath,
+    pub count: usize,
 }
 
 /// Where each of `offered` goes, in order: inline while it fits the inline caps, else a
 /// reference part while the reply has room for one, else listed by path while
-/// `listing(..)` stays within `listing_budget` characters, else left out. A file in a
-/// reserved directory, or with no wire path under the work root, is left out.
+/// `content_tail(..)` stays within `listing_budget` characters, else in the manifest of
+/// task `task`. A file in a reserved directory, or with no wire path under the work root,
+/// is left out.
 pub(crate) fn plan(
     area: &WorkArea,
+    task: &str,
     offered: &[Offered],
     limits: &PartLimits,
     listing_budget: usize,
-) -> Plan {
+) -> Result<Plan> {
     let mut room = PartRoom::new(limits);
     let mut plan = Plan::default();
     for offer in offered {
@@ -145,13 +164,60 @@ pub(crate) fn plan(
                     Placement::Listed
                 } else {
                     plan.listed.pop();
-                    Placement::Left
+                    Placement::Manifest
                 }
             }
         };
         plan.placements.push(placement);
     }
-    plan
+    let count = plan
+        .placements
+        .iter()
+        .filter(|placement| **placement == Placement::Manifest)
+        .count();
+    if count == 0 {
+        return Ok(plan);
+    }
+    let name = manifest_name(area, task, offered)?;
+    let mut manifest = Manifest {
+        path: area.share_path(&name)?,
+        name,
+        count,
+    };
+    // The sentence naming the manifest takes room the listing had, so the last listed
+    // files move into the manifest until both fit.
+    while content_tail(&plan.listed, Some(&manifest)).chars().count() > listing_budget
+        && let Some(at) = plan
+            .placements
+            .iter()
+            .rposition(|placement| *placement == Placement::Listed)
+    {
+        plan.listed.pop();
+        plan.placements[at] = Placement::Manifest;
+        manifest.count += 1;
+    }
+    plan.manifest = Some(manifest);
+    Ok(plan)
+}
+
+/// `artifacts-<task>.txt`, or `artifacts-<task>-list.txt` when the first is offered or
+/// already in the session dir, so a file the run wrote is neither overwritten nor sent
+/// under the same name twice.
+fn manifest_name(area: &WorkArea, task: &str, offered: &[Offered]) -> Result<WirePath> {
+    let task = WorkerTaskId::parse(task)?;
+    for name in [
+        format!("artifacts-{}.txt", task.as_str()),
+        format!("artifacts-{}-list.txt", task.as_str()),
+    ] {
+        let name = WirePath::parse(&name)?;
+        let offered = offered.iter().any(|offer| offer.name == name);
+        let free = fs::symlink_metadata(area.session_dir().join(name.to_relative_path()))
+            .is_err_and(|err| err.kind() == io::ErrorKind::NotFound);
+        if !offered && free {
+            return Ok(name);
+        }
+    }
+    bail!("The work session already holds both files the artifact manifest could go to")
 }
 
 /// The sentence a reply's content names `listed` by, empty when there are none.
@@ -161,6 +227,25 @@ pub(crate) fn listing(listed: &[WirePath]) -> String {
     }
     let paths: Vec<&str> = listed.iter().map(WirePath::as_str).collect();
     format!("{LISTED_LEAD} {}", paths.join(", "))
+}
+
+/// What a reply's content ends with for its granted files that have no part: the
+/// `listing(..)` of `listed`, then a sentence naming `manifest` when there is one.
+pub(crate) fn content_tail(listed: &[WirePath], manifest: Option<&Manifest>) -> String {
+    let listing = listing(listed);
+    let Some(manifest) = manifest else {
+        return listing;
+    };
+    let files = match manifest.count {
+        1 => "1 more file is".to_string(),
+        count => format!("{count} more files are"),
+    };
+    let sentence = format!("{files} listed by path in {}.", manifest.path.as_str());
+    if listing.is_empty() {
+        sentence
+    } else {
+        format!("{listing}. {sentence}")
+    }
 }
 
 /// What one reply has left for file parts, as `OutboundPeer::with_parts` counts it.
@@ -211,11 +296,13 @@ impl PartRoom {
     }
 }
 
-/// The parts one reply carries, and the granted files it only names, by wire path.
+/// The parts one reply carries, the granted files it only names, by wire path, and the
+/// manifest listing the granted files it had no room to name.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub(crate) struct Published {
     pub parts: Vec<RawPart>,
     pub listed: Vec<WirePath>,
+    pub manifest: Option<Manifest>,
 }
 
 /// One task's files and who they go to.
@@ -227,6 +314,8 @@ pub(crate) struct Publication<'a> {
     pub limits: &'a PartLimits,
     /// How long the grants last and the rows are kept.
     pub retention: Duration,
+    /// How many fetches each grant allows.
+    pub grant_uses: u32,
     pub listing_budget: usize,
     pub now: SystemTime,
     pub gate: &'a PublishGate,
@@ -276,11 +365,24 @@ impl PublishGate {
 #[derive(Debug, Default)]
 struct Evicted {
     rows: Vec<ArtifactRow>,
-    /// How many of `rows` went for the byte cap rather than their age.
-    over_cap: usize,
+    /// How many of `rows`, and how many bytes, went for the byte cap rather than their
+    /// age, by identity.
+    over_cap: BTreeMap<String, (usize, u64)>,
     /// Paths of `rows` no remaining row names, whose files may go with them.
     unnamed: HashSet<String>,
 }
+
+/// The rows of one requester identity that went for the byte cap rather than their age.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EarlyEviction {
+    /// As the rows' paths spell it, so unchecked.
+    pub identity: String,
+    pub count: usize,
+    pub bytes: u64,
+}
+
+/// Told, after an eviction in which rows went for the byte cap, what went per identity.
+pub(crate) type EvictionObserver = Box<dyn Fn(&[EarlyEviction]) + Send + Sync>;
 
 impl ArtifactIndexFile {
     /// Drops the rows whose grants lapsed by `now`, then each identity's oldest rows while
@@ -306,7 +408,12 @@ impl ArtifactIndexFile {
             if over {
                 *total -= row.bytes;
                 evicted.rows.push(row.clone());
-                evicted.over_cap += 1;
+                let (count, bytes) = evicted
+                    .over_cap
+                    .entry(row.identity().to_string())
+                    .or_default();
+                *count += 1;
+                *bytes = bytes.saturating_add(row.bytes);
             }
             !over
         });
@@ -326,6 +433,7 @@ pub(crate) struct ArtifactIndex {
     dir: PathBuf,
     work_root: PathBuf,
     byte_cap: u64,
+    observer: Option<EvictionObserver>,
 }
 
 impl ArtifactIndex {
@@ -336,7 +444,13 @@ impl ArtifactIndex {
             dir: mesh_cache_dir(cache_dir).join("work"),
             work_root: work_root.to_path_buf(),
             byte_cap: WORK_ARTIFACT_MAX_BYTES_PER_IDENTITY,
+            observer: None,
         }
+    }
+
+    pub(crate) fn with_observer(mut self, observer: EvictionObserver) -> Self {
+        self.observer = Some(observer);
+        self
     }
 
     #[cfg(test)]
@@ -361,16 +475,18 @@ impl ArtifactIndex {
     }
 
     /// The parts for `publication`'s task. The first call places `offered` by `plan`,
-    /// grants each file that is not inline to the requesting destination for
-    /// `WORK_ARTIFACT_GRANT_USES` fetches until the retention ends, and records a row per
-    /// file; a file that vanished or became a link is skipped. A call for a task that
-    /// already has rows grants nothing and rebuilds the parts from its rows, taking the
-    /// bytes of a held file from `offered`. Either way the rows past their retention and
-    /// the requester's oldest rows past the byte cap go, other than this task's.
+    /// writes the manifest when the plan has one, grants it and each file that is not
+    /// inline to the requesting destination for `publication.grant_uses` fetches until the
+    /// retention ends, and records a row per file; a file that vanished or became a link
+    /// is skipped. A call for a task that already has rows grants nothing and rebuilds
+    /// the parts from its rows, taking the bytes of a held file from `offered`. Either
+    /// way the rows past their retention and the requester's oldest rows past the byte
+    /// cap go, other than this task's.
     /// This task's own rows still go once their retention ends, so a reply resent after
     /// that carries none of those files; that is logged as a warning with only a count.
     /// When the index cannot be written, or `publication.gate` is cancelled before the
-    /// write, the grants this call made are revoked and the index is left as it was.
+    /// write, the grants this call made are revoked, the manifest it wrote is removed and
+    /// the index is left as it was.
     pub(crate) fn publish(
         &self,
         publication: &Publication<'_>,
@@ -379,13 +495,13 @@ impl ArtifactIndex {
     ) -> Result<Published> {
         let task = publication.task;
         let gate = publication.gate;
-        let mut granted = Vec::new();
+        let mut made = Made::default();
         let committed = self.commit(|doc| {
             if gate.is_cancelled() {
                 bail!("The publish was cancelled");
             }
             if !doc.artifacts.iter().any(|row| row.task == task) {
-                let rows = self.new_rows(publication, offered, grants, &mut granted)?;
+                let rows = self.new_rows(publication, offered, grants, &mut made)?;
                 doc.artifacts.extend(rows);
             }
             let evicted = doc.evict(unix_secs(publication.now), self.byte_cap, Some(task));
@@ -403,9 +519,7 @@ impl ArtifactIndex {
         let (rows, evicted) = match committed {
             Ok(committed) => committed,
             Err(err) => {
-                for id in &granted {
-                    revoke_logged(grants, id, publication.destination);
-                }
+                made.take_back(grants, publication.destination);
                 return Err(err);
             }
         };
@@ -425,22 +539,34 @@ impl ArtifactIndex {
         Ok(self.retire(evicted, grants))
     }
 
-    /// Pushes the id of each grant it makes onto `granted` as soon as it is made, so a
-    /// later failure can take them back.
+    /// Notes each grant and the manifest on `made` as soon as it is made, so a later
+    /// failure can take them back.
     fn new_rows(
         &self,
         publication: &Publication<'_>,
         offered: &[Offered],
         grants: &GrantStore,
-        granted: &mut Vec<String>,
+        made: &mut Made,
     ) -> Result<Vec<ArtifactRow>> {
         let plan = plan(
             publication.area,
+            publication.task,
             offered,
             publication.limits,
             publication.listing_budget,
-        );
+        )?;
         let expires_at = unix_secs(publication.now).saturating_add(publication.retention.as_secs());
+        let row = |path: &WirePath, bytes: &[u8], grant_id: Option<String>| ArtifactRow {
+            task: publication.task.to_string(),
+            destination: publication.destination.to_string(),
+            path: path.as_str().to_string(),
+            bytes: bytes.len() as u64,
+            sha256: hex_lower(&Sha256::digest(bytes)),
+            grant_id,
+            expires_at,
+            manifest: false,
+            in_manifest: false,
+        };
         let mut rows = Vec::new();
         for (offer, placement) in offered.iter().zip(plan.placements) {
             if placement == Placement::Left {
@@ -457,26 +583,32 @@ impl ArtifactIndex {
             let grant_id = if placement == Placement::Inline {
                 None
             } else {
-                let id = grant_id(publication.task, &path);
-                grants.grant(
-                    &id,
-                    publication.destination,
-                    &[path.as_str().to_string()],
-                    Some(publication.retention),
-                    ARTIFACT_GRANT_USES,
-                    publication.now,
-                )?;
-                granted.push(id.clone());
-                Some(id)
+                Some(grant(publication, &path, grants, made)?)
             };
             rows.push(ArtifactRow {
-                task: publication.task.to_string(),
-                destination: publication.destination.to_string(),
-                path: path.as_str().to_string(),
-                bytes: bytes.len() as u64,
-                sha256: hex_lower(&Sha256::digest(&bytes)),
-                grant_id,
-                expires_at,
+                in_manifest: placement == Placement::Manifest,
+                ..row(&path, &bytes, grant_id)
+            });
+        }
+        let listed: Vec<&str> = rows
+            .iter()
+            .filter(|row| row.in_manifest)
+            .map(|row| row.path.as_str())
+            .collect();
+        if let Some(manifest) = plan.manifest
+            && !listed.is_empty()
+        {
+            let bytes = format!("{}\n", listed.join("\n")).into_bytes();
+            let file = publication
+                .area
+                .session_dir()
+                .join(manifest.name.to_relative_path());
+            write_atomically(&file, &bytes)?;
+            made.manifest = Some(file);
+            let grant_id = grant(publication, &manifest.path, grants, made)?;
+            rows.push(ArtifactRow {
+                manifest: true,
+                ..row(&manifest.path, &bytes, Some(grant_id))
             });
         }
         Ok(rows)
@@ -484,7 +616,7 @@ impl ArtifactIndex {
 
     /// The parts `rows` make, placed as `plan` placed them: an inline row is a part when
     /// its bytes still hash as recorded, and a granted row is a reference part while the
-    /// reply has room, else listed.
+    /// reply has room, else listed, unless it is the manifest or in it.
     fn assemble(
         &self,
         rows: &[ArtifactRow],
@@ -493,6 +625,8 @@ impl ArtifactIndex {
     ) -> Result<Published> {
         let mut room = PartRoom::new(limits);
         let mut published = Published::default();
+        let mut manifest = None;
+        let mut in_manifest = 0;
         for row in rows {
             let (path, name, sha256) = self.parse_row(row).with_context(|| {
                 format!(
@@ -523,6 +657,8 @@ impl ArtifactIndex {
                         _ => debug!("A published work artifact changed since it went out"),
                     }
                 }
+                Some(_) if row.manifest => manifest = Some((name, path)),
+                Some(_) if row.in_manifest => in_manifest += 1,
                 Some(_) if room.take_reference(&name, &path) => {
                     published.parts.push(RawPart::File {
                         name: name.as_str().to_string(),
@@ -535,6 +671,11 @@ impl ArtifactIndex {
                 Some(_) => published.listed.push(path),
             }
         }
+        published.manifest = manifest.map(|(name, path)| Manifest {
+            name,
+            path,
+            count: in_manifest,
+        });
         Ok(published)
     }
 
@@ -549,8 +690,8 @@ impl ArtifactIndex {
         Ok((path, name, sha256))
     }
 
-    /// Revokes the grants of `evicted` and removes the files no remaining row names.
-    /// Returns how many rows went.
+    /// Revokes the grants of `evicted`, removes the files no remaining row names and tells
+    /// the observer what went for the byte cap. Returns how many rows went.
     fn retire(&self, evicted: Evicted, grants: &GrantStore) -> usize {
         for row in &evicted.rows {
             if let Some(id) = &row.grant_id {
@@ -560,15 +701,28 @@ impl ArtifactIndex {
                 self.remove_published(row);
             }
         }
-        let expired = evicted.rows.len() - evicted.over_cap;
+        let early: Vec<EarlyEviction> = evicted
+            .over_cap
+            .into_iter()
+            .map(|(identity, (count, bytes))| EarlyEviction {
+                identity,
+                count,
+                bytes,
+            })
+            .collect();
+        let over_cap: usize = early.iter().map(|early| early.count).sum();
+        let expired = evicted.rows.len() - over_cap;
         if expired > 0 {
             debug!("Removed {expired} work artifacts whose retention ended");
         }
-        if evicted.over_cap > 0 {
+        if over_cap > 0 {
             warn!(
                 "Removed {} work artifacts early to keep a requester within {} bytes of artifacts",
-                evicted.over_cap, self.byte_cap
+                over_cap, self.byte_cap
             );
+            if let Some(observer) = &self.observer {
+                observer(&early);
+            }
         }
         evicted.rows.len()
     }
@@ -641,6 +795,49 @@ fn grant_id(task: &str, path: &WirePath) -> String {
     format!("work-artifact-{}", &hex_lower(&digest)[..32])
 }
 
+/// Grants wire path `path` to `publication`'s destination and notes the grant on `made`.
+fn grant(
+    publication: &Publication<'_>,
+    path: &WirePath,
+    grants: &GrantStore,
+    made: &mut Made,
+) -> Result<String> {
+    let id = grant_id(publication.task, path);
+    grants.grant(
+        &id,
+        publication.destination,
+        &[path.as_str().to_string()],
+        Some(publication.retention),
+        publication.grant_uses,
+        publication.now,
+    )?;
+    made.grants.push(id.clone());
+    Ok(id)
+}
+
+/// What a first publish has granted and written so far.
+#[derive(Default)]
+struct Made {
+    grants: Vec<String>,
+    manifest: Option<PathBuf>,
+}
+
+impl Made {
+    fn take_back(&self, grants: &GrantStore, destination: &str) {
+        for id in &self.grants {
+            revoke_logged(grants, id, destination);
+        }
+        if let Some(manifest) = &self.manifest
+            && let Err(err) = fs::remove_file(manifest)
+        {
+            debug!(
+                "A work artifact manifest was not removed: {}",
+                redact_hashes(&err.kind().to_string())
+            );
+        }
+    }
+}
+
 fn revoke_logged(grants: &GrantStore, id: &str, destination: &str) {
     if let Err(err) = grants.revoke(id, destination) {
         warn!(
@@ -666,9 +863,11 @@ mod tests {
     use crate::mesh::test_support::{TempDir, fake_hash, t_epoch};
     use crate::mesh::trust::parse_hash;
     use crate::mesh::work::isolation::{IsolationKind, WorkSessionKey};
+    use std::sync::{Arc, Mutex};
 
     const NOW: u64 = 1_700_000_000;
     const RETENTION: Duration = Duration::from_secs(7 * 86_400);
+    const GRANT_USES: u32 = 3;
     const LISTING_BUDGET: usize = 4_000;
     /// An inline cap no test file fits under, so every file goes by reference.
     const NO_INLINE: PartLimits = PartLimits {
@@ -754,6 +953,7 @@ mod tests {
                 area: &self.area,
                 limits: &self.limits,
                 retention: RETENTION,
+                grant_uses: GRANT_USES,
                 listing_budget: LISTING_BUDGET,
                 now: t_epoch(NOW),
                 gate: &self.gate,
@@ -963,6 +1163,211 @@ mod tests {
             listing(&published.listed),
             format!("{LISTED_LEAD} {}, {}", listed[0], listed[1])
         );
+    }
+
+    /// Every offered file as the wire path a reply names it by: as a reference part,
+    /// listed in the content, or a line of the manifest.
+    fn named_paths(fx: &Fixture, published: &Published, manifest: &str) -> Vec<String> {
+        let mut named: Vec<String> = published
+            .parts
+            .iter()
+            .map(|part| reference(part).to_string())
+            .collect();
+        named.extend(
+            published
+                .listed
+                .iter()
+                .map(|path| path.as_str().to_string()),
+        );
+        let lines = fs::read_to_string(fx.session_file(manifest)).unwrap();
+        named.extend(lines.lines().map(str::to_string));
+        named
+    }
+
+    fn many_files(fx: &Fixture) -> Vec<Offered> {
+        for n in 0..80 {
+            fx.write(&format!("out/f{n:03}.txt"), b"xx");
+        }
+        fx.collected()
+    }
+
+    #[test]
+    fn files_past_the_content_listing_go_in_a_granted_manifest_the_same_every_time() {
+        let mut fx = Fixture::new("artifacts-manifest");
+        fx.limits = NO_INLINE;
+        let offered = many_files(&fx);
+
+        let published = fx.publish("t1", &offered).unwrap();
+
+        let manifest = published.manifest.clone().unwrap();
+        assert_eq!(manifest.path.as_str(), fx.share_path("artifacts-t1.txt"));
+        assert_eq!(published.parts.len(), MAX_PARTS);
+        assert!(!published.listed.is_empty());
+        let tail = content_tail(&published.listed, Some(&manifest));
+        assert!(tail.chars().count() <= LISTING_BUDGET, "{tail}");
+        assert!(
+            tail.ends_with(&format!(
+                ". {} more files are listed by path in {}.",
+                manifest.count,
+                manifest.path.as_str()
+            )),
+            "{tail}"
+        );
+        let every: Vec<String> = offered
+            .iter()
+            .map(|offer| fx.share_path(offer.name.as_str()))
+            .collect();
+        let named = named_paths(&fx, &published, "artifacts-t1.txt");
+        assert_eq!(named, every);
+        assert_eq!(
+            manifest.count,
+            every.len() - MAX_PARTS - published.listed.len()
+        );
+        assert_eq!(fx.grant_ids().len(), every.len() + 1);
+        assert_eq!(fx.publish("t1", &fx.collected()).unwrap(), published);
+
+        let set = work_root_share_set(&fx.tmp.path.join("config"), &fx.tmp.path.join("cache"));
+        let in_manifest = &named[MAX_PARTS + published.listed.len()..];
+        for path in in_manifest
+            .iter()
+            .map(String::as_str)
+            .chain([manifest.path.as_str()])
+        {
+            assert!(
+                served_on_grant(
+                    &set,
+                    &fx.grants,
+                    &fx.identity,
+                    &fx.destination,
+                    path,
+                    t_epoch(NOW + 60)
+                ),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_manifest_name_the_run_used_is_kept_and_the_manifest_goes_beside_it() {
+        let mut fx = Fixture::new("artifacts-manifest-taken");
+        fx.limits = NO_INLINE;
+        fx.write("artifacts-t1.txt", b"the run's own list");
+        let offered = many_files(&fx);
+
+        let published = fx.publish("t1", &offered).unwrap();
+
+        let manifest = published.manifest.clone().unwrap();
+        assert_eq!(
+            manifest.path.as_str(),
+            fx.share_path("artifacts-t1-list.txt")
+        );
+        assert_eq!(
+            fs::read(fx.session_file("artifacts-t1.txt")).unwrap(),
+            b"the run's own list"
+        );
+        let every: Vec<String> = offered
+            .iter()
+            .map(|offer| fx.share_path(offer.name.as_str()))
+            .collect();
+        assert_eq!(named_paths(&fx, &published, "artifacts-t1-list.txt"), every);
+    }
+
+    #[test]
+    fn a_publish_with_both_manifest_names_taken_is_refused_and_grants_nothing() {
+        let mut fx = Fixture::new("artifacts-manifest-both-taken");
+        fx.limits = NO_INLINE;
+        fx.write("artifacts-t1.txt", b"one");
+        fx.write("artifacts-t1-list.txt", b"two");
+        let offered = many_files(&fx);
+
+        let err = fx.publish("t1", &offered).unwrap_err();
+
+        assert!(format!("{err:#}").contains("artifact manifest"), "{err:#}");
+        assert!(fx.grant_ids().is_empty());
+        assert!(fx.rows().is_empty());
+        assert_eq!(
+            fs::read(fx.session_file("artifacts-t1.txt")).unwrap(),
+            b"one"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_manifest_written_for_an_index_that_cannot_be_written_is_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut fx = Fixture::new("artifacts-manifest-save-fails");
+        fx.limits = NO_INLINE;
+        fx.publish("t0", &[]).unwrap();
+        let offered = many_files(&fx);
+        let dir = fx.index.path().parent().unwrap().to_path_buf();
+        let writable = fs::metadata(&dir).unwrap().permissions();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+
+        let published = fx.publish("t1", &offered);
+
+        fs::set_permissions(&dir, writable).unwrap();
+        assert!(published.is_err());
+        assert!(fx.grant_ids().is_empty());
+        assert!(!fx.session_file("artifacts-t1.txt").exists());
+    }
+
+    type Recorded = Arc<Mutex<Vec<Vec<EarlyEviction>>>>;
+
+    fn recording(fx: &mut Fixture) -> Recorded {
+        let recorded = Recorded::default();
+        let sink = Arc::clone(&recorded);
+        fx.index = ArtifactIndex::new(&fx.tmp.path.join("cache"), &fx.work_root())
+            .with_byte_cap(10)
+            .with_observer(Box::new(move |evictions: &[EarlyEviction]| {
+                sink.lock().unwrap().push(evictions.to_vec());
+            }));
+        recorded
+    }
+
+    #[test]
+    fn an_early_eviction_tells_the_observer_once_with_the_count_and_bytes_per_identity() {
+        let mut fx = capped("artifacts-cap-observed");
+        let recorded = recording(&mut fx);
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            fx.write(name, b"123456");
+        }
+        fx.publish("t1", &fx.offer(&["a.txt", "b.txt", "c.txt"]))
+            .unwrap();
+        assert!(recorded.lock().unwrap().is_empty());
+
+        fx.index.evict_over_cap(&fx.grants, t_epoch(NOW)).unwrap();
+
+        let early = EarlyEviction {
+            identity: fx.identity.clone(),
+            count: 2,
+            bytes: 12,
+        };
+        assert_eq!(*recorded.lock().unwrap(), [vec![early]]);
+
+        fx.write("d.txt", b"123456");
+        fx.publish("t2", &fx.offer(&["d.txt"])).unwrap();
+        let early = EarlyEviction {
+            identity: fx.identity.clone(),
+            count: 1,
+            bytes: 6,
+        };
+        assert_eq!(recorded.lock().unwrap().last(), Some(&vec![early]));
+    }
+
+    #[test]
+    fn rows_that_only_lapsed_tell_the_observer_nothing() {
+        let mut fx = capped("artifacts-lapsed-unobserved");
+        let recorded = recording(&mut fx);
+        fx.write("a.txt", b"123");
+        fx.publish("t1", &fx.offer(&["a.txt"])).unwrap();
+
+        let lapse = NOW + RETENTION.as_secs();
+        assert_eq!(
+            fx.index.evict_over_cap(&fx.grants, t_epoch(lapse)).unwrap(),
+            1
+        );
+
+        assert!(recorded.lock().unwrap().is_empty());
     }
 
     #[test]

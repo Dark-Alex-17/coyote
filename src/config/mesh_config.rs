@@ -5,7 +5,7 @@ use crate::mesh::mesh_cache_dir;
 use crate::mesh::message::PEER_REQUEST_TIMEOUT;
 use crate::mesh::request::DEFAULT_LINK_TIMEOUT;
 use crate::mesh::work::constants::{
-    WORK_ARTIFACT_GRANT_TTL_SECS, WORK_MAX_COST_PER_WINDOW_DEFAULT,
+    WORK_ARTIFACT_GRANT_TTL_SECS, WORK_ARTIFACT_GRANT_USES, WORK_MAX_COST_PER_WINDOW_DEFAULT,
     WORK_MAX_QUEUED_PER_IDENTITY_DEFAULT, WORK_MAX_TOKENS_PER_WINDOW_DEFAULT, WORK_QUEUE_MAX,
     WORK_RUN_TIMEOUT_DEFAULT_SECS, WORK_SESSION_TTL_SECS,
 };
@@ -48,6 +48,7 @@ pub const DEFAULT_WORKER_MAX_TOKENS_PER_DAY: u64 = WORK_MAX_TOKENS_PER_WINDOW_DE
 pub const DEFAULT_WORKER_MAX_COST_USD_PER_DAY: f64 = WORK_MAX_COST_PER_WINDOW_DEFAULT;
 pub const DEFAULT_WORKER_RUN_TIMEOUT_SECS: u64 = WORK_RUN_TIMEOUT_DEFAULT_SECS;
 pub const DEFAULT_WORKER_ARTIFACT_RETENTION_DAYS: u64 = WORK_ARTIFACT_GRANT_TTL_SECS / SECS_PER_DAY;
+pub const DEFAULT_WORKER_ARTIFACT_GRANT_USES: u32 = WORK_ARTIFACT_GRANT_USES as u32;
 pub const DEFAULT_WORKER_SESSION_TTL_DAYS: u64 = WORK_SESSION_TTL_SECS / SECS_PER_DAY;
 pub const WORKER_PROFILES_MAX: usize = 16;
 pub const WORKER_PROFILE_NAME_MAX_CHARS: usize = 32;
@@ -292,6 +293,8 @@ pub struct WorkerConfig {
     pub run_timeout_secs: u64,
     /// Days a finished task's artifacts stay fetchable.
     pub artifact_retention_days: u64,
+    /// Fetches each grant made for a task's artifacts allows; at least 1.
+    pub artifact_grant_uses: u32,
     /// Days a task session is kept after its last task.
     pub session_ttl_days: u64,
     /// The profiles a task may name, each name used once.
@@ -310,6 +313,7 @@ impl Default for WorkerConfig {
             max_cost_usd_per_day: DEFAULT_WORKER_MAX_COST_USD_PER_DAY,
             run_timeout_secs: DEFAULT_WORKER_RUN_TIMEOUT_SECS,
             artifact_retention_days: DEFAULT_WORKER_ARTIFACT_RETENTION_DAYS,
+            artifact_grant_uses: DEFAULT_WORKER_ARTIFACT_GRANT_USES,
             session_ttl_days: DEFAULT_WORKER_SESSION_TTL_DAYS,
             profiles: Vec::new(),
         }
@@ -437,6 +441,7 @@ pub enum WorkerConfigError {
     MaxCostOutOfRange {
         cost: String,
     },
+    ArtifactGrantUsesZero,
 }
 
 impl fmt::Display for WorkerConfigError {
@@ -509,6 +514,9 @@ impl fmt::Display for WorkerConfigError {
                 f,
                 "mesh.worker.max_cost_usd_per_day is {cost}, which is out of range; use 0 (no ceiling) or a positive amount"
             ),
+            Self::ArtifactGrantUsesZero => f.write_str(
+                "mesh.worker.artifact_grant_uses is 0, which is out of range; use 1 or more",
+            ),
         }
     }
 }
@@ -530,6 +538,9 @@ impl WorkerConfig {
             return Err(WorkerConfigError::MaxCostOutOfRange {
                 cost: cost.to_string(),
             });
+        }
+        if self.artifact_grant_uses == 0 {
+            return Err(WorkerConfigError::ArtifactGrantUsesZero);
         }
         let count = self.profiles.len();
         if count > WORKER_PROFILES_MAX {
@@ -2125,6 +2136,27 @@ mod tests {
             );
             assert!(err.contains(&expected), "{rendered}: {err}");
         }
+    }
+
+    #[test]
+    fn artifact_grant_uses_defaults_to_three_and_refuses_zero() {
+        assert_eq!(WorkerConfig::default().artifact_grant_uses, 3);
+        let cfg: Config =
+            serde_yaml::from_str("mesh:\n  worker:\n    artifact_grant_uses: 5\n").unwrap();
+        assert_eq!(cfg.mesh.worker.artifact_grant_uses, 5);
+        cfg.mesh.worker.validate().unwrap();
+        let mesh = MeshConfig {
+            enabled: true,
+            worker: WorkerConfig {
+                artifact_grant_uses: 0,
+                ..WorkerConfig::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            mesh.validate(true).unwrap_err().to_string(),
+            "mesh.worker.artifact_grant_uses is 0, which is out of range; use 1 or more"
+        );
     }
 
     #[test]

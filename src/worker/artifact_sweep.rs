@@ -85,15 +85,17 @@ mod tests {
     use crate::mesh::trust::parse_hash;
     use crate::mesh::wire_path::WirePath;
     use crate::mesh::work::area::WorkArea;
-    use crate::mesh::work::artifacts::{Offered, Publication, PublishGate};
+    use crate::mesh::work::artifacts::{EarlyEviction, Offered, Publication, PublishGate};
     use crate::mesh::work::isolation::{IsolationKind, WorkSessionKey};
     use std::fs;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
 
     /// Long enough that no test sees a second tick.
     const NEVER_AGAIN: Duration = Duration::from_secs(3_600);
 
     struct Fixture {
-        _tmp: TempDir,
+        tmp: TempDir,
         destination: String,
         area: WorkArea,
         index: Arc<ArtifactIndex>,
@@ -118,7 +120,7 @@ mod tests {
             Self {
                 index: Arc::new(ArtifactIndex::new(&cache_dir, &work_root)),
                 grants: Arc::new(GrantStore::new(&cache_dir, "inst")),
-                _tmp: tmp,
+                tmp,
                 destination,
                 area,
             }
@@ -136,6 +138,7 @@ mod tests {
                     inline_max_bytes: 1,
                 },
                 retention: Duration::from_secs(3_600),
+                grant_uses: 3,
                 listing_budget: 4_000,
                 now,
                 gate: &PublishGate::default(),
@@ -152,6 +155,10 @@ mod tests {
 
         fn grant_count(&self) -> usize {
             self.grants.list().unwrap().len()
+        }
+
+        fn cache_dir(&self) -> PathBuf {
+            self.tmp.path.join("cache")
         }
     }
 
@@ -180,6 +187,45 @@ mod tests {
             .await
             .expect("the first sweep retires the lapsed artifact");
         assert!(fx.area.session_dir().join("new.txt").exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sweep_that_evicts_over_the_byte_cap_tells_the_observer_once() {
+        let fx = Fixture::new("artifact-sweep-over-cap");
+        fx.publish("one", "one.txt", SystemTime::now());
+        fx.publish("two", "two.txt", SystemTime::now());
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&recorded);
+        let cache_dir = fx.cache_dir();
+        let capped = Arc::new(
+            ArtifactIndex::new(
+                &cache_dir,
+                &WorkerConfig::default().work_root_in(&cache_dir),
+            )
+            .with_byte_cap(10)
+            .with_observer(Box::new(move |evictions: &[EarlyEviction]| {
+                sink.lock().unwrap().push(evictions.to_vec());
+            })),
+        );
+
+        let work = async {
+            while recorded.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let swept = sweeping_every(capped, Arc::clone(&fx.grants), NEVER_AGAIN, work);
+
+        tokio::time::timeout(Duration::from_secs(5), swept)
+            .await
+            .expect("the first sweep evicts over the byte cap");
+        let early = EarlyEviction {
+            identity: fake_hash(0x1a),
+            count: 1,
+            bytes: 8,
+        };
+        assert_eq!(*recorded.lock().unwrap(), [vec![early]]);
+        assert!(!fx.area.session_dir().join("one.txt").exists());
+        assert!(fx.area.session_dir().join("two.txt").exists());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
