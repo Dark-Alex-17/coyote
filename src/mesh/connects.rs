@@ -259,6 +259,22 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_clears_the_row_from_the_file_a_fresh_store_reads() {
+        let tmp = TempDir::new("connects-answered-fresh");
+        let pending = PendingConnects::load(&tmp.path);
+        let writer = ConnectStore::new(&tmp.path);
+        writer.record(row(&"aa".repeat(16), None)).unwrap();
+        writer.record(row(&"bb".repeat(16), None)).unwrap();
+
+        pending.on_answered(&"aa".repeat(16));
+
+        assert_eq!(
+            destinations(&ConnectStore::new(&tmp.path)),
+            ["bb".repeat(16)]
+        );
+    }
+
+    #[test]
     fn a_second_connect_to_the_same_session_replaces_its_row() {
         let tmp = TempDir::new("connects-replace");
         let store = ConnectStore::new(&tmp.path);
