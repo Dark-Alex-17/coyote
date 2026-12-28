@@ -558,10 +558,10 @@ fn the_sandbox_first_run_asks_no_mesh_question() {
     assert_eq!(stubs.calls(), "", "a service tool ran");
 }
 
-/// Without a terminal the first run refuses before writing anything, as before: no
-/// config, no mesh question, no pointer.
+/// Without a terminal the first run refuses before writing anything: no config, no mesh
+/// question, no pointer.
 #[test]
-fn a_non_terminal_first_run_is_unchanged() {
+fn a_non_terminal_first_run_refuses_before_writing() {
     use std::process::Stdio;
     for args in [&["--add-client"][..], &["hello"][..]] {
         let install = Probe::fresh("coyote-mesh-first-run", "notty");

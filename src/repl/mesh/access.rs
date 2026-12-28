@@ -825,16 +825,13 @@ pub(crate) const UNTRUSTED_REQUEST_LISTED: &str =
     "A request from it to be trusted is listed by .mesh access requests again.";
 
 /// Ends any wait on a reply code to the session or user `hash`, in the list under the
-/// running node's cache dir or, with the mesh off, the configured one. The untrust or
-/// block stands either way, so a list that could not be rewritten is a warning.
+/// running node's cache dir. The untrust or block stands either way, so a list that
+/// could not be rewritten is a warning.
 fn forget_pending_connect(ctx: &RequestContext, hash: &str) {
-    let cache_dir = ctx
-        .app
-        .mesh
-        .get()
-        .map(|runtime| runtime.cache_dir().to_path_buf())
-        .unwrap_or_else(|| MeshPaths::from_env().cache_dir);
-    if let Err(err) = ConnectStore::new(&cache_dir).forget(hash) {
+    let Some(runtime) = ctx.app.mesh.get() else {
+        return;
+    };
+    if let Err(err) = ConnectStore::new(runtime.cache_dir()).forget(hash) {
         err_text(&format!(
             "The wait for them to accept your reply code could not be cleared, so `.mesh people list` may still show it: {err:#}."
         ));

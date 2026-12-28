@@ -83,10 +83,9 @@ pub(crate) struct MailboxFacts {
     pub seen_current: usize,
 }
 
-/// The facts `diagnose` reads, taken now from `runtime`'s state. One question goes to the
-/// local mesh service, a quick read, so the reading is fresh when it answers and is the
-/// last one that did otherwise. `wider` is read by the caller, `None` counting as no
-/// entry added.
+/// The facts `diagnose` reads, taken now from `runtime`'s state. One quick question goes
+/// to the local mesh service: the reading is fresh when it answers, else the last one
+/// that did. `wider` is read by the caller, `None` counting as no entry added.
 pub(crate) async fn local_facts(
     runtime: Option<&MeshRuntime>,
     enabled_in_config: bool,
