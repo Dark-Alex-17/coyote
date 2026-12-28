@@ -937,7 +937,7 @@
     max_input_tokens: 262144
     input_price: 0.0
     output_price: 0.0
-    cache_read_price: 0.034
+    cache_read_price: 0.025
     max_output_tokens: 32768
     supports_vision: true
     supports_function_calling: true
@@ -8178,8 +8178,8 @@
   - name: amazon/ergo-1.0:batch
     type: chat
     max_input_tokens: 1048576
-    input_price: 0.485
-    output_price: 1.466
+    input_price: 0.5
+    output_price: 1.337
     cache_read_price: 0.015
     max_output_tokens: 131072
     supports_function_calling: true
@@ -8970,10 +8970,10 @@
   - name: deepseek/deepseek-v4.1-flash-1017
     type: chat
     max_input_tokens: 1048576
-    input_price: 0.04
-    output_price: 0.3
-    cache_read_price: 0.0111
-    max_output_tokens: 943718
+    input_price: 0.098
+    output_price: 0.294
+    cache_read_price: 0.0029
+    max_output_tokens: 393216
     supports_vision: true
     supports_function_calling: true
   - name: deepseek/deepseek-v4.1-flash-1017:batch
@@ -9006,8 +9006,8 @@
   - name: deepseek/deepseek-v4.1-flash-1214:batch
     type: chat
     max_input_tokens: 1048576
-    input_price: 0.02
-    output_price: 0.115
+    input_price: 0.023
+    output_price: 0.135
     cache_read_price: 0.001
     max_output_tokens: 943718
     supports_vision: true
@@ -9566,9 +9566,9 @@
   - name: google/gemma-4-31b-it
     type: chat
     max_input_tokens: 262144
-    input_price: 0.069
-    output_price: 0.116
-    cache_read_price: 0.034
+    input_price: 0.049
+    output_price: 0.082
+    cache_read_price: 0.025
     max_output_tokens: 16384
     supports_vision: true
     supports_function_calling: true
@@ -9926,9 +9926,9 @@
   - name: minimax/minimax-m3.1-flash
     type: chat
     max_input_tokens: 1048576
-    input_price: 0.15
-    output_price: 0.6
-    cache_read_price: 0.015
+    input_price: 0.075
+    output_price: 0.3
+    cache_read_price: 0.0075
     max_output_tokens: 524288
     supports_vision: true
     supports_function_calling: true
@@ -10320,9 +10320,9 @@
   - name: nvidia/nemotron-3.5-lightning
     type: chat
     max_input_tokens: 262144
-    input_price: 0.025
-    output_price: 0.1
-    cache_read_price: 0.005
+    input_price: 0.05
+    output_price: 0.16
+    cache_read_price: 0.01
     max_output_tokens: 235929
     supports_function_calling: true
     supports_structured_output: true
@@ -11997,9 +11997,9 @@
   - name: qwen/qwen3.8-27b
     type: chat
     max_input_tokens: 1024000
-    input_price: 0.04
-    output_price: 2.3
-    cache_read_price: 0.02
+    input_price: 0.06
+    output_price: 1.96
+    cache_read_price: 0.059
     max_output_tokens: 235929
     supports_vision: true
     supports_function_calling: true
