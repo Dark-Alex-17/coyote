@@ -48,6 +48,7 @@ import math
 import os
 import re
 import signal
+import socketserver
 import sys
 import threading
 import time
@@ -287,6 +288,17 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
 
+class LoopbackServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer without the reverse lookup HTTPServer.server_bind
+    does for its server_name, which no handler here reads. On macOS that
+    lookup of 127.0.0.1 can stall for seconds, past record.sh's wait for the
+    port file."""
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--scenario", required=True)
@@ -298,7 +310,7 @@ def main():
     if args.log:
         Handler.log_file = open(args.log, "a", buffering=1, encoding="utf-8")
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = LoopbackServer(("127.0.0.1", 0), Handler)
     server.daemon_threads = True
     with open(args.port_file + ".part", "w", encoding="utf-8") as f:
         f.write(str(server.server_address[1]))

@@ -2176,6 +2176,17 @@ mod tests {
         }
     }
 
+    /// Whether every run for the sender `identity` (hex) has given its reservation
+    /// back. A run posts its reply before it drops the reservation, so a test that
+    /// sends that sender's next job waits for both, or the job is refused as a second
+    /// run in flight.
+    fn slot_back(app: &AppState, identity: &str) -> bool {
+        app.mesh
+            .limits()
+            .window_of(identity, Instant::now())
+            .is_none_or(|window| window.in_flight == 0)
+    }
+
     fn peer_of(envelope: &crate::supervisor::mailbox::Envelope) -> &PeerMessage {
         match &envelope.payload {
             EnvelopePayload::Peer(message) => message,
@@ -11611,9 +11622,10 @@ mod tests {
         .into_iter()
         .enumerate()
         {
+            let identity = job.message.source_identity.clone();
             assert!(runner.accept(job).is_ok());
             wait_until("the reply to land", || {
-                idle.count("envoy replied:") == n + 1
+                idle.count("envoy replied:") == n + 1 && slot_back(&app, &identity)
             })
             .await;
         }
@@ -11691,9 +11703,10 @@ mod tests {
         .into_iter()
         .enumerate()
         {
+            let identity = job.message.source_identity.clone();
             assert!(runner.accept(job).is_ok());
             wait_until("the reply to land", || {
-                idle.count("envoy replied:") == n + 1
+                idle.count("envoy replied:") == n + 1 && slot_back(&app, &identity)
             })
             .await;
         }
@@ -11777,9 +11790,10 @@ mod tests {
             .into_iter()
             .enumerate()
             {
+                let identity = job.message.source_identity.clone();
                 assert!(runner.accept(job).is_ok());
                 wait_until("the reply to land", || {
-                    idle.count("envoy replied:") == n + 1
+                    idle.count("envoy replied:") == n + 1 && slot_back(&app, &identity)
                 })
                 .await;
             }
@@ -11826,9 +11840,10 @@ mod tests {
             .into_iter()
             .enumerate()
             {
+                let identity = job.message.source_identity.clone();
                 assert!(runner.accept(job).is_ok());
                 wait_until("the reply to land", || {
-                    idle.count("envoy replied:") == n + 1
+                    idle.count("envoy replied:") == n + 1 && slot_back(&app, &identity)
                 })
                 .await;
             }
@@ -12490,9 +12505,10 @@ mod tests {
         .into_iter()
         .enumerate()
         {
+            let identity = job.message.source_identity.clone();
             assert!(runner.accept(job).is_ok());
             wait_until("the reply to land", || {
-                idle.count("envoy replied:") == n + 1
+                idle.count("envoy replied:") == n + 1 && slot_back(&app, &identity)
             })
             .await;
         }
@@ -13418,9 +13434,10 @@ mod tests {
         .into_iter()
         .enumerate()
         {
+            let identity = job.message.source_identity.clone();
             assert!(runner.accept(job).is_ok());
             wait_until("the reply to land", || {
-                idle.count("envoy replied:") == n + 1
+                idle.count("envoy replied:") == n + 1 && slot_back(&app, &identity)
             })
             .await;
         }
@@ -13481,9 +13498,10 @@ mod tests {
         .into_iter()
         .enumerate()
         {
+            let identity = job.message.source_identity.clone();
             assert!(runner.accept(job).is_ok());
             wait_until("the reply to land", || {
-                idle.count("envoy replied:") == n + 1
+                idle.count("envoy replied:") == n + 1 && slot_back(&app, &identity)
             })
             .await;
         }
@@ -13550,9 +13568,10 @@ mod tests {
             let idle = RecordingIdleSink::attach(app);
             let runner = EnvoyRunner::start_with(Arc::clone(app), drive);
             for (n, job) in jobs.into_iter().enumerate() {
+                let identity = job.message.source_identity.clone();
                 assert!(runner.accept(job).is_ok());
                 wait_until("the reply to land", || {
-                    idle.count("envoy replied:") == n + 1
+                    idle.count("envoy replied:") == n + 1 && slot_back(app, &identity)
                 })
                 .await;
             }
@@ -13761,9 +13780,10 @@ mod tests {
         .into_iter()
         .enumerate()
         {
+            let identity = job.message.source_identity.clone();
             assert!(runner.accept(job).is_ok());
             wait_until("the reply to land", || {
-                idle.count("envoy replied:") == n + 1
+                idle.count("envoy replied:") == n + 1 && slot_back(&app, &identity)
             })
             .await;
         }
@@ -13825,9 +13845,10 @@ mod tests {
         .into_iter()
         .enumerate()
         {
+            let identity = job.message.source_identity.clone();
             assert!(runner.accept(job).is_ok());
             wait_until("the reply to land", || {
-                idle.count("envoy replied:") == n + 1
+                idle.count("envoy replied:") == n + 1 && slot_back(&app, &identity)
             })
             .await;
         }
