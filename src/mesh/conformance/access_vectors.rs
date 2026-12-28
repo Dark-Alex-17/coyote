@@ -1424,6 +1424,7 @@ fn the_requester_collects_the_decision_under_the_access_id() -> Result<(), Strin
             state: PendingState::Open,
             reply: None,
             kind: CorrelationKind::Ask,
+            profile: None,
         })
         .map_err(|err| err.to_string())?;
 

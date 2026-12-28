@@ -4915,6 +4915,7 @@ mod tests {
                 state,
                 reply: None,
                 kind: CorrelationKind::Ask,
+                profile: None,
             },
             reply: None,
         }
@@ -10810,6 +10811,7 @@ mod tests {
                                 state: PendingState::Open,
                                 reply: None,
                                 kind: CorrelationKind::Ask,
+                                profile: None,
                             })
                             .unwrap();
                         let named_temp = |ctx: &RequestContext| {
@@ -10958,6 +10960,7 @@ mod tests {
                             state: PendingState::Open,
                             reply: None,
                             kind: CorrelationKind::Ask,
+                            profile: None,
                         };
                         temp_slot
                             .correlations()
@@ -14197,6 +14200,7 @@ mod tests {
                             state: PendingState::Open,
                             reply: None,
                             kind: CorrelationKind::Ask,
+                            profile: None,
                         })
                         .unwrap();
                     let store = ctx
@@ -14311,6 +14315,7 @@ mod tests {
                             state: PendingState::Open,
                             reply: None,
                             kind: CorrelationKind::Ask,
+                            profile: None,
                         })
                         .unwrap();
                     started
@@ -14450,6 +14455,7 @@ mod tests {
                             state: PendingState::Open,
                             reply: None,
                             kind: CorrelationKind::Ask,
+                            profile: None,
                         })
                         .unwrap();
                     ctx.app
@@ -14641,6 +14647,7 @@ mod tests {
                             state: PendingState::Open,
                             reply: None,
                             kind: CorrelationKind::Ask,
+                            profile: None,
                         })
                         .unwrap();
                     ctx.app
@@ -19266,6 +19273,7 @@ mod tests {
                                 state: PendingState::Open,
                                 reply: None,
                                 kind: CorrelationKind::Ask,
+                                profile: None,
                             })
                             .unwrap();
                         memory.remember_pending_access(
@@ -24064,6 +24072,7 @@ mod tests {
                             state: PendingState::Open,
                             reply: None,
                             kind: CorrelationKind::Ask,
+                            profile: None,
                         })
                         .unwrap();
                     assert_eq!(
@@ -24588,6 +24597,7 @@ mod tests {
                             state: PendingState::Open,
                             reply: None,
                             kind: CorrelationKind::Ask,
+                            profile: None,
                         })
                         .unwrap();
                     assert_eq!(
@@ -34989,13 +34999,31 @@ mod tests {
                         .collect()
                 }
 
-                async fn state_of(fx: &mut PeerFixture, id: &str) -> String {
+                async fn task_column(fx: &mut PeerFixture, id: &str, column: usize) -> String {
                     let listed = out_of(&mut fx.ctx, ".mesh task list").await.unwrap();
                     table_rows(&listed)
                         .into_iter()
                         .find(|row| row[0] == id)
-                        .unwrap_or_else(|| panic!("no {id} row in {listed}"))[3]
+                        .unwrap_or_else(|| panic!("no {id} row in {listed}"))[column]
                         .clone()
+                }
+
+                async fn profile_of(fx: &mut PeerFixture, id: &str) -> String {
+                    task_column(fx, id, 2).await
+                }
+
+                async fn state_of(fx: &mut PeerFixture, id: &str) -> String {
+                    task_column(fx, id, 3).await
+                }
+
+                /// The one task id that `before` does not hold.
+                fn new_task_id(fx: &PeerFixture, before: &[String]) -> String {
+                    let added: Vec<String> = task_ids(fx)
+                        .into_iter()
+                        .filter(|id| !before.contains(id))
+                        .collect();
+                    assert_eq!(added.len(), 1, "{added:?}");
+                    added[0].clone()
                 }
 
                 /// A task to a session whose card lists `work` carries the profile, the
@@ -35041,6 +35069,8 @@ mod tests {
                         assert_eq!(ids.len(), 1, "{ids:?}");
                         let id = ids[0].clone();
                         assert!(out.contains(&format!("Task {id}: ")), "{out}");
+                        let filed = fx.ctx.app.mesh.correlations().get(&id).unwrap();
+                        assert_eq!(filed.record.profile.as_deref(), Some("coding"));
 
                         assert_eq!(state_of(&mut fx, &id).await, "sent");
                         reply_from_stub(&fx, &id, Disposition::Accepted, None);
@@ -35067,6 +35097,79 @@ mod tests {
                         assert_eq!(state_of(&mut fx, &refused).await, "failed");
                         let listed = out_of(&mut fx.ctx, ".mesh task list").await.unwrap();
                         assert!(listed.contains("refused: invalid_params"), "{listed}");
+                        assert_eq!(profile_of(&mut fx, &id).await, "coding");
+                        assert_eq!(profile_of(&mut fx, &refused).await, "-");
+                        fx.stop().await;
+                    });
+                }
+
+                /// The profile a task went out with, from the REPL or from the model's
+                /// `mesh__send`, is read back from the instance's pending file when the
+                /// node restarts, so the list still shows it; a task sent without one
+                /// shows `-`.
+                #[test]
+                #[serial]
+                fn task_profiles_listed_after_a_session_restart() {
+                    use crate::function::mesh::handle_mesh_tool;
+
+                    let _guard = TestConfigDirGuard::new("repl-mesh-task-profile-restart");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install(&[]);
+                    run_async(async {
+                        let mut fx = PeerFixture::new("repl-mesh-task-profile-restart").await;
+                        remember_card(&fx, &["message", "work"], Some(coding_offer()));
+                        let to = fx.stub.destination_hex();
+
+                        out_of(
+                            &mut fx.ctx,
+                            &format!(
+                                ".mesh task send {to} \"fix the build\" --profile coding --param repo=coyote --yes"
+                            ),
+                        )
+                        .await
+                        .unwrap();
+                        let from_repl = new_task_id(&fx, &[]);
+                        let sent = handle_mesh_tool(
+                            &mut fx.ctx,
+                            "mesh__send",
+                            &json!({
+                                "to": to,
+                                "kind": "task",
+                                "message": "run the tests",
+                                "profile": "coding",
+                                "params": {"repo": "coyote"},
+                            }),
+                        )
+                        .await
+                        .unwrap();
+                        assert_eq!(sent["status"], "sent", "{sent}");
+                        let from_model = new_task_id(&fx, std::slice::from_ref(&from_repl));
+                        out_of(
+                            &mut fx.ctx,
+                            &format!(
+                                ".mesh task send {to} \"review it\" --param repo=coyote --yes"
+                            ),
+                        )
+                        .await
+                        .unwrap();
+                        let unprofiled = new_task_id(&fx, &[from_repl.clone(), from_model.clone()]);
+                        let expected = [
+                            (from_repl.as_str(), "coding"),
+                            (from_model.as_str(), "coding"),
+                            (unprofiled.as_str(), "-"),
+                        ];
+                        for (id, profile) in expected {
+                            assert_eq!(profile_of(&mut fx, id).await, profile, "{id}");
+                        }
+
+                        assert!(fx.ctx.app.mesh.stop().await.unwrap());
+                        assert!(task_ids(&fx).is_empty());
+                        fx.started.restart_on(fx.stub.port()).await;
+                        fx.ctx.app.mesh.install(fx.started.runtime.clone()).unwrap();
+
+                        for (id, profile) in expected {
+                            assert_eq!(profile_of(&mut fx, id).await, profile, "{id}");
+                        }
                         fx.stop().await;
                     });
                 }
@@ -37569,6 +37672,7 @@ mod tests {
                             state: PendingState::Open,
                             reply: None,
                             kind: CorrelationKind::Ask,
+                            profile: None,
                         })
                         .unwrap();
                 }
@@ -37820,6 +37924,7 @@ mod tests {
                         state: PendingState::Open,
                         reply: None,
                         kind: CorrelationKind::Ask,
+                        profile: None,
                     };
                     let row = QuestionRow::outbound(&record, "bob".to_string());
                     let listing = |at: SystemTime| {
@@ -37865,6 +37970,7 @@ mod tests {
                             state: PendingState::Open,
                             reply: None,
                             kind: CorrelationKind::Ask,
+                            profile: None,
                         })
                         .unwrap();
                 }
@@ -39824,6 +39930,7 @@ mod tests {
                                     state: PendingState::Open,
                                     reply: None,
                                     kind: CorrelationKind::Ask,
+                                    profile: None,
                                 })
                                 .unwrap();
                         };
@@ -40844,6 +40951,7 @@ mod tests {
                             state: crate::mesh::pending::PendingState::Open,
                             reply: None,
                             kind: crate::mesh::pending::CorrelationKind::Message,
+                            profile: None,
                         })
                         .unwrap();
                     PeerMessage::fixture()
@@ -41370,6 +41478,7 @@ mod tests {
                                 state: PendingState::Open,
                                 reply: None,
                                 kind: CorrelationKind::Ask,
+                                profile: None,
                             })
                             .unwrap();
 
@@ -41548,6 +41657,7 @@ mod tests {
                                 state: PendingState::Open,
                                 reply: None,
                                 kind: CorrelationKind::Ask,
+                                profile: None,
                             })
                             .unwrap();
                         let envoy = RecordingEnvoy::new(true, true);
@@ -41642,6 +41752,7 @@ mod tests {
                                 state: PendingState::Open,
                                 reply: None,
                                 kind: CorrelationKind::Ask,
+                                profile: None,
                             })
                             .unwrap();
                         let envoy = RecordingEnvoy::new(true, true);

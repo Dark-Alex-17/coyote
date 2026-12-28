@@ -5767,6 +5767,7 @@ fn only_a_reply_or_task_notice_another_session_owns_is_left_on_the_node() {
                     state,
                     reply: None,
                     kind,
+                    profile: None,
                 },
                 now,
             )

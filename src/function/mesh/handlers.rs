@@ -515,6 +515,7 @@ pub(super) async fn handle_send(
             question: message,
             now: SystemTime::now(),
             timeout: DEFAULT_COLLECT_TIMEOUT,
+            profile: optional_str(args, "profile"),
         })),
         // Only a session whose user is known can answer a task this node collects.
         (SendKind::Task, None) => {
@@ -690,6 +691,7 @@ pub(super) async fn handle_ask(
                     question: message,
                     now,
                     timeout,
+                    profile: None,
                 })),
                 to: &destination,
                 out: &out,

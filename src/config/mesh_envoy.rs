@@ -10714,6 +10714,7 @@ mod tests {
                 state: PendingState::Open,
                 reply: None,
                 kind: CorrelationKind::Ask,
+                profile: None,
             })
             .unwrap();
 
@@ -10829,6 +10830,7 @@ mod tests {
                 state: PendingState::Open,
                 reply: None,
                 kind: CorrelationKind::Ask,
+                profile: None,
             })
             .unwrap();
 

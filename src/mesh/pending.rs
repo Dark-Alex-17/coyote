@@ -115,7 +115,8 @@ impl CorrelationKind {
 /// keeps the version because a line written without it still loads: `reply` is such a
 /// field, skipped when `None`, and a line without one loads as a question not yet
 /// answered; `kind` is another, skipped for a question, so a line without one loads as
-/// a question.
+/// a question; `profile` is a third, skipped when `None`, so a line without one loads as
+/// a task that named no profile.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PendingRecord {
@@ -143,6 +144,9 @@ pub(crate) struct PendingRecord {
     /// answer waits to be collected.
     #[serde(default, skip_serializing_if = "CorrelationKind::is_ask")]
     pub kind: CorrelationKind,
+    /// The profile a task was sent with, when the sender named one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
 }
 
 pub(crate) const PENDING_STORE: Store = Store {
@@ -1369,6 +1373,7 @@ mod tests {
             state,
             reply: None,
             kind: CorrelationKind::Ask,
+            profile: None,
         }
     }
 
@@ -4007,6 +4012,67 @@ mod tests {
                 ("q-open", PendingState::Open, CorrelationKind::Ask),
             ]
         );
+    }
+
+    #[test]
+    fn a_task_profile_is_written_only_when_named_and_an_old_line_loads_without_one() {
+        let tmp = TempDir::new("pending-no-profile");
+        let store = PendingStore::new(&tmp.path, "inst");
+        fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        fs::write(
+            store.path(),
+            concat!(
+                r#"{"version":2,"id":"t-old","#,
+                r#""peer_destination":"abababababababababababababababab","#,
+                r#""peer_identity":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd","#,
+                r#""thread":"t-old","question":"fix the build","#,
+                r#""sent_at":"1970-01-01T00:16:40Z","timeout_at":"1970-01-01T00:17:10Z","#,
+                r#""state":"open","kind":"task"}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let listed = store.list(t_epoch(1_100)).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].kind, CorrelationKind::Task);
+        assert_eq!(listed[0].profile, None);
+
+        let unnamed = serde_json::to_value(&listed[0]).unwrap();
+        assert!(unnamed.get("profile").is_none(), "{unnamed}");
+
+        let named = PendingRecord {
+            profile: Some("notes".to_string()),
+            ..listed[0].clone()
+        };
+        let line = serde_json::to_string(&named).unwrap();
+        assert!(line.contains(r#""profile":"notes""#), "{line}");
+        assert_eq!(serde_json::from_str::<PendingRecord>(&line).unwrap(), named);
+    }
+
+    #[test]
+    fn a_task_profile_survives_a_reopen() {
+        let tmp = TempDir::new("pending-task-profile-reopen");
+        let now = SystemTime::now();
+        let first = Correlations::new();
+        first
+            .attach_store(PendingStore::new(&tmp.path, "inst"), now)
+            .unwrap();
+        first
+            .open(PendingRecord {
+                profile: Some("notes".to_string()),
+                ..task("t1", now)
+            })
+            .unwrap();
+        first.open(task("t2", now)).unwrap();
+        drop(first);
+
+        let second = Correlations::new();
+        second
+            .attach_store(PendingStore::new(&tmp.path, "inst"), now)
+            .unwrap();
+        let profile_of = |id: &str| second.get(id).unwrap().record.profile;
+        assert_eq!(profile_of("t1").as_deref(), Some("notes"));
+        assert_eq!(profile_of("t2"), None);
     }
 
     fn a_closing_disposition_ends_the_question(disposition: Disposition, retry_after: u32) {

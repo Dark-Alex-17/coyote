@@ -2902,6 +2902,7 @@ fn sent_task() -> PendingRecord {
         state: PendingState::Open,
         reply: None,
         kind: CorrelationKind::Task,
+        profile: None,
     }
 }
 

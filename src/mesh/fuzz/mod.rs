@@ -532,6 +532,7 @@ fn fuzz_codec_corpus_files_carrying_wire_identifiers_are_built_from_the_live_con
             state: PendingState::Open,
             reply: None,
             kind: CorrelationKind::Ask,
+            profile: None,
         };
         let mut object = serde_json::to_value(&record).unwrap();
         object["later_field"] = serde_json::Value::from("refused");
