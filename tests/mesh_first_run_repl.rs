@@ -221,6 +221,19 @@ fn wait_for_exit(session: &mut Target) -> String {
     String::from_utf8_lossy(rest.before()).into_owned()
 }
 
+/// Kills the coyote in `session` and reaps it. The pty is read to its end before the
+/// wait: on macOS a dying process closes its terminal only once the output it left
+/// unread has drained, so a wait with that output still queued never returns.
+fn kill_and_reap(session: &mut Target) {
+    let pid = session.get_process().pid().as_raw();
+    let _ = std::process::Command::new("kill")
+        .args(["-9", &pid.to_string()])
+        .status();
+    session.set_expect_timeout(Some(Duration::from_secs(30)));
+    let _ = session.expect(Eof);
+    let _ = session.get_process().wait();
+}
+
 /// No at the mesh question prints the pointer to `.mesh setup` and leaves the template's
 /// `mesh:` block alone.
 #[test]
@@ -490,11 +503,7 @@ fn a_plain_first_run_asks_the_mesh_question_before_the_repl_and_the_tui() {
         wait_for_text(&mut session, POINTER);
         thread::sleep(Duration::from_secs(3));
         let state = session.get_process().status();
-        let pid = session.get_process().pid().as_raw();
-        let _ = std::process::Command::new("kill")
-            .args(["-9", &pid.to_string()])
-            .status();
-        let _ = session.get_process().wait();
+        kill_and_reap(&mut session);
         assert!(
             matches!(state, Ok(expectrl::process::unix::WaitStatus::StillAlive)),
             "{ui}: startup did not go on after the pointer: {state:?}"
@@ -536,11 +545,7 @@ fn the_sandbox_first_run_asks_no_mesh_question() {
         }
     }
     let tail = support::pty::utf8_text(&seen);
-    let pid = session.get_process().pid().as_raw();
-    let _ = std::process::Command::new("kill")
-        .args(["-9", &pid.to_string()])
-        .status();
-    let _ = session.get_process().wait();
+    kill_and_reap(&mut session);
     assert!(
         config_path(&install).exists(),
         "the sandbox wizard wrote no config"
