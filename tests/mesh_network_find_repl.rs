@@ -25,7 +25,7 @@
 //! scripted per test and logging every call. The rnsd config lives under a temp `HOME`.
 //! The interface check talks to a stand-in rnsd RPC listener (python3's
 //! `multiprocessing.connection`, the handshake rnsd itself uses, keyed by the config's
-//! `rpc_key`) that lists the `[[...]]` blocks of the config as online interfaces; the two
+//! `rpc_key`) that lists the `[[...]]` blocks of the config as online interfaces; the
 //! tests that need it are skipped with a note when no python3 is installed.
 //!
 //! **Unix only**, for the same reasons as `mesh_autostart_repl.rs`.

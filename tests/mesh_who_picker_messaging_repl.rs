@@ -430,7 +430,7 @@ fn plant_envoy_memory(probe: &Probe, peer: &Peer) -> std::path::PathBuf {
     index
 }
 
-/// Spec: after a pick the line is re-read with the full address in front, so text given
+/// After a pick the line is re-read with the full address in front, so text given
 /// in quotes is kept and only the confirmation follows; no text prompt.
 #[test]
 fn send_with_quoted_text_picks_then_confirms_the_given_text() {
@@ -458,7 +458,7 @@ fn send_with_quoted_text_picks_then_confirms_the_given_text() {
     exit_clean(&mut session);
 }
 
-/// Spec: with only flags on the line the target is picked, then the text is asked for.
+/// With only flags on the line the target is picked, then the text is asked for.
 /// Typed text is sent as typed: a quote or `--attach` inside it cannot change parsing.
 /// A blank answer sends nothing.
 #[test]
@@ -525,7 +525,7 @@ fn tempfile_in(probe: &Probe, name: &str) -> std::path::PathBuf {
     path
 }
 
-/// Spec: send's candidates are sessions seen and trusted, with neither the session nor
+/// Send's candidates are sessions seen and trusted, with neither the session nor
 /// its user blocked, newest first.
 #[test]
 fn send_candidates_are_newest_first_and_skip_blocked_sessions_and_users() {
@@ -576,7 +576,7 @@ fn send_candidates_are_newest_first_and_skip_blocked_sessions_and_users() {
     exit_clean(&mut session);
 }
 
-/// Spec: a bare files request picks the session, then asks for the paths; Esc there
+/// A bare files request picks the session, then asks for the paths; Esc there
 /// returns to the prompt with nothing asked.
 #[test]
 fn bare_request_picks_then_asks_for_paths_and_esc_asks_nothing() {
@@ -597,7 +597,7 @@ fn bare_request_picks_then_asks_for_paths_and_esc_asks_nothing() {
     exit_clean(&mut session);
 }
 
-/// Spec: a bare `.mesh session name` offers the sessions seen, then asks for the label;
+/// A bare `.mesh session name` offers the sessions seen, then asks for the label;
 /// a blank answer writes nothing.
 #[test]
 fn bare_session_name_picks_a_session_then_asks_the_label() {
@@ -629,7 +629,7 @@ fn bare_session_name_picks_a_session_then_asks_the_label() {
     exit_clean(&mut session);
 }
 
-/// Spec: a bare envoy memory forget offers the users the envoy remembers (never an
+/// A bare envoy memory forget offers the users the envoy remembers (never an
 /// "all" entry); Esc forgets nothing, a pick forgets that user.
 #[test]
 fn bare_envoy_memory_forget_offers_remembered_users() {
@@ -692,7 +692,7 @@ fn optional_who_verbs_get_no_picker() {
     exit_clean(&mut session);
 }
 
-/// Spec U7: with no candidates (mesh on, nothing seen) or with the mesh off, every bare
+/// With no candidates (mesh on, nothing seen) or with the mesh off, every bare
 /// verb prints its usage and asks nothing.
 #[test]
 fn no_candidates_or_mesh_off_prints_the_usage() {
