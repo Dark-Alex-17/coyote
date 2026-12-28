@@ -2811,6 +2811,69 @@ mod tests {
         );
     }
 
+    /// Of two `work` keys only the first is read: a valid one ahead of a malformed one is
+    /// the offer, and a malformed one ahead of a valid one leaves the card without work.
+    #[test]
+    fn a_repeated_work_key_reads_as_its_first_occurrence() {
+        let twice = |first: Value, second: Value| {
+            StatusCard::from_value(
+                &maximal_card()
+                    .encode(&[("work".to_string(), first), ("work".to_string(), second)]),
+            )
+            .unwrap()
+        };
+
+        let valid_first = twice(appendix_d_work(), Value::from("coding"));
+        assert_eq!(
+            valid_first.work,
+            Some(WorkOffer {
+                profiles: appendix_d_profiles()
+            })
+        );
+
+        let malformed_first = twice(Value::from("coding"), appendix_d_work());
+        assert_eq!(malformed_first, maximal_card());
+    }
+
+    /// The whole card of the spec's worked example, `caps` naming `work` and the `work`
+    /// sub-map after it, decodes and re-encodes to the identical msgpack value. The
+    /// encoder writes `work` as an extra field of a served card, so the re-encoding goes
+    /// through `ServedCard` the way the status provider serves it; the example's keys are
+    /// laid out in the encoder's order, so key order is part of what is compared.
+    #[test]
+    fn the_appendix_d_card_round_trips_to_the_identical_value() {
+        let original = string_map(vec![
+            ("v", Value::from(STATUS_CARD_VERSION)),
+            ("display_name", Value::from("Alex")),
+            (
+                "state",
+                string_map(vec![
+                    ("code", Value::from(STATE_IDLE)),
+                    ("since_secs", Value::from(1_789_999_000u64)),
+                ]),
+            ),
+            (
+                "caps",
+                Value::Array(vec![Value::from("fetch"), Value::from("work")]),
+            ),
+            ("work", appendix_d_work()),
+            ("served_at_secs", Value::from(1_790_000_000u64)),
+        ]);
+
+        let card = StatusCard::from_value(&original).unwrap();
+        let offer = card.work.clone().expect("the example offers work");
+        assert_eq!(offer.profiles, appendix_d_profiles());
+        assert_eq!(card.caps, vec!["fetch".to_string(), "work".to_string()]);
+        let served = ServedCard {
+            card: StatusCard { work: None, ..card },
+            extra_fields: work_card_field(&offer.profiles).into_iter().collect(),
+        };
+
+        let reencoded = served.to_value();
+        assert_eq!(reencoded, original);
+        assert_eq!(packed(&reencoded), packed(&original));
+    }
+
     /// A card string is a msgpack `str` holding UTF-8 and nothing else: `bin`, or a `str`
     /// whose bytes are not UTF-8, is not a string to a required-type key.
     #[test]

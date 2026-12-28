@@ -8,7 +8,7 @@ use crate::mesh::message::wire::{
     decode_received_peer_lxmf_with, from_received_body_with, is_cancel_notice, kept_fields,
     received_reply,
 };
-use crate::mesh::pending::sibling_owner;
+use crate::mesh::pending::{sibling_owner, sibling_task_owner};
 use crate::mesh::propagation_fetch::{Delivery, HoldPolicy, InboundMessage, InboundSink};
 use crate::mesh::request::{
     AdmittedRequest, Handler, RefusalCode, Reply, Settlement, redact_hashes, short,
@@ -545,10 +545,12 @@ impl InboundSink for PeerRouting<'_> {
 
 /// The propagation node keeps one mailbox per identity, so every session of it fetches
 /// the same held messages. A reply to a question another session asked, or in a thread
-/// another session had, is that session's: it is left on the node for it, as
-/// `pending::sibling_owner` decides from the sessions' own files on `cache_dir`. Every
-/// other message, a reply this session owns and a reply no session owns are taken here
-/// as before.
+/// another session had, is that session's, and so is a message naming a task another
+/// session sent and still awaits, which is how a worker's progress notice arrives: each
+/// is left on the node for its session, as `pending::sibling_owner` and
+/// `pending::sibling_task_owner` decide from the sessions' own files on `cache_dir`.
+/// Every other message, one this session owns and one no session owns are taken here as
+/// before.
 pub(crate) struct RepliesForOtherSessions {
     pub cache_dir: PathBuf,
     pub instance_id: String,
@@ -559,22 +561,38 @@ impl HoldPolicy for RepliesForOtherSessions {
         let PeerLxmf::Peer(peer) = decode_peer_lxmf(message) else {
             return None;
         };
-        if peer.kind != PeerKind::Reply {
-            return None;
-        }
         let in_reply_to = peer.in_reply_to.as_deref()?;
-        let owner = sibling_owner(
-            &self.cache_dir,
-            &self.instance_id,
-            in_reply_to,
-            peer.thread.as_deref(),
-            &message.source_identity_hash,
-            SystemTime::now(),
-        )?;
-        Some(format!(
-            "session {}, whose question or thread reply {} answers",
-            short(&owner),
-            peer.id
-        ))
+        match peer.kind {
+            PeerKind::Reply => {
+                let owner = sibling_owner(
+                    &self.cache_dir,
+                    &self.instance_id,
+                    in_reply_to,
+                    peer.thread.as_deref(),
+                    &message.source_identity_hash,
+                    SystemTime::now(),
+                )?;
+                Some(format!(
+                    "session {}, whose question or thread reply {} answers",
+                    short(&owner),
+                    peer.id
+                ))
+            }
+            PeerKind::Message => {
+                let owner = sibling_task_owner(
+                    &self.cache_dir,
+                    &self.instance_id,
+                    in_reply_to,
+                    &message.source_identity_hash,
+                    SystemTime::now(),
+                )?;
+                Some(format!(
+                    "session {}, whose task message {} reports on",
+                    short(&owner),
+                    peer.id
+                ))
+            }
+            _ => None,
+        }
     }
 }

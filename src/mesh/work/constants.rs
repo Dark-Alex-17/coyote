@@ -1,13 +1,5 @@
 //! The work protocol's fixed limits and defaults (spec Appendix B), each defined once.
 
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "no caller until the worker and requester read these limits"
-    )
-)]
-
 pub(crate) const WORK_PROFILE_MAX_CHARS: usize = 32;
 pub(crate) const WORK_PROFILES_MAX: usize = 16;
 pub(crate) const WORK_PARAMS_MAX: usize = 8;
@@ -25,7 +17,6 @@ pub(crate) const WORK_WINDOW_SECS: u64 = 86_400;
 pub(crate) const WORK_RUN_TIMEOUT_DEFAULT_SECS: u64 = 3_600;
 /// Seconds a requester refused for capacity is told to wait.
 pub(crate) const WORK_RETRY_AFTER_CAPACITY: u64 = 600;
-pub(crate) const WORK_PROGRESS_MIN_INTERVAL_SECS: u64 = 60;
 pub(crate) const WORK_CANCEL_GRACE_SECS: u64 = 30;
 pub(crate) const WORK_SESSION_MAX_PER_IDENTITY: usize = 8;
 pub(crate) const WORK_SESSION_TTL_SECS: u64 = 2_592_000;
@@ -136,7 +127,6 @@ mod tests {
         assert_eq!(WORK_WINDOW_SECS, 86_400);
         assert_eq!(WORK_RUN_TIMEOUT_DEFAULT_SECS, 3_600);
         assert_eq!(WORK_RETRY_AFTER_CAPACITY, 600);
-        assert_eq!(WORK_PROGRESS_MIN_INTERVAL_SECS, 60);
         assert_eq!(WORK_CANCEL_GRACE_SECS, 30);
         assert_eq!(WORK_SESSION_MAX_PER_IDENTITY, 8);
         assert_eq!(WORK_SESSION_TTL_SECS, 2_592_000);

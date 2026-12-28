@@ -482,6 +482,31 @@ mod tests {
         }
     }
 
+    /// Puts the process back in the dir it was in when dropped. The cwd is process-global,
+    /// so a test moving it must be `#[serial]`.
+    struct RestoreCwd(PathBuf);
+
+    impl Drop for RestoreCwd {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.0);
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn the_worker_runs_in_its_work_root_creating_it_first() {
+        let tmp = TempDir::new("worker-enter-root");
+        let work_root = tmp.path.join("mesh").join("work");
+        let _restore = RestoreCwd(std::env::current_dir().unwrap());
+
+        enter_work_root(&work_root).unwrap();
+
+        assert_eq!(
+            std::env::current_dir().unwrap().canonicalize().unwrap(),
+            work_root.canonicalize().unwrap()
+        );
+    }
+
     #[test]
     fn a_disabled_worker_refuses_naming_the_setting_before_any_other_check() {
         let tmp = TempDir::new("worker-disabled");

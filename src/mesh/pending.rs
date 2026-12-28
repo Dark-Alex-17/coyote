@@ -395,19 +395,9 @@ pub(crate) fn sibling_owner(
     identity: &str,
     now: SystemTime,
 ) -> Option<String> {
-    let askers: Vec<String> = pending_instances(cache_dir)
-        .into_iter()
-        .filter(|instance_id| {
-            PendingStore::new(cache_dir, instance_id)
-                .list(now)
-                .is_ok_and(|records| {
-                    records.iter().any(|record| {
-                        record.id == in_reply_to
-                            && record.peer_identity.eq_ignore_ascii_case(identity)
-                    })
-                })
-        })
-        .collect();
+    let askers = instances_listing(cache_dir, now, |record| {
+        record.id == in_reply_to && record.peer_identity.eq_ignore_ascii_case(identity)
+    });
     let holders = if askers.is_empty() {
         thread.map_or_else(Vec::new, |thread| {
             instances_holding_thread(cache_dir, thread)
@@ -415,6 +405,47 @@ pub(crate) fn sibling_owner(
     } else {
         askers
     };
+    other_than_own(holders, own_instance_id)
+}
+
+/// The other session of this identity on `cache_dir` whose task `task_id`, sent to
+/// `identity`, is still awaiting its result, when it is not this one's. Unlike
+/// `sibling_owner` there is no thread fallback: only a task record names the owner of a
+/// progress notice, so a message that names nothing else is delivered here as before.
+pub(crate) fn sibling_task_owner(
+    cache_dir: &Path,
+    own_instance_id: &str,
+    task_id: &str,
+    identity: &str,
+    now: SystemTime,
+) -> Option<String> {
+    let senders = instances_listing(cache_dir, now, |record| {
+        record.kind == CorrelationKind::Task
+            && record.state.awaits_reply()
+            && record.id == task_id
+            && record.peer_identity.eq_ignore_ascii_case(identity)
+    });
+    other_than_own(senders, own_instance_id)
+}
+
+/// The instances whose pending store lists a record `names` accepts, sorted; a store that
+/// cannot be read lists nothing.
+fn instances_listing(
+    cache_dir: &Path,
+    now: SystemTime,
+    names: impl Fn(&PendingRecord) -> bool,
+) -> Vec<String> {
+    pending_instances(cache_dir)
+        .into_iter()
+        .filter(|instance_id| {
+            PendingStore::new(cache_dir, instance_id)
+                .list(now)
+                .is_ok_and(|records| records.iter().any(&names))
+        })
+        .collect()
+}
+
+fn other_than_own(holders: Vec<String>, own_instance_id: &str) -> Option<String> {
     if holders
         .iter()
         .any(|instance_id| instance_id == own_instance_id)
@@ -1712,6 +1743,112 @@ mod tests {
                 path.display()
             );
         }
+    }
+
+    /// A cache dir where sibling `inst-a` sent tasks `t-open`, `t-accepted` and
+    /// `t-answered`, asked question `q-ask`, and sent task `t-other` in thread `t-shared`,
+    /// which its sent-threads list also holds; this session, `inst-c`, sent task `t-own`.
+    /// Every record is addressed to the 0xcd identity.
+    fn task_owner_fixture(name: &str) -> (TempDir, SystemTime) {
+        use crate::mesh::sent_threads::SentThreads;
+
+        let tmp = TempDir::new(name);
+        let now = t_epoch(3_000_000);
+        let a = PendingStore::new(&tmp.path, "inst-a");
+        for (id, state) in [
+            ("t-open", PendingState::Open),
+            ("t-accepted", PendingState::Accepted),
+            ("t-answered", PendingState::Answered),
+        ] {
+            a.upsert(
+                PendingRecord {
+                    state,
+                    ..task(id, now)
+                },
+                now,
+            )
+            .unwrap();
+        }
+        a.upsert(record("q-ask", now, PendingState::Open), now)
+            .unwrap();
+        a.upsert(
+            PendingRecord {
+                thread: "t-shared".to_string(),
+                ..task("t-other", now)
+            },
+            now,
+        )
+        .unwrap();
+        SentThreads::open(&tmp.path, "inst-a")
+            .unwrap()
+            .record_sent("t-shared")
+            .unwrap();
+        PendingStore::new(&tmp.path, "inst-c")
+            .upsert(task("t-own", now), now)
+            .unwrap();
+        (tmp, now)
+    }
+
+    fn task_owner(tmp: &TempDir, task_id: &str, identity: &str, now: SystemTime) -> Option<String> {
+        sibling_task_owner(&tmp.path, "inst-c", task_id, identity, now)
+    }
+
+    #[test]
+    fn sibling_task_owner_names_the_sibling_whose_task_awaits_its_result() {
+        let (tmp, now) = task_owner_fixture("pending-task-owner-awaiting");
+        let signer = hex_lower(&[0xcd; 16]);
+        for id in ["t-open", "t-accepted"] {
+            assert_eq!(
+                task_owner(&tmp, id, &signer, now).as_deref(),
+                Some("inst-a"),
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn sibling_task_owner_names_nobody_for_an_answered_task() {
+        let (tmp, now) = task_owner_fixture("pending-task-owner-answered");
+        assert_eq!(
+            task_owner(&tmp, "t-answered", &hex_lower(&[0xcd; 16]), now),
+            None
+        );
+    }
+
+    #[test]
+    fn sibling_task_owner_names_nobody_for_a_task_sent_to_another_identity() {
+        let (tmp, now) = task_owner_fixture("pending-task-owner-stranger");
+        assert_eq!(
+            task_owner(&tmp, "t-open", &hex_lower(&[0xee; 16]), now),
+            None
+        );
+    }
+
+    #[test]
+    fn sibling_task_owner_names_nobody_for_a_task_this_session_sent() {
+        let (tmp, now) = task_owner_fixture("pending-task-owner-own");
+        assert_eq!(
+            task_owner(&tmp, "t-own", &hex_lower(&[0xcd; 16]), now),
+            None
+        );
+    }
+
+    #[test]
+    fn sibling_task_owner_names_nobody_for_a_question_with_that_id() {
+        let (tmp, now) = task_owner_fixture("pending-task-owner-ask");
+        assert_eq!(
+            task_owner(&tmp, "q-ask", &hex_lower(&[0xcd; 16]), now),
+            None
+        );
+    }
+
+    #[test]
+    fn sibling_task_owner_names_nobody_when_only_a_thread_matches() {
+        let (tmp, now) = task_owner_fixture("pending-task-owner-thread");
+        assert_eq!(
+            task_owner(&tmp, "t-shared", &hex_lower(&[0xcd; 16]), now),
+            None
+        );
     }
 
     #[test]
@@ -3552,6 +3689,64 @@ mod tests {
         assert!(!correlations.is_open("t1"));
         assert_eq!(correlations.take_answer("t1"), Some(failed));
         assert_eq!(correlations.take_answer("t1"), None);
+    }
+
+    /// A cancel the requester sends is a message naming the task: it opens and closes no
+    /// correlation, so the task stays open for a cancel and a late answer is still its
+    /// result.
+    #[test]
+    fn a_task_stays_open_after_its_cancel_and_a_late_answer_closes_it_as_the_result() {
+        let correlations = Correlations::new();
+        correlations.open(task("t1", SystemTime::now())).unwrap();
+        correlations.answer("t1", reply_with("t1", Disposition::Accepted, None));
+        assert!(correlations.open_task("t1").is_some());
+        assert!(correlations.is_open("t1"));
+
+        let late = reply_with("t1", Disposition::Answered, None);
+        assert_eq!(
+            correlations.answer("t1", late.clone()),
+            Some(Answered::TaskResult)
+        );
+        assert!(!correlations.is_open("t1"));
+        assert!(correlations.open_task("t1").is_none());
+        assert_eq!(correlations.take_answer("t1"), Some(late));
+    }
+
+    #[test]
+    fn an_answered_or_failed_task_result_survives_a_reopen_until_it_is_collected() {
+        for disposition in [Disposition::Answered, Disposition::Failed] {
+            let tmp = TempDir::new("pending-task-result-reopen");
+            let now = SystemTime::now();
+            let first = Correlations::new();
+            first
+                .attach_store(PendingStore::new(&tmp.path, "inst"), now)
+                .unwrap();
+            first.open(task("t1", now)).unwrap();
+            let result = reply_with("t1", disposition, None);
+            assert_eq!(
+                first.answer("t1", result.clone()),
+                Some(Answered::TaskResult)
+            );
+            drop(first);
+
+            let second = Correlations::new();
+            second
+                .attach_store(PendingStore::new(&tmp.path, "inst"), now)
+                .unwrap();
+            assert_eq!(
+                second.get("t1").map(|correlation| correlation.record.state),
+                Some(PendingState::Answered),
+                "{disposition:?}"
+            );
+            assert_eq!(second.take_answer("t1"), Some(result), "{disposition:?}");
+            drop(second);
+
+            let third = Correlations::new();
+            third
+                .attach_store(PendingStore::new(&tmp.path, "inst"), now)
+                .unwrap();
+            assert_eq!(third.take_answer("t1"), None, "{disposition:?}");
+        }
     }
 
     #[test]
