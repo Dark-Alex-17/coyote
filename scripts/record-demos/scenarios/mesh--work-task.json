@@ -1,0 +1,33 @@
+{
+  "note": "The filmed session grants its own user work, while hidden, and the hidden worker starts once it shows Granted. The session sends the worker a task; the worker's run uses the demo model, which writes notes.md with a tool after a pause, so the task shows accepted before it is answered with that file. The macro is a fixed prompt because the config loader reads a {{prompt}} placeholder as a vault secret.",
+  "config": "save_session: false\nenabled_tools:\n  - write_notes\n",
+  "mesh": {
+    "worker": {
+      "enabled": true,
+      "default_profile": "notes",
+      "profiles": [
+        {"name": "notes", "sandbox": false, "macro": ["Draft the release notes for the next version in notes.md."], "outputs": ["notes.md"]}
+      ]
+    }
+  },
+  "peer": {
+    "mode": "worker",
+    "trigger": "Granted"
+  },
+  "replies": [
+    {
+      "match": "release notes for the next version",
+      "delay_ms": 8000,
+      "tool_calls": [
+        {
+          "name": "write_notes",
+          "arguments": {"text": "# Release notes\n\n- Tables render with aligned columns.\n- Long lines wrap at the window width.\n"}
+        }
+      ]
+    },
+    {
+      "match_tool": "wrote notes.md",
+      "text": "The release notes are in notes.md."
+    }
+  ]
+}
