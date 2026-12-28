@@ -159,7 +159,26 @@ async fn a_numeric_secret_resolves_to_a_number_beside_a_placeholder_profile() {
     let (parsed, missing) = interpolate_config_secrets(&content, dir.vault()).unwrap();
 
     assert!(missing.is_empty(), "{missing:?}");
-    assert_eq!(Config::load_from_str(&parsed).unwrap().max_auto_continues, 7);
+    assert_eq!(
+        Config::load_from_str(&parsed).unwrap().max_auto_continues,
+        7
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[serial]
+async fn a_secret_that_adds_a_profile_fails_instead_of_reaching_a_step() {
+    let dir = VaultedConfigDir::new("macro-secret-reshape");
+    dir.add_secret("EXTRA", "x\n      - name: injected");
+    let content = format!("{PROMPT_PROFILE}        notes: {{{{EXTRA}}}}\n");
+
+    let err = interpolate_config_secrets(&content, dir.vault()).unwrap_err();
+
+    assert!(
+        err.to_string()
+            .starts_with("The global config's worker profiles changed shape"),
+        "{err}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -175,10 +194,29 @@ async fn a_vault_secret_named_like_a_macro_param_stays_out_of_the_macro() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 #[serial]
+async fn a_macro_only_param_is_never_looked_up_in_the_vault() {
+    let _sandbox = EnvVarGuard::unset(SANDBOX_ENV_FLAG);
+    // Every lookup on this vault fails with an error other than NotFound, which aborts the pass.
+    let vault = Vault::sandboxed();
+
+    let (parsed, missing) = interpolate_config_secrets(PROMPT_PROFILE, &vault).unwrap();
+
+    assert!(missing.is_empty(), "{missing:?}");
+    assert_eq!(
+        Config::load_from_str(&parsed).unwrap().mesh.worker.profiles[0].macro_lines,
+        ["{{prompt}}"]
+    );
+    let shared = format!("notes: '{{{{prompt}}}}'\n{PROMPT_PROFILE}");
+    assert!(interpolate_config_secrets(&shared, &vault).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[serial]
 async fn a_missing_secret_named_like_a_macro_param_still_fails_elsewhere() {
     let dir = VaultedConfigDir::new("macro-secret-shared-name");
     dir.add_secret("UNUSED", "x");
-    let yaml = format!("clients:\n  - type: openai\n    api_key: '{{{{prompt}}}}'\n{PROMPT_PROFILE}");
+    let yaml =
+        format!("clients:\n  - type: openai\n    api_key: '{{{{prompt}}}}'\n{PROMPT_PROFILE}");
 
     let err = dir.load(&yaml).await.unwrap_err();
 

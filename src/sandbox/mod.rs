@@ -1795,6 +1795,7 @@ impl CopyPolicy {
     }
 }
 
+/// `copy_config_entries_excluding` with nothing excluded.
 fn copy_config_entries(
     config_dir: &Path,
     config_override: Option<&str>,
