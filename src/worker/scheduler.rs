@@ -1425,6 +1425,7 @@ fn unix_now() -> u64 {
 mod tests {
     use super::super::boxes::fake::{Call, Fake};
     use super::super::fetch_inputs::fake::FakeFetcher;
+    use super::super::intake::WorkIntake;
     use super::runs_bridge::RunStatus;
     use super::runs_bridge::test_support::{TestDaemon, pause_group, read_plan};
     #[cfg(unix)]
@@ -1434,7 +1435,9 @@ mod tests {
     use crate::mesh::events::MeshHooks;
     use crate::mesh::file_share::FetchReply;
     use crate::mesh::hex_lower;
-    use crate::mesh::message::{PEER_CONTENT_MAX_CHARS, PeerKind, RawPart};
+    use crate::mesh::message::{
+        CoreRefusal, IntakeDecision, PEER_CONTENT_MAX_CHARS, PeerKind, PeerVia, RawPart, WorkInbox,
+    };
     use crate::mesh::test_support::work::{
         BOXED_PROFILE, HOST_PROFILE, UNGRANTED_PROFILE, WORK_NOW, WorkPeer, WorkerFixture,
     };
@@ -1999,6 +2002,14 @@ mod tests {
             &self,
             boxes: Arc<Boxes<B>>,
         ) -> Scheduler<B> {
+            self.build(boxes).unwrap()
+        }
+
+        /// A scheduler as a worker starting on this cache dir builds it.
+        fn build<B: BoxRuntime + Send + Sync + 'static>(
+            &self,
+            boxes: Arc<Boxes<B>>,
+        ) -> Result<Scheduler<B>, QueueUnreadable> {
             let cache_dir = self.fixture.cache_dir();
             let work_root = self.fixture.config().work_root_in(&cache_dir);
             Scheduler::new(SchedulerSetup {
@@ -2020,7 +2031,19 @@ mod tests {
                 publish_timeout: WORK_PUBLISH_TIMEOUT,
                 reports: TaskReports::hooks_only(MeshHooks::default()),
             })
-            .unwrap()
+        }
+
+        /// The intake a worker on this cache dir admits tasks through.
+        fn intake(&self) -> WorkIntake {
+            WorkIntake::new(
+                self.fixture.config(),
+                Arc::clone(&self.fixture.trust),
+                self.fixture.profiles(),
+                self.fixture.queue(),
+                self.fixture.cache_dir(),
+                TaskReports::hooks_only(MeshHooks::default()),
+            )
+            .with_sessions_lock(Arc::clone(&self.sessions_lock))
         }
 
         fn paths(&self) -> &RunsPaths {
@@ -4041,6 +4064,69 @@ mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn a_task_from_a_trusted_identity_without_a_work_grant_reaches_no_model_and_creates_no_record()
+     {
+        let driver = Driver::new("scheduler-ungranted").await;
+        let intake = driver.intake();
+        let queue_file = driver.fixture.queue().path();
+        let before = fs::read(&queue_file).ok();
+        let task = driver.fixture.task(
+            &driver.fixture.stranger,
+            "t1",
+            json!({"profile": HOST_PROFILE}),
+        );
+
+        let decision = intake.route(task, driver.fixture.origin(PeerVia::Direct));
+
+        assert_eq!(
+            decision,
+            IntakeDecision::Refuse(CoreRefusal::unknown_kind())
+        );
+        assert_eq!(fs::read(&queue_file).ok(), before);
+        assert_eq!(driver.input("t1"), None);
+        assert!(!work_sessions_path(&driver.fixture.cache_dir()).exists());
+
+        driver.scheduler().tick(WORK_NOW).await.unwrap();
+
+        assert!(driver.runs().await.runs.is_empty());
+        assert!(driver.calls().is_empty());
+        assert!(driver.sender.sent.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn no_run_starts_for_a_task_that_arrived_expired_or_expired_while_queued() {
+        let driver = Driver::new("scheduler-expired-either-way").await;
+        let intake = driver.intake();
+        let origin = driver.fixture.origin(PeerVia::Direct);
+        for (id, expires_at_secs) in [("t1", WORK_NOW - 1), ("t2", WORK_NOW + 5)] {
+            let work = json!({"profile": HOST_PROFILE, "expires_at_secs": expires_at_secs});
+            intake.route(
+                driver.fixture.task(&driver.fixture.requester, id, work),
+                origin,
+            );
+        }
+        assert!(matches!(
+            driver.record("t2").state(),
+            TaskState::Accepted { .. }
+        ));
+
+        driver.scheduler().tick(WORK_NOW + 6).await.unwrap();
+
+        let expired = TerminalOutcome::from(FailureReason::Expired);
+        let mut replies = driver.replies();
+        replies.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut expected: Vec<OutboundPeer> = ["t1", "t2"]
+            .map(|id| terminal_reply(id, id, &expired, "").unwrap())
+            .into();
+        expected.sort_by(|a, b| a.id.cmp(&b.id));
+        assert_eq!(replies, expected);
+        assert!(driver.runs().await.runs.is_empty());
+        assert!(driver.calls().is_empty());
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn the_sweep_sends_each_owed_reply_once_and_retires_one_already_sent() {
         let driver = Driver::new("scheduler-sweep").await;
         let finished = |id: &str, events: Vec<TaskEvent>| {
@@ -4396,6 +4482,109 @@ mod tests {
 
         assert!(driver.runs().await.runs.is_empty());
         assert!(driver.calls().is_empty());
+        assert!(driver.replies().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial]
+    async fn a_queue_gone_unreadable_while_the_worker_runs_warns_the_owner_and_starts_no_run() {
+        install_log_collector();
+        let driver = Driver::new("scheduler-queue-unreadable-warns").await;
+        driver.seed(vec![driver.accepted("t1", HOST_PROFILE)]);
+        driver.save_input("t1", Vec::new());
+        let scheduler = driver.scheduler();
+        fs::write(driver.fixture.queue().path(), "{\"v\": 1, \"tasks\": [").unwrap();
+        let failed = "Work scheduler tick failed";
+        let warned_before = warned(failed);
+
+        scheduler
+            .run(tokio::time::sleep(Duration::from_millis(500)))
+            .await;
+
+        assert!(warned(failed) > warned_before, "{:#?}", warn_snapshot());
+        assert!(driver.runs().await.runs.is_empty());
+        assert!(driver.replies().is_empty());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn after_a_restart_an_unreadable_queue_builds_no_scheduler_and_tells_the_owner_why() {
+        let driver = Driver::new("scheduler-restart-unreadable").await;
+        driver.seed(vec![driver.accepted("t1", HOST_PROFILE)]);
+        driver.save_input("t1", Vec::new());
+        let path = driver.fixture.queue().path();
+        let broken = "{\"v\": 1, \"tasks\": [";
+        fs::write(&path, broken).unwrap();
+
+        let Err(unreadable) = driver.build(Arc::clone(&driver.boxes)) else {
+            panic!("a scheduler was built on an unreadable queue");
+        };
+
+        let told = super::super::queue_refusal(unreadable).to_string();
+        assert!(
+            told.starts_with("The worker does not start on a work queue it cannot parse. "),
+            "{told}"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), broken);
+        assert!(driver.input("t1").is_some());
+        assert!(driver.runs().await.runs.is_empty());
+        assert!(driver.sender.sent.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn after_a_restart_queued_tasks_keep_their_order_one_per_thread() {
+        let driver = Driver::new("scheduler-restart-order").await;
+        let identity = driver.identity(&driver.fixture.requester);
+        runs_bridge::ensure_group(driver.paths(), &identity, 3)
+            .await
+            .unwrap();
+        pause_group(driver.paths(), &identity).await;
+        let behind_tc = advanced(
+            TaskRecord::admit(
+                "td".to_string(),
+                driver.fixture.requester.identity.clone(),
+                driver.fixture.requester.destination.clone(),
+                "th-tc".to_string(),
+                HOST_PROFILE.to_string(),
+                WORK_NOW,
+                None,
+            ),
+            vec![accept()],
+        );
+        driver.seed(vec![
+            driver.accepted("tc", HOST_PROFILE),
+            driver.accepted("ta", HOST_PROFILE),
+            behind_tc,
+            driver.accepted("tb", HOST_PROFILE),
+        ]);
+        for id in ["tc", "ta", "td", "tb"] {
+            driver.save_input(id, Vec::new());
+        }
+
+        driver.scheduler().tick(WORK_NOW + 1).await.unwrap();
+
+        let held: Vec<String> = driver
+            .fixture
+            .queue()
+            .snapshot()
+            .unwrap()
+            .records()
+            .iter()
+            .map(|record| record.id.clone())
+            .collect();
+        assert_eq!(held, ["tc", "ta", "td", "tb"]);
+        let run_ids = ["tc", "ta", "tb"].map(|id| match *driver.record(id).state() {
+            TaskState::Submitted { run_id } => run_id,
+            ref other => panic!("{id}: {other:?}"),
+        });
+        assert!(run_ids.is_sorted_by(|a, b| a < b), "{run_ids:?}");
+        assert!(matches!(
+            driver.record("td").state(),
+            TaskState::Accepted { .. }
+        ));
+        assert_eq!(driver.runs().await.runs.len(), 3);
         assert!(driver.replies().is_empty());
     }
 

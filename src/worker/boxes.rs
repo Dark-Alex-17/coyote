@@ -1,6 +1,7 @@
 //! The sandbox lifecycle of each work session: `ensure` creates the box and probes it
 //! once, `stop` ends a run and stops the box, `remove` deletes it. A `Local` session has
-//! no box, so none of them runs `sbx` for it.
+//! no box, so none of them runs `sbx` for it; its `ensure` stages the owner's config into
+//! the session's state dir instead.
 
 use crate::mesh::work::area::WorkArea;
 use crate::mesh::work::isolation::{Isolation, WorkerBoxName};
@@ -45,6 +46,7 @@ pub(crate) trait BoxRuntime {
     fn kill_in_box(&self, name: &WorkerBoxName, pidfile: &Path) -> Result<KillOutcome>;
     fn stop(&self, name: &WorkerBoxName) -> Result<()>;
     fn remove(&self, name: &WorkerBoxName) -> Result<()>;
+    fn stage_local(&self, state_dir: &Path) -> Result<()>;
 }
 
 pub(crate) struct SbxRuntime;
@@ -68,6 +70,10 @@ impl BoxRuntime for SbxRuntime {
 
     fn remove(&self, name: &WorkerBoxName) -> Result<()> {
         worker_box::remove(name)
+    }
+
+    fn stage_local(&self, state_dir: &Path) -> Result<()> {
+        worker_box::stage_local(state_dir)
     }
 }
 
@@ -94,13 +100,17 @@ impl<R: BoxRuntime> Boxes<R> {
     }
 
     /// Returns the workspace every run in the session must use: the canonical session
-    /// dir a box mounts, or the session dir itself for a `Local` session. A box is
-    /// prepared on every call, which recreates one that never finished setup, and probed
-    /// until a probe finds the run protocol; a box created afresh is probed again. A
-    /// failed probe is a [`BoxNotReady`] naming the image or kit it needs.
+    /// dir a box mounts, or the session dir itself for a `Local` session, whose config is
+    /// staged afresh on every call. A box is prepared on every call, which recreates one
+    /// that never finished setup, and probed until a probe finds the run protocol; a box
+    /// created afresh is probed again. A failed probe is a [`BoxNotReady`] naming the
+    /// image or kit it needs.
     pub(crate) fn ensure(&self, isolation: &Isolation, area: &WorkArea) -> Result<PathBuf> {
         let name = match isolation {
-            Isolation::Local(_) => return Ok(area.session_dir().to_path_buf()),
+            Isolation::Local(state_dir) => {
+                self.runtime.stage_local(state_dir)?;
+                return Ok(area.session_dir().to_path_buf());
+            }
             Isolation::Box(name) => name,
         };
         let Prepared { workspace, created } = self.runtime.prepare(name, area.session_dir())?;
@@ -221,6 +231,9 @@ pub(crate) mod fake {
         /// it was free.
         pub(crate) lock_probed_on_remove: Mutex<Option<Arc<Mutex<()>>>>,
         pub(crate) lock_free_on_remove: Mutex<Vec<bool>>,
+        /// The state dirs of local sessions staged so far; no `sbx` call, so not in `calls`.
+        pub(crate) staged: Mutex<Vec<PathBuf>>,
+        pub(crate) fail_stage: Mutex<bool>,
     }
 
     impl Fake {
@@ -291,6 +304,14 @@ pub(crate) mod fake {
             }
             if let Some(during) = self.on_remove.lock().unwrap().take() {
                 during();
+            }
+            Ok(())
+        }
+
+        fn stage_local(&self, state_dir: &Path) -> Result<()> {
+            self.staged.lock().unwrap().push(state_dir.into());
+            if std::mem::take(&mut *self.fail_stage.lock().unwrap()) {
+                anyhow::bail!("staging failed");
             }
             Ok(())
         }
@@ -514,11 +535,12 @@ mod tests {
     }
 
     #[test]
-    fn a_local_session_runs_in_its_session_dir_and_makes_no_runtime_call() {
+    fn a_local_session_runs_in_its_session_dir_with_its_config_staged_and_no_sbx_call() {
         let mut session = Session::new("boxes-local");
         let state = session.area.session_dir().join("state");
-        session.isolation = Isolation::Local(state);
+        session.isolation = Isolation::Local(state.clone());
 
+        assert_eq!(session.ensure().unwrap(), session.area.session_dir());
         assert_eq!(session.ensure().unwrap(), session.area.session_dir());
         session
             .boxes
@@ -526,6 +548,22 @@ mod tests {
             .unwrap();
         session.boxes.remove(&session.isolation).unwrap();
 
+        assert!(session.calls().is_empty());
+        assert_eq!(
+            *session.boxes.runtime.staged.lock().unwrap(),
+            [state.clone(), state]
+        );
+    }
+
+    #[test]
+    fn a_local_session_whose_staging_fails_gets_no_workspace() {
+        let mut session = Session::new("boxes-local-stage-fails");
+        session.isolation = Isolation::Local(session.area.session_dir().join("state"));
+        *session.boxes.runtime.fail_stage.lock().unwrap() = true;
+
+        let err = session.ensure().unwrap_err();
+
+        assert!(format!("{err:#}").contains("staging failed"), "{err:#}");
         assert!(session.calls().is_empty());
     }
 }

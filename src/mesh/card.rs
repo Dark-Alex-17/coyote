@@ -1944,14 +1944,13 @@ mod tests {
             match &read.params {
                 Some(params) => assert_eq!(Some(params), sent.params.as_ref()),
                 None => assert!(
-                    preview.params_dropped.contains(&sent.name)
-                        || preview.inexpressible.contains(&sent.name),
+                    preview.params_dropped.contains(&sent.name) || sent.params.is_none(),
                     "{}",
                     sent.name
                 ),
             }
         }
-        assert_eq!(preview.inexpressible, ["undescribed"]);
+        assert!(!preview.params_dropped.contains(&"undescribed".to_string()));
     }
 
     #[test]

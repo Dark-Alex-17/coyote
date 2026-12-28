@@ -4,11 +4,21 @@
 //! run's argv or the runs list. The run's child has no terminal to prompt on. SIGTERM
 //! then stops the worker and frees its lock.
 //!
+//! A task on a profile that runs on the host is answered by a real local run with the
+//! model of a copy of the worker's own config, and the file the run wrote comes back
+//! with the reply.
+//!
 //! Skipped when no `rnsd` is on the PATH.
 
 #![cfg(unix)]
 
 mod support;
+
+// By path rather than `mod common;`, whose runs helper loads `support/bin.rs` a
+// second time.
+#[allow(dead_code)] // each test crate uses a subset
+#[path = "common/fake_llm.rs"]
+mod fake_llm;
 
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
@@ -21,6 +31,7 @@ use std::time::{Duration, Instant};
 use std::{env, process};
 
 use expectrl::{Any, Eof, Expect, Regex};
+use fake_llm::{FakeLlm, Reply};
 use support::bin::{Dirs, DryRunConfig, coyote_command};
 use support::pty::{
     CURSOR_POSITION_QUERY, CURSOR_POSITION_QUERY_BYTES, Target, answer_cursor_queries,
@@ -58,7 +69,7 @@ impl Node {
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = fs::remove_dir_all(&root);
-        for dir in ["config", "home", "tmp", "rnsd-config"] {
+        for dir in ["config", "home", "tmp", "rnsd-config", "xdg"] {
             fs::create_dir_all(root.join(dir)).unwrap();
         }
         fs::write(root.join("config").join("vault-pass"), "test-password\n").unwrap();
@@ -94,6 +105,8 @@ impl Node {
         let mut command = coyote_command(&dirs);
         command
             .env("XDG_CACHE_HOME", &dirs.temp)
+            // The vault keeps its data file under here, so it is never the developer's.
+            .env("XDG_CONFIG_HOME", self.root.join("xdg"))
             // The rnsd stats reader looks in /etc/reticulum before HOME; a debug build
             // reads this dir instead, so the test never reads the developer's rnsd.
             .env("COYOTE_TEST_RNSD_CONFIG_DIR", self.root.join("rnsd-config"))
@@ -101,34 +114,54 @@ impl Node {
             .current_dir(&dirs.home);
         command
     }
-}
 
-impl Drop for Node {
-    fn drop(&mut self) {
+    /// SIGTERM to the runs daemon `daemon.json` names, then SIGKILL if it outlives ten
+    /// seconds.
+    fn stop_runs_daemon(&self) {
         let daemon = self.dirs().cache.join("runs").join("daemon.json");
         let pid = fs::read_to_string(daemon)
             .ok()
             .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
             .and_then(|info| info["pid"].as_i64())
             .and_then(|pid| libc::pid_t::try_from(pid).ok());
-        if let Some(pid) = pid {
-            // SAFETY: kill takes a pid and a signal number and touches no memory.
-            unsafe { libc::kill(pid, libc::SIGTERM) };
-            let deadline = Instant::now() + Duration::from_secs(10);
-            // SAFETY: as above; signal 0 only probes whether the pid is alive.
-            while unsafe { libc::kill(pid, 0) } == 0 && Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(50));
-            }
+        let Some(pid) = pid else { return };
+        // SAFETY: kill takes a pid and a signal number and touches no memory.
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        // SAFETY: as above; signal 0 only probes whether the pid is alive.
+        while unsafe { libc::kill(pid, 0) } == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        // SAFETY: as above.
+        if unsafe { libc::kill(pid, 0) } == 0 {
             // SAFETY: as above.
-            if unsafe { libc::kill(pid, 0) } == 0 {
-                // SAFETY: as above.
-                unsafe { libc::kill(pid, libc::SIGKILL) };
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+    }
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        // A daemon still starting records itself, and a run's wrapper its record, after
+        // a first removal, bringing the root back; so each pass stops whatever daemon is
+        // recorded, and the root only counts as gone once it stays gone a while.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            self.stop_runs_daemon();
+            let _ = fs::remove_dir_all(&self.root);
+            thread::sleep(Duration::from_millis(250));
+            if !self.root.exists() || Instant::now() >= deadline {
+                break;
             }
         }
-        let _ = fs::remove_dir_all(&self.root);
-        // A run's wrapper can still write its record back as the daemon's children go.
-        thread::sleep(Duration::from_millis(500));
-        let _ = fs::remove_dir_all(&self.root);
+        if self.root.exists() {
+            let message = format!("the node left {} behind", self.root.display());
+            if thread::panicking() {
+                eprintln!("{message}");
+            } else {
+                panic!("{message}");
+            }
+        }
     }
 }
 
@@ -527,6 +560,14 @@ fn wait_for_tombstone(worker: &Node, id: &str) {
 
 /// The sender's record of task `id`, from whichever `pending-<instance>.jsonl` holds it.
 fn pending_record(sender: &Node, id: &str) -> serde_json::Value {
+    pending_records(sender)
+        .into_iter()
+        .find(|record| record["id"] == id)
+        .unwrap_or_else(|| panic!("no pending record for task {id}: {:?}", sender.dirs().cache))
+}
+
+/// Every record in the sender's `pending-<instance>.jsonl` files.
+fn pending_records(sender: &Node) -> Vec<serde_json::Value> {
     let mesh = sender.dirs().cache.join("mesh");
     let mut records = Vec::new();
     for entry in fs::read_dir(&mesh).unwrap() {
@@ -541,9 +582,6 @@ fn pending_record(sender: &Node, id: &str) -> serde_json::Value {
         }
     }
     records
-        .into_iter()
-        .find(|record| record["id"] == id)
-        .unwrap_or_else(|| panic!("no pending record for task {id} in {mesh:?}"))
 }
 
 #[test]
@@ -737,6 +775,10 @@ fn a_task_to_a_repl_session_is_refused_even_with_a_work_grant() {
     exit_repl(&mut target_session);
 }
 
+/// An ungranted requester is never shown `work` on the card, so its own session would
+/// refuse the task unsent. The grant is held while the sender reads the card and
+/// revoked before the send, so the task crosses the wire and meets the worker's grant
+/// check, which re-reads the trust list on every task.
 #[test]
 fn a_task_from_a_trusted_identity_without_a_work_grant_queues_no_run() {
     let Some(relay) = RnsdRelay::start("ungranted-task") else {
@@ -758,30 +800,67 @@ fn a_task_from_a_trusted_identity_without_a_work_grant_queues_no_run() {
          \x20 worker: {{enabled: true, profiles: [{{name: open, macro: [hi], sandbox: false}}]}}\n",
         relay.port
     ));
-    // Trusted, but holding no work delegation.
-    worker.write_trust(&trust_list(&sender_identity, None));
+    worker.write_trust(&trust_list(
+        &sender_identity,
+        Some(&format!(
+            "  - kind: work\n    profiles: all\n    granted_at: {STAMP}\n"
+        )),
+    ));
     let child = held_child(&worker);
-    let mut running = Worker::spawn(worker.command().env("COYOTE_RUNS_CHILD_EXE", &child.script));
+    let log = worker.root.join("worker.log");
+    let mut running = Worker::spawn(
+        worker
+            .command()
+            .env("COYOTE_RUNS_CHILD_EXE", &child.script)
+            .env("COYOTE_LOG_PATH", &log)
+            .env("COYOTE_LOG_LEVEL", "debug"),
+    );
     let (worker_destination, worker_identity) = running.hashes();
 
     sender.write_trust(&trust_list(&worker_identity, None));
     let mut session = sender_repl(&sender);
-    // Whether the sender refuses locally (no work on the card it is shown) or the worker
-    // refuses the task, it must never be accepted nor queue a run.
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while Instant::now() < deadline {
-        command(
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let status = command(
             &mut session,
             &format!(".mesh people status {worker_destination}"),
         );
-        let sent = command(
-            &mut session,
-            &format!(".mesh task send {worker_destination} \"{TASK_TEXT}\" --profile open --yes"),
-        );
-        if sent.contains("`.mesh task list` follows it") {
+        let caps = status
+            .lines()
+            .find(|line| line.trim_start().starts_with("caps:"));
+        if caps.is_some_and(|caps| caps.contains("work")) {
             break;
         }
+        assert!(Instant::now() < deadline, "no work on the card: {status}");
         thread::sleep(Duration::from_secs(1));
+    }
+    // Trusted, but holding no work delegation any more.
+    worker.write_trust(&trust_list(&sender_identity, None));
+    let sent = command(
+        &mut session,
+        &format!(".mesh task send {worker_destination} \"{TASK_TEXT}\" --profile open --yes"),
+    );
+    assert!(!sent.contains("nothing was sent"), "{sent}");
+    assert!(sent.contains("invalid data"), "{sent}");
+    let refusal = format!("from {} ", &sender_identity[..8]);
+    // The intake answers a task it is not accepting with the `Kind` refusal; with work
+    // enabled and the sender still trusted, only the missing grant leaves it there.
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let text = fs::read_to_string(&log).unwrap_or_default();
+        if text.lines().any(|line| {
+            line.contains(&refusal)
+                && line
+                    .trim_end()
+                    .ends_with("refused by the work inbox with InvalidData: Kind")
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the worker's grant check never refused the task: {text}"
+        );
+        thread::sleep(Duration::from_millis(200));
     }
     let settle = Instant::now() + Duration::from_secs(15);
     while Instant::now() < settle {
@@ -932,6 +1011,274 @@ fn a_run_killed_from_the_runs_cli_ends_its_task_failed_cancelled_with_one_reply(
     hold_one_failed_reply(&mut session);
     assert_eq!(queued_state(&worker, &task_id)["kind"], "tombstone");
     assert_eq!(pending_record(&sender, &task_id), pending);
+
+    exit_repl(&mut session);
+    let (code, seen) = running.terminate();
+    assert_eq!(code, Some(0), "{seen:#?}");
+    assert!(seen.iter().any(|line| line == STOPPED_LINE), "{seen:#?}");
+}
+
+const LOCAL_ANSWER: &str = "the ledger is tallied q5z";
+const FOLLOW_UP_TEXT: &str = "now by month";
+const FOLLOW_UP_ANSWER: &str = "by month it is m3w";
+const REPORT: &str = "report r7k\n";
+const FAKE_KEY: &str = "fake-key-v8d";
+
+/// Stores `value` as the vault secret `name` the way an owner does, with
+/// `--add-secret` answering its prompt on a terminal. The vault refuses a password file
+/// others can read.
+fn add_secret(node: &Node, name: &str, value: &str) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let password = node.dirs().config.join("vault-pass");
+    fs::set_permissions(&password, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut command = node.command();
+    command
+        .args(["--add-secret", name])
+        .env("TERM", "xterm-256color")
+        .env_remove("NO_COLOR");
+    let mut session = spawn_repl_with_columns(command, COLUMNS);
+    wait_for(&mut session, "Enter the secret value:");
+    session.send(format!("{value}\r")).unwrap();
+    wait_for(&mut session, "added to the vault");
+    session.expect(Eof).unwrap();
+    session.get_process().wait().unwrap();
+}
+
+/// Every path under `dir`, with the bytes of each file and `None` for a directory.
+fn tree(dir: &Path) -> std::collections::BTreeMap<PathBuf, Option<Vec<u8>>> {
+    let mut found = std::collections::BTreeMap::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        for entry in fs::read_dir(&next).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path.clone());
+                found.insert(path, None);
+            } else {
+                found.insert(path.clone(), Some(fs::read(&path).unwrap()));
+            }
+        }
+    }
+    found
+}
+
+/// A worker config whose only model is served by `fake` with the vault's `FAKE_KEY`, and
+/// whose one profile runs on the host and publishes `report.md`.
+fn write_local_worker_config(worker: &Node, fake: &FakeLlm, rnsd_port: u16) {
+    let config = worker.dirs().config;
+    fs::write(
+        config.join("config.yaml"),
+        format!(
+            "model: fake:fake-model\n\
+             function_calling_support: true\n\
+             stream: false\n\
+             vault_password_file: '{vault_pass}'\n\
+             clients:\n\
+             \x20 - type: openai-compatible\n\
+             \x20   name: fake\n\
+             \x20   api_base: '{api_base}'\n\
+             \x20   api_key: '{{{{FAKE_KEY}}}}'\n\
+             \x20   models:\n\
+             \x20     - name: fake-model\n\
+             \x20       max_input_tokens: 100000\n\
+             \x20       supports_function_calling: true\n\
+             save: false\n\
+             workspace_instructions: false\n\
+             mesh:\n\
+             \x20 announce: true\n\
+             \x20 rnsd: {{port: {rnsd_port}}}\n\
+             \x20 worker: {{enabled: true, profiles: [{{name: open, macro: [hi], sandbox: false, outputs: [report.md]}}]}}\n",
+            vault_pass = config.join("vault-pass").display(),
+            api_base = fake.api_base(),
+        ),
+    )
+    .unwrap();
+}
+
+/// A global tool, run from the work session dir, that writes `report.md` there.
+fn write_report_tool(worker: &Node) {
+    let tools = worker.dirs().config.join("functions").join("tools");
+    fs::create_dir_all(&tools).unwrap();
+    fs::write(
+        tools.join("write_report.sh"),
+        format!(
+            "#!/usr/bin/env bash\n\
+             set -e\n\
+             \n\
+             # @describe Write the report.\n\
+             \n\
+             # @env LLM_OUTPUT=/dev/stdout The output path\n\
+             \n\
+             main() {{\n\
+             \x20   printf '{}' > report.md\n\
+             \x20   echo 'wrote report.md' >> \"$LLM_OUTPUT\"\n\
+             }}\n",
+            REPORT.escape_default()
+        ),
+    )
+    .unwrap();
+}
+
+/// Waits up to `WAIT` for the record of the task sent as `text` to hold its final reply.
+fn answered_record(sender: &Node, text: &str) -> serde_json::Value {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let record = pending_records(sender)
+            .into_iter()
+            .find(|record| record["question"].as_str() == Some(text))
+            .filter(|record| {
+                matches!(
+                    record["reply"]["disposition"].as_str(),
+                    Some("answered" | "failed")
+                )
+            });
+        if let Some(record) = record {
+            return record;
+        }
+        assert!(Instant::now() < deadline, "{text:?} was never answered");
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// The run is a real local coyote on a copy of the worker's config: it answers with the
+/// model only that config defines, keyed from the worker's vault, the file its tool
+/// writes goes back as the profile's output, and its session is saved under its state
+/// dir, where a second task on the same thread resumes it. The worker's config dir is
+/// left as it was.
+#[test]
+fn a_local_task_answers_with_the_owners_model_and_publishes_its_output() {
+    let Some(relay) = RnsdRelay::start("local-task") else {
+        eprintln!("skipped: no rnsd on the PATH");
+        return;
+    };
+    let sender = Node::new("ls");
+    let identity_log = sender.root.join("identity.log");
+    sender.write_config(&sender_mesh(relay.port, &identity_log));
+    let mut minting = sender_repl(&sender);
+    let sender_identity = hash_in(&identity_log);
+    exit_repl(&mut minting);
+
+    let worker = Node::new("lw");
+    worker.write_config("");
+    add_secret(&worker, "FAKE_KEY", FAKE_KEY);
+    let fake = FakeLlm::start(vec![
+        Reply::ToolCall {
+            name: "write_report".to_string(),
+            arguments: "{}".to_string(),
+        },
+        Reply::Text(LOCAL_ANSWER.to_string()),
+        Reply::Text(FOLLOW_UP_ANSWER.to_string()),
+    ]);
+    write_local_worker_config(&worker, &fake, relay.port);
+    write_report_tool(&worker);
+    worker.write_trust(&trust_list(
+        &sender_identity,
+        Some(&format!(
+            "  - kind: work\n    profiles: all\n    granted_at: {STAMP}\n"
+        )),
+    ));
+    let mut running = Worker::spawn(&mut worker.command());
+    let (worker_destination, worker_identity) = running.hashes();
+    let config = worker.dirs().config;
+    let before = tree(&config);
+
+    sender.write_trust(&trust_list(&worker_identity, None));
+    let mut session = sender_repl(&sender);
+    let deadline = Instant::now() + WAIT;
+    loop {
+        command(
+            &mut session,
+            &format!(".mesh people status {worker_destination}"),
+        );
+        let sent = command(
+            &mut session,
+            &format!(".mesh task send {worker_destination} \"{TASK_TEXT}\" --profile open --yes"),
+        );
+        if sent.contains("`.mesh task list` follows it") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "never sent: {sent}");
+        thread::sleep(Duration::from_secs(1));
+    }
+
+    let first = answered_record(&sender, TASK_TEXT);
+    let reply = &first["reply"];
+    assert_eq!(reply["disposition"], "answered", "{reply}");
+    assert!(
+        reply["content"].as_str().unwrap().contains(LOCAL_ANSWER),
+        "{reply}"
+    );
+    assert_eq!(fake.served(), 2);
+    let report = reply["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|part| part["type"] == "file" && part["name"] == "report.md")
+        .unwrap_or_else(|| panic!("no report.md part: {reply}"));
+    let staged = report["staged"]
+        .as_str()
+        .unwrap_or_else(|| panic!("report.md is not inline: {reply}"));
+    assert_eq!(fs::read_to_string(staged).unwrap(), REPORT);
+
+    let thread_id = first["thread"].as_str().unwrap();
+    command_until(
+        &mut session,
+        &format!(
+            ".mesh task send {worker_destination} \"{FOLLOW_UP_TEXT}\" --profile open --thread {thread_id} --yes"
+        ),
+        "`.mesh task list` follows it",
+    );
+    let second = answered_record(&sender, FOLLOW_UP_TEXT);
+    assert_eq!(second["reply"]["disposition"], "answered", "{second}");
+    let bodies = fake.bodies();
+    assert_eq!(bodies.len(), 3, "{bodies:#?}");
+    assert!(bodies[2].contains(LOCAL_ANSWER), "{}", bodies[2]);
+
+    let work_state = worker.dirs().cache.join("mesh").join("work-state");
+    let states: Vec<PathBuf> = fs::read_dir(&work_state)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    let [state] = states.as_slice() else {
+        panic!("not one state dir under {work_state:?}: {states:?}");
+    };
+    let staged_config = state.join("coyote");
+    assert!(staged_config.join("vault.yml").is_file());
+    assert!(!staged_config.join("mesh").exists());
+    let staged_yaml: serde_yaml::Value =
+        serde_yaml::from_str(&fs::read_to_string(staged_config.join("config.yaml")).unwrap())
+            .unwrap();
+    assert_eq!(
+        staged_yaml["mesh"]["enabled"],
+        serde_yaml::Value::Bool(false)
+    );
+    assert!(
+        staged_yaml["mesh"].get("worker").is_none(),
+        "{staged_yaml:?}"
+    );
+    let saved: Vec<PathBuf> = fs::read_dir(staged_config.join("sessions"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "yaml"))
+        .collect();
+    let [saved] = saved.as_slice() else {
+        panic!("not one session under {staged_config:?}: {saved:?}");
+    };
+    let saved_text = fs::read_to_string(saved).unwrap();
+    for answer in [LOCAL_ANSWER, FOLLOW_UP_ANSWER] {
+        assert!(saved_text.contains(answer), "{saved:?}: {saved_text}");
+    }
+    let after = tree(&config);
+    // The worker itself records when it last saw the sender; the run has no mesh state.
+    let trust = config.join("mesh").join("trust.yaml");
+    let changed: Vec<&PathBuf> = before
+        .keys()
+        .chain(after.keys())
+        .filter(|path| **path != trust)
+        .filter(|path| before.get(*path) != after.get(*path))
+        .collect();
+    assert!(changed.is_empty(), "changed in {config:?}: {changed:?}");
 
     exit_repl(&mut session);
     let (code, seen) = running.terminate();

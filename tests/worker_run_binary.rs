@@ -12,6 +12,7 @@ mod support;
 #[path = "common/fake_llm.rs"]
 mod fake_llm;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -36,6 +37,9 @@ const EXEC_ARGS: [&str; 5] = [
 /// Hooks are fire-and-forget, so a loaded host can land the hook's file after the run
 /// has exited.
 const HOOK_DEADLINE: Duration = Duration::from_secs(30);
+/// Long enough for a debug build on a loaded host to run a plan against a local model,
+/// short enough that a run stuck on a prompt fails the test.
+const LAUNCH_DEADLINE: Duration = Duration::from_secs(120);
 
 struct Sandbox {
     root: PathBuf,
@@ -966,8 +970,29 @@ fn launch_args(state: &Path) -> Vec<String> {
     .collect()
 }
 
-/// The local inner stage is this binary, run with the state dir as its config dir, so
-/// the dry-run config written there answers the plan's prompt.
+/// Copies the sandbox's config dir to the run's config dir under `state`, where the worker
+/// stages the owner's config before every local run; these tests have no worker.
+fn stage_config(sandbox: &Sandbox, state: &Path) -> PathBuf {
+    let staged = state.join("coyote");
+    copy_tree(&sandbox.dirs().config, &staged);
+    staged
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let path = entry.unwrap().path();
+        let dest = to.join(path.file_name().unwrap());
+        if path.is_dir() {
+            copy_tree(&path, &dest);
+        } else {
+            fs::copy(&path, &dest).unwrap();
+        }
+    }
+}
+
+/// The local inner stage is this binary, run with the config staged under the state dir,
+/// so the dry-run config there answers the plan's prompt.
 #[test]
 fn worker_run_launch_runs_the_local_exec_stage_and_records_its_outcome_and_usage() {
     let sandbox = Sandbox::new("launch");
@@ -976,11 +1001,8 @@ fn worker_run_launch_runs_the_local_exec_stage_and_records_its_outcome_and_usage
     for dir in [&session, &state] {
         fs::create_dir_all(dir).unwrap();
     }
-    let vault_pass = state.join("vault-pass");
-    fs::write(&vault_pass, "test-password\n").unwrap();
-    DryRunConfig::default()
-        .vault_password_file(&vault_pass)
-        .write(&state);
+    dry_run_config(&sandbox);
+    let staged = stage_config(&sandbox, &state);
     let args = launch_args(&state);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
 
@@ -1000,7 +1022,7 @@ fn worker_run_launch_runs_the_local_exec_stage_and_records_its_outcome_and_usage
         "{outcome}"
     );
     assert!(
-        state
+        staged
             .join("sessions")
             .join(format!("{SESSION}.yaml"))
             .is_file(),
@@ -1017,6 +1039,178 @@ fn worker_run_launch_runs_the_local_exec_stage_and_records_its_outcome_and_usage
     let usage: Value = serde_json::from_slice(&fs::read(&usage_file).unwrap()).unwrap();
     assert_eq!(usage["turns"], 1, "{usage}");
     assert_eq!(usage["tool_calls"], 0, "{usage}");
+}
+
+/// Runs the launch stage of a local run in the `work` dir, with `state` as its state dir
+/// and `plan` on stdin. A run still going after `LAUNCH_DEADLINE`, one waiting on a
+/// prompt, is killed and fails the test.
+fn launch_local(sandbox: &Sandbox, state: &Path, plan: &Value) -> Output {
+    let mut child = sandbox
+        .command()
+        .args(launch_args(state))
+        .current_dir(sandbox.root.join("work"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    if let Err(err) = child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(plan.to_string().as_bytes())
+    {
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe, "{err}");
+    }
+    let deadline = Instant::now() + LAUNCH_DEADLINE;
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!(
+                "the launch stage did not finish: {}",
+                describe(&child.wait_with_output().unwrap())
+            );
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    child.wait_with_output().unwrap()
+}
+
+/// Every path under `dir`, with the bytes of each file and `None` for a directory.
+fn tree(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    let mut found = BTreeMap::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        for entry in fs::read_dir(&next).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path.clone());
+                found.insert(path, None);
+            } else {
+                let bytes = fs::read(&path).unwrap();
+                found.insert(path, Some(bytes));
+            }
+        }
+    }
+    found
+}
+
+fn assert_tree_unchanged(dir: &Path, before: &BTreeMap<PathBuf, Option<Vec<u8>>>, output: &Output) {
+    let after = tree(dir);
+    let changed: Vec<&PathBuf> = before
+        .keys()
+        .chain(after.keys())
+        .filter(|path| before.get(*path) != after.get(*path))
+        .collect();
+    assert!(
+        changed.is_empty(),
+        "changed: {changed:?}\n{}",
+        describe(output)
+    );
+}
+
+#[test]
+fn worker_run_launch_resumes_its_session_under_the_state_dir_and_leaves_the_owner_config_as_it_was()
+{
+    let sandbox = Sandbox::new("launch-resume");
+    let config = sandbox.dirs().config;
+    let state = sandbox.root.join("state");
+    fs::create_dir_all(&state).unwrap();
+    let fake = FakeLlm::start(vec![
+        Reply::Text("noted p4q".to_string()),
+        Reply::Text("recalled".to_string()),
+    ]);
+    write_fake_config(&config, &fake, &sandbox.root.join("route"));
+    let staged = stage_config(&sandbox, &state);
+    let before = tree(&config);
+
+    let first = launch_local(
+        &sandbox,
+        &state,
+        &plan(json!([{ "kind": "prompt", "text": "remember m2n" }])),
+    );
+    assert_eq!(text(&first.stdout), "answered\n", "{}", describe(&first));
+    let second = launch_local(
+        &sandbox,
+        &state,
+        &plan(json!([{ "kind": "prompt", "text": "what did I say?" }])),
+    );
+
+    assert_eq!(text(&second.stdout), "answered\n", "{}", describe(&second));
+    let outcome = outcome(&sandbox.root.join("work"), &second);
+    assert_eq!(outcome["content"], "recalled", "{outcome}");
+    let body = &fake.bodies()[1];
+    assert!(body.contains("remember m2n"), "{body}");
+    assert!(body.contains("noted p4q"), "{body}");
+    let saved = staged.join("sessions").join(format!("{SESSION}.yaml"));
+    assert!(saved.is_file(), "{}", describe(&second));
+    assert_tree_unchanged(&config, &before, &second);
+}
+
+/// The first-run setup would ask whether to create a config; a run has no one to ask.
+const SETUP_QUESTION: &str = "create a new one";
+
+/// The launch stage's run failed for `reason` without ever asking to set up a config.
+fn assert_failed_without_setup(sandbox: &Sandbox, output: &Output, reason: &str) {
+    let outcome = outcome(&sandbox.root.join("work"), output);
+    assert_eq!(outcome["status"], "failed", "{outcome}");
+    assert!(
+        outcome["content"].as_str().unwrap().contains(reason),
+        "{outcome}"
+    );
+    assert!(
+        !text(&output.stderr).contains(SETUP_QUESTION),
+        "{}",
+        describe(output)
+    );
+}
+
+/// With no staged config the run fails naming the missing file, and never asks to set
+/// one up, even though the launch stage's own config dir has one.
+#[test]
+fn worker_run_launch_without_a_staged_config_fails_rather_than_start_the_setup() {
+    let sandbox = Sandbox::new("launch-unstaged");
+    let state = sandbox.root.join("state");
+    fs::create_dir_all(&state).unwrap();
+    dry_run_config(&sandbox);
+
+    let output = launch_local(
+        &sandbox,
+        &state,
+        &plan(json!([{ "kind": "prompt", "text": "hi" }])),
+    );
+
+    let missing = state.join("coyote").join("config.yaml");
+    let reason = format!("no config file at {}", missing.display());
+    assert_failed_without_setup(&sandbox, &output, &reason);
+}
+
+/// A user who can read a mode 000 file anyway, root, gets an answered run instead.
+#[cfg(unix)]
+#[test]
+fn worker_run_launch_with_an_unreadable_staged_config_fails() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sandbox = Sandbox::new("launch-unreadable");
+    let state = sandbox.root.join("state");
+    fs::create_dir_all(&state).unwrap();
+    dry_run_config(&sandbox);
+    let config = stage_config(&sandbox, &state).join("config.yaml");
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o000)).unwrap();
+    let readable = fs::read(&config).is_ok();
+
+    let output = launch_local(
+        &sandbox,
+        &state,
+        &plan(json!([{ "kind": "prompt", "text": "hi" }])),
+    );
+
+    if readable {
+        assert_eq!(text(&output.stdout), "answered\n", "{}", describe(&output));
+    } else {
+        let reason = format!("Failed to load config at '{}'", config.display());
+        assert_failed_without_setup(&sandbox, &output, &reason);
+    }
 }
 
 #[test]
