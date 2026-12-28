@@ -1992,6 +1992,7 @@ async fn a_decision_for_an_unreachable_requester_is_stored_with_the_propagation_
             state: PendingState::Open,
             reply: None,
             kind: CorrelationKind::Ask,
+            profile: None,
         })
         .unwrap();
     requester.deliver_peer(crate::mesh::message::PeerMessage::new(

@@ -7,6 +7,7 @@ use crate::mesh::notify::{
 };
 use crate::mesh::people::WHO_MAX_CHARS;
 use crate::mesh::wire_path::WirePath;
+use crate::mesh::work::constants::WORK_PROFILE_MAX_CHARS;
 use crate::mesh::work::fields::{AcceptedFields, FailureReason, ProgressFields};
 use crate::mesh::work::profile::ProfileSet;
 use async_trait::async_trait;
@@ -761,6 +762,9 @@ impl MeshSlot {
             state: PendingState::Open,
             reply: None,
             kind: open.kind,
+            profile: open
+                .profile
+                .and_then(|profile| display_text(profile, WORK_PROFILE_MAX_CHARS)),
         })
     }
 
@@ -793,6 +797,7 @@ impl MeshSlot {
             question: &out.content,
             now,
             timeout: DEFAULT_COLLECT_TIMEOUT,
+            profile: None,
         });
         if let Err(err) = opened {
             warn!(

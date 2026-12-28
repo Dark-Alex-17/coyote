@@ -721,6 +721,7 @@ impl MeshSlot {
                 state: PendingState::Open,
                 reply: None,
                 kind: CorrelationKind::Ask,
+                profile: None,
             })
             .map_err(|err| AccessError::NotFiled(format!("{err:#}")))?;
         runtime.memory().remember_pending_access(
@@ -3480,6 +3481,7 @@ mod tests {
                 state: PendingState::Open,
                 reply: None,
                 kind: CorrelationKind::Ask,
+                profile: None,
             })
             .unwrap();
         let reply = decision_reply(
@@ -3530,6 +3532,7 @@ mod tests {
                 state: PendingState::Open,
                 reply: None,
                 kind: CorrelationKind::Ask,
+                profile: None,
             })
             .unwrap();
         let paths: Vec<String> = paths.iter().map(|path| (*path).to_string()).collect();

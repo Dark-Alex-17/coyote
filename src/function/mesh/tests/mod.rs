@@ -279,6 +279,7 @@ fn open_correlation_in(slot: &MeshSlot, id: &str, thread: &str, kind: Correlatio
             state: PendingState::Open,
             reply: None,
             kind,
+            profile: None,
         })
         .unwrap();
 }
@@ -1332,6 +1333,7 @@ fn a_reply_to_our_own_open_question_inherits_the_question_thread() {
             state: PendingState::Open,
             reply: None,
             kind: CorrelationKind::Ask,
+            profile: None,
         })
         .unwrap();
 
@@ -2353,6 +2355,7 @@ fn a_root_message_files_its_correlation_record_exactly() {
         state: PendingState::Open,
         reply: None,
         kind: CorrelationKind::Message,
+        profile: None,
     };
 
     let root =
@@ -7092,6 +7095,7 @@ mod with_a_node {
                     state: PendingState::Open,
                     reply: None,
                     kind: CorrelationKind::Message,
+                    profile: None,
                 },
                 now,
             )
@@ -7713,6 +7717,7 @@ mod with_a_node {
                     state: PendingState::Open,
                     reply: None,
                     kind: CorrelationKind::Ask,
+                    profile: None,
                 }
             );
             assert_eq!(filed.reply, None);
@@ -8481,6 +8486,7 @@ mod with_a_node {
         let correlation = live.ctx.app.mesh.correlations().get(id).unwrap();
         assert_eq!(correlation.record.kind, CorrelationKind::Task);
         assert_eq!(correlation.record.state, PendingState::Open);
+        assert_eq!(correlation.record.profile.as_deref(), Some("coding"));
 
         assert!(live.ctx.app.mesh.stop().await.unwrap());
         live.stub.stop().await;
@@ -8643,6 +8649,7 @@ mod with_a_node {
                 state,
                 reply: None,
                 kind,
+                profile: None,
             })
             .unwrap();
     }

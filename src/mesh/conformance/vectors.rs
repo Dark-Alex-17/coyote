@@ -4253,6 +4253,7 @@ fn code_vectors() -> Vec<Vector> {
                         state: PendingState::Open,
                         reply: None,
                         kind: CorrelationKind::Ask,
+                        profile: None,
                     },
                 )?;
                 refuses_an_unknown_key(
@@ -11005,6 +11006,7 @@ fn question(id: &str, thread: &str) -> PendingRecord {
         state: PendingState::Open,
         reply: None,
         kind: CorrelationKind::Ask,
+        profile: None,
     }
 }
 

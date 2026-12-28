@@ -6502,6 +6502,7 @@ mod tests {
                     state: PendingState::Open,
                     reply: None,
                     kind: CorrelationKind::Ask,
+                    profile: None,
                 })
                 .unwrap();
             a.sent_threads().record_sent("t-a").unwrap();
@@ -6717,6 +6718,7 @@ mod tests {
                     state: PendingState::Accepted,
                     reply: None,
                     kind: CorrelationKind::Task,
+                    profile: None,
                 })
                 .unwrap();
 

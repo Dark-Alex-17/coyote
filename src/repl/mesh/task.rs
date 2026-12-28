@@ -1,6 +1,7 @@
 use super::*;
 use crate::mesh::CorrelationOpen;
 use crate::mesh::pending::DEFAULT_COLLECT_TIMEOUT;
+use crate::mesh::work::constants::WORK_PROFILE_MAX_CHARS;
 use crate::mesh::work::fields::{FailureReason, FieldsRefusal, ParamDescriptor, ParamType};
 use crate::mesh::work::requester::{
     CANCEL_TEXT, CancelDraft, DraftError, TaskDraft, described_params,
@@ -160,6 +161,7 @@ pub(super) async fn task_send(
                     question: &args.text,
                     now: SystemTime::now(),
                     timeout: DEFAULT_COLLECT_TIMEOUT,
+                    profile: args.profile.as_deref(),
                 })),
                 to: &destination,
                 out: &out,
@@ -350,7 +352,11 @@ fn render_tasks(namer: &Namer, tasks: &[Correlation]) -> NoticeText {
             namer
                 .who(Some(&record.peer_identity), &record.peer_destination)
                 .to_string(),
-            "-".to_string(),
+            record
+                .profile
+                .as_deref()
+                .and_then(|profile| display_text(profile, WORK_PROFILE_MAX_CHARS))
+                .unwrap_or_else(|| "-".to_string()),
             TaskState::of(task).as_str().to_string(),
             last_notice(task.reply.as_ref()),
         ]);
@@ -429,6 +435,7 @@ mod tests {
                 state,
                 reply: reply.clone(),
                 kind: CorrelationKind::Task,
+                profile: None,
             },
             reply,
         }
@@ -512,6 +519,33 @@ mod tests {
             }
         }
         assert!(text.contains("7 tasks."), "{text}");
+    }
+
+    #[test]
+    fn a_task_lists_the_profile_it_was_sent_with_or_a_dash() {
+        let mut notes = task("t1", PendingState::Open, None);
+        notes.record.profile = Some("notes".to_string());
+        let mut hostile = task("t2", PendingState::Open, None);
+        hostile.record.profile = Some("deep\u{1b}[31m".to_string());
+        let plain = task("t3", PendingState::Open, None);
+
+        let text = render_tasks(&Namer::default(), &[notes, hostile, plain]).plain();
+
+        let profile_of = |id: &str| {
+            let line = text
+                .lines()
+                .find(|line| line.contains(&format!(" {id} ")))
+                .unwrap_or_else(|| panic!("{id}: {text}"));
+            let words: Vec<&str> = line
+                .split_whitespace()
+                .filter(|word| *word == "-" || word.chars().any(char::is_alphanumeric))
+                .collect();
+            let state = words.iter().position(|word| *word == "sent").unwrap();
+            words[state - 1].to_string()
+        };
+        assert_eq!(profile_of("t1"), "notes");
+        assert_eq!(profile_of("t2"), "deep");
+        assert_eq!(profile_of("t3"), "-");
     }
 
     #[test]

@@ -4718,6 +4718,7 @@ mod tests {
                 state: PendingState::Open,
                 reply: None,
                 kind: CorrelationKind::Ask,
+                profile: None,
             })
             .unwrap();
         ctx.app

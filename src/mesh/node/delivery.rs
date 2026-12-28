@@ -302,7 +302,8 @@ impl OwnEntryMarks {
 }
 
 /// What `MeshSlot::open_correlation` files: the question sent to one peer and when its
-/// reply is due. `question` is the raw text; the opener shortens it for display.
+/// reply is due. `question` and `profile` are raw text; the opener shortens them for
+/// display.
 pub(crate) struct CorrelationOpen<'a> {
     pub kind: CorrelationKind,
     pub destination: &'a str,
@@ -312,6 +313,7 @@ pub(crate) struct CorrelationOpen<'a> {
     pub question: &'a str,
     pub now: SystemTime,
     pub timeout: Duration,
+    pub profile: Option<&'a str>,
 }
 
 /// How `MeshSlot::send_tracked` puts a message on the wire; `Error` is what the send

@@ -80,6 +80,7 @@ fn pending_for(ask: &OutboundPeer, responder: &Responder) -> PendingRecord {
         state: PendingState::Open,
         reply: None,
         kind: CorrelationKind::Ask,
+        profile: None,
     }
 }
 

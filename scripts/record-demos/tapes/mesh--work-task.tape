@@ -47,12 +47,12 @@ Sleep 2s
 Type ".mesh task list"
 Sleep 500ms
 Enter
-Wait+Screen /you \/ worker \S -\s+\S accepted/
+Wait+Screen /you \/ worker \S \S+\s+\S accepted/
 Sleep 9s
 Type ".mesh task list"
 Sleep 500ms
 Enter
-Wait+Screen /you \/ worker \S -\s+\S answered/
+Wait+Screen /you \/ worker \S \S+\s+\S answered/
 Sleep 2s
 Type ".mesh messaging inbox"
 Sleep 500ms

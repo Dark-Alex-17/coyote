@@ -4484,6 +4484,7 @@ impl RecordGen {
             },
             reply,
             kind: CorrelationKind::Ask,
+            profile: None,
         }
     }
 }

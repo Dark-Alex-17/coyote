@@ -737,6 +737,7 @@ fn pending(id: &str) -> PendingRecord {
         state: PendingState::Open,
         reply: None,
         kind: CorrelationKind::Ask,
+        profile: None,
     }
 }
 
