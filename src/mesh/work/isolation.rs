@@ -94,13 +94,21 @@ impl WorkSessionKey {
     }
 
     /// How a run of this session is isolated: in its box, or on the host with its state
-    /// dir as the run's config and cache dir.
+    /// dir as the run's cache dir and `staged_config_dir` under it as its config dir.
     pub(crate) fn isolation(&self, kind: IsolationKind, cache_dir: &Path) -> Isolation {
         match kind {
             IsolationKind::Box => Isolation::Box(self.box_name()),
             IsolationKind::Local => Isolation::Local(self.state_dir(cache_dir)),
         }
     }
+}
+
+/// The config dir of a run on the host whose state dir is `state_dir`. It is named after
+/// the crate, which matches the executable stem gman uses for its app dir only while the
+/// binary is not renamed; then a run with `XDG_CONFIG_HOME` set to `state_dir` finds its
+/// vault data file there.
+pub(crate) fn staged_config_dir(state_dir: &Path) -> PathBuf {
+    state_dir.join(env!("CARGO_CRATE_NAME"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

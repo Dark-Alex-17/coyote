@@ -9,7 +9,7 @@ use super::protocol::{
 };
 use crate::config::{
     AppConfig, AppState, Config, Input, MacroModeGuard, RenderMode, RequestContext,
-    RunStatsSnapshot, WorkingMode, refresh_mesh_snapshot,
+    RunStatsSnapshot, WorkingMode, paths, refresh_mesh_snapshot,
 };
 use crate::function::clear_inherited_auto_approval;
 use crate::function::user_interaction::{take_worker_denied_question, worker_denied_question};
@@ -160,12 +160,20 @@ async fn run_plan(plan: &RunPlan, session_dir: &Path, abort: AbortSignal) -> Run
 
 /// The context a headless directive would get, with every bit of turn output dropped.
 /// An agent brings its own MCP servers, as `--agent` does, so none start before it.
+/// A missing config file fails the run rather than starting the first-run setup.
 async fn load_context(
     log_path: Option<PathBuf>,
     starts_with_agent: bool,
     abort: AbortSignal,
 ) -> Result<RequestContext> {
     let start_mcp_servers = !starts_with_agent;
+    let config_file = paths::config_file();
+    if !config_file.is_file() {
+        bail!(
+            "This worker run has no config file at {}, so it cannot start",
+            config_file.display()
+        );
+    }
     let config = Config::load_with_interpolation(false, false).await?;
     let app_config = Arc::new(AppConfig::from_config(config)?);
     let app = AppState::init(

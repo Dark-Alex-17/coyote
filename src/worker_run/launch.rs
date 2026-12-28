@@ -9,7 +9,7 @@ use super::protocol::{
 };
 use crate::mesh::work::area::{InvalidParams, RUN_STATE_DIR, confine_in};
 use crate::mesh::work::fields::is_expired;
-use crate::mesh::work::isolation::{Isolation, WorkerBoxName};
+use crate::mesh::work::isolation::{Isolation, WorkerBoxName, staged_config_dir};
 use crate::mesh::{redact_hashes, write_atomically};
 use crate::runs::exec::write_child_usage;
 use crate::runs::model;
@@ -267,18 +267,22 @@ fn run_inner(inner: &Inner, cwd: &Path, argv: &[OsString], stdin: &[u8]) -> Resu
     }
 }
 
-/// The exec stage as a local coyote: its config and cache dirs are the session's state
-/// dir, and nothing else is added to the environment it inherits. It stays in the launch
-/// stage's process group: the runs wrapper starts the launch stage in a group of its own
-/// (`process_group(0)` in `src/runs/exec.rs`) and `stop_child` there signals that whole
-/// group with `killpg`.
+/// The exec stage as a local coyote: its cache dir is the session's state dir and its
+/// config dir the owner's config the worker staged under it (`stage_local` in
+/// `src/sandbox/worker_box.rs`). `XDG_CONFIG_HOME` is the state dir too, so the vault
+/// finds the staged data file, and the tools and MCP servers the run starts inherit it
+/// as their XDG config home. Nothing else is added to the environment it inherits. It
+/// stays in the launch stage's process group: the runs wrapper starts the launch stage in
+/// a group of its own (`process_group(0)` in `src/runs/exec.rs`) and `stop_child` there
+/// signals that whole group with `killpg`.
 fn local_command(exe: &Path, state_dir: &Path, cwd: &Path, argv: &[OsString]) -> Command {
     let mut command = Command::new(exe);
     command
         .args(argv)
         .current_dir(cwd)
-        .env(get_env_name("config_dir"), state_dir)
+        .env(get_env_name("config_dir"), staged_config_dir(state_dir))
         .env(get_env_name("cache_dir"), state_dir)
+        .env("XDG_CONFIG_HOME", state_dir)
         .stdin(Stdio::piped());
     command
 }
@@ -394,8 +398,9 @@ mod tests {
     }
 
     #[test]
-    fn the_local_command_adds_only_the_state_dirs_and_no_wrapper_flag() {
+    fn the_local_command_adds_only_the_staged_config_and_state_dirs_and_no_wrapper_flag() {
         let state = PathBuf::from("/state/abc");
+        let config = state.join("coyote");
         let argv = WorkerRunInvocation::Exec(TaskRun {
             task: task(),
             isolation: Isolation::Local(state.clone()),
@@ -418,7 +423,8 @@ mod tests {
             envs,
             BTreeMap::from([
                 (OsStr::new("COYOTE_CACHE_DIR"), Some(state.as_os_str())),
-                (OsStr::new("COYOTE_CONFIG_DIR"), Some(state.as_os_str())),
+                (OsStr::new("COYOTE_CONFIG_DIR"), Some(config.as_os_str())),
+                (OsStr::new("XDG_CONFIG_HOME"), Some(state.as_os_str())),
             ])
         );
         assert_eq!(command.get_current_dir(), Some(Path::new("/session")));
@@ -626,7 +632,7 @@ mod tests {
             let exe = fixture.stub(&format!(
                 "cat > {captured}\n\
                  printf '%s\\n' \"$@\" > {args}\n\
-                 printf '%s\\n%s\\n%s\\n' \"$(pwd -P)\" \"$COYOTE_CONFIG_DIR\" \"$COYOTE_CACHE_DIR\" > {seen_env}\n\
+                 printf '%s\\n%s\\n%s\\n%s\\n' \"$(pwd -P)\" \"$COYOTE_CONFIG_DIR\" \"$COYOTE_CACHE_DIR\" \"$XDG_CONFIG_HOME\" > {seen_env}\n\
                  cp {source} {outcome}",
                 captured = quoted(&captured),
                 args = quoted(&args),
@@ -654,8 +660,9 @@ mod tests {
             assert_eq!(
                 fs::read_to_string(&seen_env).unwrap(),
                 format!(
-                    "{}\n{}\n{}\n",
+                    "{}\n{}\n{}\n{}\n",
                     fixture.session.display(),
+                    fixture.state.join("coyote").display(),
                     fixture.state.display(),
                     fixture.state.display()
                 )
