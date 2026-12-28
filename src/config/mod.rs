@@ -779,9 +779,6 @@ fn confirm_asset_overwrite(
 }
 
 pub fn default_sessions_dir() -> PathBuf {
-    if let Some(state) = paths::worker_run_state_dir() {
-        return state.join(SESSIONS_DIR_NAME);
-    }
     match env::var(get_env_name("sessions_dir")) {
         Ok(value) => PathBuf::from(value),
         Err(_) => paths::local_dir(SESSIONS_DIR_NAME),

@@ -406,23 +406,7 @@ fn unregistered_builtin_dir(canonical: &str) -> PathBuf {
 }
 
 pub fn agent_sessions_dir(name: &str) -> PathBuf {
-    match worker_run_state_dir() {
-        Some(state) => state
-            .join(AGENTS_DIR_NAME)
-            .join(reserved_agent(name).unwrap_or(name))
-            .join(SESSIONS_DIR_NAME),
-        None => agent_data_dir(name).join(SESSIONS_DIR_NAME),
-    }
-}
-
-/// The state dir a local worker exec run keeps every global-scope session under, so it
-/// reads the owner's config but never lists, loads or writes the owner's sessions. The
-/// launch stage sets the variable for that run alone, and no other mode reads it.
-pub(crate) fn worker_run_state_dir() -> Option<PathBuf> {
-    if !crate::utils::worker_run_exec() {
-        return None;
-    }
-    env::var_os(get_env_name("worker_state_dir")).map(PathBuf::from)
+    agent_data_dir(name).join(SESSIONS_DIR_NAME)
 }
 
 pub fn agent_graph_file(agent_name: &str) -> PathBuf {
@@ -1560,51 +1544,5 @@ mod tests {
         assert_ne!(dir, PathBuf::from("/evil"));
         assert!(fs::create_dir_all(&dir).is_err());
         assert!(agent_config_file("envoy").starts_with(&dir));
-    }
-
-    #[test]
-    #[serial]
-    fn the_worker_state_dir_moves_session_dirs_only_in_a_worker_exec_run() {
-        let guard = TestConfigDirGuard::new("paths-worker-state");
-        let builtin = guard.path.join("builtin-envoy");
-        let _source = BuiltinSourceGuard::new(Arc::new(FixedDirSource(builtin.clone())));
-        let _state = EnvVarGuard::set(get_env_name("worker_state_dir"), "/state");
-        let _sessions = EnvVarGuard::set(get_env_name("sessions_dir"), "/owner/sessions");
-        let _data_dir = EnvVarGuard::set("MY_AGENT_DATA_DIR", "/custom/dir");
-        let resolved = || {
-            [
-                crate::config::default_sessions_dir(),
-                agent_sessions_dir("plain"),
-                agent_sessions_dir("my-agent"),
-                agent_sessions_dir("En-Voy"),
-            ]
-        };
-        let unchanged = [
-            PathBuf::from("/owner/sessions"),
-            guard.path.join("agents/plain/sessions"),
-            PathBuf::from("/custom/dir/sessions"),
-            builtin.join("sessions"),
-        ];
-
-        let _off = testing::AtomicFlagGuard::set(&crate::utils::WORKER_RUN_EXEC, false);
-        assert_eq!(resolved(), unchanged);
-
-        let _on = testing::AtomicFlagGuard::set(&crate::utils::WORKER_RUN_EXEC, true);
-        assert_eq!(
-            resolved(),
-            [
-                PathBuf::from("/state/sessions"),
-                PathBuf::from("/state/agents/plain/sessions"),
-                PathBuf::from("/state/agents/my-agent/sessions"),
-                PathBuf::from("/state/agents/envoy/sessions"),
-            ]
-        );
-        assert_eq!(
-            workspace_sessions_dir(),
-            guard.workspace_root().join(".coyote/sessions")
-        );
-
-        let _unset = EnvVarGuard::unset(get_env_name("worker_state_dir"));
-        assert_eq!(resolved(), unchanged);
     }
 }

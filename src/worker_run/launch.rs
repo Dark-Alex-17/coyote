@@ -7,10 +7,9 @@ use super::protocol::{
     PROTOCOL_VERSION, ProtocolError, RunOutcome, RunOutcomeStatus, RunPlan, RunUsage, TaskRun,
     WorkerRunInvocation, WorkerTaskId, outcome_rel_path,
 };
-use crate::config::paths;
 use crate::mesh::work::area::{InvalidParams, RUN_STATE_DIR, confine_in};
 use crate::mesh::work::fields::is_expired;
-use crate::mesh::work::isolation::{Isolation, WorkerBoxName};
+use crate::mesh::work::isolation::{Isolation, WorkerBoxName, staged_config_dir};
 use crate::mesh::{redact_hashes, write_atomically};
 use crate::runs::exec::write_child_usage;
 use crate::runs::model;
@@ -33,11 +32,9 @@ const BOX_FIX: &str = "The worker needs a box image or sandbox kit with a coyote
 /// Where the inner stage runs.
 enum Inner<'a> {
     Box(&'a WorkerBoxName),
-    /// `exe` is the running coyote outside tests, which pass a script. `config_dir` is
-    /// the owner's config dir, the one this stage resolves.
+    /// `exe` is the running coyote outside tests, which pass a script.
     Local {
         exe: PathBuf,
-        config_dir: PathBuf,
         state_dir: &'a Path,
     },
 }
@@ -55,7 +52,6 @@ pub(super) fn run(run: &TaskRun) -> Result<String> {
         Isolation::Box(name) => Inner::Box(name),
         Isolation::Local(state_dir) => Inner::Local {
             exe: env::current_exe().context("Failed to find the running coyote executable")?,
-            config_dir: paths::config_dir(),
             state_dir,
         },
     };
@@ -247,12 +243,8 @@ fn run_inner(inner: &Inner, cwd: &Path, argv: &[OsString], stdin: &[u8]) -> Resu
             );
             Ok(Some(output.code))
         }
-        Inner::Local {
-            exe,
-            config_dir,
-            state_dir,
-        } => {
-            let mut child = local_command(exe, config_dir, state_dir, cwd, argv)
+        Inner::Local { exe, state_dir } => {
+            let mut child = local_command(exe, state_dir, cwd, argv)
                 .spawn()
                 .with_context(|| format!("Failed to start '{}'", exe.display()))?;
             let mut pipe = child
@@ -275,28 +267,21 @@ fn run_inner(inner: &Inner, cwd: &Path, argv: &[OsString], stdin: &[u8]) -> Resu
     }
 }
 
-/// The exec stage as a local coyote: it reads the owner's config dir, while its cache dir
-/// and every global-scope sessions dir are under the session's state dir
-/// (`paths::worker_run_state_dir`), so it never sees or writes the owner's sessions. A
-/// sessions dir override it would inherit is dropped; nothing else is added to the
-/// environment. It stays in the launch stage's process group: the runs wrapper starts the
-/// launch stage in a group of its own (`process_group(0)` in `src/runs/exec.rs`) and
-/// `stop_child` there signals that whole group with `killpg`.
-fn local_command(
-    exe: &Path,
-    config_dir: &Path,
-    state_dir: &Path,
-    cwd: &Path,
-    argv: &[OsString],
-) -> Command {
+/// The exec stage as a local coyote: its cache dir is the session's state dir and its
+/// config dir the owner's config the worker staged under it (`stage_local` in
+/// `src/sandbox/worker_box.rs`). `XDG_CONFIG_HOME` is the state dir too, so the vault
+/// finds the staged data file. Nothing else is added to the environment it inherits. It
+/// stays in the launch stage's process group: the runs wrapper starts the launch stage in
+/// a group of its own (`process_group(0)` in `src/runs/exec.rs`) and `stop_child` there
+/// signals that whole group with `killpg`.
+fn local_command(exe: &Path, state_dir: &Path, cwd: &Path, argv: &[OsString]) -> Command {
     let mut command = Command::new(exe);
     command
         .args(argv)
         .current_dir(cwd)
-        .env(get_env_name("config_dir"), config_dir)
+        .env(get_env_name("config_dir"), staged_config_dir(state_dir))
         .env(get_env_name("cache_dir"), state_dir)
-        .env(get_env_name("worker_state_dir"), state_dir)
-        .env_remove(get_env_name("sessions_dir"))
+        .env("XDG_CONFIG_HOME", state_dir)
         .stdin(Stdio::piped());
     command
 }
@@ -412,9 +397,9 @@ mod tests {
     }
 
     #[test]
-    fn the_local_command_adds_only_the_owner_config_and_state_dirs_and_no_wrapper_flag() {
+    fn the_local_command_adds_only_the_staged_config_and_state_dirs_and_no_wrapper_flag() {
         let state = PathBuf::from("/state/abc");
-        let config = PathBuf::from("/owner/config");
+        let config = state.join("coyote");
         let argv = WorkerRunInvocation::Exec(TaskRun {
             task: task(),
             isolation: Isolation::Local(state.clone()),
@@ -422,7 +407,6 @@ mod tests {
         .to_argv();
         let command = local_command(
             Path::new("/bin/coyote"),
-            &config,
             &state,
             Path::new("/session"),
             &argv,
@@ -439,11 +423,7 @@ mod tests {
             BTreeMap::from([
                 (OsStr::new("COYOTE_CACHE_DIR"), Some(state.as_os_str())),
                 (OsStr::new("COYOTE_CONFIG_DIR"), Some(config.as_os_str())),
-                (OsStr::new("COYOTE_SESSIONS_DIR"), None),
-                (
-                    OsStr::new("COYOTE_WORKER_STATE_DIR"),
-                    Some(state.as_os_str())
-                ),
+                (OsStr::new("XDG_CONFIG_HOME"), Some(state.as_os_str())),
             ])
         );
         assert_eq!(command.get_current_dir(), Some(Path::new("/session")));
@@ -520,7 +500,6 @@ mod tests {
             tmp: TempDir,
             session: PathBuf,
             state: PathBuf,
-            config: PathBuf,
         }
 
         impl Fixture {
@@ -528,15 +507,13 @@ mod tests {
                 let tmp = TempDir::new(tag);
                 let session = tmp.path.join("session");
                 let state = tmp.path.join("state");
-                let config = tmp.path.join("config");
-                for dir in [&session, &state, &config] {
+                for dir in [&session, &state] {
                     fs::create_dir_all(dir).unwrap();
                 }
                 Self {
                     tmp,
                     session,
                     state,
-                    config,
                 }
             }
 
@@ -566,7 +543,6 @@ mod tests {
                 };
                 let inner = Inner::Local {
                     exe,
-                    config_dir: self.config.clone(),
                     state_dir: &self.state,
                 };
                 launch(&run, &self.session, &inner, stdin, NOW).unwrap()
@@ -655,7 +631,7 @@ mod tests {
             let exe = fixture.stub(&format!(
                 "cat > {captured}\n\
                  printf '%s\\n' \"$@\" > {args}\n\
-                 printf '%s\\n%s\\n%s\\n%s\\n' \"$(pwd -P)\" \"$COYOTE_CONFIG_DIR\" \"$COYOTE_CACHE_DIR\" \"$COYOTE_WORKER_STATE_DIR\" > {seen_env}\n\
+                 printf '%s\\n%s\\n%s\\n%s\\n' \"$(pwd -P)\" \"$COYOTE_CONFIG_DIR\" \"$COYOTE_CACHE_DIR\" \"$XDG_CONFIG_HOME\" > {seen_env}\n\
                  cp {source} {outcome}",
                 captured = quoted(&captured),
                 args = quoted(&args),
@@ -685,7 +661,7 @@ mod tests {
                 format!(
                     "{}\n{}\n{}\n{}\n",
                     fixture.session.display(),
-                    fixture.config.display(),
+                    fixture.state.join("coyote").display(),
                     fixture.state.display(),
                     fixture.state.display()
                 )

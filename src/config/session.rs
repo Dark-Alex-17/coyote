@@ -6733,36 +6733,6 @@ last_run:
 
     #[test]
     #[serial]
-    fn a_worker_exec_run_lists_only_the_sessions_under_its_state_dir() {
-        let guard = crate::testing::TestConfigDirGuard::new("worker-state-sessions");
-        let owner_main = guard.path.join("sessions");
-        let owner_agent = guard.path.join("agents").join("writer").join("sessions");
-        for dir in [&owner_main, &owner_agent] {
-            std::fs::create_dir_all(dir).unwrap();
-            std::fs::write(dir.join("owner.yaml"), "messages: []\n").unwrap();
-        }
-        let state = guard.cache_root().join("state");
-        let _state = crate::testing::EnvVarGuard::set(
-            crate::utils::get_env_name("worker_state_dir"),
-            &state,
-        );
-        let _exec = crate::testing::AtomicFlagGuard::set(&crate::utils::WORKER_RUN_EXEC, true);
-        let (workspace, global) = session_scope_dirs(Some("writer"));
-        std::fs::create_dir_all(&global).unwrap();
-        std::fs::write(global.join("run.yaml"), "messages: []\n").unwrap();
-
-        assert_eq!(workspace, paths::workspace_agent_sessions_dir("writer"));
-        assert_eq!(global, state.join("agents").join("writer").join("sessions"));
-        let files = saved_session_files("writer");
-        let names: Vec<&str> = files.iter().map(|file| file.name.as_str()).collect();
-        assert_eq!(names, ["run"]);
-        let (workspace, global) = session_scope_dirs(None);
-        assert_eq!(global, state.join("sessions"));
-        assert!(labeled_session_names(&workspace, &global).is_empty());
-    }
-
-    #[test]
-    #[serial]
     fn read_session_summary_counts_messages_and_reads_agent_variables() {
         let guard = crate::testing::TestConfigDirGuard::new("session-summary");
         let path = guard.path.join("session.yaml");

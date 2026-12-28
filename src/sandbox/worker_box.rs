@@ -5,19 +5,22 @@
 use super::mesh::MeshSandboxPlan;
 use super::mixins::{self, DiscoveredKit};
 use super::{
-    ConfigOverride, CopyPolicy, MIN_SBX_VERSION, SBX_BINARY, StdinMode, bail_if_nested, check_kits,
-    check_sbx_version, copy_host_files_with, create_sandbox_with, exec_args, exit_code, kit,
-    parse_sbx_version, resolve_kit_path, select_config_override, setup_command_for,
+    AGENT_SESSIONS_DIR_NAME, AGENTS_DIR_NAME, ConfigOverride, CopyPolicy, MIN_SBX_VERSION,
+    SBX_BINARY, StdinMode, bail_if_nested, check_kits, check_sbx_version, copy_config_entries,
+    copy_host_files_with, create_sandbox_with, exec_args, exit_code, kit, parse_sbx_version,
+    resolve_kit_path, select_config_override, setup_command_for,
 };
-use crate::config::paths;
-use crate::mesh::work::isolation::{IsolationKind, WorkerBoxName};
+use crate::config::{AppConfig, CONFIG_FILE_NAME, VAULT_DATA_FILE_NAME, paths};
+use crate::mesh::work::isolation::{IsolationKind, WorkerBoxName, staged_config_dir};
 use crate::runs::format::strip_control;
+use crate::utils::fs::{create_private_dir_all, write_private_atomic};
 use crate::worker_run::protocol::{PROTOCOL_VERSION, WorkerRunInvocation};
 
 use anyhow::{Context, Result, anyhow, bail};
+use serde_yaml::Value;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
-use std::fs;
+use std::fs::{self, FileType};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -620,6 +623,219 @@ fn worker_config(name: &WorkerBoxName, plan: &MeshSandboxPlan) -> Result<String>
             name.as_str()
         ),
     }
+}
+
+/// Where a worker run on the host finds the owner's OAuth tokens: `oauth` under its
+/// cache dir, as `paths::oauth_tokens_dir` resolves it.
+const STAGED_OAUTH_DIR_NAME: &str = "oauth";
+
+/// Stages the owner's config for a worker run on the host whose state dir, also its cache
+/// dir, is `state_dir`. The config dir `staged_config_dir(state_dir)` is refreshed from the
+/// owner's: everything but sessions and mesh state, config.yaml with the mesh off and the
+/// vault unlock pinned, and the vault data file; the OAuth tokens go to `oauth`. The run's
+/// own sessions there are kept. Nothing is staged when the owner has no config.yaml.
+pub(crate) fn stage_local(state_dir: &Path) -> Result<()> {
+    let config_dir = paths::config_dir();
+    let host_file = config_dir.join(CONFIG_FILE_NAME);
+    let host = fs::read_to_string(&host_file)
+        .with_context(|| format!("Failed to read the owner config {}", host_file.display()))?;
+    let config = pin_vault_unlock(&MeshSandboxPlan::Withheld.box_config(&host)?.unwrap_or(host))?;
+    let dest = staged_config_dir(state_dir);
+    let mut cleared = false;
+    copy_config_entries(
+        &config_dir,
+        Some(&config),
+        CopyPolicy::LocalWorkerRun,
+        state_dir,
+        |staged| {
+            // Called only once everything is staged, so a failed staging leaves the
+            // previous copy in place.
+            if !cleared {
+                clear_staged_config(&dest)?;
+                cleared = true;
+            }
+            let name = staged
+                .file_name()
+                .with_context(|| format!("No file name in {}", staged.display()))?;
+            move_merge(staged, &dest.join(name))
+        },
+    )?;
+    stage_vault(&dest)?;
+    stage_oauth_tokens(
+        &paths::oauth_tokens_dir(),
+        &state_dir.join(STAGED_OAUTH_DIR_NAME),
+    )
+}
+
+/// `config` with the vault password file made absolute, so the run, with its own cwd and
+/// HOME, unlocks the owner's vault with the file the owner's coyote would use. The file is
+/// referenced where it is, never copied. A secrets provider other than the local one is
+/// left as it is.
+fn pin_vault_unlock(config: &str) -> Result<String> {
+    let mut doc: Value = serde_yaml::from_str(config).context("Failed to parse config.yaml")?;
+    let map = doc
+        .as_mapping_mut()
+        .context("config.yaml is not a mapping")?;
+    match map.get_mut("secrets_provider") {
+        Some(provider) if !provider.is_null() => {
+            if provider.get("type").and_then(Value::as_str) == Some("local")
+                && let Some(file) = provider.get_mut("password_file")
+                && let Some(path) = file.as_str()
+            {
+                *file = absolute_path_value(Path::new(path))?;
+            }
+        }
+        _ => {
+            let configured = map
+                .get("vault_password_file")
+                .and_then(Value::as_str)
+                .map(PathBuf::from);
+            let resolved = AppConfig {
+                vault_password_file: configured,
+                ..AppConfig::default()
+            }
+            .vault_password_file();
+            map.insert(
+                "vault_password_file".into(),
+                absolute_path_value(&resolved)?,
+            );
+        }
+    }
+    serde_yaml::to_string(&doc).context("Failed to serialize config.yaml")
+}
+
+fn absolute_path_value(path: &Path) -> Result<Value> {
+    let absolute = std::path::absolute(path)
+        .with_context(|| format!("Failed to resolve {}", path.display()))?;
+    let text = absolute
+        .to_str()
+        .with_context(|| format!("{} is not UTF-8", absolute.display()))?;
+    Ok(Value::from(text))
+}
+
+/// Empties the staged config dir `dir` for a fresh copy, keeping `sessions` and each
+/// `agents/<name>/sessions`. An agent dir left with no sessions is removed. A symlink is
+/// removed, never followed, so a run cannot point a later staging at another dir.
+fn clear_staged_config(dir: &Path) -> Result<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(meta) => remove_entry(dir, meta.file_type())?,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err).with_context(|| format!("Failed to inspect {}", dir.display()));
+        }
+    }
+    create_private_dir_all(dir).with_context(|| format!("Failed to create {}", dir.display()))?;
+    for entry in read_dir(dir)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let path = entry.path();
+        if entry.file_name() == AGENTS_DIR_NAME && file_type.is_dir() {
+            for agent in read_dir(&path)? {
+                let agent = agent?;
+                let agent_path = agent.path();
+                let agent_type = agent.file_type()?;
+                if !agent_type.is_dir() {
+                    remove_entry(&agent_path, agent_type)?;
+                    continue;
+                }
+                remove_all_but_sessions(&agent_path)?;
+                if read_dir(&agent_path)?.next().is_none() {
+                    fs::remove_dir(&agent_path)
+                        .with_context(|| format!("Failed to remove {}", agent_path.display()))?;
+                }
+            }
+        } else if entry.file_name() != AGENT_SESSIONS_DIR_NAME {
+            remove_entry(&path, file_type)?;
+        }
+    }
+    Ok(())
+}
+
+fn remove_all_but_sessions(dir: &Path) -> Result<()> {
+    for entry in read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_name() != AGENT_SESSIONS_DIR_NAME {
+            remove_entry(&entry.path(), entry.file_type()?)?;
+        }
+    }
+    Ok(())
+}
+
+fn read_dir(dir: &Path) -> Result<fs::ReadDir> {
+    fs::read_dir(dir).with_context(|| format!("Failed to read {}", dir.display()))
+}
+
+/// `file_type` is the entry's own type, as `DirEntry::file_type` reports it without
+/// following a symlink.
+fn remove_entry(path: &Path, file_type: FileType) -> Result<()> {
+    if file_type.is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    }
+    .with_context(|| format!("Failed to remove {}", path.display()))
+}
+
+/// Moves `from` to `to`, merging into a dir already there; anything else in the way is
+/// an error.
+fn move_merge(from: &Path, to: &Path) -> Result<()> {
+    match fs::symlink_metadata(to) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => fs::rename(from, to)
+            .with_context(|| format!("Failed to move {} to {}", from.display(), to.display())),
+        Ok(meta) if meta.is_dir() && fs::symlink_metadata(from)?.is_dir() => {
+            for entry in read_dir(from)? {
+                let entry = entry?;
+                move_merge(&entry.path(), &to.join(entry.file_name()))?;
+            }
+            Ok(())
+        }
+        Ok(_) => bail!("{} is in the way of the staged config", to.display()),
+        Err(err) => Err(err).with_context(|| format!("Failed to inspect {}", to.display())),
+    }
+}
+
+/// Copies the owner's vault data file, if there is one, into `dest`, where gman finds it
+/// for a run whose `XDG_CONFIG_HOME` is the dir above `dest`. Its path is the one gman
+/// resolves for the owner: the dir of gman's own config file.
+fn stage_vault(dest: &Path) -> Result<()> {
+    let owner = gman::config::get_config_file_path()
+        .context("Failed to find the owner's vault")?
+        .with_file_name(VAULT_DATA_FILE_NAME);
+    let content = match fs::read(&owner) {
+        Ok(content) => content,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err).with_context(|| format!("Failed to read {}", owner.display())),
+    };
+    let staged = dest.join(VAULT_DATA_FILE_NAME);
+    write_private_atomic(&staged, content)
+        .with_context(|| format!("Failed to write {}", staged.display()))
+}
+
+/// Replaces `dest` with an owner-only copy of each plain file in `owner`.
+fn stage_oauth_tokens(owner: &Path, dest: &Path) -> Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(dest) {
+        remove_entry(dest, meta.file_type())?;
+    }
+    let entries = match fs::read_dir(owner) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err).with_context(|| format!("Failed to read {}", owner.display())),
+    };
+    create_private_dir_all(dest).with_context(|| format!("Failed to create {}", dest.display()))?;
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let from = entry.path();
+        let content =
+            fs::read(&from).with_context(|| format!("Failed to read {}", from.display()))?;
+        let to = dest.join(entry.file_name());
+        write_private_atomic(&to, content)
+            .with_context(|| format!("Failed to write {}", to.display()))?;
+    }
+    Ok(())
 }
 
 /// Only a positive pid without leading zeros is signalled: `kill` on 0 or a negative
@@ -1763,6 +1979,336 @@ capabilities:
                 err.to_string().contains("Install Docker Sandboxes"),
                 "{err}"
             );
+        }
+    }
+
+    mod local_staging {
+        use super::*;
+        use crate::testing::{EnvVarGuard, ScratchDirGuard, TestConfigDirGuard};
+        use serial_test::serial;
+
+        /// An owner with a config dir, a vault under its own `XDG_CONFIG_HOME` and an
+        /// OAuth token, and an empty worker state dir.
+        struct Owner {
+            config: TestConfigDirGuard,
+            _xdg: EnvVarGuard,
+            scratch: ScratchDirGuard,
+            state: PathBuf,
+        }
+
+        impl Owner {
+            fn new(label: &str) -> Self {
+                let config = TestConfigDirGuard::new(label);
+                let scratch = ScratchDirGuard::new(label);
+                let xdg = EnvVarGuard::set("XDG_CONFIG_HOME", scratch.path.join("xdg"));
+                let state = scratch.path.join("state");
+                fs::create_dir(&state).unwrap();
+                let owner = Self {
+                    config,
+                    _xdg: xdg,
+                    scratch,
+                    state,
+                };
+                owner.write(
+                    CONFIG_FILE_NAME,
+                    &format!(
+                        "model: openai:gpt-4o\nvault_password_file: '{}'\nmesh:\n  enabled: true\n  worker:\n    profiles: {{}}\n",
+                        owner.password_file().display()
+                    ),
+                );
+                fs::write(owner.password_file(), "owner-password\n").unwrap();
+                for (rel, content) in [
+                    ("sessions/mine.yaml", "owner session\n"),
+                    ("mesh/identity", "id"),
+                    ("mesh/trust.yaml", "trusted: []\n"),
+                    ("mesh-pins.yaml", "pins: []\n"),
+                    ("agents/a/config.yaml", "x: 1\n"),
+                    ("agents/a/sessions/s.yaml", "agent session\n"),
+                    ("roles/r.md", "role\n"),
+                    ("functions/f.sh", "#!/bin/sh\n"),
+                    ("skills/s/SKILL.md", "skill\n"),
+                    ("memory/m.md", "memory\n"),
+                ] {
+                    owner.write(rel, content);
+                }
+                let vault = owner.vault_file();
+                fs::create_dir_all(vault.parent().unwrap()).unwrap();
+                fs::write(&vault, "FAKE_KEY: sealed\n").unwrap();
+                let oauth = paths::oauth_tokens_dir();
+                fs::create_dir_all(&oauth).unwrap();
+                fs::write(oauth.join("openai_oauth_tokens.json"), "{}").unwrap();
+                owner
+            }
+
+            fn write(&self, rel: &str, content: &str) {
+                let path = self.config.path.join(rel);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, content).unwrap();
+            }
+
+            fn password_file(&self) -> PathBuf {
+                self.scratch.path.join("password")
+            }
+
+            fn vault_file(&self) -> PathBuf {
+                gman::config::get_config_file_path()
+                    .unwrap()
+                    .with_file_name(VAULT_DATA_FILE_NAME)
+            }
+
+            fn staged(&self) -> PathBuf {
+                staged_config_dir(&self.state)
+            }
+
+            fn stage(&self) {
+                stage_local(&self.state).unwrap();
+            }
+
+            fn staged_config(&self) -> Value {
+                serde_yaml::from_str(
+                    &fs::read_to_string(self.staged().join(CONFIG_FILE_NAME)).unwrap(),
+                )
+                .unwrap()
+            }
+
+            fn pinned_password_file(&self) -> PathBuf {
+                PathBuf::from(
+                    self.staged_config()["vault_password_file"]
+                        .as_str()
+                        .unwrap(),
+                )
+            }
+        }
+
+        fn names(dir: &Path) -> Vec<String> {
+            let mut names: Vec<String> = fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        }
+
+        #[test]
+        #[serial]
+        fn stage_local_copies_the_owner_config_but_no_sessions_or_mesh_state() {
+            let owner = Owner::new("stage-local-copy");
+
+            owner.stage();
+
+            let staged = owner.staged();
+            assert_eq!(staged, owner.state.join("coyote"));
+            assert_eq!(
+                names(&staged),
+                [
+                    "agents",
+                    "config.yaml",
+                    "functions",
+                    "memory",
+                    "mesh-pins.yaml",
+                    "roles",
+                    "skills",
+                    "vault.yml"
+                ]
+            );
+            assert_eq!(names(&staged.join("agents").join("a")), ["config.yaml"]);
+            assert_eq!(
+                fs::read_to_string(staged.join("memory").join("m.md")).unwrap(),
+                "memory\n"
+            );
+            assert_eq!(
+                fs::read_to_string(staged.join(VAULT_DATA_FILE_NAME)).unwrap(),
+                "FAKE_KEY: sealed\n"
+            );
+            assert_eq!(
+                fs::read_to_string(owner.state.join("oauth").join("openai_oauth_tokens.json"))
+                    .unwrap(),
+                "{}"
+            );
+            let config = owner.staged_config();
+            assert_eq!(config["mesh"]["enabled"], Value::Bool(false));
+            assert!(config["mesh"].get("worker").is_none(), "{config:?}");
+            assert_eq!(owner.pinned_password_file(), owner.password_file());
+            assert_eq!(names(&owner.state), ["coyote", "oauth"]);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        #[serial]
+        fn stage_local_keeps_the_vault_and_tokens_owner_only() {
+            use std::os::unix::fs::PermissionsExt;
+
+            let owner = Owner::new("stage-local-modes");
+
+            owner.stage();
+
+            for path in [
+                owner.staged().join(VAULT_DATA_FILE_NAME),
+                owner.state.join("oauth").join("openai_oauth_tokens.json"),
+            ] {
+                let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "{}", path.display());
+            }
+        }
+
+        #[test]
+        #[serial]
+        fn stage_local_without_an_owner_vault_stages_none() {
+            let owner = Owner::new("stage-local-no-vault");
+            fs::remove_file(owner.vault_file()).unwrap();
+
+            owner.stage();
+
+            assert!(!owner.staged().join(VAULT_DATA_FILE_NAME).exists());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        #[serial]
+        fn stage_local_pins_a_relative_password_file_against_the_cwd() {
+            let owner = Owner::new("stage-local-relative");
+            let cwd = std::env::current_dir().unwrap();
+            let up = "../".repeat(cwd.components().count());
+            let relative = format!(
+                "{up}{}",
+                owner.password_file().strip_prefix("/").unwrap().display()
+            );
+            owner.write(
+                CONFIG_FILE_NAME,
+                &format!("model: openai:gpt-4o\nvault_password_file: '{relative}'\n"),
+            );
+
+            owner.stage();
+
+            let pinned = owner.pinned_password_file();
+            assert!(pinned.is_absolute(), "{}", pinned.display());
+            assert_eq!(
+                fs::canonicalize(pinned).unwrap(),
+                fs::canonicalize(owner.password_file()).unwrap()
+            );
+        }
+
+        #[test]
+        #[serial]
+        fn stage_local_pins_the_owner_default_password_file_when_none_is_set() {
+            let owner = Owner::new("stage-local-default-password");
+            owner.write(CONFIG_FILE_NAME, "model: openai:gpt-4o\n");
+
+            owner.stage();
+
+            assert_eq!(
+                owner.pinned_password_file(),
+                gman::config::Config::local_provider_password_file()
+            );
+        }
+
+        #[test]
+        #[serial]
+        fn stage_local_pins_a_relative_local_provider_password_file() {
+            let owner = Owner::new("stage-local-provider");
+            owner.write(
+                CONFIG_FILE_NAME,
+                "model: openai:gpt-4o\nsecrets_provider:\n  type: local\n  password_file: pw\n",
+            );
+
+            owner.stage();
+
+            let config = owner.staged_config();
+            assert_eq!(
+                config["secrets_provider"]["password_file"].as_str(),
+                std::env::current_dir().unwrap().join("pw").to_str()
+            );
+            assert!(config.get("vault_password_file").is_none(), "{config:?}");
+        }
+
+        #[test]
+        #[serial]
+        fn restaging_keeps_the_runs_sessions_and_refreshes_everything_else() {
+            let owner = Owner::new("stage-local-restage");
+            owner.write("agents/b/config.yaml", "y: 1\n");
+            owner.write("roles/old.md", "old\n");
+            owner.stage();
+            let staged = owner.staged();
+            fs::create_dir_all(staged.join("sessions")).unwrap();
+            fs::write(staged.join("sessions").join("x.yaml"), "run session\n").unwrap();
+            fs::create_dir_all(staged.join("agents").join("a").join("sessions")).unwrap();
+            fs::write(
+                staged
+                    .join("agents")
+                    .join("a")
+                    .join("sessions")
+                    .join("y.yaml"),
+                "run agent session\n",
+            )
+            .unwrap();
+            fs::write(staged.join("stray.txt"), "written by the run\n").unwrap();
+            fs::remove_dir_all(owner.config.path.join("agents").join("a")).unwrap();
+            fs::remove_dir_all(owner.config.path.join("agents").join("b")).unwrap();
+            owner.write("agents/c/config.yaml", "z: 1\n");
+            fs::remove_file(owner.config.path.join("roles").join("old.md")).unwrap();
+            owner.write("roles/r.md", "edited role\n");
+
+            owner.stage();
+
+            assert_eq!(
+                fs::read_to_string(staged.join("sessions").join("x.yaml")).unwrap(),
+                "run session\n"
+            );
+            assert_eq!(names(&staged.join("agents")), ["a", "c"]);
+            assert_eq!(names(&staged.join("agents").join("a")), ["sessions"]);
+            assert_eq!(
+                fs::read_to_string(staged.join("agents/a/sessions/y.yaml")).unwrap(),
+                "run agent session\n"
+            );
+            assert_eq!(names(&staged.join("roles")), ["r.md"]);
+            assert_eq!(
+                fs::read_to_string(staged.join("roles").join("r.md")).unwrap(),
+                "edited role\n"
+            );
+            assert!(!staged.join("stray.txt").exists());
+            assert_eq!(names(&owner.state), ["coyote", "oauth"]);
+        }
+
+        #[test]
+        #[serial]
+        fn stage_local_without_an_owner_config_yaml_fails_and_leaves_the_staged_copy() {
+            let owner = Owner::new("stage-local-missing");
+            owner.stage();
+            let before = fs::read_to_string(owner.staged().join(CONFIG_FILE_NAME)).unwrap();
+            fs::remove_file(owner.config.path.join(CONFIG_FILE_NAME)).unwrap();
+
+            let err = stage_local(&owner.state).unwrap_err();
+
+            assert!(format!("{err:#}").contains("owner config"), "{err:#}");
+            assert_eq!(
+                fs::read_to_string(owner.staged().join(CONFIG_FILE_NAME)).unwrap(),
+                before
+            );
+            assert!(owner.staged().join("roles").join("r.md").exists());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        #[serial]
+        fn a_symlink_in_the_state_dir_is_replaced_never_followed() {
+            let owner = Owner::new("stage-local-symlink");
+            let elsewhere = owner.scratch.path.join("elsewhere");
+            fs::create_dir(&elsewhere).unwrap();
+            fs::write(elsewhere.join("keep.txt"), "keep\n").unwrap();
+            std::os::unix::fs::symlink(&elsewhere, owner.staged()).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, owner.state.join("oauth")).unwrap();
+
+            owner.stage();
+
+            assert_eq!(names(&elsewhere), ["keep.txt"]);
+            for dir in [owner.staged(), owner.state.join("oauth")] {
+                assert!(
+                    fs::symlink_metadata(&dir).unwrap().is_dir(),
+                    "{}",
+                    dir.display()
+                );
+            }
+            assert!(owner.staged().join(CONFIG_FILE_NAME).is_file());
         }
     }
 }
