@@ -395,19 +395,9 @@ pub(crate) fn sibling_owner(
     identity: &str,
     now: SystemTime,
 ) -> Option<String> {
-    let askers: Vec<String> = pending_instances(cache_dir)
-        .into_iter()
-        .filter(|instance_id| {
-            PendingStore::new(cache_dir, instance_id)
-                .list(now)
-                .is_ok_and(|records| {
-                    records.iter().any(|record| {
-                        record.id == in_reply_to
-                            && record.peer_identity.eq_ignore_ascii_case(identity)
-                    })
-                })
-        })
-        .collect();
+    let askers = instances_listing(cache_dir, now, |record| {
+        record.id == in_reply_to && record.peer_identity.eq_ignore_ascii_case(identity)
+    });
     let holders = if askers.is_empty() {
         thread.map_or_else(Vec::new, |thread| {
             instances_holding_thread(cache_dir, thread)
@@ -415,6 +405,47 @@ pub(crate) fn sibling_owner(
     } else {
         askers
     };
+    other_than_own(holders, own_instance_id)
+}
+
+/// The other session of this identity on `cache_dir` whose task `task_id`, sent to
+/// `identity`, is still awaiting its result, when it is not this one's. Unlike
+/// `sibling_owner` there is no thread fallback: only a task record names the owner of a
+/// progress notice, so a message that names nothing else is delivered here as before.
+pub(crate) fn sibling_task_owner(
+    cache_dir: &Path,
+    own_instance_id: &str,
+    task_id: &str,
+    identity: &str,
+    now: SystemTime,
+) -> Option<String> {
+    let senders = instances_listing(cache_dir, now, |record| {
+        record.kind == CorrelationKind::Task
+            && record.state.awaits_reply()
+            && record.id == task_id
+            && record.peer_identity.eq_ignore_ascii_case(identity)
+    });
+    other_than_own(senders, own_instance_id)
+}
+
+/// The instances whose pending store lists a record `names` accepts, sorted; a store that
+/// cannot be read lists nothing.
+fn instances_listing(
+    cache_dir: &Path,
+    now: SystemTime,
+    names: impl Fn(&PendingRecord) -> bool,
+) -> Vec<String> {
+    pending_instances(cache_dir)
+        .into_iter()
+        .filter(|instance_id| {
+            PendingStore::new(cache_dir, instance_id)
+                .list(now)
+                .is_ok_and(|records| records.iter().any(&names))
+        })
+        .collect()
+}
+
+fn other_than_own(holders: Vec<String>, own_instance_id: &str) -> Option<String> {
     if holders
         .iter()
         .any(|instance_id| instance_id == own_instance_id)
@@ -3552,6 +3583,64 @@ mod tests {
         assert!(!correlations.is_open("t1"));
         assert_eq!(correlations.take_answer("t1"), Some(failed));
         assert_eq!(correlations.take_answer("t1"), None);
+    }
+
+    /// A cancel the requester sends is a message naming the task: it opens and closes no
+    /// correlation, so the task stays open for a cancel and a late answer is still its
+    /// result.
+    #[test]
+    fn a_task_stays_open_after_its_cancel_and_a_late_answer_closes_it_as_the_result() {
+        let correlations = Correlations::new();
+        correlations.open(task("t1", SystemTime::now())).unwrap();
+        correlations.answer("t1", reply_with("t1", Disposition::Accepted, None));
+        assert!(correlations.open_task("t1").is_some());
+        assert!(correlations.is_open("t1"));
+
+        let late = reply_with("t1", Disposition::Answered, None);
+        assert_eq!(
+            correlations.answer("t1", late.clone()),
+            Some(Answered::TaskResult)
+        );
+        assert!(!correlations.is_open("t1"));
+        assert!(correlations.open_task("t1").is_none());
+        assert_eq!(correlations.take_answer("t1"), Some(late));
+    }
+
+    #[test]
+    fn an_answered_or_failed_task_result_survives_a_reopen_until_it_is_collected() {
+        for disposition in [Disposition::Answered, Disposition::Failed] {
+            let tmp = TempDir::new("pending-task-result-reopen");
+            let now = SystemTime::now();
+            let first = Correlations::new();
+            first
+                .attach_store(PendingStore::new(&tmp.path, "inst"), now)
+                .unwrap();
+            first.open(task("t1", now)).unwrap();
+            let result = reply_with("t1", disposition, None);
+            assert_eq!(
+                first.answer("t1", result.clone()),
+                Some(Answered::TaskResult)
+            );
+            drop(first);
+
+            let second = Correlations::new();
+            second
+                .attach_store(PendingStore::new(&tmp.path, "inst"), now)
+                .unwrap();
+            assert_eq!(
+                second.get("t1").map(|correlation| correlation.record.state),
+                Some(PendingState::Answered),
+                "{disposition:?}"
+            );
+            assert_eq!(second.take_answer("t1"), Some(result), "{disposition:?}");
+            drop(second);
+
+            let third = Correlations::new();
+            third
+                .attach_store(PendingStore::new(&tmp.path, "inst"), now)
+                .unwrap();
+            assert_eq!(third.take_answer("t1"), None, "{disposition:?}");
+        }
     }
 
     #[test]

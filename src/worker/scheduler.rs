@@ -4125,6 +4125,170 @@ mod tests {
         assert!(driver.calls().is_empty());
     }
 
+    /// The expiry of a task waiting behind its thread's run is judged when the task reaches
+    /// the front, immediately before its own run would start.
+    #[tokio::test]
+    #[serial]
+    async fn a_task_that_expires_waiting_behind_its_threads_run_is_answered_expired_with_no_run() {
+        let driver = Driver::new("scheduler-expired-behind").await;
+        let identity = driver.identity(&driver.fixture.requester);
+        runs_bridge::ensure_group(driver.paths(), &identity, 3)
+            .await
+            .unwrap();
+        pause_group(driver.paths(), &identity).await;
+        let intake = driver.intake();
+        let origin = driver.fixture.origin(PeerVia::Direct);
+        for (id, work) in [
+            ("t1", json!({"profile": HOST_PROFILE})),
+            (
+                "t2",
+                json!({"profile": HOST_PROFILE, "expires_at_secs": WORK_NOW + 5}),
+            ),
+        ] {
+            let mut task = driver.fixture.task(&driver.fixture.requester, id, work);
+            task.thread = Some("t1".to_string());
+            intake.route(task, origin);
+        }
+        let mut scheduler = driver.scheduler();
+
+        scheduler.tick(WORK_NOW + 1).await.unwrap();
+        assert!(matches!(
+            driver.record("t1").state(),
+            TaskState::Submitted { .. }
+        ));
+        assert!(driver.replies().is_empty());
+        scheduler.tick(WORK_NOW + 6).await.unwrap();
+        assert!(driver.replies().is_empty());
+        assert!(matches!(
+            driver.record("t2").state(),
+            TaskState::Accepted { .. }
+        ));
+
+        driver
+            .fixture
+            .queue()
+            .request_cancel("t1", CancelBy::Owner, WORK_NOW + 7)
+            .unwrap();
+        scheduler.tick(WORK_NOW + 7).await.unwrap();
+        scheduler.tick(WORK_NOW + 8).await.unwrap();
+        scheduler.tick(WORK_NOW + 9).await.unwrap();
+
+        let expired = TerminalOutcome::from(FailureReason::Expired);
+        let cancelled = TerminalOutcome::from(FailureReason::Cancelled);
+        assert_eq!(
+            driver.replies(),
+            [
+                terminal_reply("t1", "t1", &cancelled, "").unwrap(),
+                terminal_reply("t2", "t1", &expired, "").unwrap()
+            ]
+        );
+        assert!(driver.runs().await.runs.is_empty());
+        assert_eq!(driver.input("t2"), None);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn after_a_restart_a_queued_task_that_expired_meanwhile_is_answered_expired_and_its_thread_goes_on()
+     {
+        let driver = Driver::new("scheduler-restart-expired-queued").await;
+        let on_thread = |id: &str, expires_at_secs: Option<u64>| {
+            advanced(
+                TaskRecord::admit(
+                    id.to_string(),
+                    driver.fixture.requester.identity.clone(),
+                    driver.fixture.requester.destination.clone(),
+                    "th-ta".to_string(),
+                    HOST_PROFILE.to_string(),
+                    WORK_NOW,
+                    expires_at_secs,
+                ),
+                vec![accept()],
+            )
+        };
+        driver.seed(vec![
+            on_thread("ta", Some(WORK_NOW + 1)),
+            on_thread("tb", None),
+        ]);
+        driver.save_input("ta", Vec::new());
+        driver.save_input("tb", Vec::new());
+        let mut scheduler = driver.scheduler();
+
+        scheduler.tick(WORK_NOW + 10).await.unwrap();
+        scheduler.tick(WORK_NOW + 11).await.unwrap();
+
+        assert_eq!(
+            driver.replies(),
+            [closing("ta", FailureReason::Expired.into(), "")]
+        );
+        assert_eq!(driver.input("ta"), None);
+        let TaskState::Submitted { run_id } = *driver.record("tb").state() else {
+            panic!("tb did not run: {:?}", driver.record("tb").state());
+        };
+        let runs = driver.runs().await;
+        let ids: Vec<u64> = runs.runs.iter().map(|run| run.id.0).collect();
+        assert_eq!(ids, [run_id]);
+    }
+
+    /// A cancel recorded on a queued task that has already passed its expiry, before any
+    /// tick saw it expire, ends it cancelled: the cancel is the change that applied first.
+    #[tokio::test]
+    #[serial]
+    async fn a_cancel_recorded_before_a_tick_applies_the_expiry_ends_the_task_cancelled_once() {
+        let driver = Driver::new("scheduler-cancel-then-expiry").await;
+        let mut record = driver.task(&driver.fixture.requester, "t1", HOST_PROFILE);
+        record.expires_at_secs = Some(WORK_NOW + 1);
+        driver.seed(vec![advanced(record, vec![accept()])]);
+        driver.save_input("t1", Vec::new());
+        let requester = CancelBy::Requester(driver.fixture.requester.identity.clone());
+        driver
+            .fixture
+            .queue()
+            .request_cancel("t1", requester, WORK_NOW + 2)
+            .unwrap();
+        let mut scheduler = driver.scheduler();
+
+        scheduler.tick(WORK_NOW + 3).await.unwrap();
+        scheduler.tick(WORK_NOW + 4).await.unwrap();
+
+        assert_eq!(
+            driver.replies(),
+            [closing("t1", FailureReason::Cancelled.into(), "")]
+        );
+        assert!(driver.runs().await.runs.is_empty());
+    }
+
+    /// Once a tick has answered a task expired, a cancel for it finds nothing left to
+    /// cancel: it is acknowledged and earns no second reply.
+    #[tokio::test]
+    #[serial]
+    async fn a_cancel_after_a_tick_answered_the_task_expired_is_acked_with_no_second_reply() {
+        let driver = Driver::new("scheduler-expiry-then-cancel").await;
+        let mut record = driver.task(&driver.fixture.requester, "t1", HOST_PROFILE);
+        record.expires_at_secs = Some(WORK_NOW + 1);
+        driver.seed(vec![advanced(record, vec![accept()])]);
+        driver.save_input("t1", Vec::new());
+        let mut scheduler = driver.scheduler();
+        scheduler.tick(WORK_NOW + 3).await.unwrap();
+        let expired = [closing("t1", FailureReason::Expired.into(), "")];
+        assert_eq!(driver.replies(), expired);
+
+        let cancel = driver.fixture.cancel(&driver.fixture.requester, "c1", "t1");
+        let decision = driver
+            .intake()
+            .route(cancel, driver.fixture.origin(PeerVia::Direct));
+        scheduler.tick(WORK_NOW + 4).await.unwrap();
+
+        assert_eq!(
+            decision,
+            IntakeDecision::Acked {
+                ack_id: "c1".to_string(),
+                followup: None,
+            }
+        );
+        assert_eq!(driver.replies(), expired);
+        assert!(driver.runs().await.runs.is_empty());
+    }
+
     #[tokio::test]
     #[serial]
     async fn the_sweep_sends_each_owed_reply_once_and_retires_one_already_sent() {
@@ -5337,7 +5501,11 @@ mod tests {
         let mut sessions = driver.sessions();
         sessions.evict_expired(t_epoch(WORK_NOW));
         sessions.save().unwrap();
-        fs::write(work_sessions_path(&driver.fixture.cache_dir()), b"{not json").unwrap();
+        fs::write(
+            work_sessions_path(&driver.fixture.cache_dir()),
+            b"{not json",
+        )
+        .unwrap();
         let task = driver.accepted("t1", BOXED_PROFILE);
         driver.seed(vec![task.clone()]);
         driver.save_input("t1", Vec::new());

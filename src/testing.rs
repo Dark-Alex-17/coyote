@@ -31,13 +31,14 @@ static INFO_MESSAGES: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 /// `repl::mesh::completion` is in for the completer's knock-cache read pin.
 /// Matching is module-boundary-aware: only these exact modules or their `::`
 /// submodules qualify, so a sibling like `hooks_registry` would not.
-const DEBUG_TARGET_PREFIXES: [&str; 6] = [
+const DEBUG_TARGET_PREFIXES: [&str; 7] = [
     concat!(env!("CARGO_CRATE_NAME"), "::hooks"),
     concat!(env!("CARGO_CRATE_NAME"), "::config::agent"),
     concat!(env!("CARGO_CRATE_NAME"), "::repl::mesh::completion"),
     concat!(env!("CARGO_CRATE_NAME"), "::config::child_sessions"),
     concat!(env!("CARGO_CRATE_NAME"), "::function"),
     concat!(env!("CARGO_CRATE_NAME"), "::mesh"),
+    concat!(env!("CARGO_CRATE_NAME"), "::worker"),
 ];
 
 /// Info capture also covers the mesh node start and the `inbox_dir` resolver,

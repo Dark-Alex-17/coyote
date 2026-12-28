@@ -573,10 +573,19 @@ mod tests {
     }
 
     #[test]
-    fn absent_or_non_array_profiles_offer_none() {
+    fn absent_profiles_offer_none() {
+        for value in [map(Vec::new()), map(vec![("profiles", Value::Nil)])] {
+            assert_eq!(
+                WorkOffer::from_value(&value),
+                Some(WorkOffer::default()),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_array_profiles_offer_none() {
         for value in [
-            map(Vec::new()),
-            map(vec![("profiles", Value::Nil)]),
             map(vec![("profiles", named("a"))]),
             map(vec![("profiles", Value::from("a"))]),
         ] {
@@ -614,34 +623,57 @@ mod tests {
         assert_eq!(names, expected);
     }
 
+    /// A default profile entry with `name` (or none) ahead of a valid one is skipped,
+    /// the valid one kept.
+    fn assert_profile_name_ignored(name: Option<Value>) {
+        let mut entry = vec![("default", Value::from(true))];
+        entry.extend(name.clone().map(|name| ("name", name)));
+        assert_eq!(
+            profiles_of(vec![map(entry), named("ok")]),
+            [profile("ok", None)],
+            "{name:?}"
+        );
+    }
+
     #[test]
-    fn a_profile_whose_name_is_missing_mistyped_blank_long_or_unclean_is_ignored() {
-        let long = "a".repeat(WORK_PROFILE_MAX_CHARS + 1);
+    fn a_profile_without_a_name_is_ignored() {
+        assert_profile_name_ignored(None);
+    }
+
+    #[test]
+    fn a_profile_whose_name_is_not_a_str_is_ignored() {
         for name in [
-            None,
-            Some(Value::from(1u64)),
-            Some(Value::Binary(b"a".to_vec())),
-            Some(non_utf8_str(&[0xff, b'a'])),
-            Some(Value::from("")),
-            Some(Value::from("  ")),
-            Some(Value::from(long.as_str())),
-            Some(Value::from(" a")),
-            Some(Value::from("a\u{7}")),
-            Some(Value::from("a\u{200b}b")),
+            Value::from(1u64),
+            Value::Binary(b"a".to_vec()),
+            non_utf8_str(&[0xff, b'a']),
         ] {
-            let mut entry = vec![("default", Value::from(true))];
-            entry.extend(name.clone().map(|name| ("name", name)));
-            assert_eq!(
-                profiles_of(vec![map(entry), named("ok")]),
-                [profile("ok", None)],
-                "{name:?}"
-            );
+            assert_profile_name_ignored(Some(name));
         }
+    }
+
+    #[test]
+    fn a_profile_whose_name_is_blank_is_ignored() {
+        for name in ["", "  "] {
+            assert_profile_name_ignored(Some(Value::from(name)));
+        }
+    }
+
+    #[test]
+    fn a_profile_whose_name_is_over_the_cap_is_ignored_and_one_at_it_is_kept() {
+        let long = "a".repeat(WORK_PROFILE_MAX_CHARS + 1);
+        assert_profile_name_ignored(Some(Value::from(long.as_str())));
         let longest = "a".repeat(WORK_PROFILE_MAX_CHARS);
         assert_eq!(
             profiles_of(vec![named(&longest)]),
             [profile(&longest, None)]
         );
+    }
+
+    #[test]
+    fn a_profile_whose_name_cleaning_would_change_is_ignored() {
+        for name in [" a", "a\u{7}", "a\u{200b}b"] {
+            assert_profile_name_ignored(Some(Value::from(name)));
+        }
     }
 
     #[test]
@@ -690,10 +722,14 @@ mod tests {
     }
 
     #[test]
-    fn params_that_are_not_an_array_or_too_many_are_undescribed() {
+    fn params_that_are_not_an_array_are_undescribed() {
         for params in [Value::from("repo"), named("repo"), Value::from(true)] {
             assert_eq!(params_of(params.clone()), None, "{params}");
         }
+    }
+
+    #[test]
+    fn more_params_than_the_cap_are_undescribed_and_as_many_as_it_are_read() {
         let entries = |count: usize| {
             Value::Array(
                 (0..count)
@@ -732,28 +768,34 @@ mod tests {
         }
     }
 
+    /// A `bool` param descriptor with `name` (or none) is not a valid descriptor.
+    fn assert_param_name_invalid(name: Option<Value>) {
+        let mut entry = vec![("type", Value::from("bool"))];
+        entry.extend(name.clone().map(|name| ("name", name)));
+        assert_eq!(param_of(entry), None, "{name:?}");
+    }
+
     #[test]
-    fn a_param_name_missing_mistyped_blank_long_unclean_or_repeated_is_invalid() {
-        let long = "a".repeat(WORK_PARAM_NAME_MAX_CHARS + 1);
-        for name in [
-            None,
-            Some(Value::from(1u64)),
-            Some(non_utf8_str(&[0xff])),
-            Some(Value::from(" ")),
-            Some(Value::from(long.as_str())),
-            Some(Value::from("a\n")),
-        ] {
-            let mut entry = vec![("type", Value::from("bool"))];
-            entry.extend(name.clone().map(|name| ("name", name)));
-            assert_eq!(param_of(entry), None, "{name:?}");
+    fn a_param_without_a_name_is_invalid() {
+        assert_param_name_invalid(None);
+    }
+
+    #[test]
+    fn a_param_whose_name_is_not_a_str_is_invalid() {
+        for name in [Value::from(1u64), non_utf8_str(&[0xff])] {
+            assert_param_name_invalid(Some(name));
         }
-        let entry = || {
-            map(vec![
-                ("name", Value::from("a")),
-                ("type", Value::from("bool")),
-            ])
-        };
-        assert_eq!(params_of(Value::Array(vec![entry(), entry()])), None);
+    }
+
+    #[test]
+    fn a_param_whose_name_is_blank_is_invalid() {
+        assert_param_name_invalid(Some(Value::from(" ")));
+    }
+
+    #[test]
+    fn a_param_whose_name_is_over_the_cap_is_invalid_and_one_at_it_is_read() {
+        let long = "a".repeat(WORK_PARAM_NAME_MAX_CHARS + 1);
+        assert_param_name_invalid(Some(Value::from(long.as_str())));
         let longest = "a".repeat(WORK_PARAM_NAME_MAX_CHARS);
         assert_eq!(
             param_of(vec![
@@ -765,17 +807,42 @@ mod tests {
     }
 
     #[test]
-    fn a_param_type_missing_mistyped_or_unknown_is_invalid() {
-        for kind in [
-            None,
-            Some(Value::from(0u64)),
-            Some(Value::from("Str")),
-            Some(Value::from("string")),
-            Some(Value::from(" str")),
-        ] {
-            let mut entry = vec![("name", Value::from("a"))];
-            entry.extend(kind.clone().map(|kind| ("type", kind)));
-            assert_eq!(param_of(entry), None, "{kind:?}");
+    fn a_param_whose_name_cleaning_would_change_is_invalid() {
+        assert_param_name_invalid(Some(Value::from("a\n")));
+    }
+
+    #[test]
+    fn a_param_repeating_an_earlier_name_is_invalid() {
+        let entry = || {
+            map(vec![
+                ("name", Value::from("a")),
+                ("type", Value::from("bool")),
+            ])
+        };
+        assert_eq!(params_of(Value::Array(vec![entry(), entry()])), None);
+    }
+
+    /// A param descriptor named `a` with `kind` (or none) as its `type` is not valid.
+    fn assert_param_type_invalid(kind: Option<Value>) {
+        let mut entry = vec![("name", Value::from("a"))];
+        entry.extend(kind.clone().map(|kind| ("type", kind)));
+        assert_eq!(param_of(entry), None, "{kind:?}");
+    }
+
+    #[test]
+    fn a_param_without_a_type_is_invalid() {
+        assert_param_type_invalid(None);
+    }
+
+    #[test]
+    fn a_param_type_that_is_not_a_str_is_invalid() {
+        assert_param_type_invalid(Some(Value::from(0u64)));
+    }
+
+    #[test]
+    fn a_param_type_outside_the_registered_names_is_invalid() {
+        for kind in ["Str", "string", " str"] {
+            assert_param_type_invalid(Some(Value::from(kind)));
         }
     }
 
@@ -811,7 +878,7 @@ mod tests {
     }
 
     #[test]
-    fn a_max_chars_not_a_uint_or_on_another_type_is_invalid() {
+    fn a_max_chars_that_is_not_a_uint_is_invalid() {
         for max_chars in [Value::from(-1i64), Value::F64(5.0), Value::from("5")] {
             assert_eq!(
                 param_of(vec![
@@ -823,6 +890,10 @@ mod tests {
                 "{max_chars}"
             );
         }
+    }
+
+    #[test]
+    fn a_max_chars_on_a_type_other_than_str_is_invalid() {
         assert_eq!(
             param_of(vec![
                 ("name", Value::from("a")),
@@ -833,31 +904,65 @@ mod tests {
         );
     }
 
+    fn strs(values: Vec<String>) -> Value {
+        Value::Array(values.into_iter().map(Value::from).collect())
+    }
+
+    /// A `str` param descriptor named `a` carrying `values` is not a valid descriptor.
+    fn assert_str_values_invalid(values: Value) {
+        assert_eq!(
+            param_of(vec![
+                ("name", Value::from("a")),
+                ("type", Value::from("str")),
+                ("values", values.clone()),
+            ]),
+            None,
+            "{values}"
+        );
+    }
+
     #[test]
-    fn values_that_are_not_a_valid_list_or_on_another_type_are_invalid() {
-        let strs =
-            |values: Vec<String>| Value::Array(values.into_iter().map(Value::from).collect());
-        let too_long = "v".repeat(WORK_PARAM_VALUE_MAX_CHARS + 1);
+    fn values_that_are_not_an_array_are_invalid() {
+        assert_str_values_invalid(Value::from("main"));
+    }
+
+    #[test]
+    fn values_that_are_empty_are_invalid() {
+        assert_str_values_invalid(Value::Array(Vec::new()));
+    }
+
+    #[test]
+    fn more_values_than_the_cap_are_invalid() {
+        assert_str_values_invalid(strs(vec!["v".to_string(); WORK_PARAM_VALUES_MAX + 1]));
+    }
+
+    #[test]
+    fn a_values_entry_that_is_not_a_str_is_invalid() {
         for values in [
-            Value::from("main"),
-            Value::Array(Vec::new()),
-            strs(vec!["v".to_string(); WORK_PARAM_VALUES_MAX + 1]),
             Value::Array(vec![Value::from("main"), Value::from(1u64)]),
             Value::Array(vec![non_utf8_str(&[0xff])]),
-            strs(vec![too_long]),
+        ] {
+            assert_str_values_invalid(values);
+        }
+    }
+
+    #[test]
+    fn a_values_entry_over_the_cap_is_invalid() {
+        assert_str_values_invalid(strs(vec!["v".repeat(WORK_PARAM_VALUE_MAX_CHARS + 1)]));
+    }
+
+    #[test]
+    fn a_values_entry_cleaning_would_change_is_invalid() {
+        for values in [
             strs(vec!["main".to_string(), " dev".to_string()]),
             strs(vec![String::new()]),
         ] {
-            assert_eq!(
-                param_of(vec![
-                    ("name", Value::from("a")),
-                    ("type", Value::from("str")),
-                    ("values", values.clone()),
-                ]),
-                None,
-                "{values}"
-            );
+            assert_str_values_invalid(values);
         }
+    }
+
+    #[test]
+    fn values_on_a_type_other_than_str_are_invalid() {
         assert_eq!(
             param_of(vec![
                 ("name", Value::from("a")),
@@ -866,6 +971,10 @@ mod tests {
             ]),
             None
         );
+    }
+
+    #[test]
+    fn values_at_both_caps_are_read() {
         let full = vec!["v".repeat(WORK_PARAM_VALUE_MAX_CHARS); WORK_PARAM_VALUES_MAX];
         assert_eq!(
             param_of(vec![
@@ -881,7 +990,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pattern_not_a_bool_or_on_another_type_is_invalid() {
+    fn a_pattern_that_is_not_a_bool_is_invalid() {
         assert_eq!(
             param_of(vec![
                 ("name", Value::from("a")),
@@ -890,6 +999,10 @@ mod tests {
             ]),
             None
         );
+    }
+
+    #[test]
+    fn a_pattern_on_a_type_other_than_str_is_invalid() {
         for pattern in [true, false] {
             assert_eq!(
                 param_of(vec![

@@ -529,18 +529,19 @@ fn unix_secs(time: SystemTime) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mesh::MeshSlot;
     use crate::mesh::events::MeshHooks;
     use crate::mesh::idle::IdleSink;
     use crate::mesh::limits::{RefusalReason, RefusalWindow};
     use crate::mesh::message::{
         OutboundPeer, Part, PeerSurface, PeerVia, ReplySender, WorkRequester,
     };
-    use crate::mesh::MeshSlot;
     use crate::mesh::request::short;
     use crate::mesh::test_support::work::{
         BOXED_PROFILE, HOST_PROFILE, UNGRANTED_PROFILE, WORK_NOW, WorkPeer, WorkerFixture,
     };
     use crate::mesh::test_support::{RecordingIdleSink, TestNode, t_epoch};
+    use crate::mesh::trust::TrustOptions;
     use crate::mesh::work::constants::{
         WORK_HELD_MAX, WORK_HELD_MAX_PER_IDENTITY, WORK_RETRY_AFTER_CAPACITY,
         WORK_SESSION_MAX_PER_IDENTITY,
@@ -551,7 +552,7 @@ mod tests {
     use crate::mesh::work::queue::work_queue_dir;
     use crate::mesh::work::sessions::work_sessions_path;
     use crate::mesh::work::task::{accepted_reply_id, terminal_reply_id};
-    use crate::testing::{install_log_collector, warn_snapshot};
+    use crate::testing::{debug_snapshot, info_snapshot, install_log_collector, warn_snapshot};
 
     use serde_json::json;
     use std::fs;
@@ -910,6 +911,48 @@ mod tests {
     }
 
     #[test]
+    fn an_expiry_of_zero_is_valid_and_always_expired() {
+        let fixture = fixture();
+        let task = fixture.task(
+            &fixture.requester,
+            TASK,
+            json!({"profile": BOXED_PROFILE, "expires_at_secs": 0}),
+        );
+        let decision = route(&fixture, &intake(&fixture), task);
+        assert_finished(&fixture, decision, TASK, FailureReason::Expired.into());
+    }
+
+    #[test]
+    fn an_expiry_of_the_largest_uint_never_expires() {
+        let fixture = fixture();
+        let task = fixture.task(
+            &fixture.requester,
+            TASK,
+            json!({"profile": BOXED_PROFILE, "expires_at_secs": u64::MAX}),
+        );
+        let decision = route(&fixture, &intake(&fixture), task);
+        assert_accepted(&fixture, decision, TASK, TASK, SessionFlag::Fresh);
+    }
+
+    #[test]
+    fn an_expiry_that_is_not_a_uint_is_answered_invalid_params() {
+        for (n, expires) in [json!("soon"), json!(-1), json!(1.5), json!(true)]
+            .into_iter()
+            .enumerate()
+        {
+            let fixture = fixture();
+            let id = format!("t{n:04}exp");
+            let task = fixture.task(
+                &fixture.requester,
+                &id,
+                json!({"profile": BOXED_PROFILE, "expires_at_secs": expires}),
+            );
+            let decision = route(&fixture, &intake(&fixture), task);
+            assert_finished(&fixture, decision, &id, FieldsRefusal::InvalidParams.into());
+        }
+    }
+
+    #[test]
     fn a_task_is_not_answered_expired_while_the_clock_in_whole_seconds_reads_its_deadline() {
         let fixture = fixture();
         let intake = intake(&fixture);
@@ -961,11 +1004,92 @@ mod tests {
     }
 
     #[test]
+    fn a_stored_task_that_arrived_truncated_or_lossy_is_answered_failed_and_never_run() {
+        let fixture = fixture();
+        let intake = intake(&fixture);
+        for (id, truncated, lossy, reason) in [
+            ("t0001saf", true, false, FailureReason::Truncated),
+            ("t0002saf", false, true, FailureReason::Undecodable),
+        ] {
+            let mut task = coding(&fixture, id);
+            task.content_truncated = truncated;
+            task.content_lossy = lossy;
+            let decision = intake.route(task, fixture.origin(PeerVia::StoreAndForward));
+            assert_finished(&fixture, decision, id, reason.into());
+            assert_eq!(input_of(&fixture, id), None, "{id} has nothing to run");
+        }
+    }
+
+    #[test]
     fn an_unknown_profile_is_answered_no_profile() {
         let fixture = fixture();
         let task = fixture.task(&fixture.requester, TASK, json!({"profile": "nonesuch"}));
         let decision = route(&fixture, &intake(&fixture), task);
         assert_finished(&fixture, decision, TASK, FieldsRefusal::NoProfile.into());
+    }
+
+    #[test]
+    fn a_profile_differing_from_an_offered_name_in_case_or_by_a_look_alike_is_answered_no_profile()
+    {
+        let fixture = fixture();
+        let intake = intake(&fixture);
+        for (n, near_miss) in ["Coding", "CODING", "c\u{43e}ding", "cod\u{131}ng"]
+            .into_iter()
+            .enumerate()
+        {
+            let id = format!("t{n:04}nea");
+            let task = fixture.task(&fixture.requester, &id, json!({"profile": near_miss}));
+            let decision = route(&fixture, &intake, task);
+            assert_finished(&fixture, decision, &id, FieldsRefusal::NoProfile.into());
+        }
+    }
+
+    #[test]
+    fn a_task_naming_budgets_or_profiles_leaves_the_stored_grant_unchanged() {
+        let fixture = fixture();
+        let intake = intake(&fixture);
+        let trust_file = fs::read(fixture.trust.path()).unwrap();
+        let grant = fixture.trust.work_grant(&fixture.requester.identity);
+        let widening = json!({
+            "max_tokens_per_day": 9_000_000_000u64,
+            "max_cost_usd_per_day": 1_000_000.0,
+            "profiles": "all",
+            "overrides": {"max_tokens_per_day": 9_000_000_000u64},
+        });
+        let mut in_work = json!({"profile": HOST_PROFILE});
+        in_work
+            .as_object_mut()
+            .unwrap()
+            .extend(widening.as_object().unwrap().clone());
+        let mut beside_work = fixture.task(
+            &fixture.requester,
+            "t0002wid",
+            json!({"profile": HOST_PROFILE}),
+        );
+        let mut fields = widening.clone();
+        fields["work"] = json!({"profile": HOST_PROFILE});
+        beside_work.fields = Some(fields);
+        let mut in_params = json!({"profile": BOXED_PROFILE, "params": {"repo": "coyote"}});
+        in_params["params"]
+            .as_object_mut()
+            .unwrap()
+            .extend(widening.as_object().unwrap().clone());
+
+        for task in [
+            fixture.task(&fixture.requester, "t0001wid", in_work),
+            beside_work,
+            fixture.task(&fixture.requester, "t0003wid", in_params),
+        ] {
+            let id = task.message_id.clone();
+            let decision = route(&fixture, &intake, task);
+            assert!(
+                matches!(decision, IntakeDecision::Acked { .. }),
+                "{id}: {decision:?}"
+            );
+        }
+
+        assert_eq!(fs::read(fixture.trust.path()).unwrap(), trust_file);
+        assert_eq!(fixture.trust.work_grant(&fixture.requester.identity), grant);
     }
 
     #[test]
@@ -1282,6 +1406,36 @@ mod tests {
         boxed.thread = Some(TASK.to_string());
         let decision = route(&fixture, &intake, boxed);
         assert_accepted(&fixture, decision, "t0003abc", TASK, SessionFlag::Resumed);
+    }
+
+    #[test]
+    fn a_task_on_the_thread_from_another_destination_of_the_identity_gets_a_fresh_session() {
+        let fixture = fixture().worker(|worker| worker.max_queued_per_identity = 0);
+        fixture
+            .trust
+            .trust_identity(
+                &fixture.live_mesh(),
+                &fixture.requester.identity,
+                TrustOptions::default(),
+                t_epoch(WORK_NOW),
+            )
+            .unwrap();
+        let intake = intake(&fixture);
+        let decision = route(&fixture, &intake, coding(&fixture, TASK));
+        assert_accepted(&fixture, decision, TASK, TASK, SessionFlag::Fresh);
+
+        let sibling = WorkPeer {
+            identity: fixture.requester.identity.clone(),
+            destination: "12".repeat(16),
+        };
+        let mut from_sibling = fixture.task(
+            &sibling,
+            "t0002abc",
+            json!({"profile": BOXED_PROFILE, "params": {"repo": "coyote"}}),
+        );
+        from_sibling.thread = Some(TASK.to_string());
+        let decision = route(&fixture, &intake, from_sibling);
+        assert_accepted(&fixture, decision, "t0002abc", TASK, SessionFlag::Fresh);
     }
 
     #[test]
@@ -1779,7 +1933,10 @@ mod tests {
             "a reply that could not go stays owed"
         );
         for id in &ids[1..] {
-            assert!(is_tombstone(fixture.state(id)), "{id} withheld but not settled");
+            assert!(
+                is_tombstone(fixture.state(id)),
+                "{id} withheld but not settled"
+            );
         }
     }
 
@@ -1801,21 +1958,28 @@ mod tests {
         let intake = Arc::new(intake(&fixture));
         let (slot, _idle) = worker_slot(Arc::clone(&intake));
         let now = Instant::now();
-        let followups = [("d0001abc", now), ("d0002abc", now + Duration::from_secs(3_601))]
-            .into_iter()
-            .map(|(id, at)| {
-                let followup = owed(intake.route(
-                    coding(&fixture, id),
-                    fixture.origin(PeerVia::StoreAndForward),
-                ));
-                let refusal = followup.refusal.as_ref().expect("the task is refused");
-                assert_eq!(
-                    (refusal.reason, refusal.window),
-                    (RefusalReason::TokenCeiling, RefusalWindow::Day)
-                );
-                (fixture.requester.requester(PeerVia::StoreAndForward), followup, at)
-            })
-            .collect();
+        let followups = [
+            ("d0001abc", now),
+            ("d0002abc", now + Duration::from_secs(3_601)),
+        ]
+        .into_iter()
+        .map(|(id, at)| {
+            let followup = owed(intake.route(
+                coding(&fixture, id),
+                fixture.origin(PeerVia::StoreAndForward),
+            ));
+            let refusal = followup.refusal.as_ref().expect("the task is refused");
+            assert_eq!(
+                (refusal.reason, refusal.window),
+                (RefusalReason::TokenCeiling, RefusalWindow::Day)
+            );
+            (
+                fixture.requester.requester(PeerVia::StoreAndForward),
+                followup,
+                at,
+            )
+        })
+        .collect();
         carry_out(&slot, followups);
 
         assert_eq!(
@@ -1903,6 +2067,119 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A task over a work budget is never dropped silently: on either route the requester
+    /// is sent the typed refusal and the worker's queue tells the owner once, with the
+    /// budget notice for a spent token budget and the refusal notice otherwise.
+    #[test]
+    fn a_task_over_a_work_budget_earns_its_reply_and_one_owner_notice_on_either_route() {
+        install_log_collector();
+        let budgets = [
+            RefusalReason::TokenCeiling,
+            RefusalReason::CostCeiling,
+            RefusalReason::WorkQueueFull,
+        ];
+        for (case, reason) in budgets.into_iter().enumerate() {
+            for (via, tag) in [(PeerVia::Direct, "dir"), (PeerVia::StoreAndForward, "saf")] {
+                let fixture = over_budget_for(reason);
+                let slot = Arc::new(MeshSlot::default());
+                let idle = RecordingIdleSink::new(true);
+                slot.set_idle(Arc::clone(&idle) as Arc<dyn IdleSink>);
+                let intake = Arc::new(WorkIntake::new(
+                    fixture.config(),
+                    Arc::clone(&fixture.trust),
+                    fixture.profiles(),
+                    fixture.queue(),
+                    fixture.cache_dir(),
+                    TaskReports::worker(&slot),
+                ));
+                let inbox = Arc::clone(&intake);
+                slot.set_work_inbox(inbox);
+                let id = format!("b{case}{tag}abc");
+                let task = fixture.task(&fixture.requester, &id, json!({"profile": HOST_PROFILE}));
+
+                let followup = owed(intake.route(task, fixture.origin(via)));
+                assert_eq!(
+                    followup.refusal.as_ref().map(|refusal| refusal.reason),
+                    Some(reason)
+                );
+                carry_out(
+                    &slot,
+                    vec![(fixture.requester.requester(via), followup, Instant::now())],
+                );
+
+                assert_eq!(
+                    reply_attempts(&fixture, &[id.as_str()]),
+                    [terminal_reply_id(&id)],
+                    "{reason:?} {via:?}"
+                );
+                let peer = short(&fixture.requester.identity);
+                let notice = match reason {
+                    RefusalReason::TokenCeiling => {
+                        format!("task {id} from {peer} hit its token budget after 1000 tokens")
+                    }
+                    _ => format!("refused task {id} from {peer}: {}", reason.as_str()),
+                };
+                let lines = idle.texts();
+                let told: Vec<&String> =
+                    lines.iter().filter(|line| line.contains(&notice)).collect();
+                assert_eq!(told.len(), 1, "{reason:?} {via:?}: {lines:?}");
+            }
+        }
+    }
+
+    /// Nothing the peer wrote reaches a log line: not the task's text, its params or the
+    /// profile it named, whether the task is accepted, refused or failed at intake.
+    #[test]
+    fn no_log_line_carries_a_tasks_text_params_or_profile() {
+        const MARKER: &str = "zq81";
+        const TEXT: &str = "zq81 is in the task text";
+        const PARAM: &str = "zq81param";
+        const PROFILE: &str = "zq81-profile";
+        install_log_collector();
+        let fixture = fixture();
+        let intake = Arc::new(intake(&fixture));
+        let (slot, _idle) = worker_slot(Arc::clone(&intake));
+        let tasks = [
+            (
+                "z0001acc",
+                json!({"profile": BOXED_PROFILE, "params": {"repo": PARAM}}),
+            ),
+            (
+                "z0002inv",
+                json!({"profile": BOXED_PROFILE, "params": {"repo": PARAM, "branch": PARAM}}),
+            ),
+            (
+                "z0003pro",
+                json!({"profile": PROFILE, "params": {"repo": PARAM}}),
+            ),
+            (
+                "z0004exp",
+                json!({"profile": BOXED_PROFILE, "params": {"repo": PARAM}, "expires_at_secs": 1}),
+            ),
+        ];
+        let mut followups = Vec::new();
+        for (via, (id, work)) in [PeerVia::Direct, PeerVia::StoreAndForward]
+            .into_iter()
+            .cycle()
+            .zip(tasks)
+        {
+            let mut task = fixture.task(&fixture.requester, id, work);
+            task.content = TEXT.to_string();
+            let followup = owed(intake.route(task, fixture.origin(via)));
+            followups.push((fixture.requester.requester(via), followup, Instant::now()));
+        }
+        carry_out(&slot, followups);
+
+        assert!(
+            matches!(fixture.state("z0001acc"), Some(TaskState::Accepted { .. })),
+            "{:?}",
+            fixture.state("z0001acc")
+        );
+        let logged: Vec<String> = [warn_snapshot(), debug_snapshot(), info_snapshot()].concat();
+        let leaked: Vec<&String> = logged.iter().filter(|line| line.contains(MARKER)).collect();
+        assert!(leaked.is_empty(), "{leaked:?}");
     }
 
     #[test]

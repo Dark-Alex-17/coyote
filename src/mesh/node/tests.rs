@@ -5985,6 +5985,52 @@ fn a_progress_notice_from_the_worker_is_a_work_line_and_leaves_the_task_as_it_wa
 }
 
 #[test]
+fn a_progress_notice_never_reaches_the_requesters_envoy() {
+    let (slot, _idle) = idle_slot();
+    let envoy = RecordingEnvoy::new(true, false);
+    slot.set_envoy(Arc::clone(&envoy) as Arc<dyn EnvoySink>);
+    slot.correlations().open(task_pending("t-1")).unwrap();
+
+    slot.deliver_peer(task_progress("p-1", None));
+    slot.deliver_peer(task_reply("r-1", Disposition::Accepted, None));
+    slot.deliver_peer(task_progress("p-2", Some(40)));
+
+    assert!(envoy.job_ids().is_empty(), "{:?}", envoy.job_ids());
+}
+
+#[test]
+fn a_second_terminal_reply_finds_the_task_closed_and_is_an_ordinary_message() {
+    let (slot, idle) = idle_slot();
+    slot.correlations().open(task_pending("t-1")).unwrap();
+    slot.deliver_peer(task_reply("r-1", Disposition::Answered, None));
+    slot.peer_inbox().drain();
+    slot.take_model_notes();
+
+    slot.deliver_peer(task_reply(
+        "r-2",
+        Disposition::Failed,
+        Some(serde_json::json!({ "work": { "failure": "run_timeout" } })),
+    ));
+
+    let (envelopes, dropped) = slot.peer_inbox().drain();
+    assert_eq!(dropped, 0);
+    assert_eq!(peer_ids(&envelopes), ["r-2"]);
+    assert_eq!(peer_of(&envelopes[0]).kind, PeerKind::Message);
+    let notes = slot.take_model_notes();
+    let events: Vec<&str> = notes.iter().map(|note| note.event()).collect();
+    assert_eq!(events, ["peer_message"]);
+    let pushed = idle.notes();
+    assert_eq!(pushed.last().unwrap().source, Source::Message);
+    assert_eq!(
+        slot.correlations()
+            .take_answer("t-1")
+            .map(|answer| answer.message_id),
+        Some("r-1".to_string()),
+        "the first terminal reply stays the result"
+    );
+}
+
+#[test]
 fn a_progress_notice_from_another_identity_stays_a_plain_message() {
     let (slot, idle) = idle_slot();
     slot.correlations().open(task_pending("t-1")).unwrap();

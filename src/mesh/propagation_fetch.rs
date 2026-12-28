@@ -6629,5 +6629,201 @@ mod tests {
             assert!(slot_c.stop().await.unwrap());
             fake.stop().await;
         }
+
+        /// Two sessions, A and C, of one identity share its mailbox on the node. A sent
+        /// worker B a task; B's progress notice on it and B's failed reply closing it wait
+        /// there with an ordinary message from B. C syncs first and takes only the message.
+        /// A's sync then takes both, the reply closing A's task with B's failure.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_held_task_reply_and_progress_notice_are_left_for_the_session_that_sent_the_task()
+        {
+            use crate::mesh::Rfc3339;
+            use crate::mesh::message::Disposition;
+            use crate::mesh::pending::{
+                CorrelationKind, PENDING_RECORD_VERSION, PendingRecord, PendingState,
+            };
+            use crate::mesh::work::fields::{FailureReason, ProgressFields};
+
+            let fake = FakeNode::listen_with_mtu(TcpServer::DEFAULT_CLIENT_MTU).await;
+            let tmp = TempDir::new("fetch-net-two-sessions-task");
+            let b = CorePrivateIdentity::new_from_rand(OsRng);
+            let b_id = transport_identity_of(&b);
+            TrustList::default()
+                .identity(&identity_hex(&b_id), true)
+                .write(&mesh_paths(&tmp).config_dir);
+            persist_propagation_node(&mesh_paths(&tmp).cache_dir, fake.listener.desc);
+            let start = || async {
+                let runtime = TestNode::untagged()
+                    .rnsd_port(fake.listener.port)
+                    .start_in(&tmp, &mut Session::default())
+                    .await
+                    .unwrap();
+                let slot = Arc::new(MeshSlot::default());
+                slot.install(runtime.clone()).unwrap();
+                (runtime, slot)
+            };
+            let (a, slot_a) = start().await;
+            let (c, slot_c) = start().await;
+            assert_ne!(a.current_instance_id(), c.current_instance_id());
+            let me = transport_identity_of(
+                &load_or_mint_identity(&mesh_paths(&tmp).identity_path).unwrap(),
+            );
+
+            // The fake relays nothing between its clients, so it announces B itself.
+            let origin = OriginName::of(&session_destination_name("b-session"));
+            let b_destination = destination_address(&origin.0, &b_id.address_hash).to_hex_string();
+            let app_data = AnnounceAppData {
+                version: 1,
+                display_name: Some("Bea".to_string()),
+            }
+            .encode()
+            .unwrap();
+            let announced = fake
+                .listener
+                .transport
+                .add_destination(
+                    to_transport_private_identity(&b),
+                    session_destination_name("b-session"),
+                )
+                .await;
+            let packet = announced
+                .lock()
+                .await
+                .announce(OsRng, Some(&app_data))
+                .unwrap();
+            fake.listener.transport.send_packet(packet).await;
+            for runtime in [&a, &c] {
+                let peers = runtime.peers();
+                wait_until("both sessions to file B with its public key", || {
+                    peers.snapshot().iter().any(|peer| {
+                        peer.destination_hash == b_destination && peer.public_key.is_some()
+                    })
+                })
+                .await;
+            }
+
+            let now = SystemTime::now();
+            slot_a
+                .correlations()
+                .open(PendingRecord {
+                    version: PENDING_RECORD_VERSION,
+                    id: "task-a".to_string(),
+                    peer_destination: b_destination.clone(),
+                    peer_identity: identity_hex(&b_id),
+                    thread: "t-task-a".to_string(),
+                    question: "summarise the logs".to_string(),
+                    sent_at: Rfc3339::at(now),
+                    timeout_at: Rfc3339::at(now + Duration::from_secs(600)),
+                    state: PendingState::Accepted,
+                    reply: None,
+                    kind: CorrelationKind::Task,
+                })
+                .unwrap();
+
+            let sealed = |out: &OutboundPeer| {
+                build_signed_message(
+                    &b,
+                    &lxmf_delivery_hash(&me),
+                    &peer_lxmf_message(out, &origin),
+                    1_700_000_000.5,
+                )
+                .unwrap()
+                .pack_propagation_transient_with_rng(&to_core_identity(&me), OsRng)
+                .unwrap()
+                .0
+            };
+            let progress = OutboundPeer::new(
+                PeerKind::Message,
+                "started",
+                None,
+                Some("task-a"),
+                Some(ProgressFields::default().to_fields()),
+            )
+            .unwrap()
+            .with_thread(Some("t-task-a".to_string()))
+            .unwrap();
+            let failed = OutboundPeer::new(
+                PeerKind::Reply,
+                "ran out of time",
+                None,
+                Some("task-a"),
+                Some(FailureReason::RunTimeout.to_fields()),
+            )
+            .unwrap()
+            .with_thread(Some("t-task-a".to_string()))
+            .unwrap()
+            .with_disposition(Disposition::Failed, None);
+            let note = OutboundPeer::new(PeerKind::Message, "hello all", None, None, None).unwrap();
+            let bodies_held = [sealed(&progress), sealed(&failed), sealed(&note)];
+            let ids: Vec<TransientId> = bodies_held
+                .iter()
+                .map(|body| transient_id_of(body))
+                .collect();
+            let (progress_id, failed_id, note_id) = (ids[0], ids[1], ids[2]);
+            let fetch = |runtime: &Arc<MeshRuntime>| {
+                let runtime = runtime.clone();
+                async move {
+                    timeout(
+                        FETCH_DEADLINE,
+                        runtime.fetch_propagated(&CountingSink::default()),
+                    )
+                    .await
+                    .expect("the fetch must finish within FETCH_DEADLINE")
+                    .unwrap()
+                }
+            };
+
+            fake.script
+                .reply_with([ids_value(&ids), bodies(&bodies_held), Value::Array(vec![])]);
+            let report = fetch(&c).await;
+            assert_eq!(
+                (
+                    report.received,
+                    report.delivered,
+                    report.left_for_session,
+                    report.acknowledged
+                ),
+                (3, 1, 2, 1),
+                "{report:?}"
+            );
+            assert_eq!(
+                packed(&fake.script.seen()[2].data),
+                expected_ack(&[note_id])
+            );
+            assert_eq!(inbox_ids(&slot_c), vec![note.id.clone()]);
+            assert!(slot_a.correlations().is_open("task-a"));
+
+            fake.script.reply_with([
+                ids_value(&[progress_id, failed_id, note_id]),
+                bodies(&bodies_held[..2]),
+                Value::Array(vec![]),
+            ]);
+            let report = fetch(&a).await;
+            assert_eq!(
+                (
+                    report.wanted,
+                    report.delivered,
+                    report.left_for_session,
+                    report.acknowledged
+                ),
+                (2, 2, 0, 2),
+                "{report:?}"
+            );
+            assert_eq!(
+                packed(&fake.script.seen()[5].data),
+                expected_ack(&[progress_id, failed_id])
+            );
+            assert!(!slot_a.correlations().is_open("task-a"));
+            let result = slot_a.correlations().take_answer("task-a").unwrap();
+            assert_eq!(
+                (result.disposition(), result.message_id),
+                (Disposition::Failed, failed.id.clone())
+            );
+            assert!(inbox_ids(&slot_c).is_empty());
+
+            assert!(slot_a.stop().await.unwrap());
+            assert!(slot_c.stop().await.unwrap());
+            fake.stop().await;
+        }
     }
 }

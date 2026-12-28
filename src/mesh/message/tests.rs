@@ -4132,6 +4132,72 @@ async fn a_task_admission_refuses_never_reaches_the_work_inbox() {
     assert!(surface.inner.delivered.lock().is_empty());
 }
 
+/// On a worker the hourly message budget, a real limiter here, is spent by task bodies
+/// and cancel notices alike: once it is, the next task and the next cancel notice are
+/// refused `Throttled` on their link and never reach the work inbox.
+#[tokio::test]
+async fn the_hourly_message_budget_counts_tasks_and_cancel_notices_on_a_worker() {
+    let identity = PrivateIdentity::new_from_rand(OsRng);
+    let identity_hex = identity.address_hash().to_hex_string();
+    let origin = OriginName([6u8; NAME_HASH_LEN]);
+    let destination = destination_address(&origin.0, identity.address_hash());
+    let limits = Arc::new(PeerLimits::new(PeerLimitConfig {
+        messages_per_hour: 2,
+        ..PeerLimitConfig::default()
+    }));
+    let surface = Arc::new(WorkerSurface::new(
+        RecordingSurface::default().with_limits(limits.clone()),
+        acked(),
+    ));
+    let handler = PeerMessageHandler::new(Arc::downgrade(&surface) as Weak<dyn PeerSurface>);
+    let over_link = |out: &OutboundPeer| {
+        let body = to_request_body(out, 1_700_000_000.0);
+        AdmittedRequest {
+            link_id: LinkId::new_from_rand(OsRng),
+            identity: *identity.as_identity(),
+            destination_hash: destination,
+            request_id: RequestId::from([1u8; 16]),
+            path_hash: PathHash::of(MESSAGE_PATH),
+            body_bytes: pack(&body),
+            body,
+        }
+    };
+    let cancel = || cancel_out(serde_json::Value::Bool(true));
+
+    for within in [task_out(), cancel()] {
+        match handler.handle(over_link(&within)).await {
+            Reply::Value(value) => assert!(is_received_reply(&value, "ack-1"), "{value}"),
+            Reply::Settled { .. } | Reply::Code(_) | Reply::Silent => {
+                panic!("{:?} within the budget is not acknowledged", within.kind)
+            }
+        }
+    }
+    for over in [task_out(), cancel()] {
+        assert!(
+            matches!(
+                handler.handle(over_link(&over)).await,
+                Reply::Code(RefusalCode::Throttled)
+            ),
+            "{:?} over the budget is not throttled",
+            over.kind
+        );
+    }
+
+    let routed: Vec<PeerKind> = surface
+        .routed()
+        .iter()
+        .map(|(message, _)| message.kind)
+        .collect();
+    assert_eq!(routed, [PeerKind::Task, PeerKind::Message]);
+    assert_eq!(
+        limits
+            .window_of(&identity_hex, Instant::now())
+            .unwrap()
+            .messages,
+        2
+    );
+}
+
 /// A message answering a task with `fields.work.cancel: true` is a cancel notice: a
 /// worker hands it to the work inbox on both routes. A node without one delivers it as
 /// an ordinary message, and so does a worker when `cancel` is anything but `true`.
@@ -4213,6 +4279,63 @@ async fn a_cancel_notice_reaches_the_work_inbox_on_a_worker_and_is_ordinary_else
             Some(serde_json::json!({ "work": { "cancel": true } }))
         );
     }
+}
+
+/// A worker hands only tasks and cancel notices to its work inbox: a plain message and
+/// an ask in a thread that carries tasks are delivered as ordinary peer messages on both
+/// routes.
+#[tokio::test]
+async fn a_message_or_ask_in_a_task_thread_is_ordinary_on_a_worker() {
+    let worker = Arc::new(WorkerSurface::new(RecordingSurface::default(), acked()));
+    let handler = PeerMessageHandler::new(Arc::downgrade(&worker) as Weak<dyn PeerSurface>);
+    let origin = stored_sender().0;
+    let in_thread = |kind: PeerKind| {
+        OutboundPeer::new(kind, "how is it going", None, None, None)
+            .unwrap()
+            .with_thread(Some("th-task".to_string()))
+            .unwrap()
+    };
+    let task = OutboundPeer::new(PeerKind::Task, "build it", None, None, None)
+        .unwrap()
+        .with_thread(Some("th-task".to_string()))
+        .unwrap();
+    handler.handle(link_request(&task, &origin)).await;
+    assert_eq!(worker.routed().len(), 1);
+
+    let (trust, _tmp) = trusting_stored_sender("worker-thread-messages");
+    let inner = CountingSink::default();
+    let routing = PeerRouting {
+        trust: &trust,
+        surface: Some(worker.clone() as Arc<dyn PeerSurface>),
+        inner: &inner,
+    };
+    let mut sent = Vec::new();
+    for kind in [PeerKind::Message, PeerKind::Ask] {
+        let direct = in_thread(kind);
+        match handler.handle(link_request(&direct, &origin)).await {
+            Reply::Value(value) | Reply::Settled { value, .. } => {
+                assert!(is_received_reply(&value, &direct.id), "{value}")
+            }
+            Reply::Code(_) | Reply::Silent => panic!("{kind:?} is not acknowledged"),
+        }
+        let stored_one = in_thread(kind);
+        assert_eq!(routing.deliver(stored(&stored_one)), Delivery::Delivered);
+        sent.extend([direct.id, stored_one.id]);
+    }
+
+    assert_eq!(
+        worker.routed().len(),
+        1,
+        "only the task reached the work inbox"
+    );
+    let delivered: Vec<String> = worker
+        .inner
+        .delivered
+        .lock()
+        .iter()
+        .map(|message| message.message_id.clone())
+        .collect();
+    assert_eq!(delivered, sent);
 }
 
 /// The work inbox's decision sets the answer: on a link `Silent` leaves the task
@@ -5456,7 +5579,10 @@ fn a_stored_message_over_the_content_cap_is_marked_truncated() {
     );
     let cleaned_under_cap = stored_delivery(padded.into_bytes());
     assert!(!cleaned_under_cap.content_truncated);
-    assert_eq!(cleaned_under_cap.content, "y".repeat(PEER_CONTENT_MAX_CHARS));
+    assert_eq!(
+        cleaned_under_cap.content,
+        "y".repeat(PEER_CONTENT_MAX_CHARS)
+    );
 }
 
 /// Content bytes that are not UTF-8 mark the message lossy on the fetch path; a literal
@@ -5500,7 +5626,12 @@ async fn link_content_that_is_not_utf8_is_marked_lossy() {
 fn content_flags_are_absent_from_json_until_set() {
     let message = PeerMessage::new(raw("hi"));
     let json = serde_json::to_value(&message).unwrap();
-    let mut keys: Vec<&str> = json.as_object().unwrap().keys().map(String::as_str).collect();
+    let mut keys: Vec<&str> = json
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
     keys.sort_unstable();
     assert_eq!(
         keys,
@@ -5534,7 +5665,10 @@ fn content_flags_are_absent_from_json_until_set() {
     let json = serde_json::to_value(&flagged).unwrap();
     assert_eq!(json["content_truncated"], serde_json::json!(true));
     assert_eq!(json["content_lossy"], serde_json::json!(true));
-    assert_eq!(serde_json::from_value::<PeerMessage>(json).unwrap(), flagged);
+    assert_eq!(
+        serde_json::from_value::<PeerMessage>(json).unwrap(),
+        flagged
+    );
 }
 
 fn text_part(text: &str) -> RawPart {
@@ -5598,23 +5732,27 @@ fn lxmf_data(kind: PeerKind, edit: impl FnOnce(&mut Vec<(Value, Value)>)) -> Inb
     )
 }
 
-/// Only a reply another session of this identity owns is left on the node. Every
-/// other body is taken: a message (an interim note naming the question included), a
-/// bulletin, an ask, a knock, an access request, a body that is not laid out as a peer
-/// message, a reply this session owns, one from an identity the question was not
-/// asked of and one nobody owns.
+/// Only a reply another session of this identity owns, or a message naming a task it
+/// sent and still awaits, is left on the node. A reply finds its owner through the thread
+/// as well; a message never does. Every other body is taken: a message (an interim note
+/// naming the question, one in a task's thread naming nothing and one naming no task in a
+/// thread the other session holds included),
+/// a bulletin, an ask, a knock, an access request, a body that is not laid out as a peer
+/// message, a reply or task notice this session owns, one from an identity the question
+/// or task was not sent to and one nobody owns.
 #[test]
-fn only_a_reply_another_session_owns_is_left_on_the_node() {
+fn only_a_reply_or_task_notice_another_session_owns_is_left_on_the_node() {
     use crate::mesh::Rfc3339;
     use crate::mesh::access::{access_message, validate_access};
     use crate::mesh::pending::{
         CorrelationKind, PENDING_RECORD_VERSION, PendingRecord, PendingState, PendingStore,
     };
+    use crate::mesh::sent_threads::SentThreads;
 
     let tmp = TempDir::new("message-hold-replies");
     let signer = hash_of("s");
     let now = SystemTime::now();
-    let asked = |instance_id: &str, id: &str| {
+    let opened = |instance_id: &str, id: &str, kind: CorrelationKind, state: PendingState| {
         PendingStore::new(&tmp.path, instance_id)
             .upsert(
                 PendingRecord {
@@ -5626,16 +5764,38 @@ fn only_a_reply_another_session_owns_is_left_on_the_node() {
                     question: "what time is it".to_string(),
                     sent_at: Rfc3339::at(now),
                     timeout_at: Rfc3339::at(now + Duration::from_secs(600)),
-                    state: PendingState::Open,
+                    state,
                     reply: None,
-                    kind: CorrelationKind::Ask,
+                    kind,
                 },
                 now,
             )
             .unwrap();
     };
-    asked("inst-a", "q-a");
-    asked("inst-c", "q-c");
+    opened("inst-a", "q-a", CorrelationKind::Ask, PendingState::Open);
+    opened("inst-c", "q-c", CorrelationKind::Ask, PendingState::Open);
+    opened(
+        "inst-a",
+        "task-a",
+        CorrelationKind::Task,
+        PendingState::Accepted,
+    );
+    opened(
+        "inst-c",
+        "task-c",
+        CorrelationKind::Task,
+        PendingState::Open,
+    );
+    opened(
+        "inst-a",
+        "task-done",
+        CorrelationKind::Task,
+        PendingState::Answered,
+    );
+    SentThreads::open(&tmp.path, "inst-a")
+        .unwrap()
+        .record_sent("t-task-a")
+        .unwrap();
     let policy = RepliesForOtherSessions {
         cache_dir: tmp.path.clone(),
         instance_id: "inst-c".to_string(),
@@ -5653,13 +5813,41 @@ fn only_a_reply_another_session_owns_is_left_on_the_node() {
         let out = OutboundPeer::new(kind, "hi", None, in_reply_to, None).unwrap();
         fetched(peer_lxmf_message(&out, &origin), &signer)
     };
+    let in_thread = |kind: PeerKind, in_reply_to: Option<&str>, thread: &str| {
+        let out = OutboundPeer::new(kind, "hi", None, in_reply_to, None)
+            .unwrap()
+            .with_thread(Some(thread.to_string()))
+            .unwrap();
+        fetched(peer_lxmf_message(&out, &origin), &signer)
+    };
 
-    let left = policy.leave_on_node(&peer(PeerKind::Reply, Some("q-a")));
-    assert!(
-        left.as_deref()
-            .is_some_and(|reader| reader.contains("inst-a")),
-        "{left:?}"
-    );
+    let left = [
+        (
+            "a reply to the question",
+            peer(PeerKind::Reply, Some("q-a")),
+        ),
+        (
+            "a terminal reply to the task",
+            peer(PeerKind::Reply, Some("task-a")),
+        ),
+        (
+            "a progress notice on the task",
+            in_thread(PeerKind::Message, Some("task-a"), "t-task-a"),
+        ),
+        (
+            "a reply naming nothing known in a thread the other session holds",
+            in_thread(PeerKind::Reply, Some("q-none"), "t-task-a"),
+        ),
+    ];
+    for (what, message) in left {
+        let reader = policy.leave_on_node(&message);
+        assert!(
+            reader
+                .as_deref()
+                .is_some_and(|reader| reader.contains("inst-a")),
+            "{what} is left for the session that sent it: {reader:?}"
+        );
+    }
 
     let request = validate_access("acc-1", vec!["docs/a.md".to_string()], "why").unwrap();
     let taken = [
@@ -5667,6 +5855,37 @@ fn only_a_reply_another_session_owns_is_left_on_the_node() {
         (
             "a note on the question",
             peer(PeerKind::Message, Some("q-a")),
+        ),
+        (
+            "a message in the task's thread naming nothing",
+            in_thread(PeerKind::Message, None, "t-task-a"),
+        ),
+        (
+            "a message naming no task in a thread the other session holds",
+            in_thread(PeerKind::Message, Some("task-none"), "t-task-a"),
+        ),
+        (
+            "a progress notice on this session's task",
+            in_thread(PeerKind::Message, Some("task-c"), "t-task-c"),
+        ),
+        (
+            "a progress notice on a task nobody sent",
+            peer(PeerKind::Message, Some("task-none")),
+        ),
+        (
+            "a progress notice on a task already answered",
+            in_thread(PeerKind::Message, Some("task-done"), "t-task-done"),
+        ),
+        (
+            "a progress notice from another identity",
+            fetched(
+                peer_lxmf_message(
+                    &OutboundPeer::new(PeerKind::Message, "hi", None, Some("task-a"), None)
+                        .unwrap(),
+                    &origin,
+                ),
+                &hash_of("someone else"),
+            ),
         ),
         ("a bulletin", peer(PeerKind::Bulletin, None)),
         ("an ask", peer(PeerKind::Ask, None)),

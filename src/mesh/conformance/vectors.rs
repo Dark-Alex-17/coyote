@@ -82,6 +82,9 @@ use crate::mesh::trust::{
     Decision, LiveMesh, Rule, TRUST_FILE_VERSION, TrustOptions, TrustStore, Verdict,
 };
 use crate::mesh::wire_path::{RULES, WIRE_PATH_MAX_BYTES};
+use crate::mesh::work::card::WorkOffer;
+use crate::mesh::work::constants::WORK_CARD_MAX_BYTES;
+use crate::mesh::work::fields::{ParamDescriptor, ParamType, ProfileDescriptor};
 use crate::mesh::{
     MeshSlot, canonical_hash, destination_address, display_text, hex_lower, refusal_reply,
     session_destination_name,
@@ -848,6 +851,69 @@ fn repo(name: &str, branch: Option<&str>) -> CardRepo {
 
 fn accepted(card: StatusCard) -> CardAction {
     CardAction::Accepted(Box::new(card))
+}
+
+/// The `work` sub-map of the spec's worked example.
+fn appendix_d_work() -> Value {
+    map(vec![(
+        "profiles",
+        Value::Array(vec![map(vec![
+            ("name", Value::from("coding")),
+            ("default", Value::from(true)),
+            (
+                "params",
+                Value::Array(vec![
+                    map(vec![
+                        ("name", Value::from("repo")),
+                        ("type", Value::from("str")),
+                        ("required", Value::from(true)),
+                        ("max_chars", Value::from(200)),
+                        ("pattern", Value::from(true)),
+                    ]),
+                    map(vec![
+                        ("name", Value::from("ref")),
+                        ("type", Value::from("str")),
+                        ("max_chars", Value::from(64)),
+                    ]),
+                ]),
+            ),
+        ])]),
+    )])
+}
+
+fn appendix_d_offer() -> WorkOffer {
+    let repo = ParamDescriptor {
+        name: "repo".to_string(),
+        kind: ParamType::Str,
+        required: true,
+        max_chars: Some(200),
+        values: None,
+        pattern: true,
+    };
+    let reference = ParamDescriptor {
+        name: "ref".to_string(),
+        required: false,
+        max_chars: Some(64),
+        pattern: false,
+        ..repo.clone()
+    };
+    WorkOffer {
+        profiles: vec![ProfileDescriptor {
+            name: "coding".to_string(),
+            default: true,
+            params: Some(vec![repo, reference]),
+        }],
+    }
+}
+
+/// The worked example's `work` padded with an unknown key to exactly `bytes` packed.
+fn appendix_d_work_of(bytes: usize) -> Value {
+    let padded = |chars: usize| with(appendix_d_work(), "pad", Value::from(text(chars)));
+    let probe = 1_000;
+    let chars = probe + bytes - packed_len(&padded(probe));
+    let work = padded(chars);
+    assert_eq!(packed_len(&work), bytes);
+    work
 }
 
 fn body_value() -> Value {
@@ -5477,6 +5543,102 @@ fn status_vectors() -> Vec<Vector> {
             "card-unknown-key-resembling-state-is-ignored",
             Kind::Valid,
             with(card_value(), "state2", Value::from("working")),
+            accepted(minimal_card()),
+        ),
+        card(
+            "card-with-the-appendix-d-work-reads-its-profiles",
+            Kind::Valid,
+            set(card_value(), "work", appendix_d_work()),
+            accepted(StatusCard {
+                work: Some(appendix_d_offer()),
+                ..minimal_card()
+            }),
+        ),
+        card(
+            "card-string-work-is-treated-as-absent",
+            Kind::Invalid,
+            set(card_value(), "work", Value::from("coding")),
+            accepted(minimal_card()),
+        ),
+        card(
+            "card-array-work-is-treated-as-absent",
+            Kind::Invalid,
+            set(card_value(), "work", Value::Array(vec![appendix_d_work()])),
+            accepted(minimal_card()),
+        ),
+        card(
+            "card-nil-work-is-treated-as-absent",
+            Kind::Valid,
+            set(card_value(), "work", Value::Nil),
+            accepted(minimal_card()),
+        ),
+        card(
+            "card-work-at-4096-packed-bytes-is-kept",
+            Kind::Boundary,
+            set(
+                card_value(),
+                "work",
+                appendix_d_work_of(WORK_CARD_MAX_BYTES),
+            ),
+            accepted(StatusCard {
+                work: Some(appendix_d_offer()),
+                ..minimal_card()
+            }),
+        ),
+        card(
+            "card-work-of-4097-packed-bytes-is-treated-as-absent",
+            Kind::Boundary,
+            set(
+                card_value(),
+                "work",
+                appendix_d_work_of(WORK_CARD_MAX_BYTES + 1),
+            ),
+            accepted(minimal_card()),
+        ),
+        card(
+            "card-work-whose-profiles-is-not-an-array-is-treated-as-absent",
+            Kind::Invalid,
+            card_sub("work", vec![("profiles", Value::from("coding"))]),
+            accepted(minimal_card()),
+        ),
+        card(
+            "card-work-with-no-valid-profile-is-treated-as-absent",
+            Kind::Invalid,
+            card_sub(
+                "work",
+                vec![(
+                    "profiles",
+                    Value::Array(vec![
+                        Value::from(1),
+                        Value::from("coding"),
+                        map(vec![("default", Value::from(true))]),
+                        map(vec![("name", Value::from(" "))]),
+                    ]),
+                )],
+            ),
+            accepted(minimal_card()),
+        ),
+        card(
+            "card-with-a-valid-then-malformed-work-keeps-the-first",
+            Kind::Valid,
+            with(
+                set(card_value(), "work", appendix_d_work()),
+                "work",
+                Value::from("coding"),
+            ),
+            accepted(StatusCard {
+                work: Some(appendix_d_offer()),
+                ..minimal_card()
+            }),
+        ),
+        card(
+            "card-with-a-malformed-then-valid-work-reads-as-absent",
+            Kind::Invalid,
+            with(
+                set(card_value(), "work", Value::from("coding")),
+                "work",
+                appendix_d_work(),
+            ),
             accepted(minimal_card()),
         ),
         row(
