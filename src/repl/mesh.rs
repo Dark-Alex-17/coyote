@@ -251,7 +251,7 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         refused_flags: &[],
         summary: "Answer a few questions and write the `mesh:` block of config.yaml",
         note: Some(
-            "It shows each setting before and after and asks first; every other key stays as it was and the old file is kept as config.yaml.bak. It never installs or starts anything; when the mesh service is missing it prints the command that does.",
+            "It shows each setting before and after and asks first; every other key stays as it was and the old file is kept as config.yaml.bak. When the mesh service is not running, it offers to install it (you are asked first) and otherwise prints the steps to do it yourself.",
         ),
     },
     VerbSpec {
@@ -7871,7 +7871,7 @@ mod tests {
             ),
             (
                 "setup --help",
-                "55cabb9818ee41aaffb28c650e7dbfe32855306ca92cd745469f72737c770c1b",
+                "696996b550e267c07bfcb88a44c46b37c7f52888c536cd7db28b70046a9d2491",
             ),
             (
                 "on --help",
