@@ -65,6 +65,7 @@ use crate::mesh::pending::{SteerMark, StepOutcome};
 use crate::mesh::request::short;
 use crate::mesh::steering::answer;
 use crate::mesh::steering::handoff::HandOff;
+use crate::mesh::steering::review;
 use crate::mesh::steering::{NotedStep, SteerHandle, SteerNotice, SteerRef};
 use crate::mesh::{MeshSlot, canonical_hash};
 use crate::prompt::{
@@ -2193,8 +2194,12 @@ impl RequestContext {
     /// once. A steer settled before this runs, as one the model answers in the turn it
     /// was handed in, cannot be saved delivered and is still reported.
     pub(crate) fn mark_steer_handed(&self, handle: &SteerHandle, notice: SteerNotice) -> bool {
+        let step = match self.steering_session_id() {
+            Some(session) => NotedStep::DeliveredTo(session),
+            None => NotedStep::Delivered,
+        };
         if !self.steers_handed.lock().insert(handle.clone())
-            || self.app.mesh.note_steer(handle, NotedStep::Delivered) == StepOutcome::Refused
+            || self.app.mesh.note_steer(handle, step) == StepOutcome::Refused
         {
             return false;
         }
@@ -2207,6 +2212,12 @@ impl RequestContext {
                 .peer(notice.title()),
         ));
         true
+    }
+
+    /// The id that names this context's session across a resume, which a steer's saved
+    /// delivery records; `None` without a saved session.
+    fn steering_session_id(&self) -> Option<&str> {
+        self.session.as_ref().and_then(Session::mesh_instance_id)
     }
 
     /// A graph node's model or a branch is not the session's model, and a branch would
@@ -2234,9 +2245,12 @@ impl RequestContext {
 
     /// Whether `handle` was shown to this context's model, which may still be shown
     /// steers: handed, or on the request the model is answering now. A steer rendered
-    /// for the next request (still to carry) has not been shown. Only such a steer may
-    /// be answered, and dispatch admits an answer to it after it closes, so the model
-    /// is told who closed it rather than that the tool does not exist.
+    /// for the next request (still to carry) has not been shown. An open steer saved
+    /// delivered to this session counts too, and so does a closed one whose review entry
+    /// names this session, so a resumed session can still answer, or hear who closed, a
+    /// steer handed before a restart. Only such a steer may be answered, and dispatch
+    /// admits an answer to it after it closes, so the model is told who closed it
+    /// rather than that the tool does not exist.
     pub(crate) fn steer_shown_here(&self, handle: &SteerHandle) -> bool {
         if self.steers_withheld() || !self.steering_capable() {
             return false;
@@ -2244,12 +2258,32 @@ impl RequestContext {
         if self.steers_handed.lock().contains(handle) {
             return true;
         }
-        let attached = self.steers_attached.lock();
-        attached.in_flight.contains(handle)
-            && !attached
-                .to_carry
-                .iter()
-                .any(|(carried, _)| carried == handle)
+        let on_this_request = {
+            let attached = self.steers_attached.lock();
+            attached.in_flight.contains(handle)
+                && !attached
+                    .to_carry
+                    .iter()
+                    .any(|(carried, _)| carried == handle)
+        };
+        on_this_request || self.saved_delivered_here(handle)
+    }
+
+    /// Whether `handle` names a steer saved delivered to this session: on its open
+    /// record's mark, or once closed, on its review entry.
+    fn saved_delivered_here(&self, handle: &SteerHandle) -> bool {
+        let Some(session) = self.steering_session_id() else {
+            return false;
+        };
+        let open = self.app.mesh.open_steers(SystemTime::now());
+        match open.iter().find(|open| open.handle == *handle) {
+            Some(open) => open
+                .record
+                .steer
+                .as_ref()
+                .is_some_and(|mark| mark.delivered_to_session(session)),
+            None => review::settled_delivered_to(&self.app.mesh, handle, session),
+        }
     }
 
     /// `deliverable_steers` less the ones handed to the model, saved delivered, or in

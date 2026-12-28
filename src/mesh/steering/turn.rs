@@ -12,8 +12,10 @@ use log::warn;
 /// A step `note_steer` saves. Claiming a turn is not one: only `begin_steer_turn`
 /// claims, through the store.
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum NotedStep {
+pub(crate) enum NotedStep<'a> {
     Delivered,
+    /// `Delivered`, to the session with this `mesh_instance_id`.
+    DeliveredTo(&'a str),
     OpeningFailed,
 }
 
@@ -56,12 +58,15 @@ impl MeshSlot {
     /// a steer whose autonomous turn was let go before its opening reached the model;
     /// the claim stays, so no second autonomous turn is begun. A failed write is only
     /// logged and reported `Unsaved`: the steer stays as this process already treats it.
-    pub(crate) fn note_steer(&self, handle: &SteerHandle, step: NotedStep) -> StepOutcome {
+    pub(crate) fn note_steer(&self, handle: &SteerHandle, step: NotedStep<'_>) -> StepOutcome {
         let Some(store) = self.inbound_store() else {
             return StepOutcome::Unsaved;
         };
         let (step, what) = match step {
             NotedStep::Delivered => (SteerStep::Delivered, "mark a steer delivered"),
+            NotedStep::DeliveredTo(session) => {
+                (SteerStep::DeliveredTo(session), "mark a steer delivered")
+            }
             NotedStep::OpeningFailed => (SteerStep::OpeningFailed, "mark a steer turn failed"),
         };
         match store.take_steer_step(handle.correlation_id(), step) {

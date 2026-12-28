@@ -1,6 +1,6 @@
 //! The `mesh__answer_steer` tool declaration and handler.
 
-use super::SteerHandle;
+use super::{SteerHandle, review};
 use crate::function::mesh::MESH_FUNCTION_PREFIX;
 use crate::function::{FunctionDeclaration, JsonSchema};
 use crate::mesh::display_text;
@@ -72,7 +72,8 @@ pub(crate) async fn handle_for(
 /// whose sender may no longer steer are all refused alike and send nothing. The owner's
 /// line and the review entry come from the reply path, as for an owner's answer.
 /// A steer `handed_here` says this model was handed, which the user or the envoy has
-/// since closed, is refused naming who closed it.
+/// since closed, is refused naming who closed it: the close this process remembers, or
+/// else the steer's review entry, which outlives a restart.
 pub(crate) async fn handle(
     slot: &MeshSlot,
     args: &Value,
@@ -88,7 +89,10 @@ pub(crate) async fn handle(
     if !open {
         let id = handle.correlation_id();
         return match handed_here(&handle)
-            .then(|| slot.closed_by(id))
+            .then(|| {
+                slot.closed_by(id)
+                    .or_else(|| review::settled_by(slot, &handle))
+            })
             .flatten()
             .filter(|by| *by != Closer::Model)
         {
@@ -171,7 +175,9 @@ mod tests {
     mod live {
         use super::*;
         use crate::config::reserved_agents::ENVOY_AGENT_NAME;
-        use crate::config::{Agent, AgentConfig, Input, RoleLike, WorkingMode, create_test_ctx};
+        use crate::config::{
+            Agent, AgentConfig, Input, RoleLike, Session, WorkingMode, create_test_ctx,
+        };
         use crate::function::ToolCall;
         use crate::function::mesh::handle_mesh_tool;
         use crate::function::user_interaction::USER_FUNCTION_PREFIX;
@@ -186,7 +192,8 @@ mod tests {
         use crate::mesh::steering::review::ReviewStore;
         use crate::mesh::test_support::envoy_model::function_calling_model;
         use crate::mesh::test_support::{
-            PeerStub, RecordingIdleSink, StartedRuntime, snapshot_fixture, started_runtime_on_with,
+            PeerStub, RecordingIdleSink, StartedRuntime, TempDir, snapshot_fixture,
+            started_runtime_on_with,
         };
         use crate::mesh::trust::TrustOptions;
         use crate::prompt::{PromptAnswer, ScriptedPrompter};
@@ -678,6 +685,169 @@ mod tests {
             assert_eq!(refused, not_open);
             assert!(stub.seen().is_empty());
             assert!(store.get("s1").unwrap().is_some());
+            stop(&slot, stub, started).await;
+        }
+
+        /// `steering_ctx` on the saved session `$session`, whose model calls functions.
+        macro_rules! session_ctx {
+            ($app:expr, $session:expr) => {{
+                let mut ctx = steering_ctx!($app);
+                ctx.session = Some($session);
+                ctx.role_like_mut()
+                    .unwrap()
+                    .set_model(function_calling_model());
+                assert!(ctx.steering_capable());
+                ctx
+            }};
+        }
+
+        /// A session with a mesh instance id, saved under `dir` and loaded back from
+        /// there by `reload`.
+        fn saved_session(dir: &TempDir) -> (Session, std::path::PathBuf) {
+            let mut session = Session::default();
+            session.ensure_mesh_instance_id();
+            let path = dir.path.join("resumed.yaml");
+            session.save("resumed", &path, false).unwrap();
+            (session, path)
+        }
+
+        fn reload(path: &std::path::Path) -> Session {
+            let ctx = create_test_ctx();
+            Session::load_from_path(path, function_calling_model(), &ctx, &ctx.app.config).unwrap()
+        }
+
+        /// A steer handed to the model and left open is still its to answer once the
+        /// session is resumed in a fresh context, as after a restart, and the sender
+        /// hears one reply. The same steer named from another session, and an open
+        /// steer never handed to this one, are refused as a handle of no open steer is.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_steer_handed_before_a_restart_is_answered_by_the_resumed_session_only() {
+            let app = create_test_ctx().app;
+            let slot = Arc::clone(&app.mesh);
+            let (stub, started) = steering_peer(&slot, "steer-answer-resumed").await;
+            let dir = TempDir::new("steer-answer-resumed-session");
+            let (session, path) = saved_session(&dir);
+            let store = slot.inbound_store().unwrap();
+            let now = SystemTime::now();
+            store.upsert(steer(&stub, "s1", now), now).unwrap();
+            let before = session_ctx!(&app, session);
+            hand_over!(before);
+            drop(before);
+            store.upsert(steer(&stub, "s2", now), now).unwrap();
+            let mut other_session = Session::default();
+            other_session.ensure_mesh_instance_id();
+            let mut other = session_ctx!(&app, other_session);
+            let mut resumed = session_ctx!(&app, reload(&path));
+            assert!(resumed.steers_handed.lock().is_empty());
+
+            let not_open = answer_call(&stub, "unknown")
+                .eval(&mut resumed)
+                .await
+                .unwrap();
+            let elsewhere = answer_call(&stub, "s1").eval(&mut other).await.unwrap();
+            let never_handed = answer_call(&stub, "s2").eval(&mut resumed).await.unwrap();
+            assert_eq!(elsewhere, not_open);
+            assert_eq!(never_handed, not_open);
+            assert!(stub.seen().is_empty());
+
+            let replied = answer_call(&stub, "s1").eval(&mut resumed).await.unwrap();
+
+            assert_eq!(replied["status"], "replied", "{replied}");
+            let replies: Vec<String> = stub
+                .seen()
+                .into_iter()
+                .filter_map(|body| body.in_reply_to)
+                .collect();
+            assert_eq!(replies, ["s1"]);
+            assert!(store.get("s2").unwrap().is_some());
+            stop(&slot, stub, started).await;
+        }
+
+        /// A handed steer the user answered before a restart is refused at the resumed
+        /// session's call naming the user, while another session naming it is refused as
+        /// a handle of no open steer is. The node restarts into a fresh slot, whose close
+        /// log is empty, so only the steer's review entry can name the closer. A second
+        /// steer stays open, so the tool is still declared and the refusals come from it.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_handed_steer_the_user_answered_before_a_restart_names_the_user() {
+            let app = create_test_ctx().app;
+            let slot = Arc::clone(&app.mesh);
+            let (stub, mut started) = steering_peer(&slot, "steer-answer-resumed-closed").await;
+            let dir = TempDir::new("steer-answer-resumed-closed-session");
+            let (session, path) = saved_session(&dir);
+            let store = slot.inbound_store().unwrap();
+            let now = SystemTime::now();
+            store.upsert(steer(&stub, "s1", now), now).unwrap();
+            let before = session_ctx!(&app, session);
+            hand_over!(before);
+            drop(before);
+            slot.answer_inbound("s1", "done").await.unwrap();
+            store.upsert(steer(&stub, "s2", now), now).unwrap();
+            assert!(slot.stop().await.unwrap());
+            started
+                .restart_on_with(stub.port(), |config| config.steering.enabled = true)
+                .await;
+            let app = create_test_ctx().app;
+            let slot = Arc::clone(&app.mesh);
+            slot.install(started.runtime.clone()).unwrap();
+            assert_eq!(slot.closed_by("s1"), None);
+            let mut snapshot = snapshot_fixture();
+            snapshot.steering.switch_on = true;
+            snapshot.steering.capable = true;
+            slot.publish(snapshot);
+            let mut other_session = Session::default();
+            other_session.ensure_mesh_instance_id();
+            let mut other = session_ctx!(&app, other_session);
+            let mut resumed = session_ctx!(&app, reload(&path));
+            assert!(resumed.steers_handed.lock().is_empty());
+
+            let not_open = answer_call(&stub, "unknown")
+                .eval(&mut resumed)
+                .await
+                .unwrap();
+            let elsewhere = answer_call(&stub, "s1").eval(&mut other).await.unwrap();
+            let lost = answer_call(&stub, "s1").eval(&mut resumed).await.unwrap();
+
+            assert_eq!(elsewhere, not_open);
+            assert_eq!(lost["status"], "error", "{lost}");
+            assert!(
+                lost["message"].as_str().unwrap().starts_with(
+                    "`s1` was already answered by your user, so nothing more was sent."
+                ),
+                "{lost}"
+            );
+            let replies: Vec<String> = stub
+                .seen()
+                .into_iter()
+                .filter_map(|body| body.in_reply_to)
+                .collect();
+            assert_eq!(replies, ["s1"]);
+            stop(&slot, stub, started).await;
+        }
+
+        /// A steer handed over on the user's own turn, autonomous turns off, is listed
+        /// as handed to the model rather than as waiting for a turn.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn the_questions_list_marks_a_steer_handed_on_a_user_turn() {
+            let app = create_test_ctx().app;
+            let slot = Arc::clone(&app.mesh);
+            let (stub, started) = steering_peer(&slot, "steer-answer-questions").await;
+            let mut ctx = steering_ctx!(&app);
+            assert!(!ctx.autonomous_turns().0);
+            let store = slot.inbound_store().unwrap();
+            let now = SystemTime::now();
+            store.upsert(steer(&stub, "s1", now), now).unwrap();
+            hand_over!(ctx);
+
+            let (out, result) =
+                run_captured(&mut ctx, create_abort_signal(), Some("envoy questions")).await;
+
+            result.unwrap();
+            assert!(
+                out.contains(" . steer . handed to your model . id "),
+                "{out}"
+            );
+            assert!(!out.contains("no turn yet"), "{out}");
             stop(&slot, stub, started).await;
         }
 

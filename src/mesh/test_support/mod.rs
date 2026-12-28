@@ -1747,8 +1747,19 @@ impl StartedRuntime {
     /// (through its slot, which is what writes the peer table); the new one starts
     /// from that table with a transport that holds no route yet.
     pub(crate) async fn restart_on(&mut self, port: u16) {
+        self.restart_on_with(port, |_| {}).await;
+    }
+
+    /// `restart_on` with the new node's config adjusted first, for a node whose
+    /// opt-ins must survive the restart.
+    pub(crate) async fn restart_on_with(
+        &mut self,
+        port: u16,
+        adjust: impl FnOnce(&mut MeshConfig),
+    ) {
         self.runtime = TestNode::untagged()
             .rnsd_port(port)
+            .adjust(adjust)
             .start_in(&self.tmp, &mut self.session)
             .await
             .unwrap();

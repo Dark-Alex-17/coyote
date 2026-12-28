@@ -899,6 +899,35 @@ fn pending_marks_a_steer_and_whether_its_turn_began() {
     );
 }
 
+/// A steer handed to the model on a turn other than its own reads as handed, not as
+/// still waiting for a turn.
+#[test]
+fn pending_marks_a_steer_handed_to_the_model() {
+    use crate::mesh::pending::{InboundStore, SteerStep};
+    use crate::mesh::test_support::TempDir;
+    let now = pending_now();
+    let tmp = TempDir::new("repl-pending-steer-handed");
+    let store = InboundStore::new(&tmp.path, "instance");
+    let record = inbound("p1", "");
+    let filed = InboundRecord::steer_fixture(&record.peer_identity, &record.peer_destination, "p1");
+    let record = InboundRecord {
+        class: filed.class,
+        steer: filed.steer,
+        ..record
+    };
+    store.upsert(record, now).unwrap();
+    assert!(store.advance_steer("p1", SteerStep::Delivered).unwrap());
+    let row = QuestionRow::inbound(&store.get("p1").unwrap().unwrap(), "alice".to_string(), now);
+
+    let text = render_pending(PendingList::Escalated, &[], &[row], &[], now, 80, false).plain();
+
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(
+        lines[1],
+        "  1. alice (12121212) asked 3m ago . expires in 6d . steer . handed to your model . id p1"
+    );
+}
+
 #[test]
 fn the_sent_listing_puts_open_messages_in_a_section_of_their_own() {
     let mut message = correlation("m1", PendingState::Open).record;

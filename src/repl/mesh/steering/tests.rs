@@ -121,6 +121,7 @@ fn settled(
         disposition,
         answer: answer.into(),
         answered_at: rfc3339_utc(t_epoch(SETTLED_AT)),
+        delivered_to: None,
     }
 }
 

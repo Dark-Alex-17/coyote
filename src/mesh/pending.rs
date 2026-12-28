@@ -582,6 +582,11 @@ pub(crate) struct SteerMark {
     /// request carrying the steer was accepted by the model's provider.
     #[serde(default)]
     pub delivered: bool,
+    /// The `mesh_instance_id` of the session the steer was delivered to, set with
+    /// `delivered` by `SteerStep::DeliveredTo`. A steer delivered before the field
+    /// existed, or to a session with no instance id, names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_to: Option<String>,
     /// Set once, by `InboundStore::advance_steer` with `SteerStep::OpeningFailed`, when
     /// the steer's own turn was let go without its request being accepted; the claim
     /// then no longer keeps it from a user turn.
@@ -591,9 +596,12 @@ pub(crate) struct SteerMark {
 
 /// One step of a filed steer's progress, each taken at most once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SteerStep {
+pub(crate) enum SteerStep<'a> {
     ClaimTurn,
     Delivered,
+    /// `Delivered`, naming the session it was delivered to; taken at most once
+    /// together with `Delivered`.
+    DeliveredTo(&'a str),
     /// Taken only after `ClaimTurn`: only a claimed turn has an opening to fail.
     OpeningFailed,
 }
@@ -617,6 +625,7 @@ impl SteerMark {
             proposal,
             turn_begun: false,
             delivered: false,
+            delivered_to: None,
             opening_failed: false,
         }
     }
@@ -632,17 +641,31 @@ impl SteerMark {
         !self.turn_begun
     }
 
+    /// Whether the steer was saved delivered to the session whose `mesh_instance_id`
+    /// is `session`.
+    pub(crate) fn delivered_to_session(&self, session: &str) -> bool {
+        self.delivered && self.delivered_to.as_deref() == Some(session)
+    }
+
     fn absorb(&mut self, kept: &SteerMark) {
         self.turn_begun |= kept.turn_begun;
         self.delivered |= kept.delivered;
+        if self.delivered_to.is_none() {
+            self.delivered_to = kept.delivered_to.clone();
+        }
         self.opening_failed |= kept.opening_failed;
     }
 
     /// Takes `step`; `true` only when it was not taken already and may be taken now.
-    fn advance(&mut self, step: SteerStep) -> bool {
+    fn advance(&mut self, step: SteerStep<'_>) -> bool {
         let taken = match step {
             SteerStep::ClaimTurn => &mut self.turn_begun,
             SteerStep::Delivered => &mut self.delivered,
+            SteerStep::DeliveredTo(_) if self.delivered => return false,
+            SteerStep::DeliveredTo(session) => {
+                self.delivered_to = Some(session.to_string());
+                &mut self.delivered
+            }
             SteerStep::OpeningFailed if !self.turn_begun => return false,
             SteerStep::OpeningFailed => &mut self.opening_failed,
         };
@@ -982,12 +1005,12 @@ impl InboundStore {
     /// for the call that did, so one steer gets at most one turn and each step is
     /// saved once. `false` when the step was already taken or may not be taken yet,
     /// the record carries no steer, or it is gone.
-    pub(crate) fn advance_steer(&self, id: &str, step: SteerStep) -> Result<bool> {
+    pub(crate) fn advance_steer(&self, id: &str, step: SteerStep<'_>) -> Result<bool> {
         Ok(self.take_steer_step(id, step)? == StepOutcome::Taken)
     }
 
     /// `advance_steer`, telling a step taken before apart from a steer that is gone.
-    pub(crate) fn take_steer_step(&self, id: &str, step: SteerStep) -> Result<StepOutcome> {
+    pub(crate) fn take_steer_step(&self, id: &str, step: SteerStep<'_>) -> Result<StepOutcome> {
         let outcome = self.file.with_locked_if_exists(|mut records| {
             let Some(mark) = records
                 .iter_mut()
@@ -2491,6 +2514,47 @@ mod tests {
 
         let record: InboundRecord = serde_json::from_value(line).unwrap();
         assert!(!record.steer.unwrap().delivered);
+    }
+
+    /// The session a steer was delivered to is saved with the delivery, kept by a
+    /// re-filing, and never replaced by a second delivery.
+    #[test]
+    fn a_delivery_names_its_session_once_and_survives_a_restart_and_a_refiling() {
+        let tmp = TempDir::new("inbound-mark-delivered-to");
+        let now = t_epoch(1_000);
+        let store = InboundStore::new(&tmp.path, "inst");
+        store.upsert(steered("s1", now), now).unwrap();
+        store.upsert(steered("s2", now), now).unwrap();
+
+        assert!(
+            store
+                .advance_steer("s1", SteerStep::DeliveredTo("one"))
+                .unwrap()
+        );
+        assert!(
+            !store
+                .advance_steer("s1", SteerStep::DeliveredTo("two"))
+                .unwrap()
+        );
+        assert!(!store.advance_steer("s1", SteerStep::Delivered).unwrap());
+        assert!(store.advance_steer("s2", SteerStep::Delivered).unwrap());
+        assert!(
+            !store
+                .advance_steer("s2", SteerStep::DeliveredTo("one"))
+                .unwrap()
+        );
+        store.upsert(steered("s1", now), now).unwrap();
+
+        let reopened = InboundStore::new(&tmp.path, "inst");
+        let mark = |id: &str| reopened.get(id).unwrap().unwrap().steer.unwrap();
+        assert_eq!(mark("s1").delivered_to.as_deref(), Some("one"));
+        assert!(mark("s1").delivered_to_session("one"));
+        assert!(!mark("s1").delivered_to_session("two"));
+        assert!(mark("s2").delivered);
+        assert!(
+            !mark("s2").delivered_to_session("one"),
+            "a delivery naming no session"
+        );
     }
 
     /// The mark is written through the locked file, so another store on the same

@@ -58,8 +58,8 @@ use crate::mesh::message::{
 use crate::mesh::notify::NoticeText;
 use crate::mesh::pending::{
     Correlation, CorrelationKind, INBOUND_ENVOY_QUESTION_MAX_CHARS, InboundKind, InboundRecord,
-    PENDING_QUESTION_MAX_CHARS, PENDING_TTL, PendingRecord, PendingState, access_not_a_question,
-    question_not_an_access_request,
+    PENDING_QUESTION_MAX_CHARS, PENDING_TTL, PendingRecord, PendingState, SteerMark,
+    access_not_a_question, question_not_an_access_request,
 };
 use crate::mesh::people::{AliasSource, NAME_TAKEN, Namer, Who, YOU, hash_after, with_hash};
 use crate::mesh::request::RequestError;
@@ -3522,7 +3522,7 @@ mod name_addressing_tests {
             peer_left: None,
             route: AnswerRoute::Inbound,
             kind: CorrelationKind::Ask,
-            steer_turn_begun: None,
+            steer: None,
         };
         let now = SystemTime::now();
         let pending = render_pending_lists(&[], std::slice::from_ref(&row), &[], now, 80, false);
@@ -3836,8 +3836,28 @@ struct QuestionRow {
     /// Whether an outbound row is a question or a message, which `.mesh messaging sent`
     /// lists in sections of their own; a peer's question or access request is `Ask`.
     kind: CorrelationKind,
-    /// Set on a peer's question filed as a steer: whether its turn has begun.
-    steer_turn_begun: Option<bool>,
+    /// Set on a peer's question filed as a steer: how far it got.
+    steer: Option<SteerProgress>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SteerProgress {
+    TurnBegun,
+    /// Handed to the model on some turn other than its own.
+    Handed,
+    NoTurnYet,
+}
+
+impl SteerProgress {
+    fn of(mark: &SteerMark) -> Self {
+        if mark.turn_begun {
+            SteerProgress::TurnBegun
+        } else if mark.delivered {
+            SteerProgress::Handed
+        } else {
+            SteerProgress::NoTurnYet
+        }
+    }
 }
 
 impl QuestionRow {
@@ -3896,7 +3916,7 @@ impl QuestionRow {
             peer_left: None,
             route: AnswerRoute::Outbound,
             kind: record.kind,
-            steer_turn_begun: None,
+            steer: None,
         }
     }
 
@@ -3915,7 +3935,7 @@ impl QuestionRow {
             peer_left: None,
             route: AnswerRoute::Inbound,
             kind: CorrelationKind::Ask,
-            steer_turn_begun: record.steer.as_ref().map(|mark| mark.turn_begun),
+            steer: record.steer.as_ref().map(SteerProgress::of),
         }
     }
 
@@ -3934,7 +3954,7 @@ impl QuestionRow {
             peer_left: None,
             route: AnswerRoute::Inbound,
             kind: CorrelationKind::Ask,
-            steer_turn_begun: None,
+            steer: None,
         }
     }
 }
@@ -45310,6 +45330,7 @@ mod tests {
                                 disposition: Disposition::Answered,
                                 answer: "Yes, it is renamed.".into(),
                                 answered_at: rfc3339_utc(now),
+                                delivered_to: None,
                             },
                             now,
                         )

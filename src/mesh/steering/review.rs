@@ -25,8 +25,9 @@ pub(crate) const STEER_REVIEW_RECORD_VERSION: u64 = 1;
 const REVIEW_KEPT_FOR: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// One line of `steering-review-<instance_id>.jsonl`. It rejects fields it does not know,
-/// so any change to the layout bumps `STEER_REVIEW_RECORD_VERSION` and a reader refuses
-/// the whole file on a version it does not write.
+/// so any other change to the layout bumps `STEER_REVIEW_RECORD_VERSION` and a reader
+/// refuses the whole file on a version it does not write. An optional field left out
+/// while empty, as `SteerMark` adds them, keeps the version.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReviewRecord {
@@ -40,6 +41,10 @@ pub(crate) struct ReviewRecord {
     pub answer: String,
     /// RFC 3339 UTC seconds.
     pub answered_at: String,
+    /// The `mesh_instance_id` of the session the steer was delivered to, copied from its
+    /// mark, so a resumed session is told who closed a steer it was handed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_to: Option<String>,
 }
 
 /// Who settled a steer, or answered a turn of a remembered envoy thread, kept apart from
@@ -58,6 +63,16 @@ impl From<Closer> for AnsweredBy {
             Closer::Owner => Self::Owner,
             Closer::Model => Self::Model,
             Closer::Envoy => Self::Envoy,
+        }
+    }
+}
+
+impl From<AnsweredBy> for Closer {
+    fn from(by: AnsweredBy) -> Self {
+        match by {
+            AnsweredBy::Owner => Self::Owner,
+            AnsweredBy::Model => Self::Model,
+            AnsweredBy::Envoy => Self::Envoy,
         }
     }
 }
@@ -244,6 +259,7 @@ fn file_review(
         disposition,
         answer: text.to_string(),
         answered_at: rfc3339_utc(now),
+        delivered_to: steer.delivered_to.clone(),
     };
     let written = ReviewStore::open(runtime.cache_dir(), &runtime.current_instance_id(), now)
         .and_then(|store| store.record(entry, now));
@@ -252,6 +268,34 @@ fn file_review(
             "Mesh steer review store could not be written; the settled steer is left out of the log: {}",
             redact_hashes(&format!("{err:#}"))
         );
+    }
+}
+
+/// Whether the running node's review entry for `handle` says the steer was delivered to
+/// the session `session`.
+pub(crate) fn settled_delivered_to(slot: &MeshSlot, handle: &SteerHandle, session: &str) -> bool {
+    settled(slot, handle).is_some_and(|entry| entry.delivered_to.as_deref() == Some(session))
+}
+
+/// Who settled the steer `handle`, as the running node's review entry for it says.
+pub(crate) fn settled_by(slot: &MeshSlot, handle: &SteerHandle) -> Option<Closer> {
+    settled(slot, handle).map(|entry| entry.answered_by.into())
+}
+
+/// A store that cannot be read is logged and reads as holding no entry, so a steer it
+/// would have named is refused as not open.
+fn settled(slot: &MeshSlot, handle: &SteerHandle) -> Option<ReviewRecord> {
+    let runtime = slot.get()?;
+    let now = SystemTime::now();
+    match ReviewStore::new(runtime.cache_dir(), &runtime.current_instance_id()).list(now) {
+        Ok(entries) => entries.into_iter().find(|entry| entry.handle == *handle),
+        Err(err) => {
+            warn!(
+                "Mesh steer review store could not be read; a settled steer is read as not open: {}",
+                redact_hashes(&format!("{err:#}"))
+            );
+            None
+        }
     }
 }
 
@@ -293,6 +337,7 @@ mod tests {
             disposition: Disposition::Declined,
             answer: "No, scripts depend on it.".into(),
             answered_at: rfc3339_utc(t_epoch(answered_at)),
+            delivered_to: None,
         }
     }
 

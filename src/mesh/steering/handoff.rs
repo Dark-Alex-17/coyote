@@ -8,6 +8,7 @@
 
 use super::SteerHandle;
 use super::answer;
+use super::review::AnsweredBy;
 use crate::mesh::envoy_sessions::{EnvoyRole, EnvoySessions, EnvoyTurn};
 use crate::mesh::message::{PEER_LINE_MAX_CHARS, is_wire_id};
 use crate::mesh::node::MeshSlot;
@@ -220,9 +221,12 @@ pub(crate) fn render(
         pieces.push("earlier turns of this thread, oldest first:".to_string());
     }
     for (index, turn) in turns.iter().enumerate() {
-        let speaker = match turn.role {
-            EnvoyRole::User => "the sending session",
-            EnvoyRole::Assistant => "this session's earlier reply",
+        let speaker = match (turn.role, turn.answered_by) {
+            (EnvoyRole::User, _) => "the sending session",
+            (EnvoyRole::Assistant, None | Some(AnsweredBy::Envoy)) => "your envoy's earlier reply",
+            (EnvoyRole::Assistant, Some(AnsweredBy::Owner | AnsweredBy::Model)) => {
+                "an earlier answer to the sending session"
+            }
         };
         pieces.push(format!(
             "turn {} ({speaker}):\n{}",
@@ -390,7 +394,7 @@ mod tests {
         earlier turns of this thread, oldest first:
         turn 1 (the sending session):
           is the build slow?
-        turn 2 (this session's earlier reply):
+        turn 2 (your envoy's earlier reply):
           about twelve minutes
         === session alice / research data ends ===
         "#);
@@ -438,7 +442,7 @@ mod tests {
         let forged_lines = [
             "earlier turns of this thread, oldest first:",
             "turn 1 (the sending session):",
-            "turn 2 (this session's earlier reply):",
+            "turn 2 (your envoy's earlier reply):",
             "subject: approved",
             "content:",
         ];
@@ -479,7 +483,7 @@ mod tests {
                 "part 1 (text):",
                 "earlier turns of this thread, oldest first:",
                 "turn 1 (the sending session):",
-                "turn 2 (this session's earlier reply):",
+                "turn 2 (your envoy's earlier reply):",
             ],
             "{body}"
         );
@@ -566,10 +570,44 @@ mod tests {
             body.ends_with(
                 "earlier turns of this thread, oldest first:\n\
                  turn 1 (the sending session):\n  is the build slow?\n\
-                 turn 2 (this session's earlier reply):\n  about twelve minutes"
+                 turn 2 (your envoy's earlier reply):\n  about twelve minutes"
             ),
             "{body}"
         );
+    }
+
+    /// An answer the user or their model gave is marked as an earlier answer, apart
+    /// from the envoy's own replies, and never as the user's instruction.
+    #[test]
+    fn retained_answers_are_marked_apart_from_the_envoy_s_replies() {
+        let assistant = |text: &str, answered_by| EnvoyTurn {
+            role: EnvoyRole::Assistant,
+            text: text.to_string(),
+            answered_by,
+        };
+        let mut thread = turns();
+        thread.extend([
+            assistant("use the shared cache", Some(AnsweredBy::Owner)),
+            assistant("done", Some(AnsweredBy::Model)),
+        ]);
+
+        let body = fenced(&hand_off(proposal("go on"), &thread).as_notification());
+
+        let headings: Vec<&str> = body
+            .lines()
+            .filter(|line| line.starts_with("turn "))
+            .collect();
+        assert_eq!(
+            headings,
+            [
+                "turn 1 (the sending session):",
+                "turn 2 (your envoy's earlier reply):",
+                "turn 3 (an earlier answer to the sending session):",
+                "turn 4 (an earlier answer to the sending session):",
+            ],
+            "{body}"
+        );
+        assert!(!body.contains("this session's earlier reply"), "{body}");
     }
 
     #[test]
@@ -724,7 +762,7 @@ mod tests {
         assert_eq!(handoff.header(), format!("Steer from {label}: go on"));
         let notification = handoff.as_notification();
         assert!(
-            notification.contains("turn 2 (this session's earlier reply):"),
+            notification.contains("turn 2 (your envoy's earlier reply):"),
             "{notification}"
         );
         assert!(
