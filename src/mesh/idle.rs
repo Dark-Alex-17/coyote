@@ -51,8 +51,10 @@ const SILENCE_LOG_PERIOD: Duration = Duration::from_secs(60 * 60);
 /// Who produced an event, which decides whether flood control applies. `Local` events
 /// come from this process (node lifecycle) and are never rate-limited or folded. `Peer`
 /// events carry the peer's 8-hex short hash and go through the bucket and the coalescer.
+/// It names who triggers flood control, unlike `NoticeSource`, which says where a notice
+/// came from.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Origin {
+pub(crate) enum NoticeOrigin {
     Local,
     Peer(String),
 }
@@ -64,7 +66,7 @@ pub(crate) enum Origin {
 pub(crate) struct IdleNotify {
     pub(crate) source: Source,
     pub(crate) text: NoticeText,
-    pub(crate) origin: Origin,
+    pub(crate) origin: NoticeOrigin,
     pub(crate) model_note: Option<Box<SystemNotification>>,
 }
 
@@ -74,7 +76,7 @@ impl IdleNotify {
         Self {
             source,
             text,
-            origin: Origin::Local,
+            origin: NoticeOrigin::Local,
             model_note: None,
         }
     }
@@ -84,8 +86,29 @@ impl IdleNotify {
         Self {
             source,
             text,
-            origin: Origin::Peer(peer),
+            origin: NoticeOrigin::Peer(peer),
             model_note: None,
+        }
+    }
+}
+
+/// How a line is marked when it reaches the notifier. An escalation asks the human to
+/// answer a peer's question, with the command that answers it if any; a log-only line
+/// repeats what another line already said.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum NoticeMark {
+    Plain,
+    Escalation(Option<NoticeText>),
+    LogOnly,
+}
+
+impl NoticeMark {
+    pub(crate) fn apply(self, notification: Notification) -> Notification {
+        match self {
+            Self::Plain => notification,
+            Self::Escalation(None) => notification.escalated(),
+            Self::Escalation(Some(answer)) => notification.escalated().with_next_step(answer),
+            Self::LogOnly => notification.log_only(),
         }
     }
 }
@@ -97,6 +120,12 @@ impl IdleNotify {
 /// reads on its next wake; with no driver it waits for the next install.
 pub(crate) trait IdleSink: Send + Sync {
     fn push(&self, note: IdleNotify) -> Result<(), IdleNotify>;
+    /// `push` for a line that keeps `mark` on its way to the notifier. A sink that does
+    /// not deliver to a notifier ignores the mark.
+    fn push_marked(&self, note: IdleNotify, mark: NoticeMark) -> Result<(), IdleNotify> {
+        let _ = mark;
+        self.push(note)
+    }
     fn request_sync(&self);
 }
 

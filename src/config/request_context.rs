@@ -619,7 +619,7 @@ fn complete_skills_with_descriptions(names: Vec<String>) -> Vec<(String, Option<
         .collect()
 }
 
-const SET_COMPLETION_KEYS: [&str; 30] = [
+const SET_COMPLETION_KEYS: [&str; 31] = [
     "auto_continue",
     "command_prefix",
     "continuation_prompt",
@@ -650,6 +650,7 @@ const SET_COMPLETION_KEYS: [&str; 30] = [
     "highlight",
     "raw_markdown",
     "tui_command_hints",
+    "tui_mesh_card_refresh_minutes",
 ];
 
 fn toggled_enabled_macros(
@@ -4224,6 +4225,10 @@ impl RequestContext {
             ("tui_chart_hint", app.tui_chart_hint.to_string()),
             ("tui_command_hints", app.tui_command_hints.to_string()),
             (
+                "tui_mesh_card_refresh_minutes",
+                app.tui_mesh_card_refresh_minutes.to_string(),
+            ),
+            (
                 "tui_composer_markdown",
                 app.tui_composer_markdown.to_string(),
             ),
@@ -6709,6 +6714,10 @@ impl RequestContext {
                 let value = value.parse().with_context(|| "Invalid value")?;
                 self.update_app_config(|app| app.tui_command_hints = value);
             }
+            "tui_mesh_card_refresh_minutes" => {
+                let value = value.parse().with_context(|| "Invalid value")?;
+                self.update_app_config(|app| app.tui_mesh_card_refresh_minutes = value);
+            }
             "command_prefix" => {
                 let value = value.parse()?;
                 self.update_app_config(|app| app.command_prefix = value);
@@ -7337,6 +7346,9 @@ impl RequestContext {
                 "highlight" => super::complete_bool(app.highlight),
                 "raw_markdown" => super::complete_bool(app.raw_markdown),
                 "tui_command_hints" => super::complete_bool(app.tui_command_hints),
+                "tui_mesh_card_refresh_minutes" => {
+                    vec![app.tui_mesh_card_refresh_minutes.to_string()]
+                }
                 "auto_continue" => {
                     let config = self.auto_continue_config();
                     super::complete_bool(config.enabled)
@@ -27937,7 +27949,7 @@ mod tests {
         use crate::mesh::message::{PeerKind, PeerMessage};
         use crate::mesh::pending::{
             CorrelationKind, DEFAULT_COLLECT_TIMEOUT, PENDING_RECORD_VERSION, PendingRecord,
-            PendingState,
+            PendingState, SentBy,
         };
         use crate::mesh::test_support::PeerSighting;
         use crate::utils::untrusted_content::wrap_short;
@@ -28010,6 +28022,7 @@ mod tests {
                 state: PendingState::Open,
                 reply: None,
                 kind: CorrelationKind::Ask,
+                sent_by: SentBy::Human,
             })
             .unwrap();
         ctx.app.mesh.deliver_peer(

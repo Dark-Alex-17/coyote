@@ -271,6 +271,7 @@ mod tests {
         ("pending.rs", "PendingState"),
         ("pending.rs", "InboundKind"),
         ("pending.rs", "CorrelationKind"),
+        ("pending.rs", "SentBy"),
         ("message/wire.rs", "PeerKind"),
         ("message/wire.rs", "PeerVia"),
         ("message/wire.rs", "Disposition"),

@@ -4567,7 +4567,7 @@ mod tests {
         use crate::mesh::hex_lower;
         use crate::mesh::pending::{
             CorrelationKind, INBOUND_RECORD_VERSION, InboundKind, InboundRecord,
-            PENDING_RECORD_VERSION, PendingRecord, PendingState,
+            PENDING_RECORD_VERSION, PendingRecord, PendingState, SentBy,
         };
         use crate::mesh::test_support::{PeerSighting, derived_sighting};
         use crate::mesh::trust::TrustOptions;
@@ -4672,6 +4672,7 @@ mod tests {
                 state: PendingState::Open,
                 reply: None,
                 kind: CorrelationKind::Ask,
+                sent_by: SentBy::Human,
             })
             .unwrap();
         ctx.app

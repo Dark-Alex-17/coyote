@@ -125,7 +125,7 @@ use crate::mesh::file_share::{FetchHandler, FetchServing, ListHandler, PeerMemor
 use crate::mesh::grants::GrantStore;
 use crate::mesh::identity::IdentityLock;
 #[cfg(test)]
-use crate::mesh::idle::Origin;
+use crate::mesh::idle::NoticeOrigin;
 use crate::mesh::idle::{IdleNotify, IdleSink};
 use crate::mesh::inbox::InboxStaging;
 use crate::mesh::instances::{self, InstanceRow, InstanceSession};
@@ -149,7 +149,8 @@ use crate::mesh::message::{
     is_wire_id, unix_now,
 };
 use crate::mesh::notify::{
-    NoticeText, Notification, NotificationSink, Source, StderrNotifier, mesh_notification,
+    NoticeText, Notification, NotificationSink, QuotingError, Source, StderrNotifier, error_notice,
+    mesh_notification,
 };
 use crate::mesh::peers::{
     AnnounceStamp, FarewellTime, LeftMark, PEER_STALE_AFTER, PEER_TABLE_MAX_ENTRIES, PEER_TTL,
@@ -158,7 +159,7 @@ use crate::mesh::peers::{
 use crate::mesh::pending::{
     Answered, CorrelationKind, Correlations, DEFAULT_COLLECT_TIMEOUT, InboundKind, InboundRecord,
     InboundStore, OtherSessionAsk, PENDING_QUESTION_MAX_CHARS, PENDING_RECORD_VERSION,
-    PendingRecord, PendingState, PendingStore, access_not_a_question, other_sessions_asked,
+    PendingRecord, PendingState, PendingStore, SentBy, access_not_a_question, other_sessions_asked,
 };
 use crate::mesh::people::{Namer, Who, hash_after};
 use crate::mesh::periodic::{FirstTick, run_periodic, spawn_periodic};
@@ -197,7 +198,6 @@ use crate::mesh::{
     PATH_REQUEST_TIMEOUT, Rfc3339, age_text, canonical_hash, display_text, hex_lower, identity,
     mesh_cache_dir,
 };
-use crate::render::{QuotingError, error_notice};
 use crate::supervisor::notification::SystemNotification;
 
 use anyhow::{Context, Result, anyhow, bail};

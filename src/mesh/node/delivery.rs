@@ -305,6 +305,7 @@ impl OwnEntryMarks {
 /// reply is due. `question` is the raw text; the opener shortens it for display.
 pub(crate) struct CorrelationOpen<'a> {
     pub kind: CorrelationKind,
+    pub sent_by: SentBy,
     pub destination: &'a str,
     pub identity: &'a str,
     pub id: &'a str,
@@ -386,6 +387,7 @@ pub(crate) enum TrackedOpen<'a> {
 /// remembers `thread`.
 pub(crate) struct TrackedSend<'a> {
     pub open: Option<TrackedOpen<'a>>,
+    pub sent_by: SentBy,
     pub to: &'a str,
     pub out: &'a OutboundPeer,
     pub thread: Option<&'a str>,
@@ -493,72 +495,6 @@ pub(crate) fn dismiss_held_by_envoy(id: &str) -> anyhow::Error {
         &[],
         &[("id", id)],
     ))
-}
-
-#[cfg(test)]
-mod held_and_declined_quoting_tests {
-    use super::*;
-    use crate::config::CommandPrefix;
-    use crate::render::{MeshVerbError, command_error_text};
-
-    fn shown(err: anyhow::Error, prefix: CommandPrefix) -> String {
-        command_error_text(&MeshVerbError::wrap(err), prefix)
-    }
-
-    /// A send that failed with a sentence quoting the peer's `.vault`.
-    fn send_failure() -> anyhow::Error {
-        QuotingError::wrap(
-            NoticeText::default()
-                .frame("No path to ")
-                .peer(".vault")
-                .frame(" is known; `.mesh people list` lists what this node has heard from"),
-        )
-    }
-
-    #[test]
-    fn under_dot_the_hold_and_decline_errors_read_as_they_did() {
-        assert_eq!(
-            shown(answer_held_by_envoy(".vault"), CommandPrefix::Dot),
-            "Error: `.vault` is being answered by the envoy right now, so no file can go with an answer yet; answer without `--attach`, or wait for its hold to lapse, then .mesh envoy answer .vault --attach <path>."
-        );
-        let declined = decline_not_told(".session", ".vault", &send_failure());
-        assert_eq!(
-            declined.to_string(),
-            "Could not tell .session that you declined (No path to .vault is known; `.mesh people list` lists what this node has heard from); .vault stays pending. Retry, or remove it without a message with .mesh envoy dismiss .vault --silent."
-        );
-        assert_eq!(
-            shown(declined, CommandPrefix::Dot),
-            format!(
-                "Error: {}",
-                decline_not_told(".session", ".vault", &send_failure())
-            )
-        );
-    }
-
-    #[test]
-    fn under_slash_the_hold_and_decline_errors_keep_peer_text_and_slash_their_hints() {
-        assert_eq!(
-            shown(answer_held_by_envoy(".vault"), CommandPrefix::Slash),
-            "Error: `.vault` is being answered by the envoy right now, so no file can go with an answer yet; answer without `--attach`, or wait for its hold to lapse, then /mesh envoy answer .vault --attach <path>."
-        );
-        assert_eq!(
-            shown(
-                decline_not_told(".session", ".vault", &send_failure()),
-                CommandPrefix::Slash
-            ),
-            "Error: Could not tell .session that you declined (No path to .vault is known; `/mesh people list` lists what this node has heard from); .vault stays pending. Retry, or remove it without a message with /mesh envoy dismiss .vault --silent."
-        );
-    }
-
-    #[test]
-    fn a_decline_keeps_each_link_of_an_unquoted_send_failure() {
-        let err =
-            anyhow!("`.mesh people list` shows when it was last heard").context("The link failed");
-        assert_eq!(
-            shown(decline_not_told("Tia", "p1", &err), CommandPrefix::Slash),
-            "Error: Could not tell Tia that you declined (The link failed: `/mesh people list` shows when it was last heard); p1 stays pending. Retry, or remove it without a message with /mesh envoy dismiss p1 --silent."
-        );
-    }
 }
 
 /// What `mesh.message.received` and `mesh.bulletin.received` say about a message, taken
@@ -744,5 +680,71 @@ fn refusal_phrase(reason: RefusalReason, path: RefusalPath) -> &'static str {
         (RefusalReason::LoopGuard, Filed(_)) => {
             "sent a reply the envoy will not answer, filed in the inbox"
         }
+    }
+}
+
+#[cfg(test)]
+mod held_and_declined_quoting_tests {
+    use super::*;
+    use crate::config::CommandPrefix;
+    use crate::mesh::notify::{MeshVerbError, command_error_text};
+
+    fn shown(err: anyhow::Error, prefix: CommandPrefix) -> String {
+        command_error_text(&MeshVerbError::wrap(err), prefix)
+    }
+
+    /// A send that failed with a sentence quoting the peer's `.vault`.
+    fn send_failure() -> anyhow::Error {
+        QuotingError::wrap(
+            NoticeText::default()
+                .frame("No path to ")
+                .peer(".vault")
+                .frame(" is known; `.mesh people list` lists what this node has heard from"),
+        )
+    }
+
+    #[test]
+    fn under_dot_the_hold_and_decline_errors_read_as_they_did() {
+        assert_eq!(
+            shown(answer_held_by_envoy(".vault"), CommandPrefix::Dot),
+            "Error: `.vault` is being answered by the envoy right now, so no file can go with an answer yet; answer without `--attach`, or wait for its hold to lapse, then .mesh envoy answer .vault --attach <path>."
+        );
+        let declined = decline_not_told(".session", ".vault", &send_failure());
+        assert_eq!(
+            declined.to_string(),
+            "Could not tell .session that you declined (No path to .vault is known; `.mesh people list` lists what this node has heard from); .vault stays pending. Retry, or remove it without a message with .mesh envoy dismiss .vault --silent."
+        );
+        assert_eq!(
+            shown(declined, CommandPrefix::Dot),
+            format!(
+                "Error: {}",
+                decline_not_told(".session", ".vault", &send_failure())
+            )
+        );
+    }
+
+    #[test]
+    fn under_slash_the_hold_and_decline_errors_keep_peer_text_and_slash_their_hints() {
+        assert_eq!(
+            shown(answer_held_by_envoy(".vault"), CommandPrefix::Slash),
+            "Error: `.vault` is being answered by the envoy right now, so no file can go with an answer yet; answer without `--attach`, or wait for its hold to lapse, then /mesh envoy answer .vault --attach <path>."
+        );
+        assert_eq!(
+            shown(
+                decline_not_told(".session", ".vault", &send_failure()),
+                CommandPrefix::Slash
+            ),
+            "Error: Could not tell .session that you declined (No path to .vault is known; `/mesh people list` lists what this node has heard from); .vault stays pending. Retry, or remove it without a message with /mesh envoy dismiss .vault --silent."
+        );
+    }
+
+    #[test]
+    fn a_decline_keeps_each_link_of_an_unquoted_send_failure() {
+        let err =
+            anyhow!("`.mesh people list` shows when it was last heard").context("The link failed");
+        assert_eq!(
+            shown(decline_not_told("Tia", "p1", &err), CommandPrefix::Slash),
+            "Error: Could not tell Tia that you declined (The link failed: `/mesh people list` shows when it was last heard); p1 stays pending. Retry, or remove it without a message with /mesh envoy dismiss p1 --silent."
+        );
     }
 }

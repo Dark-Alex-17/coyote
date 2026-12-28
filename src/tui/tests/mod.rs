@@ -1,6 +1,7 @@
 mod child_live;
 mod command_timing;
 mod control;
+pub(crate) mod grid;
 mod half_page;
 mod image_paste;
 mod key_help;
@@ -120,14 +121,14 @@ fn answered_image_prompt() -> (
     (ctx, harness, path, shot_guard)
 }
 
-struct Harness {
+pub(crate) struct Harness {
     clock: Arc<ManualClock>,
-    app: App,
+    pub(crate) app: App,
     terminal: Terminal<TestBackend>,
 }
 
 impl Harness {
-    fn new(width: u16, height: u16, config: Arc<AppConfig>, footer: FooterInfo) -> Self {
+    pub(crate) fn new(width: u16, height: u16, config: Arc<AppConfig>, footer: FooterInfo) -> Self {
         let clock = Arc::new(ManualClock::new());
         let mut app = App::new(
             Arc::clone(&clock) as Arc<dyn Clock>,
@@ -156,7 +157,7 @@ impl Harness {
     }
 
     /// A standalone harness with the control context a pop-up loads from.
-    fn with_control(width: u16, height: u16) -> Self {
+    pub(crate) fn with_control(width: u16, height: u16) -> Self {
         let mut harness = Self::standalone(width, height);
         harness.app.control = Some(Arc::new(chat_ctx()));
         harness
@@ -177,7 +178,7 @@ impl Harness {
 
     /// `TestBackend` cannot print a zero-width buffer, so the tiny
     /// screens go through `render` instead.
-    fn draw(&mut self) -> String {
+    pub(crate) fn draw(&mut self) -> String {
         self.render();
         self.terminal.backend().to_string()
     }
@@ -880,6 +881,7 @@ fn command_output_keeps_its_columns_and_clips() {
             exit: false,
             error: None,
             captured: output,
+            ..TurnOutcome::default()
         },
     );
     let rendered = harness.draw();
@@ -5978,7 +5980,7 @@ fn the_palette_band_sits_above_the_rule_and_keeps_the_transcript_minimum() {
     );
     assert_eq!(
         row_text(&harness, COMPOSER_RULE_ROW - rows - 1).trim(),
-        IDLE_STATUS,
+        fitted(IDLE_STATUS, 80),
         "the status row sits between the transcript and the band\n{frame}"
     );
     assert!(
@@ -7652,11 +7654,11 @@ fn the_idle_status_names_only_keys_the_help_lists() {
     };
     assert_eq!(
         chords(IDLE_STATUS),
-        ["Alt+T", "Alt+S", "Alt+R", "Alt+X", "Alt+O"]
+        ["Alt+T", "Alt+S", "Alt+R", "Alt+X", "Alt+M", "Alt+O"]
     );
     assert_eq!(
         chords(IDLE_STATUS_WITH_HELP),
-        ["?", "Alt+T", "Alt+S", "Alt+R", "Alt+X", "Alt+O"]
+        ["?", "Alt+T", "Alt+S", "Alt+R", "Alt+X", "Alt+M", "Alt+O"]
     );
     for status in [IDLE_STATUS, IDLE_STATUS_WITH_HELP] {
         let todo = status
@@ -7687,15 +7689,15 @@ fn the_idle_status_drops_the_help_key_where_it_types() {
     let mut harness = Harness::standalone(80, 24);
     assert_eq!(status(&harness), Some(fitted(IDLE_STATUS_WITH_HELP, 80)));
     harness.type_text("draft");
-    assert_eq!(status(&harness).as_deref(), Some(IDLE_STATUS));
+    assert_eq!(status(&harness), Some(fitted(IDLE_STATUS, 80)));
     let frame = harness.draw();
-    assert!(frame.contains(IDLE_STATUS), "{frame}");
+    assert!(frame.contains(&fitted(IDLE_STATUS, 80)), "{frame}");
     assert!(!frame.contains("? = keys"), "{frame}");
     press_ctrl(&mut harness, 'c');
     assert_eq!(harness.app.composer_text(), "");
     press_ctrl(&mut harness, 'r');
     assert!(matches!(harness.app.view, View::HistorySearch(_)));
-    assert_eq!(status(&harness).as_deref(), Some(IDLE_STATUS));
+    assert_eq!(status(&harness), Some(fitted(IDLE_STATUS, 80)));
     harness.press(KeyCode::Esc);
     assert_eq!(status(&harness), Some(fitted(IDLE_STATUS_WITH_HELP, 80)));
 }
@@ -7784,7 +7786,7 @@ fn the_first_working_frame_rewrites_the_idle_hint_whole() {
             let hint = if draft.is_empty() {
                 fitted(IDLE_STATUS_WITH_HELP, 80)
             } else {
-                IDLE_STATUS.to_string()
+                fitted(IDLE_STATUS, 80)
             };
             assert!(idle.contains(&hint), "{idle}");
             let before = harness.terminal.backend().buffer().clone();

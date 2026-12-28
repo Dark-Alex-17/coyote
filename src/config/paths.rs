@@ -187,6 +187,10 @@ pub fn conflict_choices_file() -> PathBuf {
     local_dir("conflict-choices.yaml")
 }
 
+pub fn mesh_pins_file() -> PathBuf {
+    local_dir("mesh-pins.yaml")
+}
+
 /// The config-dir-relative, `/`-separated form of `dst`, or its absolute path
 /// when it lies outside the config dir.
 pub(crate) fn config_relative_key(dst: &Path) -> String {

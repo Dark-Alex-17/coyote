@@ -8,6 +8,8 @@ mod help;
 mod messaging;
 mod output;
 mod people;
+#[cfg(test)]
+mod test_support;
 
 pub(crate) use access::*;
 pub(crate) use config::*;
@@ -18,10 +20,12 @@ pub(crate) use messaging::*;
 pub(crate) use output::*;
 pub(crate) use people::*;
 
+pub(crate) use args::ForgetScope;
+pub(crate) use args::parse_duration_text;
 use args::*;
 
 use crate::config::mesh_config::{MeshBrief, mesh_settings_rows};
-use crate::config::{CommandPrefix, MeshConfig, RequestContext, live_prefix, paths};
+use crate::config::{AppState, CommandPrefix, MeshConfig, RequestContext, live_prefix, paths};
 use crate::events::Origin;
 use crate::mesh::access::{
     ACCESS_MAX_PATHS, AccessError, AccessOutcome, AccessRefusal, AccessRequestOutcome, GrantKind,
@@ -53,11 +57,11 @@ use crate::mesh::message::{
     PartLimits, PeerKind, PeerMessage, PeerVia, RawPart, RecipientOutcome, Route, SendError,
     SendOutcome, held_sentence, is_wire_id, left_mesh_hint, own_session_refusal, unreachable_head,
 };
-use crate::mesh::notify::NoticeText;
+use crate::mesh::notify::{NoticeText, QuotingError, error_notice};
 use crate::mesh::pending::{
     Correlation, CorrelationKind, INBOUND_ENVOY_QUESTION_MAX_CHARS, InboundKind, InboundRecord,
-    PENDING_QUESTION_MAX_CHARS, PENDING_TTL, PendingRecord, PendingState, access_not_a_question,
-    question_not_an_access_request,
+    PENDING_QUESTION_MAX_CHARS, PENDING_TTL, PendingRecord, PendingState, SentBy,
+    access_not_a_question, question_not_an_access_request,
 };
 use crate::mesh::people::{AliasSource, NAME_TAKEN, Namer, Who, YOU, hash_after, with_hash};
 use crate::mesh::request::RequestError;
@@ -86,7 +90,6 @@ use crate::mesh::{
     session_tail, short, span_text,
 };
 use crate::prompt::{PromptAction, PromptAnswer, PromptRequest, Prompter};
-use crate::render::{QuotingError, error_notice};
 use crate::repl::printer::terminal_width;
 use crate::supervisor::mailbox::EnvelopePayload;
 use crate::utils::{
@@ -131,7 +134,7 @@ pub(crate) struct VerbSpec {
 
 /// The handler `run_verb` sends a command to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Verb {
+pub(crate) enum Verb {
     On,
     Off,
     Status,
@@ -678,10 +681,14 @@ pub(crate) async fn run(
     ctx: &mut RequestContext,
     abort_signal: AbortSignal,
     args: Option<&str>,
-) -> Result<()> {
+) -> Result<VerbOutcome> {
     // `out_path_text`: the line carries a session's name, which hint rendering must not
     // rewrite as a command.
-    crate::mesh::with_progress(Arc::new(out_path_text), run_verb(ctx, abort_signal, args)).await
+    crate::mesh::with_progress(
+        Arc::new(out_path_text),
+        noting_usage(run_verb(ctx, abort_signal, args)),
+    )
+    .await
 }
 
 tokio::task_local! {
@@ -697,7 +704,7 @@ pub(crate) async fn run_captured(
     ctx: &mut RequestContext,
     abort_signal: AbortSignal,
     args: Option<&str>,
-) -> (String, Result<()>) {
+) -> (String, Result<VerbOutcome>) {
     let output = Arc::new(parking_lot::Mutex::new(String::new()));
     let result = OUTPUT
         .scope(Arc::clone(&output), run(ctx, abort_signal, args))
@@ -1747,28 +1754,6 @@ fn typed_protected_dir(pattern: &str, head: &str) -> Option<String> {
         end += '/'.len_utf8();
     }
     None
-}
-
-/// Whether the share root folds case, as the rules must be judged: the node's memoised
-/// probe while the mesh is on, which is an error when the probe failed, since the node
-/// then serves nothing from the root and a verb that guessed would describe shares that
-/// do not exist. While the mesh is off, the read-only hint, since the probe writes a
-/// temp file into the root and nothing may touch the tree before the user consents to
-/// serving it; `Ok(None)` when the hint cannot tell, for the caller to say so.
-fn root_case(ctx: &RequestContext, root: &Path) -> Result<Option<bool>> {
-    match ctx.app.mesh.get() {
-        Some(runtime) => runtime
-            .serving()
-            .case_insensitive_for(root)
-            .map(Some)
-            .ok_or_else(|| {
-                anyhow!(
-                    "The share root {} could not be probed, so you serve nothing from it; fix the directory's permissions and run `.mesh off` then `.mesh on`.",
-                    root.display()
-                )
-            }),
-        None => Ok(case_folding_hint(root)),
-    }
 }
 
 /// The fewest characters of a hash a verb accepts in place of the whole thing; what
@@ -3445,7 +3430,12 @@ fn pending_id_among(
 }
 
 fn live(ctx: &RequestContext) -> Result<Arc<MeshRuntime>> {
-    match ctx.app.mesh.get() {
+    live_runtime(&ctx.app)
+}
+
+/// `live` for a core, which has the app's state but no request context.
+fn live_runtime(app: &AppState) -> Result<Arc<MeshRuntime>> {
+    match app.mesh.get() {
         Some(runtime) => Ok(runtime),
         None => bail!(MESH_OFF),
     }
@@ -3521,7 +3511,7 @@ fn result_follows() {
 #[cfg(test)]
 mod verb_error_text {
     use crate::config::CommandPrefix;
-    use crate::render::{MeshVerbError, command_error_text};
+    use crate::mesh::notify::{MeshVerbError, command_error_text};
 
     pub(crate) const ENVOY_ANSWER_FAILED: &str = "`.mesh envoy answer` failed";
 
@@ -4768,6 +4758,7 @@ mod tests {
                 state,
                 reply: None,
                 kind: CorrelationKind::Ask,
+                sent_by: SentBy::Human,
             },
             reply: None,
         }
@@ -5568,8 +5559,7 @@ mod tests {
         mod command_prefix_sinks {
             use super::*;
             use crate::config::{CommandPrefix, LivePrefix, live_prefix_override};
-            use crate::mesh::notify::{Notification, NotificationSink, Source};
-            use crate::render::command_error_text;
+            use crate::mesh::notify::{Notification, NotificationSink, Source, command_error_text};
             use crate::repl::printer::{PROMPT_PRINTER_CAPACITY, PromptPrinter};
 
             /// Each prefix with the sigil a `.set command_prefix` line takes under it and
@@ -8845,7 +8835,7 @@ mod tests {
             use crate::mesh::events::RecordingHookSink;
             use crate::mesh::grants::GrantRecord;
             use crate::mesh::hex_lower;
-            use crate::mesh::idle::{IdleNotify, Origin};
+            use crate::mesh::idle::{IdleNotify, NoticeOrigin};
             use crate::mesh::limits::{PeerRefusal, RefusalReason};
             use crate::mesh::notify::{Notification, Source};
             use crate::mesh::pending::INBOUND_RECORD_VERSION;
@@ -8998,7 +8988,7 @@ mod tests {
                     assert!(ctx.app.mesh.push_idle(IdleNotify {
                         source: Source::Mesh,
                         text: "still routed".into(),
-                        origin: Origin::Local,
+                        origin: NoticeOrigin::Local,
                         model_note: None,
                     }));
                     assert_eq!(idle.texts().as_slice(), ["still routed"]);
@@ -10056,6 +10046,7 @@ mod tests {
                                 state: PendingState::Open,
                                 reply: None,
                                 kind: CorrelationKind::Ask,
+                                sent_by: SentBy::Human,
                             })
                             .unwrap();
                         let named_temp = |ctx: &RequestContext| {
@@ -10204,6 +10195,7 @@ mod tests {
                             state: PendingState::Open,
                             reply: None,
                             kind: CorrelationKind::Ask,
+                            sent_by: SentBy::Human,
                         };
                         temp_slot
                             .correlations()
@@ -10817,7 +10809,7 @@ mod tests {
                     assert!(ctx.app.mesh.push_idle(IdleNotify {
                         source: Source::Mesh,
                         text: "routed after on".into(),
-                        origin: Origin::Local,
+                        origin: NoticeOrigin::Local,
                         model_note: None,
                     }));
                     assert!(
@@ -13430,6 +13422,7 @@ mod tests {
                             state: PendingState::Open,
                             reply: None,
                             kind: CorrelationKind::Ask,
+                            sent_by: SentBy::Human,
                         })
                         .unwrap();
                     let store = ctx
@@ -13549,6 +13542,7 @@ mod tests {
                             state: PendingState::Open,
                             reply: None,
                             kind: CorrelationKind::Ask,
+                            sent_by: SentBy::Human,
                         })
                         .unwrap();
                     started
@@ -13692,6 +13686,7 @@ mod tests {
                             state: PendingState::Open,
                             reply: None,
                             kind: CorrelationKind::Ask,
+                            sent_by: SentBy::Human,
                         })
                         .unwrap();
                     ctx.app
@@ -13889,6 +13884,7 @@ mod tests {
                             state: PendingState::Open,
                             reply: None,
                             kind: CorrelationKind::Ask,
+                            sent_by: SentBy::Human,
                         })
                         .unwrap();
                     ctx.app
@@ -18516,6 +18512,7 @@ mod tests {
                                 state: PendingState::Open,
                                 reply: None,
                                 kind: CorrelationKind::Ask,
+                                sent_by: SentBy::Human,
                             })
                             .unwrap();
                         memory.remember_pending_access(
@@ -23310,6 +23307,7 @@ mod tests {
                             state: PendingState::Open,
                             reply: None,
                             kind: CorrelationKind::Ask,
+                            sent_by: SentBy::Human,
                         })
                         .unwrap();
                     assert_eq!(
@@ -23834,6 +23832,7 @@ mod tests {
                             state: PendingState::Open,
                             reply: None,
                             kind: CorrelationKind::Ask,
+                            sent_by: SentBy::Human,
                         })
                         .unwrap();
                     assert_eq!(
@@ -25612,7 +25611,7 @@ mod tests {
             mod command_prefix_refusals {
                 use super::*;
                 use crate::config::{CommandPrefix, live_prefix_override};
-                use crate::render::command_error_text;
+                use crate::mesh::notify::command_error_text;
 
                 const PREFIXES: [(CommandPrefix, char, &str); 3] = [
                     (CommandPrefix::Dot, '.', ".mesh"),
@@ -25724,7 +25723,7 @@ mod tests {
             mod typed_token_refusals {
                 use super::*;
                 use crate::config::{CommandPrefix, live_prefix_override};
-                use crate::render::command_error_text;
+                use crate::mesh::notify::command_error_text;
 
                 /// `.mesh people info .vault` and `.mesh access ask .vault` refuse the token as the
                 /// human typed it under either prefix, while the listing hint after it
@@ -28387,7 +28386,7 @@ mod tests {
                                 .unwrap_err();
 
                             assert_eq!(
-                                crate::render::command_error_text(&err, live.load()),
+                                crate::mesh::notify::command_error_text(&err, live.load()),
                                 "Error: `.vault/server.key` is under the built-in deny, so an allow alone would share nothing; `/mesh files allow .vault/server.key --force --global` lifts it for this one file."
                             );
                             fx.stop().await;
@@ -36553,6 +36552,7 @@ mod tests {
                             state: PendingState::Open,
                             reply: None,
                             kind: CorrelationKind::Ask,
+                            sent_by: SentBy::Human,
                         })
                         .unwrap();
                 }
@@ -36804,6 +36804,7 @@ mod tests {
                         state: PendingState::Open,
                         reply: None,
                         kind: CorrelationKind::Ask,
+                        sent_by: SentBy::Human,
                     };
                     let row = QuestionRow::outbound(&record, "bob".to_string());
                     let listing = |at: SystemTime| {
@@ -36849,6 +36850,7 @@ mod tests {
                             state: PendingState::Open,
                             reply: None,
                             kind: CorrelationKind::Ask,
+                            sent_by: SentBy::Human,
                         })
                         .unwrap();
                 }
@@ -38839,6 +38841,7 @@ mod tests {
                                     state: PendingState::Open,
                                     reply: None,
                                     kind: CorrelationKind::Ask,
+                                    sent_by: SentBy::Human,
                                 })
                                 .unwrap();
                         };
@@ -39869,6 +39872,7 @@ mod tests {
                             state: crate::mesh::pending::PendingState::Open,
                             reply: None,
                             kind: crate::mesh::pending::CorrelationKind::Message,
+                            sent_by: crate::mesh::pending::SentBy::Human,
                         })
                         .unwrap();
                     PeerMessage::fixture()
@@ -40395,6 +40399,7 @@ mod tests {
                                 state: PendingState::Open,
                                 reply: None,
                                 kind: CorrelationKind::Ask,
+                                sent_by: SentBy::Human,
                             })
                             .unwrap();
 
@@ -40573,6 +40578,7 @@ mod tests {
                                 state: PendingState::Open,
                                 reply: None,
                                 kind: CorrelationKind::Ask,
+                                sent_by: SentBy::Human,
                             })
                             .unwrap();
                         let envoy = RecordingEnvoy::new(true, true);
@@ -40667,6 +40673,7 @@ mod tests {
                                 state: PendingState::Open,
                                 reply: None,
                                 kind: CorrelationKind::Ask,
+                                sent_by: SentBy::Human,
                             })
                             .unwrap();
                         let envoy = RecordingEnvoy::new(true, true);

@@ -645,7 +645,7 @@ fn idle_note(text: &str) -> IdleNotify {
     IdleNotify {
         source: Source::Message,
         text: text.into(),
-        origin: Origin::Peer("deadbeef".into()),
+        origin: NoticeOrigin::Peer("deadbeef".into()),
         model_note: Some(Box::new(crate::mesh::notify::mesh_notification(
             "mesh_message",
             "deadbeef",
@@ -734,6 +734,7 @@ fn pending(id: &str) -> PendingRecord {
         state: PendingState::Open,
         reply: None,
         kind: CorrelationKind::Ask,
+        sent_by: SentBy::Human,
     }
 }
 
@@ -807,7 +808,7 @@ fn a_returning_peer_is_announced_only_for_its_own_open_questions() {
     );
     assert_eq!(
         pushed[0].origin,
-        Origin::Peer(short(&hex_lower(&PEER_IDENTITY)).to_string())
+        NoticeOrigin::Peer(short(&hex_lower(&PEER_IDENTITY)).to_string())
     );
 }
 
@@ -916,7 +917,7 @@ fn deliver_peer_on_a_bare_slot_lands_in_the_inbox_and_queues_a_model_note_and_a_
     for note in pushed.iter() {
         assert_eq!(
             note.origin,
-            Origin::Peer(hex_lower(&PEER_IDENTITY)[..8].to_string())
+            NoticeOrigin::Peer(hex_lower(&PEER_IDENTITY)[..8].to_string())
         );
         assert!(
             note.model_note.is_none(),
@@ -1594,7 +1595,7 @@ fn a_refusing_envoy_leaves_the_inbox_path_as_it_was_plus_one_busy_line() {
         assert_eq!(note.source, Source::Message);
         assert_eq!(
             note.origin,
-            Origin::Peer(hex_lower(&PEER_IDENTITY)[..8].to_string())
+            NoticeOrigin::Peer(hex_lower(&PEER_IDENTITY)[..8].to_string())
         );
         assert!(note.model_note.is_none());
     }
@@ -1957,7 +1958,7 @@ async fn the_message_provider_throttles_the_third_message_in_an_hour_per_identit
             "{a8} / {a_dest8}: over the hourly message limit, refused on its connection; further rate_limited refusals from this session are folded for the hour"
         )
     );
-    assert_eq!(pushed[0].origin, Origin::Peer(a8.to_string()));
+    assert_eq!(pushed[0].origin, NoticeOrigin::Peer(a8.to_string()));
 }
 
 /// The same limit on the store-and-forward path: the third propagated message in an
@@ -3163,7 +3164,7 @@ fn record_envoy_exchange_files_both_sides_with_one_note_and_one_line() {
     assert_eq!(pushed[0].source, Source::Message);
     assert_eq!(
         pushed[0].origin,
-        Origin::Peer(hex_lower(&PEER_IDENTITY)[..8].to_string())
+        NoticeOrigin::Peer(hex_lower(&PEER_IDENTITY)[..8].to_string())
     );
     assert!(pushed[0].model_note.is_none());
 }
@@ -3599,7 +3600,7 @@ fn only_the_escalation_line_reaches_a_driverless_sink_marked() {
     slot.push_idle_escalation(
         IdleNotify {
             source: Source::Message,
-            origin: Origin::Peer("abababab".to_string()),
+            origin: NoticeOrigin::Peer("abababab".to_string()),
             text: NoticeText::from("Priya asks: share it?"),
             model_note: None,
         },
@@ -3613,7 +3614,7 @@ fn only_the_escalation_line_reaches_a_driverless_sink_marked() {
     slot.record_envoy_escalated(peer_message(PeerKind::Ask, "a-1", None), "a-1");
     slot.push_idle(IdleNotify {
         source: Source::Message,
-        origin: Origin::Peer("cdcdcdcd".to_string()),
+        origin: NoticeOrigin::Peer("cdcdcdcd".to_string()),
         text: NoticeText::from("an ordinary message"),
         model_note: None,
     });
@@ -3682,7 +3683,7 @@ async fn answer_inbound_refuses_an_unknown_id_and_a_slot_with_no_store() {
 mod answer_refusal_quoting_tests {
     use super::*;
     use crate::config::CommandPrefix;
-    use crate::render::{MeshVerbError, command_error_text};
+    use crate::mesh::notify::{MeshVerbError, command_error_text};
 
     /// The refusals an answer to a question a peer filed under the id `.vault` meets:
     /// no store, an id that names an access request, a closed id, and a filed
@@ -16836,7 +16837,7 @@ async fn the_pending_sweep_expires_a_question_and_an_access_request_with_one_idl
             assert_eq!(note.source, Source::Message);
             assert_eq!(
                 note.origin,
-                Origin::Peer(id8.to_string()),
+                NoticeOrigin::Peer(id8.to_string()),
                 "the idle line is keyed on the identity, like every other"
             );
             assert!(note.model_note.is_none());
@@ -20430,9 +20431,15 @@ async fn drive(
             let trusted = runtime
                 .trusted_contact(to, &runtime.listed_peer(to).unwrap())
                 .unwrap();
-            slot.request_access(to, &["docs/a.md".to_string()], "", Some((trusted, route)))
-                .await
-                .unwrap_err();
+            slot.request_access(
+                to,
+                &["docs/a.md".to_string()],
+                "",
+                Some((trusted, route)),
+                SentBy::Human,
+            )
+            .await
+            .unwrap_err();
         }
         STATUS_PATH => {
             runtime.request_status(route).await.unwrap_err();

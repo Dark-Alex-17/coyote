@@ -9625,7 +9625,7 @@ mod mesh_docs {
                 "\"{STALE_LEGEND_LEAD}{}+ {}{STALE_LEGEND_DROPPED}{}.\", PEER_STALE_AFTER.as_secs() / HEARTBEAT_PERIOD_SECS, heartbeat_cadence(), period_text(PEER_TTL)",
             ),
             (
-                "fetch",
+                "fetch_core",
                 "fetch_progress_line",
                 "\"{FETCH_PROGRESS_LEAD}{shown}{FETCH_PROGRESS_FROM}{named}{FETCH_PROGRESS_WAIT}{}{FETCH_PROGRESS_TAIL}\", FILE_FETCH_REQUEST_TIMEOUT.as_secs()",
             ),
@@ -9635,7 +9635,7 @@ mod mesh_docs {
                 "\"{ASKING_LEAD}{}{REQUEST_PROGRESS_FOR}{}{REQUEST_PROGRESS_TAIL}\", short(destination), valid.paths.len()",
             ),
             (
-                "knock",
+                "knock_core",
                 "the_commands_page_states_the_blank_line_convention_and_its_progress_samples_follow_it",
                 ".frame(ASKING_LEAD).peer(name.as_str()).frame(KNOCK_PROGRESS_TAIL)",
             ),
@@ -9700,17 +9700,17 @@ mod mesh_docs {
                 "\"{LOOPBACK_REACH_LEAD}{}{LOOPBACK_REACH_TAIL}\"",
             ),
             (
-                "peer_status",
+                "people_status_core",
                 "the_mesh_pages_tell_the_restart_story_as_a_path_request_with_the_timeout_the_code_waits",
-                "\"{}{} {STATUS_UNREACHABLE_TAIL}\", unreachable_head(&destination), left_mesh_hint(Some(&peer), SystemTime::now())",
+                "\"{}{} {STATUS_UNREACHABLE_TAIL}\", unreachable_head(destination), left_mesh_hint(Some(&peer), SystemTime::now())",
             ),
             (
-                "knock",
+                "knock_core",
                 "the_mesh_pages_tell_the_restart_story_as_a_path_request_with_the_timeout_the_code_waits",
                 "\"{}{} {KNOCK_UNREACHABLE_TAIL}\", unreachable_head(&destination), left_mesh_hint(Some(&peer), SystemTime::now())",
             ),
             (
-                "fetch",
+                "fetch_core",
                 "the_mesh_pages_tell_the_restart_story_as_a_path_request_with_the_timeout_the_code_waits",
                 "\"{}{} {FETCH_UNREACHABLE_TAIL}\", unreachable_head(&destination), left_mesh_hint(Some(&record), SystemTime::now())",
             ),
@@ -9725,7 +9725,7 @@ mod mesh_docs {
                 "\"{}{} {LIST_UNREACHABLE_TAIL}\", unreachable_head(&destination), left_mesh_hint(Some(&record), SystemTime::now())",
             ),
             (
-                "fetch",
+                "fetch_core",
                 "the_file_pages_quote_the_not_shared_sentences_and_the_local_answer",
                 "NoticeText::from_template(FETCH_ANSWERED_LOCALLY_TEMPLATE, &[], &[(\"peer\", &named)],)",
             ),
@@ -9750,17 +9750,17 @@ mod mesh_docs {
                 "NoticeText::from_template(LIST_PROGRESS_TEMPLATE, &[], &[(\"named\", &named)])",
             ),
             (
-                "status",
+                "status_objective_apply",
                 "the_commands_page_quotes_the_brief_and_objective_lines",
                 "\"{OBJECTIVE_SET_LEAD}{objective}{OBJECTIVE_SET_TAIL}\"",
             ),
             (
-                "brief",
+                "brief_apply",
                 "the_commands_page_quotes_the_brief_and_objective_lines",
                 "\"brief mode: {mode}\\n{BRIEF_OFF_BARE}\"",
             ),
             (
-                "brief",
+                "brief_apply",
                 "the_commands_page_quotes_the_brief_and_objective_lines",
                 "\"brief mode: {mode}\\n{BRIEF_NOT_YET}\"",
             ),
@@ -9810,27 +9810,27 @@ mod mesh_docs {
                 "\"{DISMISS_ALL_LEAD}{open_questions}{DISMISS_ALL_TOLD_TAIL}{HUMAN_DECLINED}.\"",
             ),
             (
-                "clear_inbox",
+                "clear_inbox_confirm",
                 "the_inbox_section_shows_the_block_shape_and_quotes_the_clear_lines",
                 "\"{INBOX_CLEAR_LEAD}{messages}{INBOX_CLEAR_TAIL}\"",
             ),
             (
-                "clear_inbox",
+                "clear_inbox_confirm",
                 "the_inbox_section_shows_the_block_shape_and_quotes_the_clear_lines",
                 "\"{INBOX_UNSEEN_LEAD}{which}{INBOX_UNSEEN_TAIL}\"",
             ),
             (
-                "clear_inbox",
+                "clear_inbox_confirm",
                 "the_inbox_section_shows_the_block_shape_and_quotes_the_clear_lines",
                 "question.push_str(INBOX_CLEAR_UNDONE);",
             ),
             (
-                "clear_inbox",
+                "clear_inbox_core",
                 "the_inbox_section_shows_the_block_shape_and_quotes_the_clear_lines",
                 "\"{INBOX_CLEARED_LEAD}{messages}{INBOX_CLEARED_TAIL}\"",
             ),
             (
-                "clear_inbox",
+                "clear_inbox_core",
                 "the_inbox_section_shows_the_block_shape_and_quotes_the_clear_lines",
                 "done.push_str(&format!(\" {}\", kept_for_model_text(kept)));",
             ),
@@ -9935,9 +9935,9 @@ mod mesh_docs {
                 "\"{verb}{ASKED_BY_JOIN}{ANOTHER_SESSION_ASKER}\"",
             ),
             (
-                "untrust",
+                "untrust_session_confirm",
                 "the_revoke_and_forget_sections_quote_the_preview_and_the_memory_sweep",
-                "\"{REVOKES_LEAD}{who}{REVOKES_MIDDLE}{}{REVOKES_TAIL}{}\", who.user, untrusted_tail(&destination, preview.deny_stays)",
+                "\"{REVOKES_LEAD}{who}{REVOKES_MIDDLE}{}{REVOKES_TAIL}{}\", who.user, untrusted_tail(destination, preview.deny_stays)",
             ),
             (
                 "envoy_memory_sweep_line",
@@ -9945,17 +9945,17 @@ mod mesh_docs {
                 "\"{FORGOT_MEMORY_LEAD}{}{FORGOT_MEMORY_TAIL}\"",
             ),
             (
-                "forget",
+                "forget_survey",
                 "the_mesh_forget_section_quotes_the_headline_the_refusal_and_the_claims_row_as_the_code_prints_them",
                 "\"{user}{STRANGER_ALREADY_LEAD}{identity}{STRANGER_ALREADY_TAIL}\"",
             ),
             (
-                "forget",
+                "forget_erased_lines",
                 "the_mesh_forget_section_quotes_the_headline_the_refusal_and_the_claims_row_as_the_code_prints_them",
                 "\"  {}{FORGET_CLAIMS_TAIL}\", plural(claims, FORGET_CLAIMS_ONE, FORGET_CLAIMS_MANY)",
             ),
             (
-                "forget",
+                "forget_core",
                 "the_mesh_forget_section_quotes_the_headline_the_refusal_and_the_claims_row_as_the_code_prints_them",
                 "\"{FORGOT_LEAD}{user}{FORGOT_TAIL}\"",
             ),
@@ -11081,10 +11081,10 @@ mod mesh_docs {
                 );
             }
         }
-        let show = fn_body("src/repl/mesh.rs", "show_inbox");
+        let show = fn_body("src/repl/mesh.rs", "show_inbox_core");
         assert!(
             show.contains("terminal_width()") && show.contains("!*NO_COLOR"),
-            "show_inbox does not pass the terminal width and the colour switch to render_inbox:\n{show}"
+            "show_inbox_core does not pass the terminal width and the colour switch to render_inbox:\n{show}"
         );
     }
 
@@ -11231,8 +11231,13 @@ mod mesh_docs {
             .find("prompt_answer_text(")
             .unwrap_or_else(|| panic!("fn answer never prompts for the text:\n{answer}"));
         let notice_at = answer
-            .find("sending_notice(")
-            .unwrap_or_else(|| panic!("fn answer prints no Sending notice:\n{answer}"));
+            .find("answer_core(")
+            .unwrap_or_else(|| panic!("fn answer never sends through answer_core:\n{answer}"));
+        let send = fn_body("src/repl/mesh.rs", "answer_core");
+        assert!(
+            send.contains("sending_notice("),
+            "fn answer_core prints no Sending notice:\n{send}"
+        );
         let unknown_id_at = answer
             .find("no_open_question(")
             .unwrap_or_else(|| panic!("fn answer never refuses an unknown id:\n{answer}"));
@@ -11371,7 +11376,7 @@ mod mesh_docs {
             "send_tracked",
             &tracked,
             &[
-                "self.open_message_correlation(destination, identity, send.out, SystemTime::now())",
+                "self.open_message_correlation( destination, identity, send.out, send.sent_by, SystemTime::now(), )",
                 "Some(TrackedOpen::Required(open)) => self.open_correlation(open)?,",
                 "let sent = mode.send(runtime, send.to, send.out).await;",
                 "let after = after_send(&sent);",
@@ -11424,13 +11429,13 @@ mod mesh_docs {
     /// expiry.
     #[test]
     fn the_commands_page_documents_dismiss_and_the_pending_expiry() {
-        let one_source = fn_body("src/repl/mesh.rs", "dismiss_one");
+        let one_source = fn_body("src/repl/mesh.rs", "dismiss_one_core");
         assert_eq!(
             one_source
-                .matches("out_path_text(&dismissed_line(id, &name, silent)")
+                .matches("core_text(dismissed_line(id, &name, silent))")
                 .count(),
             2,
-            "dismiss_one no longer prints the line dismissed_line builds on both the silent and the told path:\n{one_source}"
+            "dismiss_one_core no longer returns the line dismissed_line builds on both the silent and the told path:\n{one_source}"
         );
         let line_source = fn_body("src/repl/mesh.rs", "dismissed_line");
         assert!(
@@ -11450,13 +11455,16 @@ mod mesh_docs {
         );
         let all_source = fn_body("src/repl/mesh.rs", "dismiss_all");
         let all = string_literals(&all_source);
+        let all_confirm_source = fn_body("src/repl/mesh.rs", "dismiss_all_confirm");
+        let all_core_source = fn_body("src/repl/mesh.rs", "dismiss_all_core");
+        let all_core = string_literals(&all_core_source);
         assert_in_source_order(
-            "dismiss_all",
-            &all_source,
+            "dismiss_all_confirm",
+            &all_confirm_source,
             &[
                 "dismiss_all_row(",
                 "&record.id,",
-                "&ctx.app",
+                "&app",
                 ".mesh",
                 ".who(&record.peer_identity, &record.peer_destination),",
                 "&record.peer_destination,",
@@ -11493,12 +11501,14 @@ mod mesh_docs {
             "No open questions to dismiss; `.mesh envoy questions` lists what you know about.";
         let telling_template = "{DECLINING_LEAD}{}{DECLINING_TAIL}";
         let telling_all = format!("{DECLINING_LEAD}{{}}{DECLINING_TAIL}");
-        for needle in [none_open, telling_template] {
-            assert!(
-                all.iter().any(|literal| literal == needle),
-                "dismiss_all no longer prints {needle:?}: {all:?}"
-            );
-        }
+        assert!(
+            all.iter().any(|literal| literal == none_open),
+            "dismiss_all no longer prints {none_open:?}: {all:?}"
+        );
+        assert!(
+            all_core.iter().any(|literal| literal == telling_template),
+            "dismiss_all_core no longer prints {telling_template:?}: {all_core:?}"
+        );
         assert_in_squeezed_source_order(
             "dismiss_all",
             &all_source,
@@ -11510,8 +11520,8 @@ mod mesh_docs {
             ],
         );
         assert!(
-            all_source.contains("dismiss_all_summary(dismissed, &held, &stayed, silent)"),
-            "dismiss_all no longer prints the summary dismiss_all_summary builds:\n{all_source}"
+            all_core_source.contains("dismiss_all_summary(dismissed, &held, &stayed, silent)"),
+            "dismiss_all_core no longer returns the summary dismiss_all_summary builds:\n{all_core_source}"
         );
         let summary_source = fn_body("src/repl/mesh.rs", "dismiss_all_summary");
         assert!(
@@ -11552,8 +11562,8 @@ mod mesh_docs {
             "dismiss_all's confirmation no longer counts with the plural helper:\n{all_source}"
         );
         assert!(
-            all_source.contains(r#"plural(count, "asker", "askers")"#),
-            "dismiss_all's progress line no longer counts with the plural helper:\n{all_source}"
+            all_core_source.contains(r#"plural(count, "asker", "askers")"#),
+            "dismiss_all_core's progress line no longer counts with the plural helper:\n{all_core_source}"
         );
         let own_source = fn_body("src/repl/mesh.rs", "asked_by_this_node");
         let own = string_literals(&own_source)
@@ -11649,17 +11659,17 @@ mod mesh_docs {
             method_body("src/mesh/access.rs", "pending").contains("bail!(already_closed(id))"),
             "access::pending no longer words a request gone under the verb with the race sentence"
         );
-        let one_source = fn_body("src/repl/mesh.rs", "dismiss_one");
+        let one_source = fn_body("src/repl/mesh.rs", "dismiss_one_core");
         assert!(
             one_source.contains("dismiss_inbound(id, true).await?")
                 && one_source.contains("dismiss_inbound(id, false).await?")
                 && !one_source.contains("already_closed"),
-            "dismiss_one no longer passes the node's own wording of a failed dismissal through:\n{one_source}"
+            "dismiss_one_core no longer passes the node's own wording of a failed dismissal through:\n{one_source}"
         );
         assert!(
-            all_source.contains("if err.downcast_ref::<AlreadyClosed>().is_none() {")
-                && all_source.contains("stayed.push(record.id.clone())"),
-            "dismiss_all no longer tells the race apart by its typed marker and leaves it uncounted:\n{all_source}"
+            all_core_source.contains("if err.downcast_ref::<AlreadyClosed>().is_none() {")
+                && all_core_source.contains("stayed.push(record.id.clone())"),
+            "dismiss_all_core no longer tells the race apart by its typed marker and leaves it uncounted:\n{all_core_source}"
         );
         let sweep_source = method_body("src/mesh/node/slot.rs", "sweep_expired_pending");
         assert!(
@@ -12080,21 +12090,42 @@ mod mesh_docs {
         let trust = "src/mesh/trust";
         let mut repl_source = production_source(repl);
         repl_source.push('\n');
-        let emitters: [(&str, &[&str]); 14] = [
+        let emitters: [(&str, &[&str]); 32] = [
             ("untrust", &["NOTHING_CHANGED", "DRY_RUN_NOTHING_CHANGED"]),
+            ("untrust_session_confirm", &[]),
+            ("untrust_session_core", &[]),
             ("untrusted_tail", &["UNTRUSTED_REQUEST_LISTED"]),
-            ("untrust_identity", &[]),
+            ("untrust_user_confirm", &[]),
+            ("untrust_user_core", &[]),
+            ("revoke_token", &[]),
+            ("revoke_known_tail", &[]),
             ("envoy_memory_sweep_line", &[]),
             ("unreadable_memory_stores", &[]),
-            ("forget", &["FORGET_CLAIMS_ONE", "FORGET_CLAIMS_MANY"]),
+            ("forget_survey", &[]),
+            (
+                "forget_erased_lines",
+                &["FORGET_CLAIMS_ONE", "FORGET_CLAIMS_MANY"],
+            ),
+            ("forget_confirm", &[]),
+            ("forget_core", &[]),
+            ("forget_token", &[]),
             ("block", &["NOTHING_CHANGED"]),
-            ("block_identity", &["NOTHING_CHANGED"]),
+            ("block_session_confirm", &["NOTHING_CHANGED"]),
+            ("block_session_core", &[]),
+            ("block_user_confirm", &["NOTHING_CHANGED"]),
+            ("block_user_core", &[]),
             ("unblock", &["NOTHING_CHANGED"]),
+            ("unblock_session_confirm", &[]),
+            ("unblock_session_core", &[]),
+            ("unblock_user_confirm", &[]),
+            ("unblock_user_core", &[]),
             ("unblocked_standing", &[]),
             ("classify_untrust", &[]),
+            ("stale_token_not_yes", &[]),
             ("refuse_yes_with_dry_run", &[]),
             ("classify_forget", &[]),
             ("confirmed_user_arg", &[]),
+            ("user_token_not_yes", &[]),
         ];
         assert!(
             fn_body(repl, "classify_untrust").contains("refuse_yes_with_dry_run("),
@@ -12597,7 +12628,7 @@ mod mesh_docs {
             );
         }
         assert_eq!(
-            fn_body("src/repl/mesh.rs", "fetch")
+            fn_body("src/repl/mesh.rs", "fetch_core")
                 .matches("not_shared_refusal(")
                 .count(),
             2,
@@ -12794,7 +12825,7 @@ mod mesh_docs {
     /// source is read here.
     #[test]
     fn fetch_and_grant_raise_the_size_refusals_doc_drift_quotes() {
-        let fetch = fn_body("src/repl/mesh.rs", "fetch");
+        let fetch = fn_body("src/repl/mesh.rs", "fetch_core");
         assert!(
             fetch.contains("return Err(too_large_refusal(&named, &shown, limit));"),
             "fetch no longer refuses a too-large file with too_large_refusal:\n{fetch}"
@@ -13315,10 +13346,15 @@ mod mesh_docs {
                 "Err(RowRefusal::OwnSession { own }) => bail!(own_session_refusal(&own))"
             )
         );
-        for verb in ["info", "trust"] {
+        for (verb, call) in [
+            (
+                "people_info_core",
+                "refuse_own_session(&runtime, destination)?",
+            ),
+            ("trust", "refuse_own_session(&runtime, &destination)?"),
+        ] {
             assert!(
-                fn_body("src/repl/mesh.rs", verb)
-                    .contains("refuse_own_session(&runtime, &destination)?"),
+                fn_body("src/repl/mesh.rs", verb).contains(call),
                 "{verb} does not refuse the own hash"
             );
         }

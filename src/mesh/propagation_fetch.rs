@@ -6426,7 +6426,7 @@ mod tests {
         async fn a_held_reply_is_left_for_the_session_that_asked_and_answers_it_there() {
             use crate::mesh::Rfc3339;
             use crate::mesh::pending::{
-                CorrelationKind, PENDING_RECORD_VERSION, PendingRecord, PendingState,
+                CorrelationKind, PENDING_RECORD_VERSION, PendingRecord, PendingState, SentBy,
             };
 
             let fake = FakeNode::listen_with_mtu(TcpServer::DEFAULT_CLIENT_MTU).await;
@@ -6502,6 +6502,7 @@ mod tests {
                     state: PendingState::Open,
                     reply: None,
                     kind: CorrelationKind::Ask,
+                    sent_by: SentBy::Human,
                 })
                 .unwrap();
             a.sent_threads().record_sent("t-a").unwrap();
