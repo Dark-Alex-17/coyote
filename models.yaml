@@ -927,7 +927,7 @@
     max_input_tokens: 262144
     input_price: 0.0
     output_price: 0.0
-    cache_read_price: 0.0281
+    cache_read_price: 0.0375
     max_output_tokens: 32768
     supports_vision: true
     supports_function_calling: true
@@ -937,7 +937,7 @@
     max_input_tokens: 262144
     input_price: 0.0
     output_price: 0.0
-    cache_read_price: 0.025
+    cache_read_price: 0.042
     max_output_tokens: 32768
     supports_vision: true
     supports_function_calling: true
@@ -8804,8 +8804,8 @@
   - name: cognitivecomputations/dolphin-mistral-24b-venice-edition
     type: chat
     max_input_tokens: 128000
-    input_price: 0.1
-    output_price: 0.45
+    input_price: 0.2
+    output_price: 0.9
     max_output_tokens: 8192
   - name: cohere/command-a
     type: chat
@@ -8970,10 +8970,10 @@
   - name: deepseek/deepseek-v4.1-flash-1017
     type: chat
     max_input_tokens: 1048576
-    input_price: 0.098
-    output_price: 0.294
-    cache_read_price: 0.0029
-    max_output_tokens: 393216
+    input_price: 0.04
+    output_price: 0.3
+    cache_read_price: 0.0111
+    max_output_tokens: 943718
     supports_vision: true
     supports_function_calling: true
   - name: deepseek/deepseek-v4.1-flash-1017:batch
@@ -9006,8 +9006,8 @@
   - name: deepseek/deepseek-v4.1-flash-1214:batch
     type: chat
     max_input_tokens: 1048576
-    input_price: 0.023
-    output_price: 0.135
+    input_price: 0.024
+    output_price: 0.143
     cache_read_price: 0.001
     max_output_tokens: 943718
     supports_vision: true
@@ -9538,9 +9538,9 @@
   - name: google/gemma-4-26b-a4b-it
     type: chat
     max_input_tokens: 262144
-    input_price: 0.0563
-    output_price: 0.1688
-    cache_read_price: 0.0281
+    input_price: 0.075
+    output_price: 0.225
+    cache_read_price: 0.0375
     max_output_tokens: 235929
     supports_vision: true
     supports_function_calling: true
@@ -9566,9 +9566,9 @@
   - name: google/gemma-4-31b-it
     type: chat
     max_input_tokens: 262144
-    input_price: 0.049
-    output_price: 0.082
-    cache_read_price: 0.025
+    input_price: 0.085
+    output_price: 0.142
+    cache_read_price: 0.042
     max_output_tokens: 16384
     supports_vision: true
     supports_function_calling: true
@@ -9630,9 +9630,9 @@
   - name: inclusionai/ling-3.1-flash
     type: chat
     max_input_tokens: 1048576
-    input_price: 0.075
-    output_price: 0.225
-    cache_read_price: 0.015
+    input_price: 0.4
+    output_price: 1.2
+    cache_read_price: 0.08
     max_output_tokens: 262144
     supports_function_calling: true
     supports_structured_output: true
@@ -9803,10 +9803,10 @@
   - name: meta/muse-glimmer-1.5
     type: chat
     max_input_tokens: 1048576
-    input_price: 0.29
+    input_price: 0.3
     output_price: 1.2
-    cache_read_price: 0.039
-    max_output_tokens: 65536
+    cache_read_price: 0.04
+    max_output_tokens: 943718
     supports_vision: true
     supports_function_calling: true
     supports_structured_output: true
@@ -9926,9 +9926,9 @@
   - name: minimax/minimax-m3.1-flash
     type: chat
     max_input_tokens: 1048576
-    input_price: 0.075
-    output_price: 0.3
-    cache_read_price: 0.0075
+    input_price: 0.15
+    output_price: 0.6
+    cache_read_price: 0.015
     max_output_tokens: 524288
     supports_vision: true
     supports_function_calling: true
