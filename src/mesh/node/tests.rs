@@ -6331,11 +6331,16 @@ fn a_refusal_reply_sends_retry_after_beside_its_disposition_on_both_routes() {
 /// Every reason a peer can be told goes out `budget_exhausted`, with `retry_after`
 /// the rounded-up window remainder for a window ceiling and the capacity wait for the
 /// rest; `fields` keeps the typed reason and the same wait. The loop guard, which is
-/// never sent, and the profile and parameter refusals go out `refused`.
+/// never sent, goes out `refused` with the same wait.
 #[test]
 fn every_sent_refusal_reason_is_a_budget_exhausted_reply_with_its_retry_after() {
     let window_left = Duration::from_millis(1_800_200);
-    for reason in RefusalReason::ALL {
+    for reason in RefusalReason::ALL.into_iter().filter(|reason| {
+        !matches!(
+            reason,
+            RefusalReason::NoProfile | RefusalReason::InvalidParams
+        )
+    }) {
         let refusal = match reason {
             RefusalReason::RateLimited
             | RefusalReason::TokenCeiling
@@ -6359,9 +6364,7 @@ fn every_sent_refusal_reason_is_a_budget_exhausted_reply_with_its_retry_after() 
             u32::try_from(PEER_RETRY_AFTER_CAPACITY.as_secs()).unwrap()
         };
         let expected_disposition = match reason {
-            RefusalReason::LoopGuard | RefusalReason::NoProfile | RefusalReason::InvalidParams => {
-                Disposition::Refused
-            }
+            RefusalReason::LoopGuard => Disposition::Refused,
             _ => Disposition::BudgetExhausted,
         };
 
@@ -6378,6 +6381,27 @@ fn every_sent_refusal_reason_is_a_budget_exhausted_reply_with_its_retry_after() 
             "{name}"
         );
         assert_eq!(reply.fields, Some(refusal.fields()), "{name}");
+        assert_eq!(
+            reply.content,
+            reason.peer_text(RefusalWindow::Hour),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_profile_or_parameter_refusal_is_refused_with_no_wait() {
+    for reason in [RefusalReason::NoProfile, RefusalReason::InvalidParams] {
+        let reply = refusal_reply("m-1", Some("t-root"), &PeerRefusal::capacity(reason)).unwrap();
+
+        let name = reason.as_str();
+        assert_eq!(reply.disposition, Some(Disposition::Refused), "{name}");
+        assert_eq!(reply.retry_after, None, "{name}");
+        assert_eq!(
+            reply.fields,
+            Some(serde_json::json!({"refusal": name})),
+            "{name}"
+        );
         assert_eq!(
             reply.content,
             reason.peer_text(RefusalWindow::Hour),

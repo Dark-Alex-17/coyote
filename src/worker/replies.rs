@@ -8,7 +8,7 @@ use crate::mesh::work::task::{
     TerminalOutcome, accepted_reply_id, started_notice_id, terminal_reply_id,
 };
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 const ACCEPTED_TEXT: &str = "This session took on the task; its result follows in a later reply.";
 const STARTED_TEXT: &str = "This session started the task; its result follows in a later reply.";
@@ -50,8 +50,7 @@ pub(crate) fn started_notice(task_id: &str, thread: &str) -> Result<OutboundPeer
 
 /// The one reply that closes a task. `answer` is the text of an `Answered` outcome; every
 /// other outcome carries its own text. A refusal reads as the node's own refusal replies
-/// do, except that a plain refusal names no wait: waiting does not change how the same
-/// task is answered.
+/// do.
 pub(crate) fn terminal_reply(
     task_id: &str,
     thread: &str,
@@ -59,13 +58,6 @@ pub(crate) fn terminal_reply(
     answer: &str,
 ) -> Result<OutboundPeer, SendError> {
     let reply = match (outcome, outcome.peer_refusal()) {
-        (TerminalOutcome::Refused(_), Some(refusal)) => closing(
-            task_id,
-            thread,
-            refusal.reason.peer_text(refusal.window),
-            Some(json!({"refusal": refusal.reason.as_str()})),
-            Disposition::Refused,
-        )?,
         (_, Some(refusal)) => refusal_reply(task_id, Some(thread), &refusal)?,
         (TerminalOutcome::Failed(reason), None) => closing(
             task_id,
@@ -143,6 +135,7 @@ mod tests {
     use super::*;
     use crate::mesh::limits::RefusalReason;
     use crate::mesh::work::fields::{FieldsRefusal, SessionFlag};
+    use serde_json::json;
 
     const TASK: &str = "t0001abc";
     const THREAD: &str = "th0001abc";

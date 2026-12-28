@@ -396,37 +396,39 @@ pub(crate) struct TrackedSend<'a> {
 /// The correlated reply that closes a peer's message `id` with a typed refusal:
 /// `budget_exhausted` whatever the budget, `retry_after` how long to wait, and `fields`
 /// naming the reason and repeating the wait for readers of the old shape. A loop-guard
-/// refusal is built `refused`, since it is never sent, and so are profile and parameter
-/// refusals, which no wait cures. The reply inherits `thread`, or names the original as
-/// its own root.
+/// refusal is built `refused` with its wait, since it is never sent. Profile and parameter
+/// refusals are `refused` with no wait at all, in `retry_after` or in `fields`: waiting
+/// does not change the outcome of the same request. The reply inherits `thread`, or names
+/// the original as its own root.
 pub(crate) fn refusal_reply(
     id: &str,
     thread: Option<&str>,
     refusal: &PeerRefusal,
 ) -> Result<OutboundPeer, SendError> {
-    let disposition = match refusal.reason {
-        RefusalReason::LoopGuard | RefusalReason::NoProfile | RefusalReason::InvalidParams => {
-            Disposition::Refused
-        }
+    let retry_after = u32::try_from(refusal.retry_after_secs()).unwrap_or(u32::MAX);
+    let (disposition, retry_after, fields) = match refusal.reason {
+        RefusalReason::NoProfile | RefusalReason::InvalidParams => (
+            Disposition::Refused,
+            None,
+            serde_json::json!({"refusal": refusal.reason.as_str()}),
+        ),
+        RefusalReason::LoopGuard => (Disposition::Refused, Some(retry_after), refusal.fields()),
         RefusalReason::RateLimited
         | RefusalReason::EnvoyBusy
         | RefusalReason::EnvoyStopping
         | RefusalReason::PeerConcurrency
         | RefusalReason::TokenCeiling
         | RefusalReason::CostCeiling
-        | RefusalReason::WorkQueueFull => Disposition::BudgetExhausted,
+        | RefusalReason::WorkQueueFull => (
+            Disposition::BudgetExhausted,
+            Some(retry_after),
+            refusal.fields(),
+        ),
     };
-    let retry_after = u32::try_from(refusal.retry_after_secs()).unwrap_or(u32::MAX);
     let text = refusal.reason.peer_text(refusal.window);
-    OutboundPeer::new(
-        PeerKind::Reply,
-        text,
-        None,
-        Some(id),
-        Some(refusal.fields()),
-    )?
-    .with_thread(Some(thread.unwrap_or(id).to_string()))
-    .map(|out| out.with_disposition(disposition, Some(retry_after)))
+    OutboundPeer::new(PeerKind::Reply, text, None, Some(id), Some(fields))?
+        .with_thread(Some(thread.unwrap_or(id).to_string()))
+        .map(|out| out.with_disposition(disposition, retry_after))
 }
 
 /// Takes `record` out of `store` before anything is sent for it, so two processes
