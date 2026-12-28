@@ -4,6 +4,9 @@
 //! developer reads those), and so is a literal that is one bare token as written, with no
 //! whitespace and no brace, which is a key, a file name or a wire value.
 //!
+//! The mesh screen under `src/tui/popups/mesh` is held to the same terms and to
+//! `SCREEN_RETIRED` as well, the words its rows dropped while the REPL still prints them.
+//!
 //! The terms are plain literals here: this file is test-gated, so no production scan,
 //! this one included, reads it back.
 
@@ -37,6 +40,13 @@ const RETIRED: &[(&str, &str, &[&str])] = &[
     ("knock", "knock", &["", "s", "ed", "ing", "er", "ers"]),
     ("path request", "path request", &["", "s"]),
     ("link", "link", &["", "s"]),
+];
+
+/// Terms the mesh screen no longer spells though the REPL's output still does: a session is
+/// seen, not heard, and is known by its user ID.
+const SCREEN_RETIRED: &[(&str, &str, &[&str])] = &[
+    ("heard", "heard", &[""]),
+    ("mesh key", "mesh key", &["", "s"]),
 ];
 
 /// The macros whose literals are developer text, never shown to a user: the log macros
@@ -216,7 +226,11 @@ fn without_code_tokens(text: &str) -> String {
 }
 
 fn matches(prose: &str) -> Vec<&'static str> {
-    RETIRED
+    matches_in(RETIRED, prose)
+}
+
+fn matches_in(terms: &[(&'static str, &str, &[&str])], prose: &str) -> Vec<&'static str> {
+    terms
         .iter()
         .filter(|(_, stem, suffixes)| {
             follows_word(prose, stem, |rest| {
@@ -231,11 +245,19 @@ fn matches(prose: &str) -> Vec<&'static str> {
 
 /// `(line, term, literal)` for each retired term a production literal of `code` spells.
 fn literal_hits(code: &str) -> Vec<(usize, &'static str, String)> {
+    literal_hits_in(code, RETIRED)
+}
+
+/// `(line, term, literal)` for each of `terms` a production literal of `code` spells.
+fn literal_hits_in(
+    code: &str,
+    terms: &[(&'static str, &str, &[&str])],
+) -> Vec<(usize, &'static str, String)> {
     source_scan::string_literals(code, SKIPPED)
         .into_iter()
         .flat_map(|(line, literal)| {
             prose(&literal)
-                .map(|prose| matches(&prose))
+                .map(|prose| matches_in(terms, &prose))
                 .unwrap_or_default()
                 .into_iter()
                 .map(move |term| (line, term, literal.clone()))
@@ -422,4 +444,52 @@ fn every_allowed_entry_is_a_retired_term_listed_once() {
         );
         assert!(seen.insert((file, term)), "{file} {term} is listed twice");
     }
+}
+
+#[test]
+fn no_mesh_screen_string_spells_a_retired_term() {
+    let terms: Vec<_> = RETIRED.iter().chain(SCREEN_RETIRED).copied().collect();
+    let fixture =
+        "fn shown() {\n    out(\"Quiet, last heard\");\n    out(\"Rotate the mesh key\");\n}\n";
+    let fixture_terms: Vec<&str> = literal_hits_in(fixture, &terms)
+        .into_iter()
+        .map(|(_, term, _)| term)
+        .collect();
+    assert_eq!(fixture_terms, ["heard", "mesh key"]);
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let screen = root.join("src").join("tui").join("popups").join("mesh");
+    let mut read = 0;
+    let mut reached = BTreeSet::new();
+    let mut hits = Vec::new();
+    for path in source_scan::rust_files(&[&screen]) {
+        if source_scan::is_test_file(&path) {
+            continue;
+        }
+        let shown = source_scan::crate_relative(&path);
+        let code = source_scan::production_code(&path).join("\n");
+        let literals = source_scan::string_literals(&code, SKIPPED);
+        if !literals.is_empty() {
+            reached.insert(shown.clone());
+        }
+        read += literals.len();
+        for (line, term, literal) in literal_hits_in(&code, &terms) {
+            hits.push(format!("{shown}:{line}: {term} in {literal:?}"));
+        }
+    }
+
+    assert!(read > 500, "the scan read only {read} literals");
+    for file in [
+        "src/tui/popups/mesh/tabs/me.rs",
+        "src/tui/popups/mesh/tabs/requests.rs",
+    ] {
+        assert!(reached.contains(file), "the scan read no literal of {file}");
+    }
+    hits.sort();
+    assert!(
+        hits.is_empty(),
+        "{} mesh screen string(s) spell a retired term:\n{}",
+        hits.len(),
+        hits.join("\n")
+    );
 }

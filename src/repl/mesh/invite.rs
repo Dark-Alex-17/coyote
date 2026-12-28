@@ -198,7 +198,7 @@ pub(super) async fn invite_accept(
     if session_blocked(&store, &destination) {
         bail!(
             "You blocked this session ({}). Unblock it with `.mesh access unblock session {}` first if you want to accept their reply code.",
-            session_who(ctx, &store, &destination),
+            session_who(&ctx.app, &store, &destination),
             short(&destination)
         );
     }
@@ -230,14 +230,14 @@ pub(super) async fn invite_accept(
             ..
         } => (scope, identity_hash, label),
     };
-    reset_knock_surfacing(ctx, &identity);
+    reset_knock_surfacing(&ctx.app, &identity);
     let who = match scope {
         InviteScope::Session => {
-            fetch_cards_after_grant(ctx, &identity, Some(&destination));
-            session_who(ctx, &store, &destination).to_string()
+            fetch_cards_after_grant(&ctx.app, &identity, Some(&destination));
+            session_who(&ctx.app, &store, &destination).to_string()
         }
         InviteScope::User => {
-            fetch_cards_after_grant(ctx, &identity, None);
+            fetch_cards_after_grant(&ctx.app, &identity, None);
             runtime.namer().user(Some(&identity))
         }
     };

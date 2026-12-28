@@ -42,7 +42,8 @@ fn connect_ctx() -> RequestContext {
 
 /// What `.mesh <line>` printed, and how it ended.
 async fn connect_line(ctx: &mut RequestContext, line: &str) -> (String, Result<()>) {
-    run_captured(ctx, create_abort_signal(), Some(line)).await
+    let (out, result) = run_captured(ctx, create_abort_signal(), Some(line)).await;
+    (out, result.map(|_| ()))
 }
 
 #[test]
@@ -337,7 +338,7 @@ mod with_a_node {
                         false,
                     )
                     .unwrap();
-                let who = session_who(&fx.ctx, &store, &destination);
+                let who = session_who(&fx.ctx.app, &store, &destination);
                 let before = fx.records();
                 let line = fx.invite_line(tail);
 

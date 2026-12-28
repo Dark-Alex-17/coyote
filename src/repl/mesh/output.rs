@@ -1,5 +1,8 @@
 use super::*;
 
+use crate::config::AppState;
+use std::cell::Cell;
+
 /// Runs `work` with the output sink the caller's task has, if any: a spawned task does
 /// not inherit it.
 pub(super) async fn with_output_of_caller<F: Future>(
@@ -185,7 +188,7 @@ pub(super) fn confirm_without_flag_with(
     Ok(prompt(question).unwrap_or(false))
 }
 
-const ANSWER_PROMPT: &str = "Your answer:";
+pub(crate) const ANSWER_PROMPT: &str = "Your answer:";
 
 /// Asks for the answer to `id` when none came on the line: no terminal on stdin is an
 /// error naming the one-line form rather than a hang, and an empty or cancelled prompt
@@ -452,7 +455,265 @@ impl MeshOutput {
 
     pub(crate) fn usage(self, group: &str, verb: &str) {
         self.say(render_verb_help(group, verb));
+        let _ = USAGE_PRINTED.try_with(|printed| printed.set(true));
     }
+}
+
+/// What a `.mesh` command came to, which decides whether the full-screen UI shows a
+/// tip under it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VerbOutcome {
+    Ran,
+    /// It printed its usage instead of acting.
+    Usage,
+    Failed,
+}
+
+tokio::task_local! {
+    static USAGE_PRINTED: Cell<bool>;
+    /// What the last `.mesh` line came to, for a caller that sees only what the REPL
+    /// line returned.
+    static LAST_VERB_OUTCOME: Cell<Option<VerbOutcome>>;
+}
+
+/// Runs a command's handler and tells `Usage` from `Ran` by whether it printed its
+/// usage through `MeshOutput::usage`. An error passes through. The handler's future
+/// goes on the heap: inline it would grow every future that awaits a `.mesh` line
+/// past the stack the tests give it.
+pub(super) fn noting_usage(
+    verb: impl Future<Output = Result<()>>,
+) -> impl Future<Output = Result<VerbOutcome>> {
+    let verb = Box::pin(verb);
+    USAGE_PRINTED.scope(Cell::new(false), async move {
+        verb.await?;
+        Ok(if USAGE_PRINTED.try_with(Cell::get).unwrap_or(false) {
+            VerbOutcome::Usage
+        } else {
+            VerbOutcome::Ran
+        })
+    })
+}
+
+/// Runs `work` and returns, beside its output, what the last `.mesh` line it ran came
+/// to; `None` when it ran none.
+pub(crate) async fn with_verb_outcome<F: Future>(work: F) -> (F::Output, Option<VerbOutcome>) {
+    LAST_VERB_OUTCOME
+        .scope(Cell::new(None), async {
+            let output = work.await;
+            (output, LAST_VERB_OUTCOME.try_with(Cell::get).ok().flatten())
+        })
+        .await
+}
+
+/// Reports `outcome` to the `with_verb_outcome` around this task; the plain REPL has
+/// none, and nothing happens.
+pub(crate) fn record_verb_outcome(outcome: VerbOutcome) {
+    let _ = LAST_VERB_OUTCOME.try_with(|last| last.set(Some(outcome)));
+}
+
+/// Runs `work` with everything it prints through `.mesh` output, its progress lines
+/// among them, collected and returned instead of written to fds 1 and 2.
+pub(crate) async fn capture_core<F: Future>(work: F) -> (String, F::Output) {
+    let output = Arc::new(parking_lot::Mutex::new(String::new()));
+    let result = OUTPUT
+        .scope(
+            Arc::clone(&output),
+            crate::mesh::with_progress(Arc::new(out_path_text), work),
+        )
+        .await;
+    (std::mem::take(&mut *output.lock()), result)
+}
+
+/// What a mesh core works with: the app's state, the abort that ends its waits, and
+/// the prompter its caller asks the human through.
+pub(crate) struct CoreCx<'a> {
+    pub(crate) app: &'a AppState,
+    pub(crate) abort: &'a AbortSignal,
+    pub(crate) prompter: &'a dyn Prompter,
+}
+
+/// How the human agreed to a core's change: a plain yes, or the token a typed
+/// confirmation asked for, which the core checks itself.
+pub(crate) enum Consent {
+    Yes,
+    Token(String),
+}
+
+/// What a core reports: its text, and warnings shown apart from it.
+pub(crate) struct CoreOutcome {
+    pub(crate) text: NoticeText,
+    pub(crate) warnings: Vec<NoticeText>,
+}
+
+impl CoreOutcome {
+    pub(crate) fn empty() -> Self {
+        Self {
+            text: Default::default(),
+            warnings: Vec::new(),
+        }
+    }
+}
+
+/// Prints a core's text on stdout, even an empty one, then each warning on stderr.
+pub(super) fn say_outcome_always(outcome: CoreOutcome) {
+    MeshOutput.say(outcome.text);
+    for warning in outcome.warnings {
+        MeshOutput.warn(warning);
+    }
+}
+
+/// Prints a core's text, then each warning on stderr. A core whose lines all went out
+/// while it ran leaves its text's plain form empty, and nothing more is printed.
+pub(super) fn say_outcome_skipping_empty_plain(outcome: CoreOutcome) {
+    if !outcome.text.plain().is_empty() {
+        MeshOutput.say(outcome.text);
+    }
+    for warning in outcome.warnings {
+        MeshOutput.warn(warning);
+    }
+}
+
+/// Prints a core's text, then each warning on stderr. A default text is a core that has
+/// nothing to add to what it printed on the way, so no blank line shows.
+pub(super) fn say_outcome_skipping_default(outcome: CoreOutcome) {
+    if outcome.text != NoticeText::default() {
+        MeshOutput.say(outcome.text);
+    }
+    for warning in outcome.warnings {
+        MeshOutput.warn(warning);
+    }
+}
+
+/// Prints a core's warnings on stderr, then its text as one print unless it is the
+/// default text.
+pub(super) fn warn_then_say_outcome(outcome: CoreOutcome) {
+    for warning in outcome.warnings {
+        MeshOutput.warn(warning);
+    }
+    if outcome.text != NoticeText::default() {
+        MeshOutput.say(outcome.text);
+    }
+}
+
+/// `warn_then_say_outcome` for a verb that printed each line of its result on its own,
+/// byte for byte.
+pub(super) fn warn_then_say_outcome_lines(outcome: CoreOutcome) {
+    for warning in outcome.warnings {
+        MeshOutput.warn(warning);
+    }
+    let text = outcome.text.render(live_prefix());
+    if !text.is_empty() {
+        for line in text.split('\n') {
+            out_path_text(line);
+        }
+    }
+}
+
+/// What the human is asked before a core's change: a yes or no, a dry-run preview to
+/// accept, or a token to type.
+pub(crate) enum Confirm {
+    YesNo(NoticeText),
+    Preview { token: String, text: NoticeText },
+    Typed { token: String, text: NoticeText },
+}
+
+impl Confirm {
+    pub(crate) fn text(&self) -> &NoticeText {
+        match self {
+            Confirm::YesNo(text) | Confirm::Preview { text, .. } | Confirm::Typed { text, .. } => {
+                text
+            }
+        }
+    }
+
+    /// The consent a yes to this confirmation gives: `typed` is the token the human
+    /// typed, else the confirmation's own token, which a caller that asked yes or no
+    /// about the printed preview passes back.
+    pub(crate) fn consent_for(self, typed: Option<String>) -> Consent {
+        match self {
+            Confirm::YesNo(_) => Consent::Yes,
+            Confirm::Preview { token, .. } | Confirm::Typed { token, .. } => {
+                Consent::Token(typed.unwrap_or(token))
+            }
+        }
+    }
+
+    /// The question this confirmation asks: a yes or no defaulting to no, or the
+    /// token typed as the one answer accepted. A preview is a yes or no defaulting
+    /// to no whose closed options carry its token, which tells a dialog it is a
+    /// preview; a terminal prompter ignores the options.
+    pub(crate) fn prompt_request(&self) -> PromptRequest {
+        let question = self.text().render(live_prefix());
+        match self {
+            Confirm::YesNo(_) => PromptRequest {
+                default: Some(serde_json::json!(false)),
+                ..PromptRequest::new(PromptAction::Confirm, question, Origin::detached())
+            },
+            Confirm::Preview { token, .. } => PromptRequest {
+                options: vec![token.clone()],
+                closed: true,
+                default: Some(serde_json::json!(false)),
+                ..PromptRequest::new(PromptAction::Confirm, question, Origin::detached())
+            },
+            Confirm::Typed { token, .. } => PromptRequest {
+                options: vec![token.clone()],
+                closed: true,
+                ..PromptRequest::new(PromptAction::Input, question, Origin::detached())
+            },
+        }
+    }
+}
+
+/// Asks `confirm` through `cx.prompter`, a yes or no or the token typed, and runs
+/// `core` with the consent the answer gives. A no, a cancel or an empty token runs
+/// nothing and reports that nothing changed.
+pub(crate) async fn confirmed<F, Fut>(
+    cx: &CoreCx<'_>,
+    confirm: Confirm,
+    core: F,
+) -> Result<CoreOutcome>
+where
+    F: FnOnce(Consent) -> Fut,
+    Fut: Future<Output = Result<CoreOutcome>>,
+{
+    match asked_consent(cx, confirm)? {
+        Some(consent) => core(consent).await,
+        None => Ok(nothing_changed()),
+    }
+}
+
+/// Asks `confirm` through `cx.prompter` and returns the consent the answer gives;
+/// `None` for a no, a cancel or an empty token.
+pub(crate) fn asked_consent(cx: &CoreCx<'_>, confirm: Confirm) -> Result<Option<Consent>> {
+    let req = confirm.prompt_request();
+    let typed = match (&confirm, crate::prompt::ask(cx.prompter, req)?) {
+        (Confirm::YesNo(_) | Confirm::Preview { .. }, PromptAnswer::Confirmed(true)) => None,
+        // A prompter may still answer a preview with its token typed, which the core checks.
+        (Confirm::Preview { .. } | Confirm::Typed { .. }, PromptAnswer::Text(token))
+            if !token.trim().is_empty() =>
+        {
+            Some(token.trim().to_string())
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(confirm.consent_for(typed)))
+}
+
+pub(crate) fn nothing_changed() -> CoreOutcome {
+    CoreOutcome {
+        text: NOTHING_CHANGED.into(),
+        ..CoreOutcome::empty()
+    }
+}
+
+/// Asks `question` through `cx.prompter` for a line of text, trimmed; a blank
+/// answer or a cancel is `None`.
+pub(crate) fn asked_text(cx: &CoreCx<'_>, question: &str) -> Result<Option<String>> {
+    let req = PromptRequest::new(PromptAction::Input, question, Origin::detached());
+    Ok(match crate::prompt::ask(cx.prompter, req)? {
+        PromptAnswer::Text(text) if !text.trim().is_empty() => Some(text.trim().to_string()),
+        _ => None,
+    })
 }
 
 #[cfg(test)]

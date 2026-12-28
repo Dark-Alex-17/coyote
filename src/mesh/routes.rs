@@ -69,7 +69,7 @@ pub(crate) async fn with_progress<F: Future>(
     PROGRESS.scope(say, work).await
 }
 
-fn say_progress(text: &str) {
+pub(crate) fn say_progress(text: &str) {
     let _ = PROGRESS.try_with(|say| say(text));
 }
 

@@ -126,7 +126,7 @@ impl AttachRoot {
         let limits = PartLimits {
             inline_max_bytes: inline_max,
         };
-        attachment(&self.ctx, path, force, &limits, MAX_FETCH_FILE_BYTES)
+        attachment(&self.ctx.app, path, force, &limits, MAX_FETCH_FILE_BYTES)
             .map_err(|err| err.to_string())
     }
 }

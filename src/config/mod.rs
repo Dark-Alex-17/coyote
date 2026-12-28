@@ -27,6 +27,8 @@ pub(crate) mod mesh_config;
 pub(crate) mod mesh_digest;
 pub(crate) mod mesh_envoy;
 pub(crate) mod mesh_hooks;
+pub(crate) mod mesh_host;
+pub(crate) mod mesh_pins;
 pub(crate) mod mesh_snapshot;
 pub(crate) mod notices;
 pub(crate) mod paths;
@@ -410,6 +412,7 @@ pub struct Config {
     pub tui_chart_height: u16,
     pub tui_chart_hint: bool,
     pub tui_command_hints: bool,
+    pub tui_mesh_card_refresh_minutes: u32,
     pub tui_composer_markdown: bool,
     pub auto_expand_thinking: bool,
     pub left_prompt: Option<String>,
@@ -520,6 +523,7 @@ impl Default for Config {
             tui_chart_height: 12,
             tui_chart_hint: false,
             tui_command_hints: true,
+            tui_mesh_card_refresh_minutes: 5,
             tui_composer_markdown: true,
             auto_expand_thinking: false,
             left_prompt: None,
@@ -1627,6 +1631,21 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_template_documents_tui_mesh_card_refresh_minutes() {
+        let example = include_str!("../../config.example.yaml");
+        for text in [CONFIG_TEMPLATE, example] {
+            assert!(text.contains("\ntui_mesh_card_refresh_minutes: 5 "));
+            assert!(text.contains("0 turns the refresh off"));
+        }
+        assert_eq!(Config::default().tui_mesh_card_refresh_minutes, 5);
+        let cfg = Config::load_from_str(example).unwrap();
+        assert_eq!(cfg.tui_mesh_card_refresh_minutes, 5);
+        let cfg = Config::load_from_str("tui_mesh_card_refresh_minutes: 0\n").unwrap();
+        let app = AppConfig::from_config_lenient(cfg).unwrap();
+        assert_eq!(app.tui_mesh_card_refresh_minutes, 0);
+    }
 
     #[test]
     fn validate_secrets_provider_rejects_template_in_field() {

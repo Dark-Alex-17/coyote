@@ -1,0 +1,28 @@
+---
+source: src/tui/popups/mesh/dialogs/confirm.rs
+expression: harness.draw()
+---
+"> make the parser tests deterministic                                           "
+"  ┌ Run this? ───────────────────────────────────────────────────────────────┐  "
+"I │                                                                          │  "
+"  │ ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄ │  "
+"P │ Preview                                                                  │  "
+"• │ Forgetting Maki (3f9a1c2e) erases:                                       │  "
+"• │   trust: every session of Maki (seen: ephemeris, review)                 │  "
+"  │   knocks: 2 requests to be trusted                                       │  "
+"  │                                                                          │  "
+"  │ Nothing changed. To erase it all, run: .mesh access forget user maki…    │  "
+"R │ ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄ │  "
+"  │ Type forget-3f9a1c2e   forget-3f9a▏                                      │  "
+"  │ Same as .mesh access forget user maki                                    │  "
+"  │                                                                          │  "
+"  └ Enter confirm (when it matches)  Esc cancel ─────────────────────────────┘  "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"Alt+M = close mesh  ? = keys  Alt+A = notifications                             "
+"───────────────────────────────────────────────────────────────────── your turn "
+" Type a prompt or a .command; Enter sends                                       "
+"                                                                                "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"openai:test-model . no session . agents 0 . jobs 0                              "

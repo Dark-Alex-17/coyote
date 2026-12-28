@@ -1,0 +1,28 @@
+---
+source: src/tui/popups/mesh/tabs/me.rs
+expression: harness.draw()
+---
+"> make the parser tests deterministic                                           "
+" ┌ Mesh ─────────────────────────────────────────── on the mesh as parser-fix ┐ "
+"I│  Inbox ●4   Requests ●3   Contacts   Files   Me                            │ "
+" │────────────────────────────────────────────────────────────────────────────│ "
+"P│ Envoy                                      answers other sessions for you  │ "
+"•│────────────────────────────────────────────────────────────────────────────│ "
+"•│ Brief      auto · written from this session; also: manual, off            ┃│ "
+" │ Note       Ask me before sharing anything under src/                      ┃│ "
+" │ Memory     on · 3 users, 7 threads                                        ┃│ "
+" │ Hands off  at once · mesh.envoy_escalation_timeout (config.yaml)          ││ "
+"R│ ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄ ││ "
+" │ What your envoy tells other sessions                                      ││ "
+" │ ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄  │ "
+" │ m mode…   N set note…   X clear note   F forget all memory…                │ "
+" └ ↑↓ scroll  Esc back to the list ───────────────────────────────────────────┘ "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"Alt+M = close mesh  ? = keys  Alt+A = notifications                             "
+"───────────────────────────────────────────────────────────────────── your turn "
+" Type a prompt or a .command; Enter sends                                       "
+"                                                                                "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"openai:test-model . no session . agents 0 . jobs 0                              "

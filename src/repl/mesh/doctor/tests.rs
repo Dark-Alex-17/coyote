@@ -201,7 +201,8 @@ fn rendered_reports_keep_to_the_glossary() {
 async fn run_doctor(line: &str) -> (String, Result<()>) {
     let app = AppState::test_with(|config| config.mesh.enabled = false);
     let mut ctx = RequestContext::new(app, WorkingMode::Repl);
-    run_captured(&mut ctx, create_abort_signal(), Some(line)).await
+    let (text, result) = run_captured(&mut ctx, create_abort_signal(), Some(line)).await;
+    (text, result.map(|_| ()))
 }
 
 #[tokio::test]

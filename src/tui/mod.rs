@@ -26,6 +26,7 @@ mod events;
 mod fold;
 mod help;
 mod history;
+mod idle_target;
 mod keys;
 mod lend;
 mod mesh_host;
@@ -65,6 +66,7 @@ use crate::events::NoticeKind;
 use crate::function::agents::CANCEL_CLEANUP_WAIT;
 use crate::function::jobs::JOB_KILL_GRACE;
 use crate::hooks::HookEvent;
+use crate::mesh::MeshSlot;
 use crate::prompt::{PromptAction, PromptAnswer, PromptMemory, PromptRequest};
 use crate::repl::{
     PasteOutcome, PreparedPaste, is_command, place_prepared_paste, recorded_placeholder_indices,
@@ -211,17 +213,16 @@ const LOAD_FAILED_HINT: &str = "r retry  Esc close";
 /// The status row between turns, naming the chords of the panels that
 /// nothing else on screen points to.
 const IDLE_STATUS: &str =
-    "Alt+T = tasks  Alt+S = threads  Alt+R = runs  Alt+X = todo  Alt+O = manage";
+    "Alt+T = tasks  Alt+S = threads  Alt+R = runs  Alt+X = todo  Alt+M = mesh  Alt+O = manage";
 /// The status row when `?` would open the key help. The key that lists
 /// the rest comes first, so a narrow frame drops the panel chords
 /// before it.
-const IDLE_STATUS_WITH_HELP: &str =
-    "? = keys  Alt+T = tasks  Alt+S = threads  Alt+R = runs  Alt+X = todo  Alt+O = manage";
+const IDLE_STATUS_WITH_HELP: &str = "? = keys  Alt+T = tasks  Alt+S = threads  Alt+R = runs  Alt+X = todo  Alt+M = mesh  Alt+O = manage";
 /// The status row after Alt+O: the letter of each area's pop-up.
-const LEADER_STATUS: &str = "a agents  s sessions  o models  r roles  g RAGs  t tools  k skills  m MCP  v vault  c clients  Alt+O last  Esc cancel";
-/// The leader row where the full one does not fit. Ten area labels cannot
+const LEADER_STATUS: &str = "a agents  s sessions  o models  r roles  g RAGs  t tools  k skills  m MCP  v vault  c clients  e mesh  Alt+O last  Esc";
+/// The leader row where the full one does not fit. Eleven area labels cannot
 /// share 80 columns with the other entries, so the letters stand alone.
-const LEADER_STATUS_COMPACT: &str = "a  s  o  r  g  t  k  m  v  c  Alt+O last  Esc cancel";
+const LEADER_STATUS_COMPACT: &str = "a  s  o  r  g  t  k  m  v  c  e  Alt+O last  Esc cancel";
 /// Joins the idle hint, after `THREADS_HINT`, only while a notice is unread.
 const NOTICES_HINT: &str = "Alt+A = notifications";
 const THREADS_HINT: &str = "Alt+S = threads";
@@ -313,17 +314,21 @@ impl FooterInfo {
     }
 
     /// The fields joined by ` . `, which is drawn in a style of its own, in
-    /// at most `room` columns: past that the runs field goes, then the job
-    /// and agent counts, then the session, and what is left is cut.
+    /// at most `room` columns: past that the mesh field goes, then the runs
+    /// field, then the job and agent counts, then the session, and what is
+    /// left is cut.
     fn line(
         &self,
         counts: (usize, usize),
         runs: Option<String>,
+        mesh: Option<String>,
         room: usize,
         theme: &Theme,
     ) -> Line<'static> {
-        let droppable = FOOTER_DROPPABLE_FIELDS + usize::from(runs.is_some());
+        let droppable =
+            FOOTER_DROPPABLE_FIELDS + usize::from(runs.is_some()) + usize::from(mesh.is_some());
         let mut parts = self.parts(counts, runs);
+        parts.extend(mesh);
         let kept = parts.len().saturating_sub(droppable);
         let joined = |parts: &[String]| {
             parts.iter().map(|part| part.width()).sum::<usize>()
@@ -348,6 +353,14 @@ impl FooterInfo {
         }
         Line::from(spans)
     }
+}
+
+/// The footer's count of the sessions online in `slot`, None while the mesh
+/// runtime is not running so the footer is left as it is with the mesh off.
+fn mesh_footer_field(slot: &MeshSlot) -> Option<String> {
+    slot.get()
+        .is_some()
+        .then(|| format!("mesh {} online", popups::online_count(slot)))
 }
 
 pub(super) const FOOTER_SEPARATOR: &str = " . ";
@@ -655,6 +668,9 @@ pub(crate) struct App {
     /// is the exit's late output.
     exit_first_cell: usize,
     footer: FooterInfo,
+    /// The mesh whose online sessions the footer counts while it runs;
+    /// None until the context is first synced.
+    mesh: Option<Arc<MeshSlot>>,
     /// The active agent, never a role: what the runs screen's new-run box
     /// prefills as `-a`. The footer's name may be a role's instead.
     agent: Option<String>,
@@ -757,6 +773,10 @@ pub(crate) struct App {
     popup_run_detached: bool,
     /// A question the running action asked, and the pop-up it shows over.
     popup_question: Option<(PopupId, PopupQuestion)>,
+    /// The pop-up on top whose refresh is armed, and when its next tick
+    /// is due. `popup_tick_deadline` keeps it in step with the top
+    /// pop-up, however the overlays changed.
+    popup_tick: Option<(PopupId, Instant)>,
     /// Each result handed to a pop-up: its output and its error.
     #[cfg(test)]
     popup_results: Vec<(PopupId, String, Option<String>)>,
@@ -847,6 +867,7 @@ impl App {
             exiting: false,
             exit_first_cell: 0,
             footer,
+            mesh: None,
             agent: None,
             usage: String::new(),
             context_label: None,
@@ -901,6 +922,7 @@ impl App {
             popup_run: None,
             popup_run_detached: false,
             popup_question: None,
+            popup_tick: None,
             #[cfg(test)]
             popup_results: Vec::new(),
             escalation_answers: Vec::new(),
@@ -1037,6 +1059,7 @@ impl App {
     /// messages join the session, so it lags a turn behind.
     pub(crate) fn sync_from_ctx(&mut self, ctx: &mut RequestContext) {
         self.footer = FooterInfo::from_ctx(ctx);
+        self.mesh = Some(Arc::clone(&ctx.app.mesh));
         self.agent = ctx.agent.as_ref().map(|agent| agent.name().to_string());
         self.context_label = ctx.context_label(&ctx.app.config);
         let model = ctx.current_model();
@@ -1360,6 +1383,25 @@ impl App {
         }
     }
 
+    /// Loads again every open pop-up, on top or under, that a notice from
+    /// `source` leaves stale.
+    fn reload_popups_on(&mut self, source: NoticeSource) {
+        let stale: Vec<PopupId> = self
+            .overlay
+            .iter()
+            .chain(&self.overlay_stack)
+            .filter_map(|overlay| match overlay {
+                Overlay::Popup(popup) | Overlay::SignIn(popup) if popup.reloads_on(source) => {
+                    Some(popup.id())
+                }
+                _ => None,
+            })
+            .collect();
+        for id in stale {
+            self.load_popup(id);
+        }
+    }
+
     /// Closes every pop-up open, back to what the first was opened over.
     fn close_popups(&mut self) {
         while matches!(self.overlay, Some(Overlay::Popup(_) | Overlay::SignIn(_))) {
@@ -1499,7 +1541,7 @@ impl App {
                 self.popup_runs += 1;
                 let id = RunId(self.popup_runs);
                 self.popup_run = Some((id, opener));
-                self.popup_run_detached = matches!(job, PopupJob::Detached(_));
+                self.popup_run_detached = matches!(job, PopupJob::Detached(_) | PopupJob::Core(_));
                 self.popup_context_changed();
                 Some(Command::RunPopup(PopupRun { id, job }))
             }
@@ -1529,6 +1571,57 @@ impl App {
                 self.next_step_to_composer(&line)
             }
         }
+    }
+
+    /// When the top pop-up's next refresh tick is due, None when it asks
+    /// for none. Called before each wait of the loop, so a pop-up newly on
+    /// top, however it got there, is armed a whole interval from then.
+    pub(crate) fn popup_tick_deadline(&mut self) -> Option<Instant> {
+        let wanted = match &self.overlay {
+            Some(Overlay::Popup(popup) | Overlay::SignIn(popup)) => popup
+                .refresh_every(&self.config)
+                .map(|every| (popup.id(), every)),
+            _ => None,
+        };
+        self.popup_tick = match (wanted, self.popup_tick) {
+            (Some((id, _)), Some((armed, due))) if armed == id => Some((id, due)),
+            (Some((id, every)), _) => self.clock.now().checked_add(every).map(|due| (id, due)),
+            (None, _) => None,
+        };
+        self.popup_tick.map(|(_, due)| due)
+    }
+
+    /// Hands the top pop-up its refresh tick once it is due and arms the
+    /// next; the outcome is applied as a key's would be. A tick that falls
+    /// while an action or a turn runs is skipped, not queued behind it.
+    pub(crate) fn popup_tick(&mut self) -> Option<Command> {
+        self.popup_tick_with(Popup::on_tick)
+    }
+
+    /// `popup_tick` with what the pop-up answers the tick with given, so
+    /// tests can stand in for a pop-up whose tick runs a job.
+    fn popup_tick_with(
+        &mut self,
+        tick: impl FnOnce(&mut Popup, &PopupCx) -> PopupOutcome,
+    ) -> Option<Command> {
+        let (id, due) = self.popup_tick?;
+        let now = self.clock.now();
+        if now < due {
+            return None;
+        }
+        let cx = self.popup_cx();
+        let popup = match self.overlay.as_mut() {
+            Some(Overlay::Popup(popup) | Overlay::SignIn(popup)) if popup.id() == id => popup,
+            _ => return None,
+        };
+        let every = popup.refresh_every(&self.config)?;
+        self.popup_tick = now.checked_add(every).map(|next| (id, next));
+        if self.popup_tick.is_none() || cx.run_in_flight || cx.turn_running {
+            return None;
+        }
+        let outcome = tick(popup, &cx);
+        self.schedule_frame();
+        self.apply_popup_outcome(outcome)
     }
 
     /// Why a pop-up's action cannot have the context now, if it cannot.
@@ -2795,7 +2888,22 @@ impl App {
                         .and_then(|notice| notice.next_step().map(str::to_string)),
                     _ => None,
                 };
-                next_step.and_then(|next_step| self.next_step_to_composer(&next_step))
+                let claimed = next_step.as_deref().and_then(popups::open_for_line);
+                match claimed {
+                    // An area opens only with a context to load from, and
+                    // never over a question the composer is hidden under.
+                    Some((id, focus)) if self.control.is_some() && self.prompts.is_empty() => {
+                        if matches!(self.overlay, Some(Overlay::Notices(_))) {
+                            self.pop_overlay();
+                        }
+                        self.open_popup(id, None);
+                        if let Some(popup) = self.open_popup_mut(id) {
+                            popup.focus(focus);
+                        }
+                        None
+                    }
+                    _ => next_step.and_then(|next_step| self.next_step_to_composer(&next_step)),
+                }
             }
             Action::FocusNoticeList => {
                 let side = self
@@ -3108,6 +3216,14 @@ impl App {
             Action::DisarmLeader => None,
             Action::OpenPopup(id) => {
                 self.open_popup(id, None);
+                None
+            }
+            Action::TogglePopup(id) => {
+                if self.top_popup() == Some(id) {
+                    self.close_popups();
+                } else {
+                    self.open_popup(id, None);
+                }
                 None
             }
             Action::OpenLastPopup => {
@@ -3690,7 +3806,10 @@ impl App {
                 summary,
                 body,
                 next_step,
-            } => self.file_notice(source, who, summary, body, next_step),
+            } => {
+                self.file_notice(source, who, summary, body, next_step);
+                self.reload_popups_on(source);
+            }
             UiMsg::Runs(msg) => self.runs.handle(msg),
             UiMsg::RunNotice { hook, run } => self.file_run_notice(hook, &run),
         }
@@ -4175,9 +4294,11 @@ impl App {
             0 => FOOTER_ROOM_UNLIMITED,
             reserved => budget.saturating_sub(reserved),
         };
+        let mesh = self.mesh.as_deref().and_then(mesh_footer_field);
         let mut left = self.footer.line(
             self.roster_sources.running_counts(),
             self.runs.footer_field(&self.theme),
+            mesh,
             fields_room,
             &self.theme,
         );

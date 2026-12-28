@@ -141,9 +141,10 @@ scripts/record-demos/record.sh --wiki ../coyote.wiki          # every tape
 scripts/record-demos/record.sh --wiki ../coyote.wiki palette  # just one
 ```
 
-It needs [vhs](https://github.com/charmbracelet/vhs), `ttyd`, `ffmpeg`, `gifsicle` and `python3` on your `PATH`, and the
-release binary from `cargo build --release`. The `agents--sql` and `agents--conversation-starters` tapes also need
-`sqlite3`, the `rag--git-loader` and `macros--macros` tapes need `git`, and the `tools--prompt-modal` tape needs `jq`.
+It needs [vhs](https://github.com/charmbracelet/vhs), `ttyd`, `ffmpeg`, `gifsicle` and `python3` (3.9 or newer) on your
+`PATH`, and the release binary from `cargo build --release`. The `agents--sql` and `agents--conversation-starters`
+tapes also need `sqlite3`, the `rag--git-loader` and `macros--macros` tapes need `git`, and the `tools--prompt-modal`
+tape needs `jq`.
 Each tape in `scripts/record-demos/tapes/` replays a scripted model from `scripts/record-demos/scenarios/` in a
 throwaway config dir. Coyote starts under `env -i` and gets only `PATH`, `HOME`, `TERM`, `LANG`, `LC_ALL`, `TZ`,
 `SHELL`, `EDITOR`, `VISUAL`, `COYOTE_CONFIG_DIR` and `COYOTE_CACHE_DIR`, all set by the script. Its `PATH` is the demo
@@ -175,6 +176,23 @@ Recording uses `/tmp/demo` as the demo user's home, so only one recording can ru
 leave `/tmp/demo` or the lock (`coyote-record-demos.<uid>.lock` under `$TMPDIR`, else `/tmp`) behind; the script names
 whichever is in the way, and once no recording is running you can delete it. The tapes with `copy` in their name run
 `.copy`, which overwrites your clipboard; only on macOS is a text clipboard put back afterwards.
+
+A mesh tape films the mesh with a second, scripted Coyote session as the other side. Its scenario has a `peer` object
+with the peer's display `name` and `session` (both default to `ben`), optional `replies` for a mock model of the peer's
+own, in the same shape as the tape's, and its `steps`: `{"send": "<line>"}` waits for the prompt, then types the line
+and Enter; `{"expect": "<regex>", "timeout_s": N}` waits for the regex in what the peer printed, and its named groups
+fill `{name}` in later lines; `{"until": "<line>", "expect": "<regex>", "timeout_s": N}` types the line again every 2
+seconds until its output matches. The filmed session's display name is `ada`. The script writes the mesh block of both
+sessions' configs, so a mesh tape's scenario may not set `mesh:` in its own `config`. `scripts/record-demos/mesh_peer.py`
+enters the peer's session and runs `.mesh on --yes` before the first step, runs the steps while vhs films, and keeps
+the peer on the mesh until the tape ends. The peer joins
+before the filmed session, so the filmed session hears it only once the peer announces again: when a tape needs the
+filmed session to see the peer, the peer's steps wait until `.mesh people list` shows the filmed session, then run
+`.mesh off --yes` and `.mesh on --yes`. Mesh tapes need `rnsd` on your `PATH`; `bash scripts/mesh-relay.sh
+--no-service` installs it. The script runs a private rnsd for each
+mesh tape, on free loopback ports and with no interfaces, so nothing from the real mesh or your network can show. Use
+demo names only, such as `ada`, `ben` or `chloe`. The tape fails if the peer did not finish its steps, and the peer's
+log is leak-scanned like the log of the filmed session.
 
 A tape's name picks where its images go. A tape named `<area>--<name>`, such as `agents--sql`, shows a feature of another
 wiki page, so its files land next to that page's REPL images as `images/<area>/tui-<file>`. `<area>` is the image

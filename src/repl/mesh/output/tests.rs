@@ -507,3 +507,209 @@ fn mesh_table_shares_the_asset_table_preset() {
     asset.force_no_tty();
     assert_eq!(mesh, asset.to_string());
 }
+
+fn token_of(consent: Option<Consent>) -> Option<Option<String>> {
+    consent.map(|consent| match consent {
+        Consent::Yes => None,
+        Consent::Token(token) => Some(token),
+    })
+}
+
+fn typed(token: &str) -> Confirm {
+    Confirm::Typed {
+        token: token.to_string(),
+        text: "Type it.".into(),
+    }
+}
+
+fn preview(token: &str) -> Confirm {
+    Confirm::Preview {
+        token: token.to_string(),
+        text: "This would go.".into(),
+    }
+}
+
+#[test]
+fn a_yes_or_no_consents_with_a_yes_and_a_token_confirmation_with_its_token() {
+    let yes_no = || Confirm::YesNo("Go?".into());
+    assert_eq!(token_of(Some(yes_no().consent_for(None))), Some(None));
+    assert_eq!(
+        token_of(Some(yes_no().consent_for(Some("abc".to_string())))),
+        Some(None)
+    );
+    for confirm in [typed, preview] {
+        assert_eq!(
+            token_of(Some(confirm("abc").consent_for(None))),
+            Some(Some("abc".to_string()))
+        );
+        assert_eq!(
+            token_of(Some(confirm("abc").consent_for(Some("typed".to_string())))),
+            Some(Some("typed".to_string()))
+        );
+    }
+}
+
+#[test]
+fn every_confirmation_shows_its_own_text() {
+    assert_eq!(Confirm::YesNo("Go?".into()).text().plain(), "Go?");
+    assert_eq!(typed("abc").text().plain(), "Type it.");
+    assert_eq!(preview("abc").text().plain(), "This would go.");
+}
+
+/// Runs `confirm` through `confirmed` with `answers` scripted, and returns the
+/// consent the core ran with, `None` when it did not run, and the outcome.
+fn confirmed_with(confirm: Confirm, answers: Vec<PromptAnswer>) -> (Option<Consent>, CoreOutcome) {
+    use futures_util::FutureExt;
+    let app = AppState::test_default();
+    let abort = crate::utils::create_abort_signal();
+    let prompter = crate::prompt::ScriptedPrompter::new(answers);
+    let cx = CoreCx {
+        app: &app,
+        abort: &abort,
+        prompter: &prompter,
+    };
+    let mut ran = None;
+    let outcome = confirmed(&cx, confirm, |consent| {
+        ran = Some(consent);
+        async {
+            Ok(CoreOutcome {
+                text: "ran".into(),
+                warnings: Vec::new(),
+            })
+        }
+    })
+    .now_or_never()
+    .expect("nothing here waits")
+    .unwrap();
+    (ran, outcome)
+}
+
+#[test]
+fn a_yes_runs_the_core_with_a_yes() {
+    let (ran, outcome) = confirmed_with(
+        Confirm::YesNo("Go?".into()),
+        vec![PromptAnswer::Confirmed(true)],
+    );
+    assert_eq!(token_of(ran), Some(None));
+    assert_eq!(outcome.text.plain(), "ran");
+}
+
+#[test]
+fn a_typed_token_runs_the_core_with_that_token() {
+    for confirm in [typed, preview] {
+        let (ran, _) = confirmed_with(confirm("abc"), vec![PromptAnswer::Text("abd".to_string())]);
+        assert_eq!(token_of(ran), Some(Some("abd".to_string())));
+    }
+}
+
+#[test]
+fn a_no_a_cancel_or_an_empty_token_runs_nothing() {
+    let cases = [
+        (Confirm::YesNo("Go?".into()), PromptAnswer::Confirmed(false)),
+        (Confirm::YesNo("Go?".into()), PromptAnswer::Cancelled),
+        (typed("abc"), PromptAnswer::Text(String::new())),
+        (typed("abc"), PromptAnswer::Text("  ".to_string())),
+        (typed("abc"), PromptAnswer::Cancelled),
+        (preview("abc"), PromptAnswer::Interrupted),
+    ];
+    for (confirm, answer) in cases {
+        let (ran, outcome) = confirmed_with(confirm, vec![answer.clone()]);
+        assert!(ran.is_none(), "{answer:?}");
+        assert_eq!(outcome.text, nothing_changed().text, "{answer:?}");
+        assert!(outcome.warnings.is_empty(), "{answer:?}");
+    }
+}
+
+#[test]
+fn only_a_typed_confirmation_asks_for_text_and_none_defaults_to_a_change() {
+    let yes_no = Confirm::YesNo("Go?".into()).prompt_request();
+    assert_eq!(yes_no.action, PromptAction::Confirm);
+    assert_eq!(yes_no.default, Some(serde_json::json!(false)));
+    assert!(yes_no.options.is_empty());
+    assert!(!yes_no.closed);
+
+    let preview = preview("abc").prompt_request();
+    assert_eq!(preview.action, PromptAction::Confirm);
+    assert_eq!(preview.default, Some(serde_json::json!(false)));
+    assert_eq!(preview.options, vec!["abc".to_string()]);
+    assert!(preview.closed);
+
+    let typed = typed("abc").prompt_request();
+    assert_eq!(typed.action, PromptAction::Input);
+    assert_eq!(typed.default, None);
+    assert_eq!(typed.options, vec!["abc".to_string()]);
+    assert!(typed.closed);
+}
+
+#[test]
+fn a_yes_to_a_preview_runs_the_core_with_its_own_token_and_a_no_runs_nothing() {
+    let (ran, outcome) = confirmed_with(preview("abc"), vec![PromptAnswer::Confirmed(true)]);
+    assert_eq!(token_of(ran), Some(Some("abc".to_string())));
+    assert_eq!(outcome.text.plain(), "ran");
+
+    let (ran, outcome) = confirmed_with(preview("abc"), vec![PromptAnswer::Confirmed(false)]);
+    assert!(ran.is_none());
+    assert_eq!(outcome.text, nothing_changed().text);
+}
+
+/// What `say` prints for an outcome of `text` and one warning, `w`.
+fn printed(say: fn(CoreOutcome), text: NoticeText) -> Vec<(capture::Stream, String)> {
+    let _capture = capture::install();
+    say(CoreOutcome {
+        text,
+        warnings: vec!["w".into()],
+    });
+    capture::lines()
+}
+
+fn out(text: &str) -> (capture::Stream, String) {
+    (capture::Stream::Out, text.to_string())
+}
+
+fn err(text: &str) -> (capture::Stream, String) {
+    (capture::Stream::Err, text.to_string())
+}
+
+#[test]
+#[serial_test::serial]
+fn say_outcome_always_prints_even_a_default_text_before_the_warnings() {
+    let say = say_outcome_always;
+    assert_eq!(printed(say, "hi".into()), [out("hi"), err("w")]);
+    assert_eq!(printed(say, NoticeText::default()), [out(""), err("w")]);
+}
+
+#[test]
+#[serial_test::serial]
+fn say_outcome_skipping_empty_plain_drops_any_text_with_no_plain_form() {
+    let say = say_outcome_skipping_empty_plain;
+    assert_eq!(printed(say, "hi".into()), [out("hi"), err("w")]);
+    assert_eq!(printed(say, "".into()), [err("w")]);
+    assert_eq!(printed(say, NoticeText::default()), [err("w")]);
+}
+
+#[test]
+#[serial_test::serial]
+fn say_outcome_skipping_default_still_prints_an_empty_run() {
+    let say = say_outcome_skipping_default;
+    assert_eq!(printed(say, "hi".into()), [out("hi"), err("w")]);
+    assert_eq!(printed(say, "".into()), [out(""), err("w")]);
+    assert_eq!(printed(say, NoticeText::default()), [err("w")]);
+}
+
+#[test]
+#[serial_test::serial]
+fn warn_then_say_outcome_prints_the_warnings_first() {
+    let say = warn_then_say_outcome;
+    assert_eq!(printed(say, "a\nb".into()), [err("w"), out("a\nb")]);
+    assert_eq!(printed(say, "".into()), [err("w"), out("")]);
+    assert_eq!(printed(say, NoticeText::default()), [err("w")]);
+}
+
+#[test]
+#[serial_test::serial]
+fn warn_then_say_outcome_lines_prints_each_line_on_its_own() {
+    let say = warn_then_say_outcome_lines;
+    assert_eq!(printed(say, "a\nb".into()), [err("w"), out("a"), out("b")]);
+    assert_eq!(printed(say, "".into()), [err("w")]);
+    assert_eq!(printed(say, NoticeText::default()), [err("w")]);
+}

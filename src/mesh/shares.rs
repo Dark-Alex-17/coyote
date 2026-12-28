@@ -23,7 +23,7 @@
 use crate::config::paths;
 use crate::mesh::grants::GrantStore;
 use crate::mesh::lock::acquire_mesh_lock;
-use crate::mesh::notify::NoticeText;
+use crate::mesh::notify::{NoticeText, QuotingError};
 use crate::mesh::schema::{Format, Remedy, Store, Undecoded};
 use crate::mesh::trust::same_hash;
 use crate::mesh::wire_path::WirePath;
@@ -32,7 +32,6 @@ use crate::mesh::{
     canonical_hash, canonicalize, display_text, hex_lower, mesh_cache_dir, mesh_config_dir,
     redact_hashes, short,
 };
-use crate::render::QuotingError;
 use crate::utils::fs::EXCLUSIVE_LOCK_WAIT;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -69,6 +68,12 @@ pub(crate) const ALL_LIST_ROWS: usize = 200;
 const BUILTIN_DENY: [&str; 7] = [
     ".env", ".env.*", "*.pem", "*.key", "id_*", ".git", ".git/**",
 ];
+
+/// The built-in deny patterns as written, for a view that lists them beside the rules.
+pub(crate) fn builtin_deny_list() -> &'static [&'static str] {
+    &BUILTIN_DENY
+}
+
 pub(crate) const GLOB_METACHARACTERS: [char; 6] = ['*', '?', '[', ']', '{', '}'];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1068,6 +1073,19 @@ impl ShareSet {
         walk_bound: usize,
         cap: usize,
     ) -> Result<MatchCount> {
+        self.sample_matches(pattern, case_insensitive, walk_bound, cap, 0)
+            .map(|(count, _)| count)
+    }
+
+    /// `count_matches`, with the first `sample` of the matched paths in path order.
+    pub(crate) fn sample_matches(
+        &self,
+        pattern: &str,
+        case_insensitive: bool,
+        walk_bound: usize,
+        cap: usize,
+        sample: usize,
+    ) -> Result<(MatchCount, Vec<String>)> {
         validate_pattern(pattern)?;
         let rules = ShareRules {
             allow: compile([pattern], case_insensitive)?,
@@ -1080,11 +1098,18 @@ impl ShareSet {
         };
         let mut walk = Walk::new(&rules, walk_bound, cap);
         walk.run_from([pattern]);
-        Ok(MatchCount {
+        let count = MatchCount {
             files: walk.candidates.len(),
             capped: walk.capped,
             truncated: walk.truncated,
-        })
+        };
+        let paths = walk
+            .sorted()
+            .into_iter()
+            .take(sample)
+            .map(|candidate| candidate.path)
+            .collect();
+        Ok((count, paths))
     }
 
     /// The directory nothing may serve out of that `pattern` names or lands in, so
@@ -3637,6 +3662,51 @@ mod tests {
     }
 
     #[test]
+    fn sample_matches_keeps_the_first_paths_in_path_order_and_counts_them_all() {
+        let fx = Fixture::new("sample-matches");
+        let set = fx.load();
+        for path in ["docs/c.md", "docs/a.md", "docs/deep/d.md", "docs/b.md"] {
+            fx.file(path);
+        }
+
+        let (count, paths) = set
+            .sample_matches("docs/**", false, DEFAULT_LIST_WALK_BOUND, LIST_PAGE_SIZE, 2)
+            .unwrap();
+
+        assert_eq!(
+            count,
+            MatchCount {
+                files: 4,
+                capped: false,
+                truncated: false,
+            }
+        );
+        assert_eq!(paths, ["docs/a.md", "docs/b.md"]);
+    }
+
+    #[test]
+    fn sample_matches_with_no_sample_counts_as_count_matches_does() {
+        let fx = Fixture::new("sample-matches-none");
+        let set = fx.load();
+        for path in ["docs/a.md", "docs/b.md", "docs/deep/c.md", "src/x.rs"] {
+            fx.file(path);
+        }
+
+        for (pattern, cap) in [("docs/**", LIST_PAGE_SIZE), ("docs/**", 2), ("**", 3)] {
+            let (count, paths) = set
+                .sample_matches(pattern, false, DEFAULT_LIST_WALK_BOUND, cap, 0)
+                .unwrap();
+            assert!(paths.is_empty(), "{pattern}");
+            assert_eq!(
+                count,
+                set.count_matches(pattern, false, DEFAULT_LIST_WALK_BOUND, cap)
+                    .unwrap(),
+                "{pattern} capped at {cap}"
+            );
+        }
+    }
+
+    #[test]
     fn is_broad_pattern_is_true_only_when_the_first_segment_is_a_double_star() {
         for (pattern, broad) in [
             ("**", true),
@@ -3773,6 +3843,21 @@ mod tests {
         );
         assert_eq!(set.protected_head("cfg"), Some(".git".into()));
         assert_eq!(set.protected_head(".git"), Some(".git".into()));
+    }
+
+    #[test]
+    fn each_listed_builtin_pattern_is_denied_by_the_builtin_matcher() {
+        let fx = Fixture::new("builtin-deny-list");
+        let set = fx.load();
+
+        assert!(!builtin_deny_list().is_empty());
+        for pattern in builtin_deny_list() {
+            assert_eq!(
+                set.builtin_denies(pattern, false).unwrap(),
+                Some(BuiltinHit::ByText),
+                "{pattern}"
+            );
+        }
     }
 
     #[test]

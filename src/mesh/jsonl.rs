@@ -336,7 +336,7 @@ pub(crate) mod lock_waits {
 mod tests {
     use super::*;
     use crate::mesh::pending::{
-        CorrelationKind, PENDING_RECORD_VERSION, PendingRecord, PendingState,
+        CorrelationKind, PENDING_RECORD_VERSION, PendingRecord, PendingState, SentBy,
     };
     use crate::mesh::test_support::{TempDir, t_epoch};
     use crate::mesh::{Rfc3339, hex_lower};
@@ -365,6 +365,7 @@ mod tests {
             state: PendingState::Open,
             reply: None,
             kind: CorrelationKind::Ask,
+            sent_by: SentBy::Human,
         }
     }
 

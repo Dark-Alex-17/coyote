@@ -10,7 +10,7 @@ use crate::mesh::card::{
 };
 use crate::mesh::envoy::{EnvoyJob, EnvoySink};
 use crate::mesh::events::{MeshHookSink, MeshHooks, RecordingHookSink};
-use crate::mesh::idle::{IdleNotify, IdleSink, Origin};
+use crate::mesh::idle::{IdleNotify, IdleSink, NoticeOrigin};
 use crate::mesh::invite::{
     self, AcceptOutcome, ConnectOutcome, ConnectTrust, InviteCode, ReplyCode, accept_reply,
 };
@@ -1285,7 +1285,7 @@ impl RecordingSurface {
         self.notes.lock().len()
     }
 
-    pub(crate) fn only(&self) -> (Source, Origin, String) {
+    pub(crate) fn only(&self) -> (Source, NoticeOrigin, String) {
         let notes = self.notes.lock();
         assert_eq!(notes.len(), 1, "exactly one surfaced line");
         (

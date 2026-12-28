@@ -20,7 +20,7 @@ use crate::mesh::file_share::{
 use crate::mesh::grants::DEFAULT_GRANT_TTL;
 use crate::mesh::idle::IdleNotify;
 #[cfg(test)]
-use crate::mesh::idle::Origin;
+use crate::mesh::idle::NoticeOrigin;
 use crate::mesh::lxmf_typed::{Typed, decode_typed, typed_message};
 use crate::mesh::message::PEER_REQUEST_TIMEOUT;
 use crate::mesh::message::{
@@ -29,12 +29,12 @@ use crate::mesh::message::{
     is_wire_id, own_session_refusal, propagation_remedy, unreachable_cause,
 };
 use crate::mesh::node::{AskPolicy, ContactRefusal, MeshRuntime, MeshSlot, TrustedContact};
-use crate::mesh::notify::{NoticeText, Source};
+use crate::mesh::notify::{NoticeText, QuotingError, Source, error_notice};
 use crate::mesh::parse_rfc3339;
 use crate::mesh::pending::{
     CorrelationKind, DEFAULT_COLLECT_TIMEOUT, INBOUND_RECORD_VERSION, InboundKind, InboundRecord,
     InboundStore, PENDING_QUESTION_MAX_CHARS, PENDING_RECORD_VERSION, PendingRecord, PendingState,
-    question_not_an_access_request,
+    SentBy, question_not_an_access_request,
 };
 use crate::mesh::propagation::{OutboundMessage, PropagationError, PropagationOptions};
 use crate::mesh::propagation_fetch::{Delivery, InboundMessage, InboundSink};
@@ -53,7 +53,6 @@ use crate::mesh::{
     Rfc3339, already_closed, canonicalize, capped_peer_text, display_text, hex_lower, human_size,
     redact_hashes, rfc3339_utc, short,
 };
-use crate::render::{QuotingError, error_notice};
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
@@ -670,6 +669,7 @@ impl MeshSlot {
         paths: &[String],
         reason: &str,
         judged: Option<(TrustedContact, Route)>,
+        sent_by: SentBy,
     ) -> Result<AccessRequestOutcome, AccessError> {
         let id = uuid::Uuid::new_v4().simple().to_string();
         let request = validate_access(&id, paths.to_vec(), reason).map_err(AccessError::Invalid)?;
@@ -721,6 +721,7 @@ impl MeshSlot {
                 state: PendingState::Open,
                 reply: None,
                 kind: CorrelationKind::Ask,
+                sent_by,
             })
             .map_err(|err| AccessError::NotFiled(format!("{err:#}")))?;
         runtime.memory().remember_pending_access(
@@ -2282,7 +2283,7 @@ mod tests {
             assert!(slot.push_idle(IdleNotify {
                 source: note.source,
                 text: note.text,
-                origin: Origin::Peer("1a2b3c4d".into()),
+                origin: NoticeOrigin::Peer("1a2b3c4d".into()),
                 model_note: None,
             }));
 
@@ -2632,7 +2633,7 @@ mod tests {
         assert_eq!(pushed[0].source, Source::Message);
         assert_eq!(
             pushed[0].origin,
-            Origin::Peer(short(&other_asker).to_string()),
+            NoticeOrigin::Peer(short(&other_asker).to_string()),
             "keyed on the asker of the row that went"
         );
         assert!(pushed[0].model_note.is_none());
@@ -2683,7 +2684,7 @@ mod tests {
         let pushed = fixture.idle.notes();
         assert_eq!(
             pushed[0].origin,
-            Origin::Peer(short(&other_asker).to_string()),
+            NoticeOrigin::Peer(short(&other_asker).to_string()),
             "keyed on the asker of the row that went"
         );
     }
@@ -3137,7 +3138,7 @@ mod tests {
         let notes = fixture.idle.notes();
         let note = &notes[0];
         assert_eq!(note.source, Source::Access);
-        assert_eq!(note.origin, Origin::Peer("abababab".to_string()));
+        assert_eq!(note.origin, NoticeOrigin::Peer("abababab".to_string()));
         assert!(note.model_note.is_none());
         assert!(!note.text.plain().ends_with('\n'));
     }
@@ -3485,6 +3486,7 @@ mod tests {
                 state: PendingState::Open,
                 reply: None,
                 kind: CorrelationKind::Ask,
+                sent_by: SentBy::Human,
             })
             .unwrap();
         let reply = decision_reply(
@@ -3535,6 +3537,7 @@ mod tests {
                 state: PendingState::Open,
                 reply: None,
                 kind: CorrelationKind::Ask,
+                sent_by: SentBy::Human,
             })
             .unwrap();
         let paths: Vec<String> = paths.iter().map(|path| (*path).to_string()).collect();
@@ -3752,7 +3755,7 @@ mod tests {
     mod mesh_off_quoting_tests {
         use super::*;
         use crate::config::CommandPrefix;
-        use crate::render::{MeshVerbError, command_error_text};
+        use crate::mesh::notify::{MeshVerbError, command_error_text};
 
         /// The refusals `grant` and `refuse` give with the mesh off, for a request a peer
         /// filed under the id `.vault`: one with no store at all, one with the request
@@ -3812,8 +3815,8 @@ mod tests {
     mod grant_error_quoting_tests {
         use super::*;
         use crate::config::CommandPrefix;
+        use crate::mesh::notify::{MeshVerbError, command_error_text};
         use crate::mesh::shares::ShareWriteError;
-        use crate::render::{MeshVerbError, command_error_text};
 
         const SHARE_FILE_WORDS: &str = "`.vault` is not a pattern; run .mesh access trust x";
 
@@ -6860,7 +6863,7 @@ mod tests {
 
         let pending = installed
             .slot
-            .request_access(&to, &paths, "need the struct", None)
+            .request_access(&to, &paths, "need the struct", None, SentBy::Human)
             .await
             .unwrap();
 
@@ -6925,7 +6928,7 @@ mod tests {
         }));
         let granted = installed
             .slot
-            .request_access(&to, &paths[..1], "", None)
+            .request_access(&to, &paths[..1], "", None, SentBy::Human)
             .await
             .unwrap();
         assert_eq!(
@@ -6958,7 +6961,7 @@ mod tests {
         )));
         let refused = installed
             .slot
-            .request_access(&to, &paths, "", None)
+            .request_access(&to, &paths, "", None, SentBy::Human)
             .await
             .unwrap();
         assert_eq!(
@@ -6970,7 +6973,7 @@ mod tests {
         responder.set(AccessScript::Refuse(RefusalCode::InvalidData));
         let err = installed
             .slot
-            .request_access(&to, &paths, "", None)
+            .request_access(&to, &paths, "", None, SentBy::Human)
             .await
             .unwrap_err();
         assert_eq!(err, AccessError::Refused(RefusalCode::InvalidData));
@@ -7045,7 +7048,7 @@ mod tests {
 
         let pending = installed
             .slot
-            .request_access(&to, &paths, "need the struct", None)
+            .request_access(&to, &paths, "need the struct", None, SentBy::Human)
             .await
             .unwrap();
 
@@ -7087,19 +7090,19 @@ mod tests {
         let slot = &installed.slot;
 
         let invalid = slot
-            .request_access(&to, &strings(&["../x.rs"]), "", None)
+            .request_access(&to, &strings(&["../x.rs"]), "", None, SentBy::Human)
             .await
             .unwrap_err();
         assert_eq!(invalid, AccessError::Invalid("a path is not a wire path"));
 
         let stranger = hex_lower(&[0x5a; 16]);
         let unknown = slot
-            .request_access(&stranger, &paths, "", None)
+            .request_access(&stranger, &paths, "", None, SentBy::Human)
             .await
             .unwrap_err();
         assert_eq!(unknown, AccessError::Untrusted);
         let garbled = slot
-            .request_access("not a hash", &paths, "", None)
+            .request_access("not a hash", &paths, "", None, SentBy::Human)
             .await
             .unwrap_err();
         assert_eq!(garbled, AccessError::Untrusted);
@@ -7119,7 +7122,7 @@ mod tests {
             .unwrap();
         let asked = std::time::Instant::now();
         let unannounced = slot
-            .request_access(&silent_destination, &paths, "", None)
+            .request_access(&silent_destination, &paths, "", None, SentBy::Human)
             .await
             .unwrap_err();
         let waited = asked.elapsed();
@@ -7148,7 +7151,7 @@ mod tests {
         fs::create_dir_all(store.path().parent().unwrap()).unwrap();
         fs::write(store.path(), "not a pending question\n").unwrap();
         let not_filed = slot
-            .request_access(&to, &paths, "", None)
+            .request_access(&to, &paths, "", None, SentBy::Human)
             .await
             .unwrap_err();
         let AccessError::NotFiled(reason) = not_filed else {
@@ -7163,7 +7166,7 @@ mod tests {
             .untrust_destination(slot.as_ref(), &to, false)
             .unwrap();
         let withdrawn = slot
-            .request_access(&to, &paths, "", None)
+            .request_access(&to, &paths, "", None, SentBy::Human)
             .await
             .unwrap_err();
         assert_eq!(withdrawn, AccessError::Untrusted);
@@ -7198,6 +7201,7 @@ mod tests {
                 &strings(&["src/x.rs"]),
                 "",
                 Some((trusted, route)),
+                SentBy::Human,
             )
             .await
             .unwrap_err();
@@ -7236,7 +7240,13 @@ mod tests {
 
         let refused = installed
             .slot
-            .request_access(&own, &strings(&["src/x.rs"]), "", Some((trusted, route)))
+            .request_access(
+                &own,
+                &strings(&["src/x.rs"]),
+                "",
+                Some((trusted, route)),
+                SentBy::Human,
+            )
             .await
             .unwrap_err();
 
@@ -7426,7 +7436,7 @@ mod tests {
         let pair = OwnSessionUnheardByB::start("access-decision-own-unheard").await;
         let pending = pair
             .slot_a
-            .request_access(&pair.to_b, &strings(&["src/x.rs"]), "", None)
+            .request_access(&pair.to_b, &strings(&["src/x.rs"]), "", None, SentBy::Human)
             .await
             .unwrap();
         assert_eq!(pending.status, AccessOutcome::Pending);
