@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, UNIX_EPOCH};
 
+use crate::config::macro_secret_tests::VaultedConfigDir;
 use crate::config::memory::{
     DEFAULT_MEMORY_DRILL_CAP, DEFAULT_MEMORY_FACTS_CAP, DEFAULT_MEMORY_RUN_STATE_TTL_DAYS,
 };
@@ -71,14 +72,16 @@ use crate::mesh::request::{
     DEFAULT_LINK_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, RequestError, left_mesh_hint_when,
     request_remedy, short,
 };
-use crate::mesh::test_support::Compatibility;
+use crate::mesh::test_support::{Compatibility, TempDir};
 use crate::mesh::trust::{
     PRESENCE_BLOCK_HINT, PRESENCE_HEARD_UNDER, PRESENCE_NOTHING_MARKED, PRESENCE_NOW_PRESENTED,
-    PRESENCE_REFUSED, PRESENCE_SERVED, PRESENCE_TRUST_HINT, TRUST_LABELS,
+    PRESENCE_REFUSED, PRESENCE_SERVED, PRESENCE_TRUST_HINT, TRUST_LABELS, parse_hash,
 };
+use crate::mesh::work::area::WorkArea;
 use crate::mesh::work::fields::FailureReason;
 use crate::mesh::work::grant::GrantWarning;
-use crate::mesh::work::profile::PROFILE_VERBS;
+use crate::mesh::work::isolation::{IsolationKind, WorkSessionKey};
+use crate::mesh::work::profile::{Builtins, PROFILE_VERBS, ProfileSet};
 use crate::mesh::{
     CUT_MARKER, DECLINE_NOT_TOLD_LEAD, DECLINE_NOT_TOLD_TAIL, DialAdvice, DialFailure,
     EXPIRED_ACCESS_LEAD, EXPIRED_ACCESS_TAIL, EXPIRED_FROM, EXPIRED_QUESTION_LEAD,
@@ -151,6 +154,7 @@ use crate::utils::get_env_name;
 use crate::utils::untrusted_content::{
     begin_line, end_line, short_begin_line, short_end_line, wrap, wrap_own,
 };
+use crate::worker_run::protocol;
 
 const WIKI_DIR: &str = "COYOTE_WIKI_DIR";
 const RECIPE: &str = "`COYOTE_WIKI_DIR=../coyote.wiki cargo test doc_drift`";
@@ -14119,5 +14123,77 @@ fn the_workers_page_lists_every_failure_reason() {
     report(
         "failure reason lists that differ from FailureReason::ALL",
         &hits,
+    );
+}
+
+/// The first `yaml` fence of the `## Quick start` section, dedented by the fence's own
+/// indent; `None` when the section or the fence is missing.
+fn quick_start_yaml(page: &str) -> Option<String> {
+    let (_, section) = page.split_once("\n## Quick start\n")?;
+    let section = section.split("\n## ").next()?;
+    let mut lines = section.lines().skip_while(|line| line.trim() != "```yaml");
+    let indent = lines.next()?.find('`')?;
+    let mut yaml = String::new();
+    for line in lines {
+        if line.trim() == "```" {
+            return Some(yaml);
+        }
+        yaml.push_str(line.get(indent..).unwrap_or_default());
+        yaml.push('\n');
+    }
+    None
+}
+
+/// The Mesh-Workers Quick start profile, as written, loads through the config loader with
+/// a vault present and renders a task's prompt as its one step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[serial_test::serial]
+async fn the_workers_quick_start_profile_loads_and_renders_a_task() {
+    let fixture = "# Mesh workers\n\n## Quick start\n\n1. Write a profile:\n\n   ```yaml\n   mesh:\n     worker: {}\n   ```\n\n## Next\n\n```yaml\nlater: 1\n```\n";
+    assert_eq!(
+        quick_start_yaml(fixture).as_deref(),
+        Some("mesh:\n  worker: {}\n")
+    );
+    assert_eq!(quick_start_yaml("## Other\n\n```yaml\nx: 1\n```\n"), None);
+
+    let Some(wiki) = wiki_dir() else { return };
+    let label = "Mesh-Workers.md";
+    let yaml = quick_start_yaml(&wiki_page(&wiki, label))
+        .unwrap_or_else(|| panic!("{label}: no yaml fence under `## Quick start`"));
+    let dir = VaultedConfigDir::new("doc-drift-quick-start");
+    let config = dir
+        .load(&yaml)
+        .await
+        .unwrap_or_else(|err| panic!("{label}: the Quick start config does not load: {err:#}"));
+    let profiles = ProfileSet::compile(&config.mesh.worker)
+        .unwrap_or_else(|errors| panic!("{label}: the Quick start profile is refused: {errors:?}"));
+    let profile = profiles
+        .default_profile()
+        .unwrap_or_else(|| panic!("{label}: the Quick start config names no default profile"));
+
+    let tmp = TempDir::new("doc-drift-quick-start-area");
+    let identity = parse_hash("0123456789abcdef0123456789abcdef").unwrap();
+    let destination = parse_hash("00112233445566778899aabbccddeeff").unwrap();
+    let session = WorkSessionKey::new(&identity, &destination, "thread", IsolationKind::Local);
+    let area = WorkArea::new(&tmp.path.join("work"), &identity, &session);
+    std::fs::create_dir_all(area.session_dir()).unwrap();
+    let params = profile.validate(&serde_json::Map::new()).unwrap();
+    let plan = profile
+        .render(
+            &params,
+            &Builtins {
+                prompt: "Say hello",
+                work_dir: "/work/session",
+                area: &area,
+                session: "session-one".to_string(),
+                expires_at_secs: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        plan.steps,
+        [protocol::Step::Prompt {
+            text: "Say hello".to_string()
+        }]
     );
 }

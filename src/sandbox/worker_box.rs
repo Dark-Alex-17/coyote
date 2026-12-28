@@ -7,8 +7,8 @@ use super::mixins::{self, DiscoveredKit};
 use super::{
     AGENT_SESSIONS_DIR_NAME, AGENTS_DIR_NAME, ConfigOverride, CopyPolicy, MIN_SBX_VERSION,
     SBX_BINARY, STAGING_DIR_PREFIX, StdinMode, bail_if_nested, check_kits, check_sbx_version,
-    copy_config_entries, copy_host_files_with, create_sandbox_with, exec_args, exit_code, kit,
-    parse_sbx_version, resolve_kit_path, select_config_override, setup_command_for,
+    copy_config_entries_excluding, copy_host_files_with, create_sandbox_with, exec_args, exit_code,
+    kit, parse_sbx_version, resolve_kit_path, select_config_override, setup_command_for,
 };
 use crate::config::{AppConfig, CONFIG_FILE_NAME, VAULT_DATA_FILE_NAME, paths};
 use crate::mesh::work::isolation::{IsolationKind, WorkerBoxName, staged_config_dir};
@@ -632,8 +632,9 @@ const STAGED_OAUTH_DIR_NAME: &str = "oauth";
 /// Stages the owner's config for a worker run on the host whose state dir, also its cache
 /// dir, is `state_dir`. The config dir `staged_config_dir(state_dir)` is refreshed from the
 /// owner's: everything but sessions and mesh state, config.yaml with the mesh off and the
-/// vault unlock pinned, and the vault data file; the OAuth tokens go to `oauth`. The run's
-/// own sessions there are kept. Nothing is staged when the owner has no config.yaml.
+/// vault unlock pinned, and the vault data file, but never the vault password file; the
+/// OAuth tokens go to `oauth`. The run's own sessions there are kept. Nothing is staged
+/// when the owner has no config.yaml.
 /// Staging dirs a crashed or failed staging left in `state_dir` are removed before and
 /// after, since they may hold copies of owner files the run must not read.
 pub(crate) fn stage_local(state_dir: &Path) -> Result<()> {
@@ -648,13 +649,17 @@ fn stage_local_config(state_dir: &Path) -> Result<()> {
     let host_file = config_dir.join(CONFIG_FILE_NAME);
     let host = fs::read_to_string(&host_file)
         .with_context(|| format!("Failed to read the owner config {}", host_file.display()))?;
-    let config = pin_vault_unlock(&MeshSandboxPlan::Withheld.box_config(&host)?.unwrap_or(host))?;
+    let (config, password_file) =
+        pin_vault_unlock(&MeshSandboxPlan::Withheld.box_config(&host)?.unwrap_or(host))?;
+    let mut password_files = vec![AppConfig::default().vault_password_file()];
+    password_files.extend(password_file);
     let dest = staged_config_dir(state_dir);
     let mut cleared = false;
-    copy_config_entries(
+    copy_config_entries_excluding(
         &config_dir,
         Some(&config),
         CopyPolicy::LocalWorkerRun,
+        &password_files,
         state_dir,
         |staged| {
             // Called only once everything is staged, so a failed staging leaves the
@@ -700,21 +705,25 @@ fn sweep_staging_dirs(state_dir: &Path) -> Result<()> {
 }
 
 /// `config` with the vault password file made absolute, so the run, with its own cwd and
-/// HOME, unlocks the owner's vault with the file the owner's coyote would use. The file is
-/// referenced where it is, never copied. A secrets provider other than the local one is
-/// left as it is.
-fn pin_vault_unlock(config: &str) -> Result<String> {
+/// HOME, unlocks the owner's vault with the file the owner's coyote would use, and that
+/// absolute path. The run reads the file where it is; staging leaves it out of the copied
+/// config dir. A secrets provider other than the local one is left as it is, with no path.
+fn pin_vault_unlock(config: &str) -> Result<(String, Option<PathBuf>)> {
     let mut doc: Value = serde_yaml::from_str(config).context("Failed to parse config.yaml")?;
     let map = doc
         .as_mapping_mut()
         .context("config.yaml is not a mapping")?;
-    match map.get_mut("secrets_provider") {
+    let pinned = match map.get_mut("secrets_provider") {
         Some(provider) if !provider.is_null() => {
             if provider.get("type").and_then(Value::as_str) == Some("local")
                 && let Some(file) = provider.get_mut("password_file")
                 && let Some(path) = file.as_str()
             {
-                *file = absolute_path_value(Path::new(path))?;
+                let absolute = absolute_path(Path::new(path))?;
+                *file = path_value(&absolute)?;
+                Some(absolute)
+            } else {
+                None
             }
         }
         _ => {
@@ -727,21 +736,23 @@ fn pin_vault_unlock(config: &str) -> Result<String> {
                 ..AppConfig::default()
             }
             .vault_password_file();
-            map.insert(
-                "vault_password_file".into(),
-                absolute_path_value(&resolved)?,
-            );
+            let absolute = absolute_path(&resolved)?;
+            map.insert("vault_password_file".into(), path_value(&absolute)?);
+            Some(absolute)
         }
-    }
-    serde_yaml::to_string(&doc).context("Failed to serialize config.yaml")
+    };
+    let config = serde_yaml::to_string(&doc).context("Failed to serialize config.yaml")?;
+    Ok((config, pinned))
 }
 
-fn absolute_path_value(path: &Path) -> Result<Value> {
-    let absolute = std::path::absolute(path)
-        .with_context(|| format!("Failed to resolve {}", path.display()))?;
-    let text = absolute
+fn absolute_path(path: &Path) -> Result<PathBuf> {
+    std::path::absolute(path).with_context(|| format!("Failed to resolve {}", path.display()))
+}
+
+fn path_value(path: &Path) -> Result<Value> {
+    let text = path
         .to_str()
-        .with_context(|| format!("{} is not UTF-8", absolute.display()))?;
+        .with_context(|| format!("{} is not UTF-8", path.display()))?;
     Ok(Value::from(text))
 }
 
@@ -2251,6 +2262,66 @@ capabilities:
                 std::env::current_dir().unwrap().join("pw").to_str()
             );
             assert!(config.get("vault_password_file").is_none(), "{config:?}");
+        }
+
+        #[test]
+        #[serial]
+        fn stage_local_leaves_out_a_password_file_kept_in_the_config_dir() {
+            let owner = Owner::new("stage-local-password-in-config");
+            let password_file = owner.config.path.join("vault-password");
+            owner.write("vault-password", "owner-password\n");
+            owner.write(
+                CONFIG_FILE_NAME,
+                &format!(
+                    "model: openai:gpt-4o\nvault_password_file: '{}'\n",
+                    password_file.display()
+                ),
+            );
+
+            owner.stage();
+
+            assert!(
+                !owner.staged().join("vault-password").exists(),
+                "{:?}",
+                names(&owner.staged())
+            );
+            assert!(owner.staged().join("memory").join("m.md").is_file());
+            let pinned = owner.pinned_password_file();
+            assert!(pinned.is_absolute(), "{}", pinned.display());
+            assert_eq!(fs::read_to_string(pinned).unwrap(), "owner-password\n");
+        }
+
+        #[test]
+        #[serial]
+        fn stage_local_leaves_out_a_provider_password_file_in_a_config_subdir() {
+            let owner = Owner::new("stage-local-password-in-subdir");
+            owner.write("secrets/pw", "owner-password\n");
+            owner.write("secrets/notes.md", "kept\n");
+            let spelled = owner
+                .config
+                .path
+                .join("memory")
+                .join("..")
+                .join("secrets")
+                .join("pw");
+            owner.write(
+                CONFIG_FILE_NAME,
+                &format!(
+                    "model: openai:gpt-4o\nsecrets_provider:\n  type: local\n  password_file: '{}'\n",
+                    spelled.display()
+                ),
+            );
+
+            owner.stage();
+
+            assert_eq!(names(&owner.staged().join("secrets")), ["notes.md"]);
+            let pinned = PathBuf::from(
+                owner.staged_config()["secrets_provider"]["password_file"]
+                    .as_str()
+                    .unwrap(),
+            );
+            assert!(pinned.is_absolute(), "{}", pinned.display());
+            assert_eq!(fs::read_to_string(pinned).unwrap(), "owner-password\n");
         }
 
         #[test]
