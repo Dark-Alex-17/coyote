@@ -32,7 +32,7 @@ use crate::mesh::message::{
 use crate::mesh::node::MeshSlot;
 use crate::mesh::pending::{
     CorrelationKind, EscalationClass, INBOUND_RECORD_VERSION, InboundKind, InboundRecord,
-    InboundStore, PENDING_RECORD_VERSION, PendingRecord, PendingState,
+    InboundStore, PENDING_RECORD_VERSION, PendingRecord, PendingState, SentBy,
 };
 use crate::mesh::request::{ACCESS_PATH, DispatchError};
 use crate::mesh::snapshot::MeshSnapshot;
@@ -1425,6 +1425,7 @@ fn the_requester_collects_the_decision_under_the_access_id() -> Result<(), Strin
             state: PendingState::Open,
             reply: None,
             kind: CorrelationKind::Ask,
+            sent_by: SentBy::Human,
         })
         .map_err(|err| err.to_string())?;
 

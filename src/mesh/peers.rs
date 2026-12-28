@@ -658,6 +658,11 @@ impl PeerTable {
         self.inner.lock().values().cloned().collect()
     }
 
+    /// How many rows `keep` picks, read under the lock without copying the table.
+    pub(crate) fn count_matching(&self, mut keep: impl FnMut(&PeerRecord) -> bool) -> usize {
+        self.inner.lock().values().filter(|peer| keep(peer)).count()
+    }
+
     /// Exact-key lookup; keys are the lower-hex the transport's to_hex_string produces.
     pub(crate) fn get(&self, destination_hash: &str) -> Option<PeerRecord> {
         self.inner.lock().get(destination_hash).cloned()
@@ -1572,6 +1577,19 @@ mod tests {
         assert!(record.is_stale(seen + PEER_STALE_AFTER));
         assert!(record.is_stale(seen + PEER_TTL));
         assert!(!record.is_stale(seen - Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn count_matching_counts_the_rows_it_is_asked_about() {
+        let (table, _tmp) = table("peers-count");
+        let seen = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
+        table.observe(sighting("a", Some("Alex")), seen);
+        table.observe(sighting("b", None), seen);
+        table.observe(sighting("c", Some("Cy")), seen);
+
+        assert_eq!(table.count_matching(|_| true), 3);
+        assert_eq!(table.count_matching(|peer| peer.display_name.is_some()), 2);
+        assert_eq!(table.count_matching(|_| false), 0);
     }
 
     #[test]

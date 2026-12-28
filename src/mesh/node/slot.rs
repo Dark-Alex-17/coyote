@@ -467,7 +467,6 @@ impl MeshSlot {
         self.brief_board.set_user_brief(text, self, &self.hooks);
     }
 
-    #[cfg(test)]
     pub(crate) fn user_brief(&self) -> Option<Arc<String>> {
         self.brief_board.user_brief()
     }
@@ -605,43 +604,32 @@ impl MeshSlot {
     /// flood heavy enough to fill the queue skip the driver's rate limiter. `false` only
     /// for that drop.
     pub(crate) fn push_idle(&self, note: IdleNotify) -> bool {
-        self.push_idle_marked(note, |notification| notification)
+        self.push_idle_marked(note, crate::mesh::idle::NoticeMark::Plain)
     }
 
     /// `push_idle` for the line saying the envoy put a peer's question to the human,
-    /// with `answer` the command that answers it, if any. With no driver the line keeps
-    /// that mark and the command on its way to the sink, which shows it as needing an
-    /// answer; a driver coalesces it as the plain message line it is.
+    /// with `answer` the command that answers it, if any. The line keeps that mark and
+    /// the command on its way to the sink, which shows it as needing an answer; a driver
+    /// neither folds nor rate-limits it.
     pub(crate) fn push_idle_escalation(
         &self,
         note: IdleNotify,
         answer: Option<NoticeText>,
     ) -> bool {
-        self.push_idle_marked(note, |notification| {
-            let notification = notification.escalated();
-            match answer {
-                Some(answer) => notification.with_next_step(answer),
-                None => notification,
-            }
-        })
+        self.push_idle_marked(note, crate::mesh::idle::NoticeMark::Escalation(answer))
     }
 
     /// `push_idle` for a line repeating what another line already put to the human.
-    /// With no driver it reaches the sink marked log-only; a driver coalesces it as
-    /// any other line.
+    /// It reaches the sink marked log-only; a driver coalesces it as any other line.
     fn push_idle_log_only(&self, note: IdleNotify) -> bool {
-        self.push_idle_marked(note, Notification::log_only)
+        self.push_idle_marked(note, crate::mesh::idle::NoticeMark::LogOnly)
     }
 
-    fn push_idle_marked(
-        &self,
-        note: IdleNotify,
-        mark: impl FnOnce(Notification) -> Notification,
-    ) -> bool {
+    fn push_idle_marked(&self, note: IdleNotify, mark: crate::mesh::idle::NoticeMark) -> bool {
         match self.idle.load_full() {
-            Some(sink) => sink.push(note).is_ok(),
+            Some(sink) => sink.push_marked(note, mark).is_ok(),
             None => {
-                self.notify(mark(Notification::new(note.source, note.text)));
+                self.notify(mark.apply(Notification::new(note.source, note.text)));
                 true
             }
         }
@@ -825,6 +813,7 @@ impl MeshSlot {
             state: PendingState::Open,
             reply: None,
             kind: open.kind,
+            sent_by: open.sent_by,
         })
     }
 
@@ -843,6 +832,7 @@ impl MeshSlot {
         destination: &str,
         identity: &str,
         out: &OutboundPeer,
+        sent_by: SentBy,
         now: SystemTime,
     ) {
         if out.kind != PeerKind::Message || out.in_reply_to.is_some() {
@@ -850,6 +840,7 @@ impl MeshSlot {
         }
         let opened = self.open_correlation(CorrelationOpen {
             kind: CorrelationKind::Message,
+            sent_by,
             destination,
             identity,
             id: &out.id,
@@ -893,7 +884,13 @@ impl MeshSlot {
             Some(TrackedOpen::Message {
                 destination,
                 identity,
-            }) => self.open_message_correlation(destination, identity, send.out, SystemTime::now()),
+            }) => self.open_message_correlation(
+                destination,
+                identity,
+                send.out,
+                send.sent_by,
+                SystemTime::now(),
+            ),
             Some(TrackedOpen::Required(open)) => self.open_correlation(open)?,
             None => {}
         }

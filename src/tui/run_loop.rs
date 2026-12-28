@@ -1,15 +1,15 @@
 use super::command_timing::{self, Timing};
 use super::context::{self, SAVED_SESSION_LINE};
 use super::control::{
-    TurnOutcome, spawn_control_request, spawn_detached_run, spawn_exit, spawn_popup_run,
-    spawn_run_now, spawn_steer_turn, spawn_turn,
+    TurnOutcome, spawn_control_request, spawn_core_run, spawn_detached_run, spawn_exit,
+    spawn_popup_run, spawn_run_now, spawn_steer_turn, spawn_turn,
 };
 use super::events::SystemClock;
 use super::lend::{OwnerGuard, TtyHandles, remember_tty};
 use super::mesh_host::{MESH_SHUTDOWN_BUDGET, MeshHost};
 use super::pager::session_entries;
 use super::popups::Popup;
-use super::popups::run::{PopupJob, PopupRun, RunId};
+use super::popups::run::{CoreJob, PopupJob, PopupRun, RunId};
 use super::queued::{QueuedLine, carry_over, reconcile_queue, take_user_messages};
 use super::rewind::apply_rewind;
 use super::run_now::{CommandOutput, replay_deferred};
@@ -133,13 +133,13 @@ async fn join(task: &mut Option<Task>) -> Done {
 /// again only when the context comes back: a config reloaded inside a
 /// running turn reaches an action started during that turn as the
 /// earlier app state.
-struct DetachedDeps {
+pub(super) struct DetachedDeps {
     app: Arc<AppState>,
     prompter: Arc<dyn Prompter>,
 }
 
 impl DetachedDeps {
-    fn of(ctx: &RequestContext) -> Self {
+    pub(super) fn of(ctx: &RequestContext) -> Self {
         Self {
             app: Arc::clone(&ctx.app),
             prompter: Arc::clone(&ctx.prompter),
@@ -148,9 +148,9 @@ impl DetachedDeps {
 }
 
 /// A pop-up action running without the context, beside any turn.
-struct DetachedRun {
-    id: RunId,
-    handle: JoinHandle<TurnOutcome>,
+pub(super) struct DetachedRun {
+    pub(super) id: RunId,
+    pub(super) handle: JoinHandle<TurnOutcome>,
 }
 
 async fn join_detached(
@@ -487,6 +487,35 @@ pub(super) fn start_idle_steer(
     ))
 }
 
+/// Starts core `job` for action `id` beside any turn, unless coyote is
+/// exiting. It runs on `deps`, taken again from `ctx` when the context is
+/// idle, and spells its text in that state's prefix.
+pub(super) fn start_core_run(
+    app: &mut App,
+    ctx: Option<&RequestContext>,
+    deps: &mut DetachedDeps,
+    id: RunId,
+    job: CoreJob,
+    quit_requested: bool,
+    ui: UnboundedSender<UiMsg>,
+) -> Option<DetachedRun> {
+    if app.detached_run_refused(id, quit_requested) {
+        return None;
+    }
+    if let Some(ctx) = ctx {
+        *deps = DetachedDeps::of(ctx);
+    }
+    let handle = spawn_core_run(
+        Arc::clone(&deps.app),
+        Arc::clone(&deps.prompter),
+        id,
+        job,
+        deps.app.config.command_prefix,
+        ui,
+    );
+    Some(DetachedRun { id, handle })
+}
+
 /// Hands the live context the settings the snapshot took during the
 /// turn, then refreshes what the screen shows of them. Runs on an
 /// interrupted turn too: the settings are the user's, not the turn's.
@@ -652,6 +681,7 @@ enum Step {
     Input(Option<std::io::Result<crossterm::event::Event>>),
     Msg(Option<UiMsg>),
     Frame,
+    Tick,
     /// Boxed: the context rides back inside the join result.
     Work(Box<Done>),
     /// A command that ran beside the turn finished; boxed for the same
@@ -1405,10 +1435,17 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
     let mut held_back: Vec<QueuedLine> = Vec::new();
     let mut stopping = false;
     loop {
+        let tick_due = app.popup_tick_deadline();
         let step = tokio::select! {
             event = stream.as_mut().expect("the event stream is renewed in place").next() => Step::Input(event),
             msg = rx.recv() => Step::Msg(msg),
             _ = app.frames.next_frame() => Step::Frame,
+            _ = async {
+                match tick_due {
+                    Some(due) => tokio::time::sleep_until(due.into()).await,
+                    None => std::future::pending().await,
+                }
+            } => Step::Tick,
             // A turn that ends while a setting typed during it is still
             // being checked, or waits behind another command to be, is
             // joined once the check is in: the line held behind the turn
@@ -1480,8 +1517,11 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                     )),
                 };
             }
-            Step::Input(Some(Ok(event))) => {
-                let command = app.handle_input(events::classify(event));
+            step @ (Step::Input(Some(Ok(_))) | Step::Tick) => {
+                let command = match step {
+                    Step::Input(Some(Ok(event))) => app.handle_input(events::classify(event)),
+                    _ => app.popup_tick(),
+                };
                 match command {
                     Some(Command::Submit(line, images)) => {
                         if let Some(ctx) = ctx.take() {
@@ -1663,6 +1703,22 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                                 tx.clone(),
                             );
                             detached = Some(DetachedRun { id, handle });
+                        }
+                    }
+                    Some(Command::RunPopup(PopupRun {
+                        id,
+                        job: PopupJob::Core(job),
+                    })) => {
+                        if let Some(run) = start_core_run(
+                            app,
+                            ctx.as_ref(),
+                            &mut detached_deps,
+                            id,
+                            job,
+                            quit_requested,
+                            tx.clone(),
+                        ) {
+                            detached = Some(run);
                         }
                     }
                     Some(Command::RunPopup(run)) => match ctx.take() {

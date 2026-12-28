@@ -124,6 +124,7 @@ pub struct AppConfig {
     pub tui_chart_height: u16,
     pub tui_chart_hint: bool,
     pub tui_command_hints: bool,
+    pub tui_mesh_card_refresh_minutes: u32,
     pub tui_composer_markdown: bool,
     pub auto_expand_thinking: bool,
     pub left_prompt: Option<String>,
@@ -250,6 +251,7 @@ impl Default for AppConfig {
             tui_chart_height: 12,
             tui_chart_hint: false,
             tui_command_hints: true,
+            tui_mesh_card_refresh_minutes: 5,
             tui_composer_markdown: true,
             auto_expand_thinking: false,
             left_prompt: None,
@@ -377,6 +379,7 @@ impl AppConfig {
             tui_chart_height: config.tui_chart_height,
             tui_chart_hint: config.tui_chart_hint,
             tui_command_hints: config.tui_command_hints,
+            tui_mesh_card_refresh_minutes: config.tui_mesh_card_refresh_minutes,
             tui_composer_markdown: config.tui_composer_markdown,
             auto_expand_thinking: config.auto_expand_thinking,
             left_prompt: config.left_prompt,
@@ -799,6 +802,11 @@ impl AppConfig {
         if let Some(Some(v)) = super::read_env_bool(&get_env_name("tui_command_hints")) {
             self.tui_command_hints = v;
         }
+        if let Some(Some(v)) =
+            super::read_env_value::<u32>(&get_env_name("tui_mesh_card_refresh_minutes"))
+        {
+            self.tui_mesh_card_refresh_minutes = v;
+        }
         if let Some(Some(v)) = super::read_env_bool(&get_env_name("tui_composer_markdown")) {
             self.tui_composer_markdown = v;
         }
@@ -887,6 +895,29 @@ mod tests {
 
     fn cached_editor() -> Option<String> {
         super::super::EDITOR.get().cloned().flatten()
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn load_envs_overrides_tui_mesh_card_refresh_minutes() {
+        let env_name = get_env_name("tui_mesh_card_refresh_minutes");
+        assert_eq!(env_name, "COYOTE_TUI_MESH_CARD_REFRESH_MINUTES");
+        let mut app = AppConfig::default();
+
+        let off = crate::testing::EnvVarGuard::set(&env_name, "0");
+        app.load_envs();
+        assert_eq!(app.tui_mesh_card_refresh_minutes, 0);
+        drop(off);
+
+        let slow = crate::testing::EnvVarGuard::set(&env_name, "15");
+        app.load_envs();
+        assert_eq!(app.tui_mesh_card_refresh_minutes, 15);
+        drop(slow);
+
+        let _unset = crate::testing::EnvVarGuard::unset(&env_name);
+        app.tui_mesh_card_refresh_minutes = 2;
+        app.load_envs();
+        assert_eq!(app.tui_mesh_card_refresh_minutes, 2);
     }
 
     #[test]

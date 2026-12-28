@@ -18,28 +18,7 @@ set -euo pipefail
 # Needs vhs, ttyd, ffmpeg, gifsicle and python3 on PATH, and the release binary
 # from `cargo build --release`. The agents--sql and agents--conversation-starters
 # tapes also need sqlite3, and the rag--git-loader and macros--macros tapes
-# need git. The tools--prompt-modal tape needs jq, and the mesh--* tapes need
-# rnsd from Reticulum and lsof.
-#
-# A mesh--* tape starts an rnsd of its own on free loopback ports, with
-# transport off and no interfaces, so nothing reaches your LAN or your rnsd,
-# and its config at /tmp/demo/.reticulum. It also starts a hidden peer
-# session (mesh_peer.py) on the demo config dir, so the two are sessions of
-# one user, with a mock model of its own that has no replies scripted. The
-# tape's scenario holds a "peer" object: the peer's "session" name, the
-# "trigger" text the filmed session must draw first, and the "send" line the
-# peer then types. The tape fails when the peer never joins or never sends,
-# when its mock got a request, or when that rnsd ignored SIGTERM or left a
-# process behind.
-# The peer starts once the filmed session draws "Joined the mesh as ". The
-# TUI moves the cursor over the space between words, so the peer never sees
-# that text there: a TUI tape names one word drawn after its join, such as
-# "Joined", in the peer's optional "start_after", and its trigger is one word
-# too.
-# The mesh block of the config is written here, so a mesh tape cannot set
-# mesh keys in the scenario's "config"; its optional "mesh" string holds
-# them instead, as YAML lines that go under mesh: as they stand, such as
-# "steering:\n  enabled: true\n".
+# need git. The tools--prompt-modal tape needs jq.
 #
 # Each tape runs against a scripted model (mock_llm.py replaying
 # scenarios/<tape>.json) with HOME set to a fresh /tmp/demo, the config dir at
@@ -88,6 +67,21 @@ set -euo pipefail
 # such as demo or a customer name, is not checked, with a warning. The tapes
 # with copy in their name run `.copy`, which writes to the system clipboard;
 # on macOS a text clipboard is restored afterwards.
+#
+# A tape whose scenario has a "peer" object is a mesh tape and needs rnsd on
+# PATH. It gets a private rnsd with no interfaces on free loopback ports, so
+# the filmed session can meet only the demo peer, never the real mesh or a
+# LAN neighbour. The peer is a second Coyote REPL that mesh_peer.py drives
+# through the scenario's peer steps while vhs films, with its own config dir
+# and identity under /tmp/demo/.demo/peer, and its own mock model when the
+# peer object has replies. Both sessions use demo names only. The tape fails
+# when the peer's log lacks its closing done line, and that log is scanned
+# for leaks like screen.log. The recorder writes both sessions' mesh blocks,
+# so a mesh tape's scenario may not set mesh: in its config. A peer object
+# with "same_user": true runs the peer on the filmed session's config and
+# cache dirs instead, as another session of the same user, with no replies of
+# its own. A scenario's "mesh" string adds YAML lines under the filmed
+# session's mesh block; only a steering: block may be set there.
 
 # Only builtins run before the tool check below, so --help and argument
 # errors work with nothing on PATH.
@@ -105,20 +99,11 @@ usage() {
   echo "Usage: $0 [--wiki <wiki dir>] [tape names...]"
   echo
   echo "Mesh tapes: a tape named mesh--<name> films the TUI and mesh--<name>--repl"
-  echo "the REPL, both written to <wiki dir>/images/mesh/. Each runs an rnsd of its"
-  echo "own (rnsd must be on PATH) on free loopback ports with no interfaces, and a"
-  echo "hidden peer session of the same user. The scenario's \"peer\" object gives the"
-  echo "peer's \"session\" name, the \"trigger\" text the filmed session must show, and"
-  echo "the \"send\" line the peer types then, such as"
-  echo "  .mesh messaging send <filmed session> --yes \"<text>\""
-  echo "The peer starts once the filmed session shows \"Joined the mesh as \", or the"
-  echo "peer's optional \"start_after\" text. The TUI draws each word apart, so a TUI"
-  echo "tape sets \"start_after\" to one word, such as \"Joined\", and its trigger"
-  echo "is one word too."
-  echo "An optional \"mesh\" string in the scenario holds more YAML lines for the"
-  printf '%s\n' "mesh: block, such as \"steering:\\n  enabled: true\\n\"."
-  echo "Start the filmed session with --session, and have the tape wait for what"
-  echo "the peer's message causes."
+  echo "the REPL. A scenario with a \"peer\" object runs an rnsd of its own (rnsd must"
+  echo "be on PATH) and a hidden peer session that plays the object's \"steps\", such"
+  echo "as {\"send\": \".mesh messaging send {ada} --yes \\\"<text>\\\"\"}. With"
+  echo "\"same_user\": true the peer is another session of the filmed user. A"
+  echo "\"mesh\" string in the scenario adds a steering: block to the mesh config."
   echo
   echo "Tapes:"
   for tape in "$here"/tapes/*.tape; do
@@ -130,6 +115,48 @@ usage() {
 die() {
   echo "record.sh: $*" >&2
   exit 1
+}
+
+# True when the JSON object in file $1 has key $2, and in it key $3 and so on.
+# A file that is not JSON stops the run instead of reading as a missing key,
+# which would record a mesh tape as a plain one.
+has_key() {
+  local rc=0
+  python3 - "$@" << 'EOF' || rc=$?
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        data = json.load(f)
+except ValueError:
+    sys.exit(2)
+for key in sys.argv[2:]:
+    if not isinstance(data, dict) or key not in data:
+        sys.exit(1)
+    data = data[key]
+EOF
+  [[ $rc -ne 2 ]] || die "$1 is not valid JSON; python3 -m json.tool $1 shows where"
+  return "$rc"
+}
+
+# True when the peer object of scenario file $1 has "same_user": true.
+same_user_peer() {
+  python3 - "$1" << 'EOF'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    peer = json.load(f).get("peer")
+sys.exit(0 if isinstance(peer, dict) and peer.get("same_user") is True else 1)
+EOF
+}
+
+# True when the config lines of scenario file $1 set top-level key $2, which
+# write_config would let replace the block written for that key.
+config_sets() {
+  python3 - "$@" << 'EOF'
+import json, re, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    config = json.load(f).get("config", "")
+sys.exit(0 if re.search(rf"^{re.escape(sys.argv[2])}:", config, re.M) else 1)
+EOF
 }
 
 names=()
@@ -174,9 +201,16 @@ for name in "${names[@]}"; do
   [[ -f "$here/tapes/$name.tape" ]] || die "no tape named $name"
   [[ -f "$here/scenarios/$name.json" ]] || die "no scenario for $name"
   [[ $name != runs--* ]] || command -v lsof > /dev/null || die "lsof is not on PATH"
-  if [[ $name == mesh--* ]]; then
-    command -v rnsd > /dev/null || die "rnsd is not on PATH"
-    command -v lsof > /dev/null || die "lsof is not on PATH"
+  if has_key "$here/scenarios/$name.json" peer; then
+    command -v rnsd > /dev/null \
+      || die "rnsd is not on PATH for $name; bash scripts/mesh-relay.sh --no-service installs it"
+    if config_sets "$here/scenarios/$name.json" mesh; then
+      die "the scenario of mesh tape $name sets mesh: in its config, which would take its sessions off the demo rnsd; drop it"
+    fi
+    if same_user_peer "$here/scenarios/$name.json" \
+      && has_key "$here/scenarios/$name.json" peer replies; then
+      die "the same-user peer of mesh tape $name has replies, but it runs on the filmed session's config and model; drop them"
+    fi
   fi
 done
 
@@ -189,120 +223,63 @@ mkdir -m 700 "$lock" 2> /dev/null \
 
 run=""
 current=""
-mock_pids=()
-mock_dirs=()
-rnsd_pid=""
-rnsd_port=""
-rnsd_killed=""
+mock_pid=""
+mock_killed=""
 peer_pid=""
-peer_args=""
-# The mocks and peer helper the current tape started, kept after they are
-# stopped so tape_leftovers can check that none survived.
-tape_pids=""
+peer_mock_pid=""
+peer_mock_killed=""
+rnsd_pid=""
 daemon_pids=()
 daemon_killed=""
 held_by=""
 saved_clipboard=""
 
-# A mock that needs SIGKILL never logs its unused replies, so a mock.killed
-# file next to its log makes check_mock_log refuse the log instead of passing
-# it. It is written from whether the mock outlived the grace period, because
-# kill -9 also succeeds on a mock that exited and has not been reaped yet.
-stop_mocks() {
-  local i pid _
-  for ((i = 0; i < ${#mock_pids[@]}; i++)); do
-    pid="${mock_pids[i]}"
-    kill "$pid" 2> /dev/null || true
-    for _ in $(seq 30); do
-      kill -0 "$pid" 2> /dev/null || break
-      sleep 0.1
-    done
-    if kill -0 "$pid" 2> /dev/null; then
-      touch "${mock_dirs[i]}/mock.killed"
-      kill -9 "$pid" 2> /dev/null || true
-    fi
-    wait "$pid" 2> /dev/null || true
-  done
-  mock_pids=()
-  mock_dirs=()
-}
-
-# Stops the rnsd a mesh tape started. The pid is signalled only while its
-# command line still ends in rnsd --config with the tape's config dir, so an
-# rnsd of yours is never touched. rnsd_killed is set like mock.killed.
-stop_rnsd() {
-  local args _
-  [[ -n "$rnsd_pid" ]] || return 0
-  args="$(ps -o args= -p "$rnsd_pid" 2> /dev/null)" || args=""
-  if [[ "$args" == *"rnsd --config $demo/.reticulum" ]]; then
-    kill "$rnsd_pid" 2> /dev/null || true
-    for _ in $(seq 50); do
-      kill -0 "$rnsd_pid" 2> /dev/null || break
-      sleep 0.1
-    done
-    if kill -0 "$rnsd_pid" 2> /dev/null; then
-      rnsd_killed=1
-      kill -9 "$rnsd_pid" 2> /dev/null || true
-    fi
-  fi
-  wait "$rnsd_pid" 2> /dev/null || true
-  rnsd_pid=""
-}
-
-# Prints the pid and command line of every process still running with the
-# tape's rnsd config dir, one per line.
-rnsd_leftovers() {
-  local pids
-  pids="$(pgrep -f "rnsd --config $demo/.reticulum" | paste -sd , -)" || pids=""
-  [[ -z "$pids" ]] || ps -o pid=,args= -p "$pids" 2> /dev/null | sed 's/^ *//'
-}
-
-# Prints the pid of every process whose command line is exactly the peer
-# REPL's. The comparison is literal because that line is not a safe regex.
-peer_pids() {
-  local pid args
-  [[ -n "$peer_args" ]] || return 0
-  ps -axo pid=,args= | while read -r pid args; do
-    [[ "$args" != "$peer_args" ]] || echo "$pid"
-  done
-}
-
-# Prints the pid and command line of every process of the tape still
-# running, one per line: its mocks, its peer helper and peer REPL, and
-# anything on its rnsd config dir.
-tape_leftovers() {
-  local pid args
-  for pid in $tape_pids; do
-    args="$(ps -o args= -p "$pid" 2> /dev/null)" || continue
-    [[ "$args" != *"$here/mock_llm.py "* && "$args" != *"$here/mesh_peer.py "* ]] \
-      || echo "$pid $args"
-  done
-  for pid in $(peer_pids); do
-    echo "$pid $peer_args"
-  done
-  rnsd_leftovers
-}
-
-# Stops the hidden peer of a mesh tape and returns mesh_peer.py's exit
-# status. mesh_peer.py quits its REPL on SIGTERM; if mesh_peer.py itself
-# needs SIGKILL, that REPL is killed by its exact command line, which no
-# Coyote of yours has.
-stop_peer() {
-  local rc=0 pid _
-  [[ -n "$peer_pid" ]] || return 0
-  kill "$peer_pid" 2> /dev/null || true
-  for _ in $(seq 100); do
-    kill -0 "$peer_pid" 2> /dev/null || break
+# Sends SIGTERM to pid $1, gives it $2 tenths of a second, then SIGKILLs it.
+# Returns 1 when it had to, judged by whether it outlived the grace period,
+# because kill -9 also succeeds on a process that exited and has not been
+# reaped yet.
+stop_pid() {
+  local pid="$1" killed=0 _
+  kill "$pid" 2> /dev/null || true
+  for _ in $(seq "$2"); do
+    kill -0 "$pid" 2> /dev/null || break
     sleep 0.1
   done
-  kill -9 "$peer_pid" 2> /dev/null || true
-  wait "$peer_pid" 2> /dev/null || rc=$?
-  peer_pid=""
-  for pid in $(peer_pids); do
+  if kill -0 "$pid" 2> /dev/null; then
+    killed=1
     kill -9 "$pid" 2> /dev/null || true
-    rc=1
-  done
-  return "$rc"
+  fi
+  wait "$pid" 2> /dev/null || true
+  return "$killed"
+}
+
+# A mock that needs SIGKILL never logs its unused replies, so mock_killed
+# makes check_mock_log refuse the log instead of passing it.
+stop_mock() {
+  if [[ -n "$mock_pid" ]]; then
+    stop_pid "$mock_pid" 30 || mock_killed=1
+    mock_pid=""
+  fi
+}
+
+# The peer goes first, so it leaves the mesh while rnsd still carries its
+# goodbye, and rnsd before the peer's mock. mesh_peer.py waits up to 30 s
+# for a prompt to type .exit at, then up to 15 s for Coyote to quit, so its
+# grace of 50 s covers that worst case and leaves it time to log why. A peer
+# that needed SIGKILL never writes its done line, so record fails the tape.
+stop_mesh() {
+  if [[ -n "$peer_pid" ]]; then
+    stop_pid "$peer_pid" 500 || true
+    peer_pid=""
+  fi
+  if [[ -n "$rnsd_pid" ]]; then
+    stop_pid "$rnsd_pid" 50 || true
+    rnsd_pid=""
+  fi
+  if [[ -n "$peer_mock_pid" ]]; then
+    stop_pid "$peer_mock_pid" 30 || peer_mock_killed=1
+    peer_mock_pid=""
+  fi
 }
 
 # Stops the runs daemon a tape started under $demo, so no run outlives the
@@ -311,7 +288,7 @@ stop_peer() {
 # binary's --runs-daemon, so a daemon of yours is never touched. Returns 1
 # when something still holds the runs dir open, which catches a daemon left
 # running and the orphaned children of a killed one, and names those
-# processes in held_by. daemon_killed works like rnsd_killed.
+# processes in held_by. daemon_killed works like mock_killed.
 stop_daemon() {
   local runs="$demo/.cache/coyote/runs" pid args file pgid pids _
   held_by=""
@@ -356,18 +333,13 @@ stop_daemon() {
 
 # Runs on every exit, so no step may stop it before the lock is removed.
 cleanup() {
-  local rc=$? leftover
+  local rc=$?
   set +e
   if [[ -n "$current" ]] && ! stop_daemon; then
     echo "record.sh: a process still holds $demo/.cache/coyote/runs open: ${held_by:-unknown}" >&2
   fi
-  stop_peer
-  stop_mocks
-  stop_rnsd
-  if [[ -n "$current" ]]; then
-    leftover="$(tape_leftovers)"
-    [[ -z "$leftover" ]] || echo "record.sh: still running from $current: ${leftover//$'\n'/; }" >&2
-  fi
+  stop_mesh
+  stop_mock
   # Removed before a failed run's dir is kept, so your clipboard never
   # stays behind in /tmp.
   if [[ -n "$saved_clipboard" ]]; then
@@ -408,134 +380,144 @@ if [[ " ${names[*]} " == *copy* ]] && command -v pbpaste > /dev/null; then
   fi
 fi
 
+# Starts mock_llm.py on scenario file $2 with its port file and log in dir
+# $1, and puts its pid in the variable named $3 at once, so cleanup can stop
+# it even when it never reports its port. $4 names the mock in errors.
 start_mock() {
-  local dir="$1" scenario="$2" label="$3" pid _
-  env -i PATH="$PATH" HOME="$demo" python3 "$here/mock_llm.py" \
+  local dir="$1" scenario="$2" pid_var="$3" what="$4" _
+  python3 "$here/mock_llm.py" \
     --scenario "$scenario" \
     --port-file "$dir/port" \
     --log "$dir/mock.log" &
-  pid=$!
-  mock_pids+=("$pid")
-  mock_dirs+=("$dir")
-  tape_pids+=" $pid"
+  printf -v "$pid_var" '%s' "$!"
   for _ in $(seq 100); do
     [[ -s "$dir/port" ]] && return 0
-    kill -0 "$pid" 2> /dev/null || die "the mock model for $label exited"
+    kill -0 "$!" 2> /dev/null || die "$what exited"
     sleep 0.1
   done
-  die "the mock model for $label never reported its port"
+  die "$what never reported its port"
 }
 
-# A loopback TCP port nothing listens on yet. rnsd binds it a moment later,
-# so start_rnsd names the port should another program take it first.
-free_port() {
-  python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'
+# Prints $1 free loopback TCP ports, all different.
+free_ports() {
+  python3 - "$1" << 'EOF'
+import socket, sys
+socks = [socket.socket() for _ in range(int(sys.argv[1]))]
+for sock in socks:
+    sock.bind(("127.0.0.1", 0))
+print(" ".join(str(sock.getsockname()[1]) for sock in socks))
+EOF
 }
 
-# Starts the mesh tape's own rnsd and waits until it listens: a shared
-# instance on TCP, transport off and no interfaces, so the two sessions reach
-# only each other. Its config dir is $demo/.reticulum, the one Coyote reads
-# rnsd's settings from with HOME at $demo.
+# Runs a shared instance of its own in dir $1 for the two demo sessions,
+# listening on loopback port $2 with its control port on $3. TCP is forced
+# because the sessions dial mesh.rnsd.port, and on Linux rnsd would
+# otherwise share over an abstract socket. With no interfaces and no
+# transport, nothing but the two sessions can ever reach it.
+# A port that answers while rnsd is gone belongs to something else that took
+# it after free_ports, and the sessions must not join that.
 start_rnsd() {
-  local name="$1" dir="$demo/.reticulum" control _
-  rnsd_port="$(free_port)"
-  control="$(free_port)"
-  while [[ "$control" == "$rnsd_port" ]]; do
-    control="$(free_port)"
-  done
+  local dir="$1" port="$2" control="$3" _
   mkdir -p "$dir"
   cat > "$dir/config" << EOF
 [reticulum]
   enable_transport = No
   share_instance = Yes
   shared_instance_type = tcp
-  shared_instance_port = $rnsd_port
+  shared_instance_port = $port
   instance_control_port = $control
-  panic_on_interface_error = No
-
 [logging]
-  loglevel = 4
-
+  loglevel = 2
 [interfaces]
 EOF
-  env -i PATH="$(pinned_path python3)" HOME="$demo" "$(command -v rnsd)" --config "$dir" \
-    > "$demo/.demo/rnsd.log" 2>&1 &
+  rnsd --config "$dir" > "$dir/rnsd.log" 2>&1 &
   rnsd_pid=$!
   for _ in $(seq 100); do
-    kill -0 "$rnsd_pid" 2> /dev/null || die "rnsd for $name exited (see $run/$name/.demo/rnsd.log)"
-    if lsof -nP -a -p "$rnsd_pid" -iTCP:"$rnsd_port" -sTCP:LISTEN > /dev/null 2>&1 \
-      && lsof -nP -a -p "$rnsd_pid" -iTCP:"$control" -sTCP:LISTEN > /dev/null 2>&1; then
+    if (: < "/dev/tcp/127.0.0.1/$port") 2> /dev/null; then
+      kill -0 "$rnsd_pid" 2> /dev/null \
+        || die "127.0.0.1:$port answers, but the demo rnsd for $current exited (see $run/$current/.demo/rnsd/rnsd.log)"
       return 0
     fi
+    kill -0 "$rnsd_pid" 2> /dev/null || die "the demo rnsd for $current exited (see $run/$current/.demo/rnsd/rnsd.log)"
     sleep 0.1
   done
-  die "rnsd for $name never listened on ports $rnsd_port and $control"
+  die "the demo rnsd for $current never listened on 127.0.0.1:$port (see $run/$current/.demo/rnsd/rnsd.log)"
 }
 
-# Gives the demo config the mesh block for the tape's rnsd, with the lines of
-# scenario $3's "mesh" string under it, and a peer client for the hidden
-# peer's mock model on port $2.
-write_mesh_config() {
-  local dir="$1" peer_port="$2" scenario="$3"
-  env -i PATH="$PATH" HOME="$demo" python3 - "$dir/config.yaml" "$peer_port" "$rnsd_port" "$scenario" << 'EOF'
+# Sets up mesh tape $1 in its meta dir $2: the rnsd both sessions join, the
+# peer's config in peer/ with its mock model when the peer object has
+# replies, and mesh.yaml, the mesh block of the filmed session's config.
+# Without replies the peer's client points at port 1, where the connection
+# is refused, so a peer step that asks the model fails loudly instead of
+# eating a reply of the filmed session's mock. The filmed session is always
+# ada on the mesh.
+setup_mesh() {
+  local name="$1" meta="$2" scenario="$here/scenarios/$1.json" peer="$2/peer"
+  local ports rnsd_port control_port model_port=1
+  ports="$(free_ports 2)"
+  read -r rnsd_port control_port <<< "$ports"
+  start_rnsd "$meta/rnsd" "$rnsd_port" "$control_port"
+  mkdir -p "$peer/config" "$peer/cache"
+  write_mesh_blocks "$scenario" "$peer/scenario.json" "$meta/mesh.yaml" "$rnsd_port"
+  # A same-user peer runs on the filmed session's config, so it has none here.
+  same_user_peer "$scenario" && return 0
+  if has_key "$scenario" peer replies; then
+    start_mock "$peer" "$peer/scenario.json" peer_mock_pid "the peer's mock model for $name"
+    model_port="$(cat "$peer/port")"
+  fi
+  write_config "$peer/config" "$model_port" "$peer/scenario.json"
+}
+
+# Writes the peer's own scenario $2 from tape scenario $1, with the peer's
+# display name and replies and config lines that set the peer's mesh block the
+# way a tape's scenario sets the filmed config, and mesh.yaml $3, the filmed
+# session's mesh block on rnsd port $4 with the scenario's "mesh" lines under
+# it.
+write_mesh_blocks() {
+  python3 - "$@" << 'EOF'
 import json, sys
-path, peer_port, rnsd_port, scenario = sys.argv[1:]
-peer = f"""  - type: openai-compatible
-    name: peer
-    api_base: 'http://127.0.0.1:{peer_port}/v1'
-    api_key: 'demo'
-    models:
-      - name: demo-model
-        max_input_tokens: 128000
-        supports_function_calling: true
-"""
-mesh = f"""mesh:
-  enabled: true
-  rnsd:
-    port: {rnsd_port}
-"""
+scenario, peer_scenario, mesh_yaml, port = sys.argv[1:]
 with open(scenario, encoding="utf-8") as f:
-    extra = json.load(f).get("mesh", "")
+    data = json.load(f)
+peer = data["peer"]
+config = (
+    "save_session: false\n"
+    "mesh:\n"
+    "  enabled: false\n"
+    "  announce: true\n"
+    f"  display_name: {json.dumps(peer.get('name', 'ben'))}\n"
+    f"  rnsd: {{port: {port}}}\n"
+)
+with open(peer_scenario, "w", encoding="utf-8") as f:
+    json.dump({"replies": peer.get("replies", []), "config": config}, f)
+extra = data.get("mesh", "")
 if not isinstance(extra, str):
     sys.exit(f"{scenario}: \"mesh\" must be a string of YAML lines")
-mesh += "".join(f"  {line}\n" for line in extra.splitlines())
-with open(path, encoding="utf-8") as f:
-    text = f.read()
-if "\nclients:\n" not in text or "\nmesh:" in text:
-    sys.exit(f"{path} has no clients list to add the peer to, or a mesh block already")
-with open(path, "w", encoding="utf-8") as f:
-    f.write(text.replace("\nclients:\n", "\nclients:\n" + peer, 1) + mesh)
+keys = {line.split(":", 1)[0] for line in extra.splitlines() if line and not line[0].isspace()}
+if keys - {"steering"}:
+    sys.exit(f"{scenario}: \"mesh\" may set only a steering: block, not {', '.join(sorted(keys - {'steering'}))}")
+with open(mesh_yaml, "w", encoding="utf-8") as f:
+    f.write(
+        "mesh:\n"
+        '  display_name: "ada"\n'
+        f"  rnsd: {{port: {port}}}\n"
+        + "".join(f"  {line}\n" for line in extra.splitlines())
+    )
 EOF
 }
 
-# Prints the "peer" object's $2 from scenario $1, or $3 when given and the
-# object has no $2.
-peer_setting() {
-  python3 -c 'import json, sys
-peer = json.load(open(sys.argv[1]))["peer"]
-print(peer.get(sys.argv[2], sys.argv[3]) if sys.argv[3:] else peer[sys.argv[2]])' "$@" \
-    || die "${1##*/} has no peer.$2"
-}
-
-# Starts the hidden peer of a mesh tape, which joins the mesh once the filmed
-# session has.
 start_peer() {
-  local meta="$demo/.demo" scenario="$here/scenarios/$1.json" session trigger send start_after
-  session="$(peer_setting "$scenario" session)"
-  trigger="$(peer_setting "$scenario" trigger)"
-  send="$(peer_setting "$scenario" send)"
-  start_after="$(peer_setting "$scenario" start_after "Joined the mesh as ")"
-  peer_args="$binary --repl --session $session --model peer:demo-model"
-  (cd "$demo/work" && exec env -i PATH="$PATH" HOME="$demo" python3 "$here/mesh_peer.py" \
-    --log "$meta/peer.log" --status "$meta/peer.status" --watch "$meta/screen.log" \
-    --start-after "$start_after" --joined "Joined the mesh as " --prompt "$session) " \
-    --trigger "$trigger" --send "$send" --sent "Sent " -- \
-    env -i PATH="$(pinned_path git sqlite3 python3 jq)" HOME="$demo" TERM=xterm-256color \
-    LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 TZ=UTC SHELL=/bin/bash EDITOR=vi VISUAL=vi \
-    COYOTE_CONFIG_DIR="$conf" COYOTE_CACHE_DIR="$demo/.cache/coyote" \
-    "$binary" --repl --session "$session" --model peer:demo-model) 2> "$meta/peer.err" &
+  local name="$1" meta="$2" dirs=()
+  if same_user_peer "$here/scenarios/$name.json"; then
+    dirs=(--config-dir "$conf" --cache-dir "$demo/.cache/coyote")
+  fi
+  python3 "$here/mesh_peer.py" \
+    --binary "$binary" \
+    --dir "$meta/peer" \
+    --scenario "$here/scenarios/$name.json" \
+    --log "$meta/peer.log" \
+    ${dirs[@]+"${dirs[@]}"} &
   peer_pid=$!
-  tape_pids+=" $peer_pid"
 }
 
 write_script() {
@@ -701,8 +683,10 @@ pub fn render(doc: &[Block]) -> String {
 EOF
 }
 
+# $4, when given, is a file of config lines added before the scenario's, so
+# the scenario can still replace them.
 write_config() {
-  local dir="$1" port="$2" scenario="$3"
+  local dir="$1" port="$2" scenario="$3" extra="${4:-}"
   printf 'demo\n' > "$dir/vault-pass"
   chmod 600 "$dir/vault-pass"
   cat > "$dir/config.yaml" << EOF
@@ -739,6 +723,7 @@ enabled_tools:
 workspace_instructions: false
 memory: false
 EOF
+  [[ -z "$extra" ]] || cat "$extra" >> "$dir/config.yaml"
   # The scenario's config lines go last and replace any top-level key above
   # with the same name, dropping its whole block (the key line and the
   # indented or blank lines under it), so a scenario can override any setting.
@@ -1014,28 +999,24 @@ EOF
 }
 
 record() {
-  local name="$1" meta="$demo/.demo" held="" peer_failed="" leftover=""
+  local name="$1" meta="$demo/.demo" held="" mesh_yaml=""
   mkdir -m 700 "$demo" || die "could not create $demo for $name"
   [[ -O "$demo" && ! -L "$demo" ]] || die "$demo is not a directory of yours"
   current="$name"
   daemon_killed=""
-  rnsd_killed=""
-  tape_pids=""
-  peer_args=""
+  mock_killed=""
+  peer_mock_killed=""
   mkdir -p "$conf" "$demo/.cache/coyote" "$demo/work" "$meta" "$stage/$name"
   write_demo_tools "$conf"
   write_demo_agents "$conf"
   write_demo_project "$demo/work"
   write_launcher
-  start_mock "$meta" "$here/scenarios/$name.json" "$name"
-  write_config "$conf" "$(cat "$meta/port")" "$here/scenarios/$name.json"
-  if [[ $name == mesh--* ]]; then
-    start_rnsd "$name"
-    mkdir -p "$meta/peer"
-    printf '{"replies": []}\n' > "$meta/peer/scenario.json"
-    start_mock "$meta/peer" "$meta/peer/scenario.json" "the peer of $name"
-    write_mesh_config "$conf" "$(cat "$meta/peer/port")" "$here/scenarios/$name.json"
+  start_mock "$meta" "$here/scenarios/$name.json" mock_pid "the mock model for $name"
+  if has_key "$here/scenarios/$name.json" peer; then
+    setup_mesh "$name" "$meta"
+    mesh_yaml="$meta/mesh.yaml"
   fi
+  write_config "$conf" "$(cat "$meta/port")" "$here/scenarios/$name.json" "$mesh_yaml"
   fixtures "$name"
   cat "$here/settings.tape" "$here/tapes/$name.tape" > "$meta/run.tape"
   # The filmed shell gets only what vhs, ttyd and ffmpeg need and a HOME
@@ -1043,16 +1024,14 @@ record() {
   # environment can show in a gif.
   mkdir -p "$meta/home"
   touch "$meta/home/.bashrc" "$meta/home/.bash_profile" "$meta/home/.profile"
-  [[ $name != mesh--* ]] || start_peer "$name"
   echo "record.sh: recording $name"
+  [[ -z "$mesh_yaml" ]] || start_peer "$name" "$meta"
   (cd "$stage/$name" && env -i PATH="$(pinned_path vhs ttyd ffmpeg)" TERM=xterm-256color \
     LANG=en_US.UTF-8 HOME="$meta/home" vhs -q "$meta/run.tape") \
-    || die "vhs failed on $name (mock log: $run/$name/.demo/mock.log${peer_pid:+, peer errors: $run/$name/.demo/peer.err})"
+    || die "vhs failed on $name (mock log: $run/$name/.demo/mock.log)"
+  stop_mesh
   stop_daemon || held=1
-  stop_peer || peer_failed=1
-  stop_mocks
-  stop_rnsd
-  leftover="$(tape_leftovers)"
+  stop_mock
   mv "$demo" "$run/$name"
   current=""
   if [[ -n "$daemon_killed" ]]; then
@@ -1060,24 +1039,23 @@ record() {
   fi
   [[ -z "$held" ]] \
     || die "a process of $name still held its runs dir open after the daemon stopped: ${held_by:-unknown}"
-  [[ -z "$rnsd_killed" ]] || die "the rnsd of $name ignored SIGTERM and was killed"
-  [[ -z "$leftover" ]] || die "processes of $name outlived it: ${leftover//$'\n'/; }"
-  if [[ $name == mesh--* ]]; then
-    [[ -z "$peer_failed" ]] \
-      || die "the mesh peer of $name failed: $(cat "$run/$name/.demo/peer.err")"
-    grep -qx sent "$run/$name/.demo/peer.status" \
-      || die "the mesh peer of $name never sent its message (see $run/$name/.demo/peer.log)"
-    check_mock_log "the peer of $name" "$run/$name/.demo/peer"
+  check_mock_log "$name" "$run/$name/.demo/mock.log" "$mock_killed"
+  if [[ -n "$mesh_yaml" ]]; then
+    if [[ "$(tail -n 1 "$run/$name/.demo/peer.log" 2> /dev/null)" != "done" ]]; then
+      die "the demo peer of $name did not finish its steps and quit cleanly (see $run/$name/.demo/peer.log)"
+    fi
+    if has_key "$here/scenarios/$name.json" peer replies; then
+      check_mock_log "$name's peer" "$run/$name/.demo/peer/mock.log" "$peer_mock_killed"
+    fi
   fi
-  check_mock_log "$name" "$run/$name/.demo"
   compgen -G "$stage/$name/*.gif" > /dev/null || compgen -G "$stage/$name/*.png" > /dev/null \
     || die "tape $name made no gif or png"
 }
 
 check_mock_log() {
-  local name="$1" dir="$2" log="$2/mock.log"
+  local name="$1" log="$2" killed="$3"
   [[ -f "$log" ]] || die "$name left no mock log to check"
-  if [[ -e "$dir/mock.killed" ]]; then
+  if [[ -n "$killed" ]]; then
     die "the mock model for $name ignored SIGTERM and was killed, so $log is incomplete"
   fi
   if ! grep -q '^done$' "$log"; then
@@ -1103,16 +1081,25 @@ optimise() {
 }
 
 check_leaks() {
-  local name dump found=0 leaks log squashed
+  local name dump found=0 leaks log squashed dumps allowed
   for name in "${names[@]}"; do
     compgen -G "$stage/$name/*.txt" > /dev/null || die "tape $name wrote no text dump to check"
     log="$run/$name/.demo/screen.log"
     [[ -s "$log" ]] || die "tape $name left no screen log to check"
     screen_text "$log" > "$run/$name/.demo/screen.txt"
-    for dump in "$stage/$name"/*.txt "$run/$name/.demo/screen.txt"; do
+    dumps=("$stage/$name"/*.txt "$run/$name/.demo/screen.txt")
+    # The peer is never filmed, but what it printed is what the filmed
+    # session can be shown about it.
+    if [[ -f "$run/$name/.demo/peer.log" ]]; then
+      screen_text "$run/$name/.demo/peer.log" > "$run/$name/.demo/peer.txt"
+      dumps+=("$run/$name/.demo/peer.txt")
+    fi
+    allowed="$run/$name/.demo/allowed-ids"
+    harvest_ids "$run/$name" > "$allowed"
+    for dump in "${dumps[@]}"; do
       squashed="$run/$name/.demo/$(basename "$dump").squashed"
       LC_ALL=C tr -d '[:space:]' < "$dump" > "$squashed"
-      leaks="$(dump_leaks "$dump" "$squashed")"
+      leaks="$(dump_leaks "$dump" "$squashed" "$allowed")"
       if [[ -n "$leaks" ]]; then
         echo "record.sh: $name/$(basename "$dump") shows: ${leaks//$'\n'/, }" >&2
         found=1

@@ -271,13 +271,19 @@ const PLANTED_HOME: &str = "/opt/quokka-home";
 const PLANTED_SECRET: (&str, &str) = ("DEMO_ACCESS_TOKEN", "Zp9vQ2mXr7Lw");
 
 /// Sources leak_scan.sh the way record.sh does and scans the dump in `$2`
-/// and its whitespace-free copy, printing one finding per line.
+/// and its whitespace-free copy, printing one finding per line. When `$3`
+/// names a demo HOME, the ids harvested from it are passed as allowed.
 #[cfg(unix)]
 const LEAK_SCAN: &str = r#"set -euo pipefail
 here="$1" demo=/tmp/demo run=/tmp/coyote-demo.planted
 source "$here/leak_scan.sh"
 LC_ALL=C tr -d '[:space:]' < "$2" > "$2.squashed"
-dump_leaks "$2" "$2.squashed"
+if [[ -n ${3:-} ]]; then
+  harvest_ids "$3" > "$2.allowed"
+  dump_leaks "$2" "$2.squashed" "$2.allowed"
+else
+  dump_leaks "$2" "$2.squashed"
+fi
 "#;
 
 /// A clean environment with only the planted values and a PATH of `bin`,
@@ -301,15 +307,22 @@ fn planted_bash(bin: &Path, user: &str) -> process::Command {
 
 #[cfg(unix)]
 fn run_leak_scan(dump: &str, user: &str) -> process::Output {
+    run_leak_scan_in(dump, user, None)
+}
+
+#[cfg(unix)]
+fn run_leak_scan_in(dump: &str, user: &str, state: Option<&Path>) -> process::Output {
     let dir = TempDir::new("leak-scan");
     let file = dir.0.join("dump.txt");
     fs::write(&file, dump).unwrap();
-    let out = planted_bash(&dir.0, user)
-        .args(["-c", LEAK_SCAN, "leak-scan"])
+    let mut bash = planted_bash(&dir.0, user);
+    bash.args(["-c", LEAK_SCAN, "leak-scan"])
         .arg(demos())
-        .arg(&file)
-        .output()
-        .expect("run the leak scan");
+        .arg(&file);
+    if let Some(state) = state {
+        bash.arg(state);
+    }
+    let out = bash.output().expect("run the leak scan");
     assert!(out.status.success(), "the leak scan failed: {out:?}");
     out
 }
@@ -317,6 +330,167 @@ fn run_leak_scan(dump: &str, user: &str) -> process::Output {
 #[cfg(unix)]
 fn leak_findings(dump: &str) -> String {
     String::from_utf8(run_leak_scan(dump, PLANTED_USER).stdout).unwrap()
+}
+
+#[cfg(unix)]
+fn leak_findings_with_state(dump: &str, state: &Path) -> String {
+    String::from_utf8(run_leak_scan_in(dump, PLANTED_USER, Some(state)).stdout).unwrap()
+}
+
+#[cfg(unix)]
+fn plant(state: &Path, rel: &str, contents: &[u8]) {
+    let path = state.join(rel);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, contents).unwrap();
+}
+
+#[cfg(unix)]
+const PLANTED_PEER_ID: &str = "3f9c2a7be14d4c0e9b5a6d8f7e2c1b04";
+#[cfg(unix)]
+const PLANTED_PEER_IDENTITY: &str = "8a2d6f1c0b9e4d7a3c5e2f8b1d6a9c0e";
+#[cfg(unix)]
+const PLANTED_INSTANCE: &str = "c71e0a9d3b4f2e6a8d5c1b7f0e9a2d4c";
+#[cfg(unix)]
+const PLANTED_MESSAGE_ID: &str = "e2b94d7a1f0c6e3b8a5d2c9f4b7e1a06";
+#[cfg(unix)]
+const PLANTED_THREAD: &str = "6d0f3a8c2e1b9d4f7a5c0e2b8d6f1a39";
+/// Held only in places the harvest must not read: a lock file and trust.yaml.
+#[cfg(unix)]
+const PLANTED_LOCK_HEX: &str = "a4c8e2f6b0d3a7c1e5f9b2d6a0c4e8f1";
+#[cfg(unix)]
+const PLANTED_TRUST_HEX: &str = "0b7d3f9a5c1e8b2d6f4a0c9e7b3d5f12";
+
+/// The 128 hex chars of the planted peer's public key, which the harvest
+/// must leave out though peers.json holds it.
+#[cfg(unix)]
+fn planted_public_key() -> String {
+    "c4a1".repeat(32)
+}
+
+/// A demo HOME laid out as a mesh run leaves it: a peer table, the peer's
+/// inbox and envoy memory, a lock and a trust list holding hex of their own,
+/// and a doc the peer shared, whose sha256 is returned alongside it.
+#[cfg(unix)]
+fn planted_mesh_state() -> (TempDir, String) {
+    use sha2::{Digest, Sha256};
+
+    let state = TempDir::new("leak-scan-state");
+    let public_key = planted_public_key();
+    plant(
+        &state.0,
+        ".cache/coyote/mesh/peers.json",
+        format!(
+            "{{\"version\":2,\"peers\":[{{\"destination_hash\":\"{PLANTED_PEER_ID}\",\
+             \"identity_hash\":\"{PLANTED_PEER_IDENTITY}\",\"name_hash\":\"6b1f0e9d8c7a5b4e3d2c\",\
+             \"public_key\":\"{public_key}\",\"display_name\":\"peer\"}}]}}\n"
+        )
+        .as_bytes(),
+    );
+    plant(
+        &state.0,
+        ".cache/coyote/mesh/peers.json.lock",
+        format!("{PLANTED_LOCK_HEX}\n").as_bytes(),
+    );
+    plant(
+        &state.0,
+        ".config/coyote/mesh/trust.yaml",
+        format!("trusted:\n- identity: {PLANTED_TRUST_HEX}\n").as_bytes(),
+    );
+    plant(
+        &state.0,
+        &format!(".demo/peer/cache/mesh/inbound-{PLANTED_INSTANCE}.jsonl"),
+        format!(
+            "{{\"version\":3,\"id\":\"{PLANTED_MESSAGE_ID}\",\"peer_destination\":\"{PLANTED_PEER_ID}\",\
+             \"peer_identity\":\"{PLANTED_PEER_IDENTITY}\",\"thread\":\"{PLANTED_MESSAGE_ID}\"}}\n"
+        )
+        .as_bytes(),
+    );
+    plant(
+        &state.0,
+        &format!(".demo/peer/cache/mesh/envoy-sessions/{PLANTED_INSTANCE}/record.yaml"),
+        format!("version: 1\nidentity: {PLANTED_PEER_IDENTITY}\nthread: {PLANTED_THREAD}\n")
+            .as_bytes(),
+    );
+    let doc = b"# Plan\n\nShip the parser first.\n";
+    plant(&state.0, ".demo/peer/work/docs/plan.md", doc);
+    let digest = format!("{:x}", Sha256::digest(doc));
+    (state, digest)
+}
+
+#[cfg(unix)]
+#[test]
+fn leak_scan_lets_through_an_id_from_the_runs_mesh_state() {
+    let (state, _) = planted_mesh_state();
+    for id in [
+        PLANTED_PEER_ID,
+        PLANTED_PEER_IDENTITY,
+        PLANTED_INSTANCE,
+        PLANTED_MESSAGE_ID,
+        PLANTED_THREAD,
+    ] {
+        let dump = format!("to {id}\n");
+        let found = leak_findings_with_state(&dump, &state.0);
+        assert!(
+            found.is_empty(),
+            "the id {id} from the run's own mesh stores was refused for: {found:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn leak_scan_lets_through_a_shared_docs_digest_whole_and_wrapped() {
+    let (state, digest) = planted_mesh_state();
+    let whole = format!("sha256 {digest}\n");
+    let wrapped = format!("sha256 {}\n{}\n", &digest[..54], &digest[54..]);
+    for dump in [whole, wrapped] {
+        let found = leak_findings_with_state(&dump, &state.0);
+        assert!(
+            found.is_empty(),
+            "the digest of the run's own plan.md in {dump:?} was refused for: {found:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn leak_scan_refuses_key_shapes_the_runs_state_does_not_list() {
+    let (state, _) = planted_mesh_state();
+    let cases = [
+        "to b7e10d4c9a2f3e5b6c8d1a0f4e7b2c9d\n".to_string(),
+        format!("token {}\n", "aB3".repeat(14)),
+        format!("to {}5\n", &PLANTED_PEER_ID[..31]),
+        format!("lock {PLANTED_LOCK_HEX}\n"),
+        format!("trusted {PLANTED_TRUST_HEX}\n"),
+        format!("key {}\n", planted_public_key()),
+    ];
+    for dump in cases {
+        let found = leak_findings_with_state(&dump, &state.0);
+        assert!(
+            found.lines().any(|line| line == "a long key-like string"),
+            "the leak scan let {dump:?} through as an id of the run; it found: {found:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn leak_scan_never_harvests_ids_from_a_key_file() {
+    let (state, _) = planted_mesh_state();
+    let secret = "9d4e2b7a1c6f3e8d0b5a4c7e2f1d9b3a6c8e0f2d4b7a1c3e5f9d2b4a6c8e0f1d";
+    for name in ["identity.key", "identity.key.new"] {
+        plant(
+            &state.0,
+            &format!(".config/coyote/mesh/{name}"),
+            format!("{secret}\n").as_bytes(),
+        );
+    }
+    let dump = format!("key {secret}\n");
+    let found = leak_findings_with_state(&dump, &state.0);
+    assert!(
+        found.lines().any(|line| line == "a long key-like string"),
+        "the leak scan let {dump:?} through on a value only the identity key files hold; it found: {found:?}"
+    );
 }
 
 /// The string between the first `"` after `prefix` and the next `"`.
@@ -369,13 +543,48 @@ fn leak_scan_refuses_every_kind_of_planted_leak() {
             "a secret from the environment".to_string(),
         ),
     ];
+    let (state, _) = planted_mesh_state();
     for (dump, finding) in cases {
+        for found in [
+            leak_findings(&dump),
+            leak_findings_with_state(&dump, &state.0),
+        ] {
+            assert!(
+                found.lines().any(|line| line == finding),
+                "the leak scan let {dump:?} through without {finding:?}; it found: {found:?}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn leak_scan_refuses_every_hidden_mesh_entry() {
+    for label in [
+        "Health check",
+        "health check",
+        "setup wizard",
+        "S setup",
+        "p public nodes",
+        "Network",
+        "Invites",
+        "Invite someone",
+        "Connect with a code",
+        "Accept a reply code",
+    ] {
+        let dump = format!("| {label} |\n");
         let found = leak_findings(&dump);
+        let finding = format!("a hidden mesh entry: {label}");
         assert!(
             found.lines().any(|line| line == finding),
             "the leak scan let {dump:?} through without {finding:?}; it found: {found:?}"
         );
     }
+    let found = leak_findings("Ask anyone on the wider network.\n");
+    assert!(
+        found.is_empty(),
+        "ordinary text naming a network was refused for: {found:?}"
+    );
 }
 
 #[cfg(unix)]
@@ -560,46 +769,41 @@ fn shell_function(script: &str, name: &str) -> String {
     body[..body.find("\n}\n").expect("unclosed function") + 2].to_string()
 }
 
-/// A mesh tape starts rnsd, a second mock and a second Coyote; each must get
-/// the demo HOME the launcher's processes get, and the rnsd must stay off the
-/// LAN and off any rnsd of the developer's.
+/// A mesh tape starts rnsd and a second Coyote; the peer runs under the env
+/// mesh_peer.py builds, under its own HOME, and on the filmed session's config
+/// and cache dirs only when it is a same-user peer. The rnsd stays off the LAN.
 #[test]
 fn mesh_tape_processes_stay_in_the_demo_home_and_off_the_network() {
     let script = read(demos().join("record.sh"));
-    for name in [
-        "start_mock",
-        "start_rnsd",
-        "start_peer",
-        "write_mesh_config",
-    ] {
-        let body = shell_function(&script, name);
-        assert!(
-            body.contains("env -i ") && body.contains("HOME=\"$demo\""),
-            "record.sh's {name} does not run under env -i with HOME at the demo dir:\n{body}"
-        );
-    }
     let peer = shell_function(&script, "start_peer");
     for needle in [
-        "COYOTE_CONFIG_DIR=\"$conf\"",
-        "COYOTE_CACHE_DIR=\"$demo/.cache/coyote\"",
-        "--model peer:demo-model",
+        "same_user_peer \"$here/scenarios/$name.json\"",
+        "--config-dir \"$conf\" --cache-dir \"$demo/.cache/coyote\"",
+        "--dir \"$meta/peer\"",
     ] {
         assert!(
             peer.contains(needle),
             "the mesh peer is not started with {needle}:\n{peer}"
         );
     }
+    let driver = read(demos().join("mesh_peer.py"));
+    let env = &driver[driver.find("def child_env(").expect("no child_env")..];
+    let env = &env[..env.find("\n\n\n").unwrap()];
+    for needle in [
+        "\"HOME\": os.path.join(peer_dir, \"home\")",
+        "\"PATH\": \"/usr/bin:/bin:/usr/sbin:/sbin\"",
+        "config_dir or os.path.join(peer_dir, \"config\")",
+        "cache_dir or os.path.join(peer_dir, \"cache\")",
+    ] {
+        assert!(env.contains(needle), "child_env lacks {needle:?}:\n{env}");
+    }
     let rnsd = shell_function(&script, "start_rnsd");
-    assert!(
-        rnsd.contains("dir=\"$demo/.reticulum\""),
-        "the tape's rnsd config is not under the demo HOME:\n{rnsd}"
-    );
     let config =
         &rnsd[rnsd.find("[reticulum]").expect("no rnsd config")..rnsd.find("\nEOF\n").unwrap()];
     for needle in [
         "enable_transport = No",
         "share_instance = Yes",
-        "shared_instance_port = $rnsd_port",
+        "shared_instance_port = $port",
     ] {
         assert!(
             config.contains(needle),
@@ -609,12 +813,6 @@ fn mesh_tape_processes_stay_in_the_demo_home_and_off_the_network() {
     assert!(
         config.trim_end().ends_with("[interfaces]"),
         "the rnsd config names an interface:\n{config}"
-    );
-    let stop = shell_function(&script, "stop_rnsd");
-    assert!(
-        stop.contains("ps -o args= -p \"$rnsd_pid\"")
-            && stop.contains("*\"rnsd --config $demo/.reticulum\""),
-        "stop_rnsd signals the pid without checking it is the tape's rnsd:\n{stop}"
     );
 }
 
@@ -731,88 +929,90 @@ print(scenario.tool_calls(reply, captured)[0]["function"]["arguments"])
     );
 }
 
-/// The steering tape's peer starts after the one word `Joined`, since the TUI
-/// draws each word apart and the peer reads the screen log with every escape
-/// dropped; a scenario without `start_after` falls back to the whole phrase.
+/// A peer object with `"same_user": true` makes a same-user peer, which runs on
+/// the dirs it is given; any other value, or none, keeps the peer's own dirs.
+/// Every steering tape's peer is a same-user peer.
 #[cfg(unix)]
 #[test]
-fn the_peer_starts_after_the_scenario_s_start_after_text() {
-    let dir = TempDir::new("peer-start-after");
-    let bare = dir.0.join("bare.json");
-    fs::write(&bare, r#"{"peer": {"session": "reviewer"}}"#).unwrap();
-    let steering = demos().join("scenarios").join("mesh--steering.json");
-    let start_after = |scenario: &Path| {
-        let out = run_record_function(
-            "peer_setting",
-            r#"die() { echo "$*" >&2; exit 1; }"#,
-            r#"peer_setting "$1" start_after "Joined the mesh as ""#,
-            &[scenario],
-        );
-        assert!(out.status.success(), "peer_setting failed: {out:?}");
-        String::from_utf8(out.stdout).unwrap()
+fn a_same_user_peer_runs_on_the_filmed_session_s_dirs() {
+    let dir = TempDir::new("peer-same-user");
+    let same_user = |body: &str| {
+        let scenario = dir.0.join("scenario.json");
+        fs::write(&scenario, body).unwrap();
+        run_record_function("same_user_peer", "", r#"same_user_peer "$1""#, &[&scenario])
+            .status
+            .success()
     };
-    assert_eq!(start_after(&steering), "Joined\n");
-    assert_eq!(start_after(&bare), "Joined the mesh as \n");
+    assert!(same_user(r#"{"peer": {"same_user": true}}"#));
+    assert!(!same_user(r#"{"peer": {"same_user": false}}"#));
+    assert!(!same_user(r#"{"peer": {"same_user": "yes"}}"#));
+    assert!(!same_user(r#"{"peer": {"session": "ben"}}"#));
+    for name in [
+        "mesh--steering",
+        "mesh--steering--repl",
+        "mesh--envoy-question--repl",
+    ] {
+        let scenario = demos().join("scenarios").join(format!("{name}.json"));
+        let out = run_record_function("same_user_peer", "", r#"same_user_peer "$1""#, &[&scenario]);
+        assert!(out.status.success(), "{name} has no same-user peer");
+    }
 
-    let screen = dir.0.join("screen.log");
-    fs::write(
-        &screen,
-        "\x1b[2;1HJoined\x1b[2;8Hthe\x1b[2;12Hmesh\x1b[2;17Has",
-    )
-    .unwrap();
-    let shows = run_python(
+    let peer_dir = dir.0.join("peer");
+    let printed = run_python(
         r#"import sys, mesh_peer
-print(mesh_peer.file_shows(sys.argv[1], "Joined"), mesh_peer.file_shows(sys.argv[1], "Joined the mesh as "))
+own = mesh_peer.child_env(sys.argv[1])
+shared = mesh_peer.child_env(sys.argv[1], "/demo/conf", "/demo/cache")
+print(own["COYOTE_CONFIG_DIR"] == sys.argv[1] + "/config", own["COYOTE_CACHE_DIR"] == sys.argv[1] + "/cache")
+print(shared["COYOTE_CONFIG_DIR"], shared["COYOTE_CACHE_DIR"], shared["HOME"] == sys.argv[1] + "/home")
 "#,
-        &[&screen],
+        &[&peer_dir],
     );
-    assert_eq!(shows, "True False\n");
+    assert_eq!(printed, "True True\n/demo/conf /demo/cache True\n");
 }
 
-/// The scenario's `mesh` string goes into the demo config's mesh block, each line
-/// under it, and one that is not a string is refused.
+/// The scenario's `mesh` string goes into the filmed session's mesh block, each
+/// line under it; one that is not a string, or that sets more than a steering:
+/// block, is refused.
 #[cfg(unix)]
 #[test]
 fn the_scenario_s_mesh_string_joins_the_demo_config_s_mesh_block() {
     let dir = TempDir::new("mesh-config");
-    let config = dir.0.join("config.yaml");
+    let mesh_yaml = dir.0.join("mesh.yaml");
     let write = |scenario: &Path| {
-        fs::write(
-            &config,
-            "model: demo\nclients:\n  - type: openai-compatible\n",
-        )
-        .unwrap();
         run_record_function(
-            "write_mesh_config",
-            "demo=\"$1\" rnsd_port=4242",
-            r#"write_mesh_config "$1" 5555 "$2""#,
-            &[&dir.0, scenario],
+            "write_mesh_blocks",
+            "",
+            r#"write_mesh_blocks "$1" "$2/peer.json" "$2/mesh.yaml" 4242"#,
+            &[scenario, &dir.0],
         )
     };
 
     let out = write(&demos().join("scenarios").join("mesh--steering.json"));
-    assert!(out.status.success(), "write_mesh_config failed: {out:?}");
-    let written = fs::read_to_string(&config).unwrap();
-    assert!(
-        written.ends_with(
-            "mesh:\n  enabled: true\n  rnsd:\n    port: 4242\n  steering:\n    enabled: true\n"
-        ),
-        "{written}"
+    assert!(out.status.success(), "write_mesh_blocks failed: {out:?}");
+    assert_eq!(
+        fs::read_to_string(&mesh_yaml).unwrap(),
+        "mesh:\n  display_name: \"ada\"\n  rnsd: {port: 4242}\n  steering:\n    enabled: true\n"
     );
-    assert!(written.contains("    name: peer\n"), "{written}");
 
-    let not_a_string = dir.0.join("not-a-string.json");
-    fs::write(
-        &not_a_string,
-        r#"{"mesh": {"steering": {"enabled": true}}}"#,
-    )
-    .unwrap();
-    let out = write(&not_a_string);
-    assert!(!out.status.success(), "{out:?}");
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("\"mesh\" must be a string of YAML lines"),
-        "{out:?}"
-    );
+    for (body, refusal) in [
+        (
+            r#"{"peer": {}, "mesh": {"steering": {"enabled": true}}}"#,
+            "\"mesh\" must be a string of YAML lines",
+        ),
+        (
+            r#"{"peer": {}, "mesh": "steering:\n  enabled: true\nrnsd:\n  port: 1\n"}"#,
+            "\"mesh\" may set only a steering: block, not rnsd",
+        ),
+    ] {
+        let scenario = dir.0.join("refused.json");
+        fs::write(&scenario, body).unwrap();
+        let out = write(&scenario);
+        assert!(!out.status.success(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(refusal),
+            "{out:?}"
+        );
+    }
 }
 
 #[test]

@@ -10,6 +10,7 @@ mod clients;
 mod kit;
 mod mcp;
 mod mcp_add;
+mod mesh;
 mod models;
 mod rags;
 mod roles;
@@ -20,9 +21,12 @@ mod skills;
 mod tools;
 mod vault;
 
+pub(crate) use mesh::online_count;
+
 use super::keys::PopupPane;
 use super::theme::Theme;
-use crate::config::RequestContext;
+use crate::config::notices::NoticeSource;
+use crate::config::{AppConfig, RequestContext};
 use crate::prompt::{PromptAnswer, PromptRequest};
 use crossterm::event::KeyEvent;
 use ratatui::Frame;
@@ -32,6 +36,7 @@ use ratatui::widgets::{Clear, Paragraph};
 #[cfg(test)]
 use std::cell::Cell;
 use std::sync::mpsc;
+use std::time::Duration;
 
 const LOADING: &str = "Loading...";
 const CLOSE_HINT: &str = "Esc close";
@@ -48,6 +53,7 @@ pub(crate) enum PopupId {
     Rags,
     Sessions,
     Agents,
+    Mesh,
     SignIn,
     McpAdd,
     ClientAdd,
@@ -56,7 +62,7 @@ pub(crate) enum PopupId {
 
 /// The commands whose bare line opens an area's pop-up, spelled without
 /// their sigil.
-const BARE_COMMANDS: [(&str, PopupId); 11] = [
+const BARE_COMMANDS: [(&str, PopupId); 12] = [
     ("mcp", PopupId::Mcp),
     ("tool", PopupId::Tools),
     ("skill", PopupId::Skills),
@@ -68,7 +74,15 @@ const BARE_COMMANDS: [(&str, PopupId); 11] = [
     ("rag", PopupId::Rags),
     ("session", PopupId::Sessions),
     ("agent", PopupId::Agents),
+    ("mesh", PopupId::Mesh),
 ];
+
+/// How an area reads a command line: what it is to show, when the line is
+/// its own.
+type ClaimsLine = fn(&str) -> Option<String>;
+
+/// The areas that may claim a command line in place of the composer.
+const LINE_CLAIMS: [(PopupId, ClaimsLine); 1] = [(PopupId::Mesh, mesh::claims_line)];
 
 #[cfg(test)]
 thread_local! {
@@ -132,6 +146,17 @@ impl Drop for IgnoredEsc {
 
 pub(crate) struct OpenOpts {
     pub(crate) filter: Option<String>,
+}
+
+/// What an area claimed a command line for, which only that area reads.
+pub(crate) struct PopupFocus(String);
+
+/// The area that claims `line`, a command written with a `.`, and what it
+/// is to show once open; `None` leaves the line for the composer.
+pub(crate) fn open_for_line(line: &str) -> Option<(PopupId, PopupFocus)> {
+    LINE_CLAIMS
+        .into_iter()
+        .find_map(|(id, claims)| claims(line).map(|found| (id, PopupFocus(found))))
 }
 
 /// What a pop-up's keys may depend on beyond its own state.
@@ -199,6 +224,7 @@ pub(crate) enum PopupData {
     Rags(rags::Data),
     Sessions(sessions::Data),
     Agents(agents::Data),
+    Mesh(mesh::Data),
     SignIn(sign_in::Data),
     McpAdd(mcp_add::Data),
     ClientAdd(client_add::Data),
@@ -217,6 +243,7 @@ pub(crate) enum PopupDetail {
     Rags(rags::Detail),
     Sessions(sessions::Detail),
     Agents(agents::Detail),
+    Mesh(mesh::Detail),
     SignIn(sign_in::Detail),
     McpAdd(mcp_add::Detail),
     ClientAdd(client_add::Detail),
@@ -241,6 +268,7 @@ pub(crate) async fn load(
         PopupId::Rags => PopupData::Rags(rags::load(ctx).await?),
         PopupId::Sessions => PopupData::Sessions(sessions::load(ctx).await?),
         PopupId::Agents => PopupData::Agents(agents::load(ctx).await?),
+        PopupId::Mesh => PopupData::Mesh(mesh::load(ctx).await?),
         PopupId::SignIn => PopupData::SignIn(sign_in::load(ctx).await?),
         PopupId::McpAdd => PopupData::McpAdd(mcp_add::load(ctx).await?),
         PopupId::ClientAdd => PopupData::ClientAdd(client_add::load(ctx).await?),
@@ -265,6 +293,7 @@ pub(crate) async fn load_detail(
         PopupId::Rags => PopupDetail::Rags(rags::load_detail(ctx, key).await?),
         PopupId::Sessions => PopupDetail::Sessions(sessions::load_detail(ctx, key).await?),
         PopupId::Agents => PopupDetail::Agents(agents::load_detail(ctx, key).await?),
+        PopupId::Mesh => PopupDetail::Mesh(mesh::load_detail(ctx, key).await?),
         PopupId::SignIn => PopupDetail::SignIn(sign_in::load_detail(ctx, key).await?),
         PopupId::McpAdd => PopupDetail::McpAdd(mcp_add::load_detail(ctx, key).await?),
         PopupId::ClientAdd => PopupDetail::ClientAdd(client_add::load_detail(ctx, key).await?),
@@ -284,6 +313,7 @@ pub(crate) enum Popup {
     Rags(rags::State),
     Sessions(sessions::State),
     Agents(agents::State),
+    Mesh(Box<mesh::State>),
     SignIn(sign_in::State),
     McpAdd(mcp_add::State),
     ClientAdd(client_add::State),
@@ -303,6 +333,7 @@ impl Popup {
             PopupId::Rags => Popup::Rags(rags::State::new(opts)),
             PopupId::Sessions => Popup::Sessions(sessions::State::new(opts)),
             PopupId::Agents => Popup::Agents(agents::State::new(opts)),
+            PopupId::Mesh => Popup::Mesh(Box::new(mesh::State::new(opts))),
             PopupId::SignIn => Popup::SignIn(sign_in::State::new(opts)),
             PopupId::McpAdd => Popup::McpAdd(mcp_add::State::new(opts)),
             PopupId::ClientAdd => Popup::ClientAdd(client_add::State::new(opts)),
@@ -322,6 +353,7 @@ impl Popup {
             Popup::Rags(_) => PopupId::Rags,
             Popup::Sessions(_) => PopupId::Sessions,
             Popup::Agents(_) => PopupId::Agents,
+            Popup::Mesh(_) => PopupId::Mesh,
             Popup::SignIn(_) => PopupId::SignIn,
             Popup::McpAdd(_) => PopupId::McpAdd,
             Popup::ClientAdd(_) => PopupId::ClientAdd,
@@ -339,6 +371,42 @@ impl Popup {
         }
     }
 
+    /// Whether a notice from `source` leaves what this pop-up shows stale.
+    pub(crate) fn reloads_on(&self, source: NoticeSource) -> bool {
+        match self {
+            Popup::Mesh(_) => source.is_mesh(),
+            _ => false,
+        }
+    }
+
+    /// Hands the pop-up what `open_for_line` found for it to show.
+    pub(crate) fn focus(&mut self, focus: PopupFocus) {
+        if let Popup::Mesh(state) = self {
+            state.focus(focus);
+        }
+    }
+
+    /// How often this pop-up wants `on_tick` while it is on top, or `None`
+    /// when it never does.
+    pub(crate) fn refresh_every(&self, config: &AppConfig) -> Option<Duration> {
+        match self {
+            Popup::Mesh(_) => match config.tui_mesh_card_refresh_minutes {
+                0 => None,
+                minutes => Some(Duration::from_secs(u64::from(minutes) * 60)),
+            },
+            _ => None,
+        }
+    }
+
+    /// Called each time the interval `refresh_every` gave runs out; the
+    /// outcome is applied as a key's would be.
+    pub(crate) fn on_tick(&mut self, cx: &PopupCx) -> PopupOutcome {
+        match self {
+            Popup::Mesh(state) => state.on_tick(cx),
+            _ => PopupOutcome::None,
+        }
+    }
+
     /// The part of the pop-up that has the focus, which decides what its
     /// keys do.
     pub(crate) fn pane(&self) -> PopupPane {
@@ -353,6 +421,7 @@ impl Popup {
             Popup::Rags(state) => state.pane(),
             Popup::Sessions(state) => state.pane(),
             Popup::Agents(state) => state.pane(),
+            Popup::Mesh(state) => state.pane(),
             Popup::SignIn(state) => state.pane(),
             Popup::McpAdd(state) => state.pane(),
             Popup::ClientAdd(state) => state.pane(),
@@ -374,6 +443,7 @@ impl Popup {
             (Popup::Rags(state), PopupData::Rags(data)) => state.set_data(data),
             (Popup::Sessions(state), PopupData::Sessions(data)) => state.set_data(data),
             (Popup::Agents(state), PopupData::Agents(data)) => state.set_data(data),
+            (Popup::Mesh(state), PopupData::Mesh(data)) => state.set_data(data),
             (Popup::SignIn(state), PopupData::SignIn(data)) => state.set_data(data),
             (Popup::McpAdd(state), PopupData::McpAdd(data)) => state.set_data(data),
             (Popup::ClientAdd(state), PopupData::ClientAdd(data)) => state.set_data(data),
@@ -400,6 +470,7 @@ impl Popup {
                 state.set_detail(key, detail);
             }
             (Popup::Agents(state), PopupDetail::Agents(detail)) => state.set_detail(key, detail),
+            (Popup::Mesh(state), PopupDetail::Mesh(detail)) => state.set_detail(key, detail),
             (Popup::SignIn(state), PopupDetail::SignIn(detail)) => state.set_detail(key, detail),
             (Popup::McpAdd(state), PopupDetail::McpAdd(detail)) => state.set_detail(key, detail),
             (Popup::ClientAdd(state), PopupDetail::ClientAdd(detail)) => {
@@ -428,6 +499,7 @@ impl Popup {
             Popup::Rags(state) => state.on_key(key, cx),
             Popup::Sessions(state) => state.on_key(key, cx),
             Popup::Agents(state) => state.on_key(key, cx),
+            Popup::Mesh(state) => state.on_key(key, cx),
             Popup::SignIn(state) => state.on_key(key, cx),
             Popup::McpAdd(state) => state.on_key(key, cx),
             Popup::ClientAdd(state) => state.on_key(key, cx),
@@ -448,6 +520,7 @@ impl Popup {
             Popup::ClientAdd(state) => state.on_context(cx),
             Popup::Roles(state) => state.on_context(cx),
             Popup::Sessions(state) => state.on_context(cx),
+            Popup::Mesh(state) => state.on_context(cx),
             _ => {}
         }
     }
@@ -462,7 +535,17 @@ impl Popup {
         match self {
             Popup::ClientAdd(state) => state.take_question(req, reply),
             Popup::Rags(state) => state.take_question(req, reply),
+            Popup::Mesh(state) => state.take_question(req, reply),
             _ => Err((req, reply)),
+        }
+    }
+
+    /// Offers the warnings a core job raised to the pop-up that ran it;
+    /// the caller puts any handed back in the transcript.
+    pub(crate) fn on_warnings(&mut self, warnings: Vec<String>) -> Result<(), Vec<String>> {
+        match self {
+            Popup::Mesh(state) => state.on_warnings(warnings),
+            _ => Err(warnings),
         }
     }
 
@@ -478,6 +561,7 @@ impl Popup {
             Popup::Rags(state) => state.on_result(result),
             Popup::Sessions(state) => state.on_result(result),
             Popup::Agents(state) => state.on_result(result),
+            Popup::Mesh(state) => state.on_result(result),
             Popup::SignIn(state) => state.on_result(result),
             Popup::McpAdd(state) => state.on_result(result),
             Popup::ClientAdd(state) => state.on_result(result),
@@ -497,6 +581,7 @@ impl Popup {
             Popup::Rags(state) => state.render(frame, area, theme),
             Popup::Sessions(state) => state.render(frame, area, theme),
             Popup::Agents(state) => state.render(frame, area, theme),
+            Popup::Mesh(state) => state.render(frame, area, theme),
             Popup::SignIn(state) => state.render(frame, area, theme),
             Popup::McpAdd(state) => state.render(frame, area, theme),
             Popup::ClientAdd(state) => state.render(frame, area, theme),
@@ -516,6 +601,7 @@ impl Popup {
             Popup::Rags(state) => state.hint(width),
             Popup::Sessions(state) => state.hint(width),
             Popup::Agents(state) => state.hint(width),
+            Popup::Mesh(state) => state.hint(width),
             Popup::SignIn(state) => state.hint(width),
             Popup::McpAdd(state) => state.hint(width),
             Popup::ClientAdd(state) => state.hint(width),

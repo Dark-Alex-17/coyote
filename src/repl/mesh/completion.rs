@@ -846,7 +846,7 @@ impl RequestContext {
             .session_exclusions()
             .into_iter()
             .map(|destination| {
-                let who = super::access::session_who(self, &store, &destination).to_string();
+                let who = super::access::session_who(&self.app, &store, &destination).to_string();
                 (destination, Some(format!("{who} . this session")))
             })
             .collect();
@@ -4740,7 +4740,7 @@ mod tests {
         use crate::mesh::hex_lower;
         use crate::mesh::pending::{
             CorrelationKind, InboundKind, InboundRecord, PENDING_RECORD_VERSION, PendingRecord,
-            PendingState,
+            PendingState, SentBy,
         };
         use crate::mesh::test_support::{PeerSighting, derived_sighting};
         use crate::mesh::trust::TrustOptions;
@@ -4845,6 +4845,7 @@ mod tests {
                 state: PendingState::Open,
                 reply: None,
                 kind: CorrelationKind::Ask,
+                sent_by: SentBy::Human,
             })
             .unwrap();
         ctx.app

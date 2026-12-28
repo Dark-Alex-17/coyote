@@ -28,6 +28,9 @@ enum ColumnWidth {
     Fixed(u16),
     /// Whatever the fixed columns leave.
     Flex,
+    /// Each row's cell, so a row with an empty cell gives the room to the
+    /// flex column.
+    Fit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +61,19 @@ impl Column {
         }
     }
 
+    /// A right-aligned column as wide as each row's cell, capped at half
+    /// the list, with a blank before the cell so a cut cell beside it
+    /// keeps two blanks from it. A labelled header sizes it to the widest
+    /// cell shown.
+    pub(crate) const fn fit(label: &'static str) -> Self {
+        Self {
+            label,
+            width: ColumnWidth::Fit,
+            right_aligned: true,
+            min_list_width: 0,
+        }
+    }
+
     pub(crate) const fn right_aligned(self) -> Self {
         Self {
             right_aligned: true,
@@ -73,6 +89,15 @@ impl Column {
             ..self
         }
     }
+
+    /// The columns a cell `width` wide takes with its separator; an empty
+    /// fit cell takes none, so the flex cell runs on to the list edge.
+    fn span(&self, width: u16) -> u16 {
+        match (self.width, width) {
+            (ColumnWidth::Fit, 0) => 0,
+            _ => width + 1,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -81,6 +106,7 @@ pub(crate) enum ListItem {
     /// none of them.
     Group(String),
     Row(ListRow),
+    Styled(StyledRow),
 }
 
 #[derive(Debug, Clone)]
@@ -93,16 +119,29 @@ pub(crate) struct ListRow {
     pub(crate) faded: bool,
 }
 
+/// A row whose cells each carry several styles, for rows that colour
+/// their marks apart from their text.
+#[derive(Debug, Clone)]
+pub(crate) struct StyledRow {
+    /// What the row is known by, as in `ListRow`.
+    pub(crate) key: String,
+    /// One per column.
+    pub(crate) cells: Vec<Line<'static>>,
+}
+
 /// The list's rows, its selection and its filter.
 #[derive(Debug)]
 pub(crate) struct FilterList {
     columns: Vec<Column>,
     items: Vec<ListItem>,
     footer: Option<Line<'static>>,
+    /// Drawn faded in place of the rows while there are none and no filter.
+    empty: Option<&'static str>,
     query: String,
     filtering: bool,
     /// Whether a filter lists its matches best first, without the groups.
     ranked: bool,
+    compact: bool,
     selected: Option<String>,
     /// Rows of the last frame drawn, what a page step moves by.
     page: usize,
@@ -114,9 +153,11 @@ impl FilterList {
             columns,
             items: Vec::new(),
             footer: None,
+            empty: None,
             query: String::new(),
             filtering: false,
             ranked: false,
+            compact: false,
             selected: None,
             page: 0,
         }
@@ -129,6 +170,25 @@ impl FilterList {
         self
     }
 
+    /// Draws the selection mark in the accent colour in a one-column
+    /// gutter, and runs the last column to the list's right edge.
+    pub(crate) fn compact(mut self) -> Self {
+        self.compact = true;
+        self
+    }
+
+    fn mark_columns(&self) -> u16 {
+        if self.compact { 1 } else { MARK_COLUMNS }
+    }
+
+    fn mark_style(&self, theme: &Theme) -> Style {
+        if self.compact {
+            theme.your_turn
+        } else {
+            theme.option_highlight
+        }
+    }
+
     /// Replaces the rows, keeping the selection on its row if it is still
     /// listed and moving it to the first row shown if not.
     pub(crate) fn set_items(&mut self, items: Vec<ListItem>) {
@@ -138,6 +198,10 @@ impl FilterList {
 
     pub(crate) fn set_footer(&mut self, footer: Line<'static>) {
         self.footer = Some(footer);
+    }
+
+    pub(crate) fn set_empty(&mut self, empty: &'static str) {
+        self.empty = Some(empty);
     }
 
     /// Narrows the list to the rows whose key matches `query` and selects
@@ -156,6 +220,12 @@ impl FilterList {
         let keys = self.shown_keys();
         let index = self.selected_index(&keys)?;
         Some(keys[index])
+    }
+
+    /// Moves the selection to the row `key` names; one not shown leaves
+    /// the selection on the first row shown.
+    pub(crate) fn select(&mut self, key: &str) {
+        self.selected = Some(key.to_string());
     }
 
     /// Takes the keys it has a use for: moving, and while the filter has
@@ -220,11 +290,8 @@ impl FilterList {
         )
     }
 
-    fn rows(&self) -> impl Iterator<Item = &ListRow> {
-        self.items.iter().filter_map(|item| match item {
-            ListItem::Row(row) => Some(row),
-            ListItem::Group(_) => None,
-        })
+    fn rows(&self) -> impl Iterator<Item = &ListItem> {
+        self.items.iter().filter(|item| row_key(item).is_some())
     }
 
     /// The keys of the rows the filter lets through.
@@ -232,11 +299,11 @@ impl FilterList {
         if self.query.is_empty() {
             return None;
         }
-        let rows: Vec<&ListRow> = self.rows().collect();
+        let rows: Vec<&ListItem> = self.rows().collect();
         Some(
-            fuzzy_filter(rows, |row| row.key.as_str(), &self.query)
+            fuzzy_filter(rows, |item| item_key(item), &self.query)
                 .into_iter()
-                .map(|row| row.key.as_str())
+                .map(item_key)
                 .collect(),
         )
     }
@@ -246,24 +313,17 @@ impl FilterList {
     /// matching rows alone, best first.
     fn shown(&self) -> Vec<&ListItem> {
         if self.ranked && !self.query.is_empty() {
-            let rows = self
-                .items
-                .iter()
-                .filter(|item| matches!(item, ListItem::Row(_)))
-                .collect();
+            let rows = self.rows().collect();
             return fuzzy_filter(rows, |item| item_key(item), &self.query);
         }
         let matches = self.matches();
         let mut shown = Vec::new();
         let mut group = None;
         for item in &self.items {
-            match item {
-                ListItem::Group(_) => group = Some(item),
-                ListItem::Row(row) => {
-                    if matches
-                        .as_ref()
-                        .is_some_and(|keys| !keys.contains(row.key.as_str()))
-                    {
+            match row_key(item) {
+                None => group = Some(item),
+                Some(key) => {
+                    if matches.as_ref().is_some_and(|keys| !keys.contains(key)) {
                         continue;
                     }
                     shown.extend(group.take());
@@ -275,39 +335,42 @@ impl FilterList {
     }
 
     fn shown_keys(&self) -> Vec<&str> {
-        self.shown()
-            .into_iter()
-            .filter_map(|item| match item {
-                ListItem::Row(row) => Some(row.key.as_str()),
-                ListItem::Group(_) => None,
-            })
-            .collect()
+        self.shown().into_iter().filter_map(row_key).collect()
     }
 
     /// Each column's width in a list `width` columns wide, `None` for a
-    /// column hidden at that width.
-    fn widths(&self, width: u16) -> Vec<Option<u16>> {
+    /// column hidden at that width. `cell_columns` gives the width of the
+    /// cell a `Fit` column, by index, is sized to.
+    fn widths(&self, width: u16, cell_columns: impl Fn(usize) -> u16) -> Vec<Option<u16>> {
         let shown = |column: &Column| width >= column.min_list_width;
+        let sized: Vec<Option<u16>> = self
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(index, column)| match column.width {
+                ColumnWidth::Fixed(width) => Some(width),
+                ColumnWidth::Flex => None,
+                ColumnWidth::Fit => Some(match cell_columns(index).min(width / 2) {
+                    0 => 0,
+                    cell => cell + 1,
+                }),
+            })
+            .collect();
         let fixed: u16 = self
             .columns
             .iter()
-            .filter(|column| shown(column))
-            .map(|column| match column.width {
-                ColumnWidth::Fixed(width) => width + 1,
-                ColumnWidth::Flex => 0,
-            })
+            .zip(&sized)
+            .filter(|(column, _)| shown(column))
+            .filter_map(|(column, sized)| sized.map(|width| column.span(width)))
             .sum();
+        let trailing = u16::from(!self.compact);
         let flex = width
-            .saturating_sub(MARK_COLUMNS + fixed + 1)
+            .saturating_sub(self.mark_columns() + fixed + trailing)
             .max(FLEX_MIN_COLUMNS);
         self.columns
             .iter()
-            .map(|column| {
-                shown(column).then_some(match column.width {
-                    ColumnWidth::Fixed(width) => width,
-                    ColumnWidth::Flex => flex,
-                })
-            })
+            .zip(sized)
+            .map(|(column, sized)| shown(column).then_some(sized.unwrap_or(flex)))
             .collect()
     }
 }
@@ -332,9 +395,16 @@ impl Widget for FilterListView<'_> {
         if list.filtering || !list.query.is_empty() {
             draw_filter(buf, take_row(&mut rows), list, theme);
         }
-        let widths = list.widths(area.width);
         if list.columns.iter().any(|column| !column.label.is_empty()) {
-            draw_header(buf, take_row(&mut rows), &list.columns, &widths, theme);
+            let shown = list.shown();
+            let widths = list.widths(area.width, |column| {
+                shown
+                    .iter()
+                    .map(|item| cell_columns(item, column))
+                    .max()
+                    .unwrap_or(0)
+            });
+            draw_header(buf, take_row(&mut rows), list, &widths, theme);
         }
         if let Some(footer) = &list.footer
             && rows.height >= 2
@@ -347,12 +417,20 @@ impl Widget for FilterListView<'_> {
         let shown = list.shown();
         let keys = list.shown_keys();
         let Some(selected) = list.selected_index(&keys) else {
-            if !list.query.is_empty() && !rows.is_empty() {
+            let note = if !list.query.is_empty() {
+                Some(NO_MATCHES)
+            } else {
+                list.empty.filter(|_| shown.is_empty())
+            };
+            if let Some(note) = note
+                && !rows.is_empty()
+            {
+                let mark = list.mark_columns();
                 buf.set_stringn(
-                    rows.x + MARK_COLUMNS,
+                    rows.x + mark,
                     rows.y,
-                    NO_MATCHES,
-                    usize::from(rows.width.saturating_sub(MARK_COLUMNS)),
+                    note,
+                    usize::from(rows.width.saturating_sub(mark)),
                     theme.faded,
                 );
             }
@@ -360,7 +438,7 @@ impl Widget for FilterListView<'_> {
         };
         let selected_line = shown
             .iter()
-            .position(|item| matches!(item, ListItem::Row(row) if row.key == keys[selected]))
+            .position(|item| row_key(item) == Some(keys[selected]))
             .unwrap_or(0);
         let top = window_start(selected_line, height);
         for (y, (index, item)) in (rows.y..).zip(shown.iter().enumerate().skip(top).take(height)) {
@@ -369,11 +447,25 @@ impl Widget for FilterListView<'_> {
                 height: 1,
                 ..rows
             };
+            let widths = list.widths(area.width, |column| cell_columns(item, column));
             match item {
                 ListItem::Group(label) => draw_group(buf, line, label, theme),
                 ListItem::Row(row) => {
                     let selected = index == selected_line;
-                    draw_row(buf, line, row, &list.columns, &widths, selected, theme);
+                    let cells = row.cells.iter().map(|cell| {
+                        let style = if row.faded {
+                            theme.faded.patch(cell.style)
+                        } else {
+                            cell.style
+                        };
+                        Line::from(Span::styled(cell.content.clone(), style))
+                    });
+                    draw_row(buf, line, cells, list, &widths, selected, theme);
+                }
+                ListItem::Styled(row) => {
+                    let selected = index == selected_line;
+                    let cells = row.cells.iter().cloned();
+                    draw_row(buf, line, cells, list, &widths, selected, theme);
                 }
             }
         }
@@ -394,8 +486,27 @@ fn take_row(area: &mut Rect) -> Rect {
 fn item_key(item: &ListItem) -> &str {
     match item {
         ListItem::Row(row) => &row.key,
+        ListItem::Styled(row) => &row.key,
         ListItem::Group(label) => label,
     }
+}
+
+/// The key of a row, `None` for a group heading.
+fn row_key(item: &ListItem) -> Option<&str> {
+    match item {
+        ListItem::Row(_) | ListItem::Styled(_) => Some(item_key(item)),
+        ListItem::Group(_) => None,
+    }
+}
+
+/// How wide the item's cell in `column` is, 0 for a group heading.
+fn cell_columns(item: &ListItem, column: usize) -> u16 {
+    let width = match item {
+        ListItem::Row(row) => row.cells.get(column).map_or(0, Span::width),
+        ListItem::Styled(row) => row.cells.get(column).map_or(0, Line::width),
+        ListItem::Group(_) => 0,
+    };
+    u16::try_from(width).unwrap_or(u16::MAX)
 }
 
 /// `/ query` with the count of matching rows at the right, or a prompt
@@ -421,13 +532,13 @@ fn draw_filter(buf: &mut Buffer, area: Rect, list: &FilterList, theme: &Theme) {
 fn draw_header(
     buf: &mut Buffer,
     area: Rect,
-    columns: &[Column],
+    list: &FilterList,
     widths: &[Option<u16>],
     theme: &Theme,
 ) {
     let style = theme.faded.add_modifier(Modifier::BOLD);
-    let mut x = area.x + MARK_COLUMNS;
-    for (column, width) in columns.iter().zip(widths) {
+    let mut x = area.x + list.mark_columns();
+    for (column, width) in list.columns.iter().zip(widths) {
         let Some(width) = *width else { continue };
         draw_cell(
             buf,
@@ -438,7 +549,7 @@ fn draw_header(
             column.right_aligned,
             style,
         );
-        x = x.saturating_add(width + 1);
+        x = x.saturating_add(column.span(width));
     }
 }
 
@@ -462,34 +573,21 @@ fn draw_group(buf: &mut Buffer, area: Rect, label: &str, theme: &Theme) {
 fn draw_row(
     buf: &mut Buffer,
     area: Rect,
-    row: &ListRow,
-    columns: &[Column],
+    cells: impl Iterator<Item = Line<'static>>,
+    list: &FilterList,
     widths: &[Option<u16>],
     selected: bool,
     theme: &Theme,
 ) {
     if selected {
         buf.set_style(area, theme.selection);
-        buf.set_stringn(area.x, area.y, SELECTED_MARK, 1, theme.option_highlight);
+        buf.set_stringn(area.x, area.y, SELECTED_MARK, 1, list.mark_style(theme));
     }
-    let mut x = area.x + MARK_COLUMNS;
-    for ((cell, column), width) in row.cells.iter().zip(columns).zip(widths) {
+    let mut x = area.x + list.mark_columns();
+    for ((cell, column), width) in cells.zip(&list.columns).zip(widths) {
         let Some(width) = *width else { continue };
-        let style = if row.faded {
-            theme.faded.patch(cell.style)
-        } else {
-            cell.style
-        };
-        draw_cell(
-            buf,
-            x,
-            area,
-            &cell.content,
-            width,
-            column.right_aligned,
-            style,
-        );
-        x = x.saturating_add(width + 1);
+        draw_line_cell(buf, x, area, &cell, width, column.right_aligned);
+        x = x.saturating_add(column.span(width));
     }
 }
 
@@ -513,6 +611,57 @@ fn draw_cell(
         0
     };
     buf.set_stringn(x + pad, row.y, text, usize::from(width - pad), style);
+}
+
+/// `draw_cell` for a cell of several styles, each piece kept in its own.
+fn draw_line_cell(
+    buf: &mut Buffer,
+    x: u16,
+    row: Rect,
+    line: &Line<'static>,
+    width: u16,
+    right_aligned: bool,
+) {
+    if x >= row.right() {
+        return;
+    }
+    let width = width.min(row.right() - x);
+    let line = cut_line(line, usize::from(width));
+    let pad = if right_aligned {
+        width.saturating_sub(u16::try_from(line.width()).unwrap_or(u16::MAX))
+    } else {
+        0
+    };
+    buf.set_line(x + pad, row.y, &line, width - pad);
+}
+
+/// `line` cut as `cut` cuts text, the ellipsis taking the style of the
+/// piece it ends.
+fn cut_line(line: &Line<'static>, width: usize) -> Line<'static> {
+    let text: String = line
+        .spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect();
+    let kept = cut(&text, width);
+    if kept == text {
+        return line.clone();
+    }
+    let mut chars = kept.chars();
+    let ellipsis = chars.next_back();
+    let mut left = chars.count();
+    let mut spans = Vec::new();
+    for span in &line.spans {
+        let take = span.content.chars().count().min(left);
+        left -= take;
+        let piece: String = span.content.chars().take(take).collect();
+        spans.push(Span::styled(piece, span.style));
+        if left == 0 {
+            spans.extend(ellipsis.map(|c| Span::styled(c.to_string(), span.style)));
+            break;
+        }
+    }
+    Line::from(spans).style(line.style)
 }
 
 fn columns_of(text: &str) -> u16 {
@@ -665,6 +814,157 @@ mod tests {
         assert_eq!(
             shown_at(29),
             ["  Name                  Note", "▸ alpha                 ok"]
+        );
+    }
+
+    #[test]
+    fn a_styled_row_is_drawn_piece_by_piece_and_filtered_like_a_row() {
+        use ratatui::style::Color;
+        let mark = Style::new().fg(Color::Green);
+        let name = Style::new().add_modifier(Modifier::BOLD);
+        let tag = Style::new().fg(Color::Red);
+        let mut list = FilterList::new(vec![
+            Column::fixed("Name", 9),
+            Column::flex("Tag").right_aligned(),
+        ]);
+        list.set_items(vec![
+            ListItem::Group("Fruit".to_string()),
+            ListItem::Styled(StyledRow {
+                key: "crabapple".to_string(),
+                cells: vec![
+                    Line::from(vec![
+                        Span::styled("* ", mark),
+                        Span::styled("crabapple", name),
+                    ]),
+                    Line::from(Span::styled("ripe", tag)),
+                ],
+            }),
+            ListItem::Row(ListRow {
+                key: "pear".to_string(),
+                cells: vec![Span::raw("pear"), Span::raw("hard")],
+                faded: false,
+            }),
+        ]);
+        let area = Rect::new(0, 0, 20, 4);
+        let mut buf = Buffer::empty(area);
+        FilterListView {
+            list: &mut list,
+            theme: &Theme::fallback(true),
+        }
+        .render(area, &mut buf);
+
+        assert_eq!(
+            (0..area.height)
+                .map(|y| shown_row(&buf, y))
+                .collect::<Vec<_>>(),
+            [
+                "  Name          Tag",
+                "── Fruit ───────────", // debris-exempt: the rule is drawn
+                "▸ * crabap…    ripe",  // debris-exempt: the ellipsis marks a cut cell
+                "  pear         hard",
+            ]
+        );
+        assert_eq!(buf[(2, 2)].fg, Color::Green);
+        assert!(buf[(4, 2)].modifier.contains(Modifier::BOLD));
+        assert!(
+            buf[(10, 2)].modifier.contains(Modifier::BOLD),
+            "the ellipsis"
+        );
+        assert_eq!(buf[(15, 2)].fg, Color::Red);
+        assert_eq!(list.selected_key(), Some("crabapple"));
+
+        assert!(list.on_key(PopupKey::Filter));
+        type_text(&mut list, "pea");
+        assert_eq!(list.selected_key(), Some("pear"));
+    }
+
+    #[test]
+    fn a_compact_list_has_a_one_column_gutter_and_runs_to_its_right_edge() {
+        let row = |cells: [&str; 2]| {
+            ListItem::Row(ListRow {
+                key: cells[0].to_string(),
+                cells: cells.map(|cell| Span::raw(cell.to_string())).to_vec(),
+                faded: false,
+            })
+        };
+        let columns = || {
+            vec![
+                Column::flex("Name"),
+                Column::fixed("Age", 4).right_aligned(),
+            ]
+        };
+        let theme = Theme::fallback(false);
+        assert_ne!(theme.your_turn.fg, theme.option_highlight.fg);
+        let draw = |list: &mut FilterList| {
+            list.set_items(vec![row(["alpha", "40m"]), row(["beta", "2h"])]);
+            let area = Rect::new(0, 0, 20, 3);
+            let mut buf = Buffer::empty(area);
+            FilterListView {
+                list,
+                theme: &theme,
+            }
+            .render(area, &mut buf);
+            buf
+        };
+
+        let buf = draw(&mut FilterList::new(columns()).compact());
+        assert_eq!(
+            (0..3).map(|y| shown_row(&buf, y)).collect::<Vec<_>>(),
+            [
+                " Name            Age",
+                "▸alpha           40m", // debris-exempt: the cursor glyph is drawn
+                " beta             2h"
+            ]
+        );
+        assert_eq!(Some(buf[(0, 1)].fg), theme.your_turn.fg);
+
+        let buf = draw(&mut FilterList::new(columns()));
+        assert_eq!(
+            (0..3).map(|y| shown_row(&buf, y)).collect::<Vec<_>>(),
+            [
+                "  Name          Age",
+                "▸ alpha         40m", // debris-exempt: the cursor glyph is drawn
+                "  beta           2h"
+            ]
+        );
+        assert_eq!(Some(buf[(0, 1)].fg), theme.option_highlight.fg);
+    }
+
+    /// Each row's flex cell stops two blanks short of that row's own fit
+    /// cell, runs on through an empty one, and a fit cell wider than half
+    /// the list is cut there.
+    #[test]
+    fn a_fit_column_is_sized_to_each_rows_cell() {
+        let row = |cells: [&str; 2]| {
+            ListItem::Row(ListRow {
+                key: cells[0].to_string(),
+                cells: cells.map(|cell| Span::raw(cell.to_string())).to_vec(),
+                faded: false,
+            })
+        };
+        let mut list = FilterList::new(vec![Column::flex(""), Column::fit("")]).compact();
+        list.set_items(vec![
+            row(["a long label that is cut", "tag 1m"]),
+            row(["a tag-less row runs past the tag cell", ""]),
+            row(["short", "a tag wider than half the list"]),
+        ]);
+        let area = Rect::new(0, 0, 30, 3);
+        let mut buf = Buffer::empty(area);
+        FilterListView {
+            list: &mut list,
+            theme: &Theme::fallback(true),
+        }
+        .render(area, &mut buf);
+
+        assert_eq!(
+            (0..area.height)
+                .map(|y| shown_row(&buf, y))
+                .collect::<Vec<_>>(),
+            [
+                "▸a long label that is…  tag 1m", // debris-exempt: the cursor and the ellipsis are drawn
+                " a tag-less row runs past the…", // debris-exempt: the ellipsis marks a cut cell
+                " short        a tag wider tha…", // debris-exempt: the ellipsis marks a cut cell
+            ]
         );
     }
 

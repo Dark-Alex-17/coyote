@@ -13,7 +13,7 @@ pub(crate) mod runs;
 pub(crate) use self::completer::{ReplCompleter, command_candidates, macro_candidates, split_line};
 pub(crate) use self::highlighter::{CommandSpan, classify_command};
 use self::highlighter::{MacroNames, ReplHighlighter};
-use self::idle::{DeferredSteers, IdleDriver, SteerWatch};
+use self::idle::{DeferredSteers, SteerWatch};
 use self::placeholder_edit::{
     DraftView, PlaceholderAwareEditMode, PlaceholderDelete, SharedLineSnapshot,
 };
@@ -37,25 +37,24 @@ use crate::config::add_client::{
     AddClientDispatch, SANDBOX_REFUSAL, add_client_dispatch, add_client_interactive,
     added_client_message,
 };
-use crate::config::mesh_digest::MeshDigestHook;
+use crate::config::mesh_host::MeshHost;
 use crate::config::remove_client::remove_client;
 use crate::config::todo_state::TodoState;
 use crate::config::{
-    AgentVariables, AppConfig, AssertState, CommandPrefix, EnvoyRunner, Input, LastMessage,
-    MacroState, MeshDigestDriver, MeshHookBridge, RequestContext, SessionScope, StateFlags,
-    SteerTurn, begin_steer_turn, flatten_prompt_messages, install_live_prefix, macro_execute,
-    publish_mesh_snapshot, resolve_prompt_args, sanitize_display_text, vision_unsupported_message,
+    AgentVariables, AppConfig, AssertState, CommandPrefix, Input, LastMessage, MacroState,
+    RequestContext, SessionScope, StateFlags, SteerTurn, begin_steer_turn, flatten_prompt_messages,
+    macro_execute, publish_mesh_snapshot, resolve_prompt_args, sanitize_display_text,
+    vision_unsupported_message,
 };
 use crate::config::{AssetCategory, paths};
 use crate::events::Origin;
 use crate::graph::llm::{CompletionFuture, CompletionRunner};
 use crate::graph::route::Branch;
 use crate::hooks::{self, HookEvent};
-use crate::mesh::events::MeshHookSink;
-use crate::mesh::notify::NotificationSink;
+use crate::mesh::notify::{MeshVerbError, NotificationSink};
 use crate::mesh::snapshot::TurnState;
 use crate::prompt::PromptAction;
-use crate::render::{MeshVerbError, render_command_error, render_error};
+use crate::render::{render_command_error, render_error};
 use crate::supervisor::Supervisor;
 use crate::turn::driver::{PreflightError, autoname_with_notice, emit_pause_banner};
 use crate::turn::{TurnDriver, TurnMode};
@@ -634,11 +633,8 @@ pub struct Repl {
     editor: Reedline,
     prompt: ReplPrompt,
     abort_signal: AbortSignal,
-    idle: Option<IdleDriver>,
     deferred_steers: DeferredSteers,
-    digest: Arc<parking_lot::Mutex<MeshDigestDriver>>,
-    envoy: Arc<EnvoyRunner>,
-    mesh_hooks: Arc<MeshHookBridge>,
+    mesh_host: MeshHost,
     macro_names: MacroNames,
 }
 
@@ -653,21 +649,12 @@ impl Repl {
     pub fn init(ctx: RequestContext) -> Result<Self> {
         let app = Arc::clone(&ctx.app.config);
         publish_mesh_snapshot(&ctx, TurnState::idle_now());
+        let mesh_host = MeshHost::install(&ctx.app);
         let command_prefix = ctx.app.mesh.command_prefix().clone();
-        install_live_prefix(&command_prefix);
         let printer = Arc::new(PromptPrinter::new(command_prefix));
         ctx.app
             .mesh
             .set_notifier(Arc::clone(&printer) as Arc<dyn NotificationSink>);
-        let mesh_hooks = MeshHookBridge::new(Arc::clone(&ctx.app));
-        ctx.app
-            .mesh
-            .set_hook_sink(Arc::clone(&mesh_hooks) as Arc<dyn MeshHookSink>);
-        let digest = Arc::new(parking_lot::Mutex::new(MeshDigestDriver::new()));
-        ctx.app
-            .mesh
-            .set_digest_hook(Arc::clone(&digest) as Arc<dyn MeshDigestHook>);
-        let app_state = Arc::clone(&ctx.app);
         let ctx = Arc::new(RwLock::new(ctx));
         let macro_names = MacroNames::default();
         let steer_break = Arc::new(AtomicBool::new(false));
@@ -684,9 +671,8 @@ impl Repl {
         let abort_signal = create_abort_signal();
         let deferred_steers = DeferredSteers::default();
         // Last, so a failed editor set-up leaves no loop task behind.
-        let idle = IdleDriver::start_with_steering(
+        let mesh_host = mesh_host.start_workers_with_steering(
             Arc::clone(&ctx),
-            Arc::clone(&app_state),
             SteerWatch::new(
                 Arc::clone(&ctx),
                 steer_break,
@@ -694,19 +680,14 @@ impl Repl {
                 DraftView::new(snapshot),
             ),
         );
-        let envoy = EnvoyRunner::start(app_state);
-        envoy.attach();
 
         Ok(Self {
             ctx,
             editor,
             prompt,
             abort_signal,
-            idle: Some(idle),
             deferred_steers,
-            digest,
-            envoy,
-            mesh_hooks,
+            mesh_host,
             macro_names,
         })
     }
@@ -731,9 +712,8 @@ impl Repl {
             .await
             .map(|()| false),
         };
-        self.envoy.refresh(&ctx.app);
-        self.mesh_hooks.refresh(&ctx.app);
-        self.digest.lock().observe_session(ctx);
+        self.mesh_host.refresh(&ctx.app);
+        self.mesh_host.digest.lock().observe_session(ctx);
         publish_mesh_snapshot(ctx, TurnState::idle_now());
         result
     }
@@ -743,7 +723,7 @@ impl Repl {
         // An exiting turn, or one Ctrl-D cut short, spawns nothing: shutdown
         // would only abort it.
         if !matches!(result, Ok(true)) && !self.abort_signal.aborted_ctrld() {
-            self.digest.lock().maybe_refresh(&self.ctx);
+            self.mesh_host.digest.lock().maybe_refresh(&self.ctx);
         }
         match result {
             Ok(exit) => {
@@ -835,8 +815,7 @@ impl Repl {
                 let mut ctx = self.ctx.write();
                 publish_mesh_snapshot(&ctx, TurnState::working_now());
                 let result = mesh::autostart(&mut ctx).await;
-                self.envoy.refresh(&ctx.app);
-                self.mesh_hooks.refresh(&ctx.app);
+                self.mesh_host.refresh(&ctx.app);
                 publish_mesh_snapshot(&ctx, TurnState::idle_now());
                 result
             };
@@ -849,7 +828,8 @@ impl Repl {
         // Without a seed the first turn's progress points would find no boundary
         // fingerprint and skip the digest. No delegate is parked between turns, so this
         // is the session the first turn starts in.
-        self.digest.lock().observe_session(&self.ctx.read());
+        let digest = &self.mesh_host.digest;
+        digest.lock().observe_session(&self.ctx.read());
 
         emit_pause_banner(&self.ctx.read());
 
@@ -952,20 +932,14 @@ impl Repl {
         // then reach stderr instead of a printer the loop above no longer drains.
         self.ctx.read().app.mesh.clear_notifier();
         self.ctx.read().app.mesh.clear_digest_hook();
-        let digest_shutdown = self.digest.lock().shutdown();
+        let digest_shutdown = self.mesh_host.digest.lock().shutdown();
         digest_shutdown.await;
-        if let Some(idle) = self.idle.take() {
+        if let Some(idle) = self.mesh_host.take_idle() {
             idle.stop().await;
         }
-        self.envoy.stop().await;
         // Cloned so the context guard is not held across the await.
         let mesh = Arc::clone(&self.ctx.read().app.mesh);
-        if let Err(err) = mesh.stop().await {
-            render_command_error(MeshVerbError::wrap(err), self.command_prefix());
-        }
-        // After the node's own `mesh.stopped`, so nothing left in the slot can run hooks
-        // against a session on its way out.
-        mesh.clear_hook_sink();
+        self.mesh_host.stop_envoy_and_node(mesh).await;
 
         {
             // Holding the context guard across the wait follows the turn loop,
@@ -1103,20 +1077,21 @@ mod exit_stop_error_tests {
     #[test]
     fn the_exit_time_stop_error_renders_as_a_mesh_verb_error() {
         let strip = |s: &str| s.split_whitespace().collect::<String>();
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("src")
-            .join("repl")
-            .join("mod.rs");
-        let source = strip(&source_scan::production_code(&path).join("\n"));
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let production = |path: &Path| strip(&source_scan::production_code(path).join("\n"));
+        let repl = production(&src.join("repl").join("mod.rs"));
+        let host = production(&src.join("config").join("mesh_host.rs"));
+        let stops = strip(&["self.mesh_host.stop_envoy_and_", "node(mesh).await;"].concat());
+        assert_eq!(repl.matches(&stops).count(), 1);
         let surfaced = strip(
             &[
                 "if let Err(err) = mesh.",
                 "stop().await { render_command_",
-                "error(MeshVerbError::wrap(err), self.command_prefix()); }",
+                "error(MeshVerbError::wrap(err), mesh.command_prefix().load()); }",
             ]
             .concat(),
         );
-        assert_eq!(source.matches(&surfaced).count(), 1);
+        assert_eq!(host.matches(&surfaced).count(), 1);
     }
 }
 
@@ -2202,9 +2177,9 @@ async fn dispatch_repl_line(
                 if ctx.macro_flag {
                     bail!("Cannot perform this operation because you are in a macro")
                 }
-                mesh::run(ctx, abort_signal.clone(), args)
-                    .await
-                    .map_err(MeshVerbError::wrap)?;
+                let ran = mesh::run(ctx, abort_signal.clone(), args).await;
+                mesh::record_verb_outcome(*ran.as_ref().unwrap_or(&mesh::VerbOutcome::Failed));
+                ran.map_err(MeshVerbError::wrap)?;
             }
             ".runs" => {
                 if ctx.macro_flag {
@@ -4391,6 +4366,7 @@ local_hello() {\n\
 
     mod progress_turn_tests {
         use super::*;
+        use crate::config::MeshDigestDriver;
         use crate::config::mesh_config::{MeshBrief, MeshConfig};
         use crate::config::mesh_digest::MeshDigestHook;
         use crate::function::eval_tool_calls;
@@ -10494,10 +10470,10 @@ local_hello() {\n\
             ]
             .concat(),
         );
-        let refresh = strip(&["self.envoy.", "refresh(&ctx.app)"].concat());
-        let observe = strip(&["self.digest.lock().", "observe_session(ctx)"].concat());
-        let envoy_stop = strip(&["self.envoy.", "stop().await;"].concat());
-        let mesh_stop = strip(&["if let Err(err) = mesh.", "stop().await"].concat());
+        let refresh = strip(&["self.mesh_host.", "refresh(&ctx.app)"].concat());
+        let observe = strip(&["self.mesh_host.digest.lock().", "observe_session(ctx)"].concat());
+        let idle_stop = strip(&["idle.", "stop().await;"].concat());
+        let mesh_stop = strip(&["self.mesh_host.stop_envoy_and_", "node(mesh).await"].concat());
         let run_start = strip(&["pub async fn run(", "&mut self)"].concat());
         let replay_checked = strip(&["if let Err(err) = replay::", "render("].concat());
         let replay_propagated =
@@ -10531,8 +10507,8 @@ local_hello() {\n\
         );
         let mesh_stop_at = position(&mesh_stop);
         assert!(
-            position(&envoy_stop) < mesh_stop_at,
-            "the node must stop after the envoy on shutdown"
+            position(&idle_stop) < mesh_stop_at,
+            "the idle driver must stop before the envoy and the node on shutdown"
         );
         let run_at = position(&run_start);
         let replay_at = position(&replay_checked);
@@ -10547,16 +10523,46 @@ local_hello() {\n\
 
         // The full-screen UI's host keeps the REPL's orders: at start, after every line,
         // and on the way out.
+        let shared = strip(include_str!("../config/mesh_host.rs"));
+        let in_shared = |needle: &str| unique_at(&shared, &strip(needle), "config/mesh_host.rs");
+        assert_in_order(
+            "the shared host installs the prefix and the hooks, then starts the idle driver and the envoy",
+            &[
+                in_shared(&["pub(crate) fn ", "install(app: &Arc<AppState>)"].concat()),
+                in_shared(&["install_live_", "prefix(app.mesh.command_prefix());"].concat()),
+                in_shared(&[".set_hook_", "sink("].concat()),
+                in_shared(&[".set_digest_", "hook("].concat()),
+                in_shared(&["fn start_", "workers("].concat()),
+                in_shared(&["IdleDriver::", "start("].concat()),
+                in_shared(&["EnvoyRunner::", "start("].concat()),
+                in_shared(&["envoy.", "attach();"].concat()),
+            ],
+        );
+        assert_in_order(
+            "the shared host's refresh points the envoy, then the hooks, at the new app state",
+            &[
+                in_shared(&["fn ", "refresh(&self"].concat()),
+                in_shared(&["self.envoy.", "refresh(app);"].concat()),
+                in_shared(&["self.hooks.", "refresh(app);"].concat()),
+            ],
+        );
+        assert_in_order(
+            "the node must stop after the envoy on shutdown",
+            &[
+                in_shared(&["async fn stop_envoy_and_", "node("].concat()),
+                in_shared(&["self.envoy.", "stop().await;"].concat()),
+                in_shared(&["if let Err(err) = mesh.", "stop().await"].concat()),
+                in_shared(&["mesh.clear_hook_", "sink();"].concat()),
+            ],
+        );
         let host = strip(include_str!("../tui/mesh_host.rs"));
         let in_host = |needle: &str| unique_at(&host, &strip(needle), "tui/mesh_host.rs");
         assert_in_order(
-            "the TUI host's start installs the prefix, the hooks and then the envoy",
+            "the TUI host's start installs the shared host and then starts its workers",
             &[
                 in_host(&["pub(super) fn ", "start(ctx: &RequestContext)"].concat()),
-                in_host(&["install_live_", "prefix(ctx.app.mesh.command_prefix());"].concat()),
-                in_host(&[".set_hook_", "sink("].concat()),
-                in_host(&[".set_digest_", "hook("].concat()),
-                in_host(&["envoy.", "attach();"].concat()),
+                in_host(&["MeshHost::", "install(&ctx.app)"].concat()),
+                in_host(&[".start_", "workers(notes.clone())"].concat()),
                 in_host(&["fn auto", "start("].concat()),
             ],
         );
@@ -10564,8 +10570,7 @@ local_hello() {\n\
             "the TUI host's digest must observe after its envoy and hook refresh",
             &[
                 in_host(&["fn after_", "line_then("].concat()),
-                in_host(&["self.envoy.", "refresh(&ctx.app);"].concat()),
-                in_host(&["self.hooks.", "refresh(&ctx.app);"].concat()),
+                in_host(&["self.", "refresh(&ctx.app);"].concat()),
                 in_host(
                     &[
                         "let mut digest = self.digest.",
@@ -10588,9 +10593,14 @@ local_hello() {\n\
                     ]
                     .concat(),
                 ),
-                in_host(&["self.envoy.", "stop().await;"].concat()),
-                in_host(&["if let Err(err) = mesh.", "stop().await"].concat()),
-                in_host(&["mesh.clear_hook_", "sink();"].concat()),
+                in_host(&["idle.", "stop().await;"].concat()),
+                in_host(
+                    &[
+                        "self.stop_envoy_and_",
+                        "node(Arc::clone(&ctx.app.mesh)).await;",
+                    ]
+                    .concat(),
+                ),
                 in_host(&["fn leave_", "behind(&self)"].concat()),
             ],
         );
@@ -10602,7 +10612,7 @@ local_hello() {\n\
         let source = strip(&repl_production());
         let run_start = strip(&["pub async fn run(", "&mut self)"].concat());
         let autostart = strip(&["mesh::auto", "start(&mut ctx).await"].concat());
-        let seed = strip(&["self.digest.lock().", "observe_session(&self.ctx.read());"].concat());
+        let seed = strip(&["digest.lock().", "observe_session(&self.ctx.read());"].concat());
         let first_turn = strip(&["let sig = self.editor.", "read_line(&self.prompt);"].concat());
 
         let position = |needle: &str| {
@@ -10717,8 +10727,7 @@ local_hello() {\n\
                 in_host(&["fn auto", "start("].concat()),
                 in_host(&["publish_mesh_snapshot(&ctx, TurnState::", "working_now());"].concat()),
                 in_host(&["mesh::auto", "start(&mut ctx).await;"].concat()),
-                in_host(&["host.envoy.", "refresh(&ctx.app);"].concat()),
-                in_host(&["host.hooks.", "refresh(&ctx.app);"].concat()),
+                in_host(&["host.", "refresh(&ctx.app);"].concat()),
                 in_host(&["publish_mesh_snapshot(&ctx, TurnState::", "idle_now());"].concat()),
                 in_host(&["fn observe_", "session("].concat()),
             ],
@@ -10785,7 +10794,7 @@ local_hello() {\n\
             .concat(),
         ));
         let shutdown_stop = position(&strip(
-            &["if let Err(err) = mesh.", "stop().await"].concat(),
+            &["self.mesh_host.stop_envoy_and_", "node(mesh).await"].concat(),
         ));
         let shutdown_exit = position(&strip(&["self.ctx.write().exit_", "session();"].concat()));
         assert_eq!(count(&strip("ctx.use_session(")), 1, "one `.session` entry");
@@ -16454,11 +16463,11 @@ mod steer_turn_tests {
         ctx: &Arc<RwLock<RequestContext>>,
         deferred: &DeferredSteers,
         draft: DraftView,
-    ) -> (IdleDriver, Arc<AtomicBool>) {
+    ) -> (crate::repl::idle::IdleDriver, Arc<AtomicBool>) {
         let flag = Arc::new(AtomicBool::new(false));
         let app = Arc::clone(&ctx.read().app);
         let watch = SteerWatch::new(Arc::clone(ctx), Arc::clone(&flag), deferred.clone(), draft);
-        let driver = IdleDriver::start_with_steering(Arc::clone(ctx), app, watch);
+        let driver = crate::repl::idle::IdleDriver::start_with_steering(Arc::clone(ctx), app, watch);
         (driver, flag)
     }
 

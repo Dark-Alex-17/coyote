@@ -484,7 +484,7 @@ mod network {
     use crate::config::{ForkRekey, Session};
     use crate::mesh::announce::AnnounceAppData;
     use crate::mesh::identity::load_or_mint_identity;
-    use crate::mesh::idle::{IdleNotify, Origin};
+    use crate::mesh::idle::{IdleNotify, NoticeOrigin};
     use crate::mesh::knock::{KnockIntro, KnockSurface};
     use crate::mesh::message::{OutboundPeer, PeerKind, is_received_reply, to_request_body};
     use crate::mesh::node::{DRAINED_ON_ABANDON, MeshSlot, SHUTDOWN_GRACE, fail_next_announce_of};
@@ -3603,7 +3603,7 @@ mod network {
         assert_eq!(sink.count(), 0, "a presence collision is not a knock");
         let (source, from, text) = surface.only();
         assert_eq!(source, Source::Mesh);
-        assert_eq!(from, Origin::Peer(presenter_hex[..8].to_string()));
+        assert_eq!(from, NoticeOrigin::Peer(presenter_hex[..8].to_string()));
         assert!(text.starts_with("error: "), "{text}");
         assert!(text.contains(&holder_hex), "{text}");
         assert!(text.contains(&presenter_hex), "{text}");
@@ -3722,7 +3722,7 @@ mod network {
         );
         let (source, from, text) = surface.only();
         assert_eq!(source, Source::Mesh);
-        assert_eq!(from, Origin::Peer(presenter_hex[..8].to_string()));
+        assert_eq!(from, NoticeOrigin::Peer(presenter_hex[..8].to_string()));
         assert!(text.starts_with("error: "), "{text}");
         assert!(
             text.contains("is now presented under the key of user"),
@@ -5525,7 +5525,10 @@ mod network {
             let notes = idle.0.lock();
             assert_eq!(notes.len(), 1, "{notes:#?}");
             assert_eq!(notes[0].source, Source::Mesh);
-            assert_eq!(notes[0].origin, Origin::Peer(b_identity[..8].to_string()));
+            assert_eq!(
+                notes[0].origin,
+                NoticeOrigin::Peer(b_identity[..8].to_string())
+            );
             let text = notes[0].text.plain();
             assert!(text.starts_with("warning: "), "{text}");
             assert!(text.contains("is served while it asks"), "{text}");
@@ -5675,7 +5678,10 @@ mod network {
             let notes = idle.0.lock();
             assert_eq!(notes.len(), 1, "{notes:#?}");
             assert_eq!(notes[0].source, Source::Mesh);
-            assert_eq!(notes[0].origin, Origin::Peer(b_identity[..8].to_string()));
+            assert_eq!(
+                notes[0].origin,
+                NoticeOrigin::Peer(b_identity[..8].to_string())
+            );
             let text = notes[0].text.plain();
             assert!(text.starts_with("warning: "), "{text}");
             assert!(text.contains(&earlier.to_hex_string()), "{text}");
@@ -5750,7 +5756,10 @@ mod network {
             let notes = idle.0.lock();
             assert_eq!(notes.len(), 1, "{notes:#?}");
             assert_eq!(notes[0].source, Source::Mesh);
-            assert_eq!(notes[0].origin, Origin::Peer(b_identity[..8].to_string()));
+            assert_eq!(
+                notes[0].origin,
+                NoticeOrigin::Peer(b_identity[..8].to_string())
+            );
             let text = notes[0].text.plain();
             assert!(text.starts_with("error: "), "{text}");
             assert!(text.contains(&earlier.to_hex_string()), "{text}");
@@ -6383,7 +6392,10 @@ mod network {
             let notes = idle.0.lock();
             assert_eq!(notes.len(), 1, "{notes:#?}");
             assert_eq!(notes[0].source, Source::Mesh);
-            assert_eq!(notes[0].origin, Origin::Peer(b_identity[..8].to_string()));
+            assert_eq!(
+                notes[0].origin,
+                NoticeOrigin::Peer(b_identity[..8].to_string())
+            );
             let text = notes[0].text.plain();
             assert!(text.starts_with("error: "), "{text}");
             assert!(text.contains(&b_identity), "names the stranger: {text}");
@@ -6504,7 +6516,10 @@ mod network {
         {
             let notes = idle.0.lock();
             assert_eq!(notes.len(), 1, "{notes:#?}");
-            assert_eq!(notes[0].origin, Origin::Peer(b_identity[..8].to_string()));
+            assert_eq!(
+                notes[0].origin,
+                NoticeOrigin::Peer(b_identity[..8].to_string())
+            );
             let text = notes[0].text.plain();
             assert!(text.starts_with("error: "), "{text}");
             assert!(text.contains(&earlier.to_hex_string()), "{text}");

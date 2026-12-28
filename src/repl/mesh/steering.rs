@@ -96,10 +96,10 @@ pub(super) fn steering_grant(ctx: &RequestContext, rest: Option<&str>) -> Result
         MeshOutput.usage(GROUP, GRANT);
         return Ok(());
     };
-    let store = trust_store(ctx)?;
+    let store = trust_store(&ctx.app)?;
     let (identity, via) = user_target(ctx, &args.target)?;
     store.check_steerable(&identity, SteeringAct::Grant)?;
-    let namer = trust_namer(ctx, &store);
+    let namer = trust_namer(&ctx.app, &store);
     let user = namer.user(Some(&identity));
     let default = ctx.app.config.mesh.steering.max_per_hour;
     let now = SystemTime::now();
@@ -174,11 +174,11 @@ pub(super) fn steering_revoke(ctx: &RequestContext, rest: Option<&str>) -> Resul
         MeshOutput.usage(GROUP, REVOKE);
         return Ok(());
     };
-    let store = trust_store(ctx)?;
+    let store = trust_store(&ctx.app)?;
     let (identity, _) = user_target(ctx, &args.target)?;
     let held = store.steering_grant(&identity);
     store.revoke_steering(&identity)?;
-    let user = trust_namer(ctx, &store).user(Some(&identity));
+    let user = trust_namer(&ctx.app, &store).user(Some(&identity));
     let made = held.map_or_else(String::new, |grant| {
         format!(
             ", made {}, bound {}",
@@ -212,7 +212,7 @@ pub(super) fn steering_revoke(ctx: &RequestContext, rest: Option<&str>) -> Resul
 /// The user a session address belongs to: the proven one, else the one a trust record
 /// binds it to.
 fn user_of_session(ctx: &RequestContext, store: &TrustStore, destination: &str) -> Option<String> {
-    proven_identity_of_session(ctx, destination).or_else(|| {
+    proven_identity_of_session(&ctx.app, destination).or_else(|| {
         store
             .records()
             .into_iter()
@@ -228,14 +228,14 @@ pub(super) fn steering_exclude(ctx: &mut RequestContext, rest: Option<&str>) -> 
         MeshOutput.usage(GROUP, EXCLUDE);
         return Ok(());
     };
-    let store = trust_store(ctx)?;
+    let store = trust_store(&ctx.app)?;
     let destination = destination_hash(ctx, &args.target)?;
     let Some(identity) = user_of_session(ctx, &store, &destination) else {
         bail!(
             "No user you know has the session address {destination}, so it cannot be kept out of steering; .mesh people list shows the users and sessions you know."
         );
     };
-    let who = trust_namer(ctx, &store).who(Some(&identity), &destination);
+    let who = trust_namer(&ctx.app, &store).who(Some(&identity), &destination);
     let lift = format!(".mesh steering include session {destination} lifts it.");
     if args.this_session {
         store.check_steerable(&identity, SteeringAct::Exclude)?;
@@ -280,7 +280,7 @@ pub(super) fn steering_include(ctx: &mut RequestContext, rest: Option<&str>) -> 
         MeshOutput.usage(GROUP, INCLUDE);
         return Ok(());
     };
-    let store = trust_store(ctx)?;
+    let store = trust_store(&ctx.app)?;
     let destination = destination_hash(ctx, &args.target)?;
     let is_destination = |excluded: &String| excluded.eq_ignore_ascii_case(&destination);
     let mut everywhere = false;
@@ -295,7 +295,7 @@ pub(super) fn steering_include(ctx: &mut RequestContext, rest: Option<&str>) -> 
                 .excluded
                 .retain(|excluded| !is_destination(excluded));
         })?;
-    let who = session_who(ctx, &store, &destination);
+    let who = session_who(&ctx.app, &store, &destination);
     let lifted = match (everywhere, here) {
         (false, false) => {
             out_text(&format!(
@@ -320,8 +320,8 @@ pub(super) fn steering_include(ctx: &mut RequestContext, rest: Option<&str>) -> 
 /// last the steering in effect for this session.
 pub(super) fn steering_list(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     parse_args(rest, &[], GROUP, LIST)?;
-    let store = trust_store(ctx)?;
-    let namer = trust_namer(ctx, &store);
+    let store = trust_store(&ctx.app)?;
+    let namer = trust_namer(&ctx.app, &store);
     let records = store.steering_records();
     let now = SystemTime::now();
     let default = ctx.app.config.mesh.steering.max_per_hour;
@@ -361,7 +361,7 @@ pub(super) fn steering_list(ctx: &RequestContext, rest: Option<&str>) -> Result<
     for destination in &here {
         lines.push(format!(
             "  {}  {destination}",
-            session_who(ctx, &store, destination)
+            session_who(&ctx.app, &store, destination)
         ));
     }
     let mut here_line = format!("This session: {}", session_steering_text(ctx));
