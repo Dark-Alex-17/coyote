@@ -2,7 +2,6 @@
 //! base32 with a two-symbol checksum, so a code read aloud or retyped by hand decodes to
 //! exactly what was sent or is refused with a reason.
 
-use crate::mesh::connects::ConnectStore;
 use crate::mesh::hex_lower;
 use crate::mesh::invites::{InviteScope, InviteStore, Redeemed};
 use crate::mesh::message::own_session_refusal;
@@ -12,7 +11,6 @@ use crate::mesh::trust::{
 
 use anyhow::{Result, anyhow, bail};
 use std::fmt;
-use std::path::Path;
 use std::time::SystemTime;
 use subtle::ConstantTimeEq;
 
@@ -518,13 +516,6 @@ pub(crate) fn connect(
         trusted,
         reply: ReplyCode::new(*own_session, *invite.token()),
     })
-}
-
-/// Drops the pending connection of the session or user `hash` from the list under
-/// `cache_dir`, every one of a user's sessions included; `true` when one was there. An
-/// answer from the session, an untrust and a block all end the wait the same way.
-pub(crate) fn forget_connect(cache_dir: &Path, hash: &str) -> Result<bool> {
-    ConnectStore::new(cache_dir).forget(hash)
 }
 
 /// The user ID the peer table proves for `destination_hash`. Only a row whose destination

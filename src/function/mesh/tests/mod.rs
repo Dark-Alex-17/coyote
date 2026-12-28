@@ -23,6 +23,7 @@ use crate::mesh::trust::{IdentityStanding, Rule, TRUST_LABELS, Verdict, trust_la
 use crate::mesh::{Rfc3339, hex_lower};
 use crate::source_scan;
 use crate::supervisor::escalation::EscalationRequest;
+use crate::utils::create_abort_signal;
 use crate::utils::untrusted_content::{begin_line, end_line, short_begin_line, short_end_line};
 
 use parking_lot::RwLock;
@@ -51,6 +52,33 @@ const ACTIONS: [&str; 11] = [
 /// returns no text another session wrote, so the guidance about those is not its.
 fn speaks_of_other_sessions(declaration: &FunctionDeclaration) -> bool {
     declaration.name != format!("{MESH_FUNCTION_PREFIX}whoami")
+}
+
+/// The outer timeout is far below the call's own, so a pass means the interrupt ended
+/// the wait and not the deadline.
+#[tokio::test]
+async fn collect_on_an_interrupted_session_returns_interrupted_and_the_question_stays_open() {
+    let mut ctx = plain_ctx();
+    let abort = create_abort_signal();
+    abort.set_ctrlc();
+    ctx.session_abort = Some(abort);
+    let slot = Arc::clone(&ctx.app.mesh);
+    open_question(&slot, "q1");
+
+    let interrupted = tokio::time::timeout(
+        Duration::from_secs(5),
+        handle_collect(&ctx, &json!({"id": "q1", "timeout_secs": 60})),
+    )
+    .await
+    .expect("the preset interrupt must end the wait before its timeout")
+    .unwrap();
+    assert_eq!(interrupted["status"], "interrupted", "{interrupted}");
+    assert_eq!(interrupted["id"], "q1", "{interrupted}");
+    assert_eq!(
+        interrupted["message"],
+        "mesh__collect was interrupted; the question stays open. Collect it again later."
+    );
+    assert!(slot.correlations().is_open("q1"));
 }
 
 /// The check_inbox declaration's one sentence about the `from_self` key and the fence
@@ -2674,6 +2702,36 @@ async fn wait_caps_a_longer_timeout_at_the_collect_cap() {
             .starts_with("No watched question was ready after 600 s."),
         "{waited}"
     );
+}
+
+/// The outer timeout is far below the call's own, so a pass means the interrupt ended
+/// the wait and not the deadline.
+#[tokio::test]
+async fn wait_on_an_interrupted_session_returns_interrupted_and_the_question_stays_open() {
+    let mut ctx = plain_ctx();
+    let abort = create_abort_signal();
+    abort.set_ctrlc();
+    ctx.session_abort = Some(abort);
+    let slot = Arc::clone(&ctx.app.mesh);
+    open_question(&slot, "q1");
+
+    let interrupted = tokio::time::timeout(
+        Duration::from_secs(5),
+        handle_wait(&ctx, &json!({"ids": ["q1"], "timeout_secs": 60})),
+    )
+    .await
+    .expect("the preset interrupt must end the wait before its timeout")
+    .unwrap();
+    assert_eq!(
+        interrupted,
+        json!({
+            "status": "interrupted",
+            "ready": [],
+            "waiting": ["q1"],
+            "message": "mesh__wait was interrupted; the questions stay open. Wait again later or collect them with mesh__collect.",
+        })
+    );
+    assert!(slot.correlations().is_open("q1"));
 }
 
 /// A watched question that goes away mid-wait is reported as gone, and the wait goes on

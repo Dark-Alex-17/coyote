@@ -241,18 +241,9 @@ impl KnockCache {
     pub(crate) fn remove(&self, identity: &str, destination: &str) -> Result<usize> {
         let identity = identity.trim().to_ascii_lowercase();
         let destination = destination.trim().to_ascii_lowercase();
-        let removed = self.file.with_locked_if_exists(|mut records| {
-            let before = records.len();
-            records.retain(|record| {
-                record.identity_hash != identity || record.destination_hash != destination
-            });
-            let removed = before - records.len();
-            if removed > 0 {
-                self.file.write_all(&records)?;
-            }
-            Ok(removed)
-        })?;
-        Ok(removed.unwrap_or(0))
+        self.file.remove_where(|record| {
+            record.identity_hash == identity && record.destination_hash == destination
+        })
     }
 
     /// Expired first, then each identity's oldest past `KNOCK_CACHE_MAX_PER_IDENTITY`, then

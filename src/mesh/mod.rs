@@ -47,6 +47,7 @@ pub(crate) mod people;
 mod periodic;
 #[cfg(test)]
 mod pins;
+pub(crate) mod platform;
 mod propagation;
 mod propagation_fetch;
 mod propagation_nodes;

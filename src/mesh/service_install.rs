@@ -4,7 +4,7 @@
 
 use crate::config::mesh_config::{DEFAULT_LOCAL_RNSD_INSTANCE, MeshRnsd};
 use crate::mesh::RnsdLocator;
-use crate::mesh::public_nodes::Platform;
+use crate::mesh::platform::Platform;
 use crate::mesh::service_restart::{
     Detection, InterfaceProbe, POLL_EVERY, POWERSHELL, Service, ServiceKind, ServiceTools,
     VERIFY_WAIT, detect,

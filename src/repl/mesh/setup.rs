@@ -1,7 +1,7 @@
 use super::*;
 use crate::config::mesh_block;
 use crate::config::mesh_config::{MeshRnsd, is_mailbox_server_address};
-use crate::mesh::public_nodes::Platform;
+use crate::mesh::platform::Platform;
 use crate::mesh::service_install::{
     CHECKING, DECLINED, INSTALL_QUESTION, INSTALLING, JOIN_WITH_MESH_ON, Relay, ScriptRunner,
     SystemRunner, check_installed, declined_steps, failed_text, installed_text, offer_text,

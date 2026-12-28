@@ -834,7 +834,7 @@ fn forget_pending_connect(ctx: &RequestContext, hash: &str) {
         .get()
         .map(|runtime| runtime.cache_dir().to_path_buf())
         .unwrap_or_else(|| MeshPaths::from_env().cache_dir);
-    if let Err(err) = invite::forget_connect(&cache_dir, hash) {
+    if let Err(err) = ConnectStore::new(&cache_dir).forget(hash) {
         err_text(&format!(
             "The wait for them to accept your reply code could not be cleared, so `.mesh people list` may still show it: {err:#}."
         ));
