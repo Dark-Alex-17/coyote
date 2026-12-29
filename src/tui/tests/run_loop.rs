@@ -6,14 +6,14 @@ use crate::testing::{capture_stdout_and_stderr, read_all};
 use crate::tui::cells::RewindBarrier;
 #[cfg(unix)]
 use crate::tui::lend::remember_tty;
+#[cfg(unix)]
+use crate::tui::run_loop::edit_in_editor;
 use crate::tui::run_loop::{
     AfterTurn, ImmediateCommands, Join, TYPEAHEAD_LIMIT, Task, TurnLine, TurnOrigin,
     cancel_command, editor_can_open, editor_waits_notice, finish_turn, flush_typeahead,
     join_unattended, purge_turn_queue, queue_or_hold_back, quit_abort, restore_held_back,
     saved_session_line, start_turn, unqueue_held,
 };
-#[cfg(unix)]
-use crate::tui::run_loop::{Termination, edit_in_editor};
 use crate::tui::run_now::{CommandOutput, replay_deferred};
 
 /// The loop's half of the drop: the user's lines come off the queue
@@ -153,25 +153,6 @@ async fn join_unattended_keeps_the_notices_that_arrive_during_the_wait() {
         late,
         ["already queued n1j", "thread 'main' panicked at exit n2j"]
     );
-}
-
-/// A SIGTERM latched while the terminal was released survives the
-/// discard that follows a shell-out, which is for the editor's Ctrl+C
-/// only, and still ends the loop at the next select. The handler is
-/// armed before the raise, so the signal cannot reach the default
-/// disposition.
-#[cfg(unix)]
-#[tokio::test]
-#[serial]
-async fn discard_pending_keeps_a_latched_sigterm() {
-    let mut termination = Termination::arm().unwrap();
-    // SAFETY: raise takes a signal number and no pointers.
-    unsafe { libc::raise(libc::SIGTERM) };
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    termination.discard_pending();
-    tokio::time::timeout(Duration::from_secs(2), termination.recv())
-        .await
-        .expect("the SIGTERM was discarded along with the editor's Ctrl+C");
 }
 
 /// An editor that exits non-zero has not finished the edit: the text
@@ -394,7 +375,7 @@ fn the_resume_line_drops_escapes_in_the_names() {
 #[test]
 fn run_enters_the_screen_then_arms_signals_and_starts_the_event_stream() {
     let run = fn_body(include_str!("../run_loop.rs"), "pub async fn run(");
-    let arm = run.find("Termination::arm()").unwrap();
+    let arm = run.find("Termination::arm_for_tui()").unwrap();
     let enter = run.find("Screen::enter()").unwrap();
     let stream = run.find("EventStream::new()").unwrap();
     assert!(enter < arm, "signals armed before the screen was entered");

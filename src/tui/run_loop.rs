@@ -30,6 +30,7 @@ use crate::repl::{
 };
 use crate::runs::paths::RunsPaths;
 use crate::supervisor::notification::{NotificationQueue, SystemNotification};
+use crate::utils::termination::Termination;
 use crate::utils::{AbortSignal, ClipboardContent, create_abort_signal};
 use anyhow::{Result, bail};
 use crossterm::event::EventStream;
@@ -621,62 +622,6 @@ pub(super) fn close_sign_in(app: &mut App) {
         .retain(|overlay| !matches!(overlay, Overlay::SignIn(_)));
 }
 
-#[cfg(unix)]
-pub(super) struct Termination {
-    term: tokio::signal::unix::Signal,
-    hup: tokio::signal::unix::Signal,
-    /// Raw mode turns Ctrl+C into a key, so SIGINT here is always a
-    /// `kill -INT` and gets the same orderly leave as SIGTERM.
-    int: tokio::signal::unix::Signal,
-}
-
-#[cfg(unix)]
-impl Termination {
-    pub(super) fn arm() -> std::io::Result<Self> {
-        use tokio::signal::unix::{SignalKind, signal};
-        Ok(Self {
-            term: signal(SignalKind::terminate())?,
-            hup: signal(SignalKind::hangup())?,
-            int: signal(SignalKind::interrupt())?,
-        })
-    }
-
-    pub(super) async fn recv(&mut self) {
-        tokio::select! {
-            _ = self.term.recv() => {}
-            _ = self.hup.recv() => {}
-            _ = self.int.recv() => {}
-        }
-    }
-
-    /// Forgets a SIGINT that landed while the terminal was released. The
-    /// editor and coyote share the foreground process group, so a Ctrl+C
-    /// meant for the editor also reaches coyote, where it would otherwise
-    /// sit latched and end the session at the next select. SIGTERM and
-    /// SIGHUP are addressed to coyote itself and stay latched, so a kill
-    /// or a lost terminal during the shell-out still quits afterwards.
-    pub(super) fn discard_pending(&mut self) {
-        use futures_util::FutureExt;
-        while self.int.recv().now_or_never().flatten().is_some() {}
-    }
-}
-
-#[cfg(windows)]
-pub(super) struct Termination;
-
-#[cfg(windows)]
-impl Termination {
-    pub(super) fn arm() -> std::io::Result<Self> {
-        Ok(Self)
-    }
-
-    pub(super) async fn recv(&mut self) {
-        std::future::pending().await
-    }
-
-    pub(super) fn discard_pending(&mut self) {}
-}
-
 enum Step {
     Input(Option<std::io::Result<crossterm::event::Event>>),
     Msg(Option<UiMsg>),
@@ -1032,7 +977,7 @@ pub async fn run(mut ctx: RequestContext) -> Result<()> {
     // process would be left at full CPU. Under the default disposition it
     // dies the ordinary way, and `Screen`'s Drop still restores the
     // terminal if arming fails.
-    let termination = Termination::arm()?;
+    let termination = Termination::arm_for_tui()?;
     #[cfg(debug_assertions)]
     if std::env::var(PANIC_AT_START_ENV).as_deref() == Ok("1") {
         panic!("{PANIC_AT_START_ENV} requested a panic after entering the alternate screen");
