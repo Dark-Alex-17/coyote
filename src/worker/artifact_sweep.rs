@@ -141,6 +141,7 @@ mod tests {
                 grant_uses: 3,
                 listing_budget: 4_000,
                 max_file_bytes: MAX_FETCH_FILE_BYTES,
+                skipped: 0,
                 now,
                 gate: &PublishGate::default(),
             };

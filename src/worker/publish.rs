@@ -7,7 +7,7 @@ use crate::config::mesh_config::{MeshFetch, WorkerConfig};
 use crate::mesh::grants::GrantStore;
 use crate::mesh::message::{OutboundPeer, PEER_CONTENT_MAX_CHARS, PartLimits};
 use crate::mesh::wire_path::WirePath;
-use crate::mesh::work::area::WorkArea;
+use crate::mesh::work::area::{Collected, WorkArea};
 use crate::mesh::work::artifacts::{
     ArtifactIndex, Offered, Publication, PublishGate, content_tail,
 };
@@ -54,6 +54,13 @@ pub(crate) fn answered_with_artifacts(
         inline_max_bytes: fetch.inline_max_bytes,
     };
     let answer = display_text(run.answer, usize::MAX).unwrap_or_default();
+    let held = index.holds(&task.id)?;
+    let collected = if held {
+        Collected::default()
+    } else {
+        run.area
+            .collect_outputs(run.outputs.iter().map(String::as_str), fetch.max_bytes)?
+    };
     let publication = Publication {
         task: &task.id,
         destination: &task.destination,
@@ -63,17 +70,15 @@ pub(crate) fn answered_with_artifacts(
         grant_uses: worker.artifact_grant_uses,
         listing_budget: PEER_CONTENT_MAX_CHARS,
         max_file_bytes: fetch.max_bytes,
+        skipped: collected.skipped,
         now,
         gate: run.gate,
     };
-    let offered = if index.holds(&task.id)? {
+    let offered = if held {
         // The rows hold everything but the bytes of a summary that went inline.
         held_summary(run, &limits).into_iter().collect()
     } else {
-        let collected = run
-            .area
-            .collect_outputs(run.outputs.iter().map(String::as_str), fetch.max_bytes)?;
-        let mut offered: Vec<Offered> = collected.iter().map(Offered::file).collect();
+        let mut offered: Vec<Offered> = collected.artifacts.iter().map(Offered::file).collect();
         let plan = index.plan(&publication, &offered)?;
         let tail = content_tail(&plan.listed, plan.manifest.as_ref(), plan.withheld);
         if !fits_whole(&answer, &tail) {
@@ -587,6 +592,20 @@ mod tests {
         assert_eq!(reply.content, format!("{ANSWER} 1 output was withheld."));
         assert!(files(&reply).is_empty());
         assert!(fx.grants.list().unwrap().is_empty());
+        assert_eq!(fx.reply(ANSWER), reply);
+    }
+
+    #[test]
+    fn an_output_over_the_serving_limit_is_withheld_and_the_content_says_so() {
+        let mut fx = Fixture::new("publish-over-limit");
+        fx.fetch.max_bytes = 16;
+        fx.write("out/report.txt", b"all green");
+        fx.write("out/big.bin", &[b'x'; 17]);
+
+        let reply = fx.reply(ANSWER);
+
+        assert_eq!(reply.content, format!("{ANSWER} 1 output was withheld."));
+        assert_eq!(files(&reply), [("out/report.txt", true, None)]);
         assert_eq!(fx.reply(ANSWER), reply);
     }
 

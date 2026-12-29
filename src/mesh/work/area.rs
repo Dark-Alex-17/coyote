@@ -130,6 +130,14 @@ pub(crate) struct Artifact {
     pub(crate) bytes: u64,
 }
 
+/// What `collect_outputs` found: the outputs it can serve, and how many matched outputs it
+/// left out, so a reply can say they were withheld.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct Collected {
+    pub(crate) artifacts: Vec<Artifact>,
+    pub(crate) skipped: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WorkArea {
     identity_dir: PathBuf,
@@ -356,6 +364,10 @@ impl WorkArea {
     /// broken profile is reported instead of silently collecting nothing.
     /// The walk visits at most `WALK_MAX_ENTRIES` entries and descends no deeper than the
     /// wire path segment limit.
+    /// `skipped` counts the matched files over `cap`, changed, unreadable or with no wire
+    /// path, and, when the walk stops at the entry limit, the matched files left in the
+    /// directory it stopped in. Matches in directories the walk never reached cannot be
+    /// counted without the walk the limit bounds, so they go uncounted.
     /// Call it only once the runs bridge reports the run finished or killed and, for a box
     /// run, after `kill_in_box` and `stop`, so no process of the run can still swap a path.
     /// A caller that opens a returned path again opens it no-follow.
@@ -363,7 +375,7 @@ impl WorkArea {
         &self,
         globs: impl IntoIterator<Item = &'a str>,
         cap: u64,
-    ) -> Result<Vec<Artifact>> {
+    ) -> Result<Collected> {
         self.collect_outputs_within(globs, cap, WALK_MAX_ENTRIES)
     }
 
@@ -372,9 +384,9 @@ impl WorkArea {
         globs: impl IntoIterator<Item = &'a str>,
         cap: u64,
         max_entries: usize,
-    ) -> Result<Vec<Artifact>> {
+    ) -> Result<Collected> {
         let globs = compile(globs)?;
-        let mut artifacts = Vec::new();
+        let mut collected = Collected::default();
         let mut pending = vec![(self.session_dir.clone(), String::new(), 0usize)];
         let mut visited = 0usize;
         let mut depth_limit_logged = false;
@@ -385,7 +397,7 @@ impl WorkArea {
                 debug!("A work area directory changed type before it was walked");
                 continue;
             }
-            let entries = match fs::read_dir(&dir) {
+            let mut entries = match fs::read_dir(&dir) {
                 Ok(entries) => entries,
                 Err(err) => {
                     debug!(
@@ -395,10 +407,14 @@ impl WorkArea {
                     continue;
                 }
             };
-            for entry in entries {
+            while let Some(entry) = entries.next() {
                 visited += 1;
                 if visited > max_entries {
                     warn!("The work area walk stopped after {max_entries} entries");
+                    collected.skipped += std::iter::once(entry)
+                        .chain(entries.by_ref())
+                        .filter(|entry| Self::is_matched_file(entry, &prefix, depth, &globs))
+                        .count();
                     break 'walk;
                 }
                 let Ok(entry) = entry else { continue };
@@ -410,11 +426,7 @@ impl WorkArea {
                 if file_type.is_symlink() || (depth == 0 && Self::is_reserved(Path::new(name))) {
                     continue;
                 }
-                let relative = if prefix.is_empty() {
-                    name.to_string()
-                } else {
-                    format!("{prefix}/{name}")
-                };
+                let relative = join_relative(&prefix, name);
                 if file_type.is_dir() {
                     if depth + 1 < WIRE_PATH_MAX_SEGMENTS {
                         pending.push((entry.path(), relative, depth + 1));
@@ -427,28 +439,61 @@ impl WorkArea {
                     }
                 } else if file_type.is_file() && globs.is_match(&relative) {
                     let Ok(path) = WirePath::parse(&relative) else {
+                        collected.skipped += 1;
                         continue;
                     };
                     let probed = fs::symlink_metadata(entry.path());
                     if !probed.is_ok_and(|metadata| metadata.is_file() && metadata.len() <= cap) {
                         debug!("A work output was not collected: it is over the cap or changed");
+                        collected.skipped += 1;
                         continue;
                     }
                     match read_capped_nofollow(&entry.path(), cap) {
-                        Ok(bytes) => artifacts.push(Artifact {
+                        Ok(bytes) => collected.artifacts.push(Artifact {
                             path,
                             bytes: bytes.len() as u64,
                         }),
-                        Err(err) => debug!(
-                            "A work output was not collected: {}",
-                            redact_hashes(&err.to_string())
-                        ),
+                        Err(err) => {
+                            debug!(
+                                "A work output was not collected: {}",
+                                redact_hashes(&err.to_string())
+                            );
+                            collected.skipped += 1;
+                        }
                     }
                 }
             }
         }
-        artifacts.sort_by(|a, b| a.path.segments().cmp(b.path.segments()));
-        Ok(artifacts)
+        collected
+            .artifacts
+            .sort_by(|a, b| a.path.segments().cmp(b.path.segments()));
+        Ok(collected)
+    }
+
+    /// Whether `entry`, listed in the directory at `prefix` and `depth`, is a regular file
+    /// the walk would have matched against `globs`.
+    fn is_matched_file(
+        entry: &io::Result<fs::DirEntry>,
+        prefix: &str,
+        depth: usize,
+        globs: &GlobSet,
+    ) -> bool {
+        let Ok(entry) = entry else { return false };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return false;
+        };
+        entry.file_type().is_ok_and(|file_type| file_type.is_file())
+            && !(depth == 0 && Self::is_reserved(Path::new(name)))
+            && globs.is_match(join_relative(prefix, name))
+    }
+}
+
+fn join_relative(prefix: &str, name: &str) -> String {
+    if prefix.is_empty() {
+        name.to_string()
+    } else {
+        format!("{prefix}/{name}")
     }
 }
 
@@ -540,6 +585,7 @@ mod tests {
     fn collected(area: &WorkArea, globs: &[&str]) -> Vec<(Vec<String>, u64)> {
         area.collect_outputs(globs.iter().copied(), CAP)
             .unwrap()
+            .artifacts
             .into_iter()
             .map(|artifact| {
                 let segments = artifact.path.segments().map(str::to_string).collect();
@@ -897,6 +943,7 @@ mod tests {
             collected(&area, &["**"]),
             vec![(vec!["kept.txt".to_string()], 4)]
         );
+        assert_eq!(area.collect_outputs(["**"], CAP).unwrap().skipped, 1);
     }
 
     #[cfg(unix)]
@@ -957,8 +1004,10 @@ mod tests {
         for name in &planted {
             write(&area.session_dir().join(name), b"x");
         }
-        let artifacts = area.collect_outputs_within(["**"], CAP, 4).unwrap();
+        let Collected { artifacts, skipped } =
+            area.collect_outputs_within(["**"], CAP, 4).unwrap();
         assert_eq!(artifacts.len(), 4);
+        assert_eq!(skipped, planted.len() - 4);
         for artifact in &artifacts {
             let segments: Vec<&str> = artifact.path.segments().collect();
             assert_eq!(segments.len(), 1, "{segments:?}");
@@ -1014,6 +1063,7 @@ mod tests {
         let collected: Vec<(Vec<String>, u64)> = area
             .collect_outputs_within(["**"], CAP, budget)
             .unwrap()
+            .artifacts
             .into_iter()
             .map(|artifact| {
                 let segments = artifact.path.segments().map(str::to_string).collect();

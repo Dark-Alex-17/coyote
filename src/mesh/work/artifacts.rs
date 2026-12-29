@@ -139,7 +139,7 @@ pub(crate) struct Plan {
     pub listed: Vec<WirePath>,
     /// Set when any file is placed `Manifest`.
     pub manifest: Option<Manifest>,
-    /// How many files are placed `Withheld`.
+    /// How many files are placed `Withheld`, plus the publication's `skipped` outputs.
     pub withheld: usize,
 }
 
@@ -199,7 +199,7 @@ fn plan(
         plan.placements.push(placement);
         paths.push(path);
     }
-    plan.withheld = count(&plan.placements, Placement::Withheld);
+    plan.withheld = count(&plan.placements, Placement::Withheld) + publication.skipped;
     let tail = content_tail(&plan.listed, None, plan.withheld);
     if tail.chars().count() <= publication.listing_budget {
         return Ok(plan);
@@ -238,7 +238,7 @@ fn plan(
         };
         plan.placements[last] = Placement::Manifest;
     }
-    plan.withheld = count(&plan.placements, Placement::Withheld);
+    plan.withheld = count(&plan.placements, Placement::Withheld) + publication.skipped;
     manifest.count = count(&plan.placements, Placement::Manifest);
     if manifest.count > 0 {
         plan.manifest = Some(manifest);
@@ -439,6 +439,8 @@ pub(crate) struct Publication<'a> {
     pub listing_budget: usize,
     /// The largest file this node serves, which a manifest stays within.
     pub max_file_bytes: u64,
+    /// Matched outputs the collection left out, which the reply counts as withheld.
+    pub skipped: usize,
     pub now: SystemTime,
     pub gate: &'a PublishGate,
 }
@@ -1096,6 +1098,7 @@ mod tests {
         grants: GrantStore,
         limits: PartLimits,
         max_file_bytes: u64,
+        skipped: usize,
         gate: PublishGate,
     }
 
@@ -1119,6 +1122,7 @@ mod tests {
                 grants: GrantStore::new(&cache_dir, "inst"),
                 limits: PartLimits::default(),
                 max_file_bytes: MAX_FETCH_FILE_BYTES,
+                skipped: 0,
                 gate: PublishGate::default(),
                 tmp,
                 identity,
@@ -1145,6 +1149,7 @@ mod tests {
             self.area
                 .collect_outputs(["**"], MAX_FETCH_FILE_BYTES)
                 .unwrap()
+                .artifacts
                 .iter()
                 .map(Offered::file)
                 .collect()
@@ -1171,6 +1176,7 @@ mod tests {
                 grant_uses: GRANT_USES,
                 listing_budget: LISTING_BUDGET,
                 max_file_bytes: self.max_file_bytes,
+                skipped: self.skipped,
                 now: t_epoch(NOW),
                 gate: &self.gate,
             }
@@ -1598,7 +1604,14 @@ mod tests {
     fn outputs_a_builtin_deny_names_are_withheld_and_counted_in_any_case() {
         let mut fx = Fixture::new("artifacts-deny");
         fx.limits = NO_INLINE;
-        let names_written = ["out/ok.txt", "out/.env", "out/SERVER.PEM", "out/id_ed25519"];
+        let names_written = [
+            "out/ok.txt",
+            "out/.env",
+            "out/SERVER.PEM",
+            "out/id_ed25519",
+            "out/server.key",
+            "out/.git/config",
+        ];
         for name in names_written {
             fx.write(name, b"secret");
         }
@@ -1607,15 +1620,72 @@ mod tests {
         let published = fx.publish("t1", &offered).unwrap();
 
         assert_eq!(names(&published), ["out/ok.txt"]);
-        assert_eq!(published.withheld, 3);
+        assert!(published.listed.is_empty());
+        assert_eq!(published.withheld, 5);
         assert_eq!(fx.rows().len(), 1);
-        assert_eq!(fx.rows()[0].withheld, 3);
+        assert_eq!(fx.rows()[0].withheld, 5);
         assert_eq!(fx.grant_ids().len(), 1);
         assert_eq!(
             content_tail(&published.listed, None, published.withheld),
-            "3 outputs were withheld."
+            "5 outputs were withheld."
         );
         assert!(!fx.identity_file("artifacts-t1.txt").exists());
+        assert_eq!(fx.publish("t1", &offered).unwrap(), published);
+    }
+
+    #[test]
+    fn a_denied_output_among_files_that_force_the_manifest_is_withheld_and_counted() {
+        let mut fx = Fixture::new("artifacts-deny-manifest");
+        fx.limits = NO_INLINE;
+        fx.write("out/server.key", b"secret");
+        fx.write("out/.git/config", b"secret");
+        let offered = many_files(&fx);
+        let denied = [
+            fx.share_path("out/server.key"),
+            fx.share_path("out/.git/config"),
+        ];
+
+        let published = fx.publish("t1", &offered).unwrap();
+
+        let lines = manifest_lines(&fx, "artifacts-t1.txt");
+        assert_eq!(lines.len(), offered.len() - 2 - (MAX_PARTS - 1));
+        assert!(lines.iter().all(|line| !denied.contains(line)), "{lines:?}");
+        assert!(
+            names(&published)
+                .iter()
+                .all(|name| !name.ends_with("server.key") && !name.ends_with("config")),
+            "{:?}",
+            names(&published)
+        );
+        assert_eq!(published.withheld, 2);
+        let tail = content_tail(
+            &published.listed,
+            published.manifest.as_ref(),
+            published.withheld,
+        );
+        assert!(
+            tail.ends_with(&format!(
+                "in {}. 2 outputs were withheld.",
+                fx.identity_path("artifacts-t1.txt")
+            )),
+            "{tail}"
+        );
+    }
+
+    #[test]
+    fn outputs_the_collection_skipped_are_counted_withheld_and_kept_for_a_resend() {
+        let mut fx = Fixture::new("artifacts-skipped");
+        fx.limits = NO_INLINE;
+        fx.skipped = 2;
+        fx.write("out/ok.txt", b"12345678");
+        let offered = fx.offer(&["out/ok.txt"]);
+
+        let published = fx.publish("t1", &offered).unwrap();
+
+        assert_eq!(names(&published), ["out/ok.txt"]);
+        assert_eq!(published.withheld, 2);
+        assert_eq!(fx.rows()[0].withheld, 2);
+        fx.skipped = 0;
         assert_eq!(fx.publish("t1", &offered).unwrap(), published);
     }
 
