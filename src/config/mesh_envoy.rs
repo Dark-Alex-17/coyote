@@ -11811,29 +11811,7 @@ mod tests {
         );
         runner.stop().await;
 
-        let diag_t0 = std::time::Instant::now();
-        let diag_poll = tokio::spawn(async move {
-            let (mut d, mut w) = (
-                crate::testing::debug_snapshot().len(),
-                crate::testing::warn_snapshot().len(),
-            );
-            loop {
-                let ds = crate::testing::debug_snapshot();
-                for m in &ds[d.min(ds.len())..] {
-                    eprintln!("DIAG {:>7.3} D {m}", diag_t0.elapsed().as_secs_f64());
-                }
-                d = ds.len();
-                let ws = crate::testing::warn_snapshot();
-                for m in &ws[w.min(ws.len())..] {
-                    eprintln!("DIAG {:>7.3} W {m}", diag_t0.elapsed().as_secs_f64());
-                }
-                w = ws.len();
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        });
-        eprintln!("DIAG {:>7.3} restart_b begins", diag_t0.elapsed().as_secs_f64());
         peer.restart_b().await;
-        eprintln!("DIAG {:>7.3} restart_b done", diag_t0.elapsed().as_secs_f64());
         let store_b = app_b
             .mesh
             .inbound_store()
@@ -11967,7 +11945,6 @@ mod tests {
         use crate::mesh::access::GrantKind;
         use crate::mesh::message::PeerVia;
 
-        crate::testing::install_log_collector();
         let _cfg = TestConfigDirGuard::new("mesh-envoy-two-nodes-restart-access");
         let (source, _source) = stub_envoy_source();
         let app_b = app_holding_for(60);
@@ -11997,7 +11974,30 @@ mod tests {
         }
         let (refused_id, granted_id) = (ids[0].clone(), ids[1].clone());
 
+        crate::testing::install_log_collector();
+        let diag_t0 = std::time::Instant::now();
+        let diag_poll = tokio::spawn(async move {
+            let (mut d, mut w) = (
+                crate::testing::debug_snapshot().len(),
+                crate::testing::warn_snapshot().len(),
+            );
+            loop {
+                let ds = crate::testing::debug_snapshot();
+                for m in &ds[d.min(ds.len())..] {
+                    eprintln!("DIAG {:>7.3} D {m}", diag_t0.elapsed().as_secs_f64());
+                }
+                d = ds.len();
+                let ws = crate::testing::warn_snapshot();
+                for m in &ws[w.min(ws.len())..] {
+                    eprintln!("DIAG {:>7.3} W {m}", diag_t0.elapsed().as_secs_f64());
+                }
+                w = ws.len();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        eprintln!("DIAG {:>7.3} restart_b begins", diag_t0.elapsed().as_secs_f64());
         peer.restart_b().await;
+        eprintln!("DIAG {:>7.3} restart_b done", diag_t0.elapsed().as_secs_f64());
         let store_b = app_b
             .mesh
             .inbound_store()
@@ -12020,9 +12020,10 @@ mod tests {
         eprintln!("DIAG {:>7.3} decision begins", diag_t0.elapsed().as_secs_f64());
         let deciding = std::time::Instant::now();
         let refused = app_b.mesh.access().refuse(&refused_id).await.unwrap();
+        let decision_took = deciding.elapsed();
         tokio::time::sleep(Duration::from_millis(60)).await;
         diag_poll.abort();
-        eprintln!("DIAG {:>7.3} decision took {:?}", diag_t0.elapsed().as_secs_f64(), deciding.elapsed());
+        eprintln!("DIAG {:>7.3} decision took {decision_took:?}", diag_t0.elapsed().as_secs_f64());
         assert_eq!(
             refused.via,
             PeerVia::Direct,
