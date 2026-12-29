@@ -1075,7 +1075,7 @@ fn tree(dir: &Path) -> std::collections::BTreeMap<PathBuf, Option<Vec<u8>>> {
             if path.is_dir() {
                 pending.push(path.clone());
                 found.insert(path, None);
-            } else {
+            } else if path.is_file() {
                 found.insert(path.clone(), Some(fs::read(&path).unwrap()));
             }
         }
