@@ -231,6 +231,53 @@ async fn the_end_of_a_run_gives_the_join_in_flight_one_second_then_aborts_it() {
     assert!(stderr[0].contains("did not finish within 1s"), "{stderr:?}");
 }
 
+/// Whatever is still running at `headless_stop_budget` is dropped, and the hook sink
+/// the stuck stop never got to clear is cleared anyway.
+#[tokio::test(start_paused = true)]
+#[serial]
+async fn a_stop_stuck_past_the_budget_is_abandoned_with_the_hook_sink_cleared() {
+    let mut ctx = with_session(mesh_ctx(|_| {}));
+    let mesh = HeadlessMesh::attach(&ctx).stuck_before_the_last_clear();
+    assert!(ctx.app.mesh.hooks().current().is_some());
+    let started = Instant::now();
+
+    mesh.finish(&mut ctx, StopCause::EndOfRun).await;
+
+    let took = started.elapsed();
+    assert!(took >= headless_stop_budget(), "{took:?}");
+    assert!(
+        took < headless_stop_budget() + Duration::from_millis(100),
+        "{took:?}"
+    );
+    assert!(ctx.app.mesh.hooks().current().is_none());
+}
+
+#[test]
+fn the_stop_clears_the_digest_hook_before_the_digest_shuts_down() {
+    let source = include_str!("headless_mesh.rs").replace("\r\n", "\n");
+    let lines: Vec<&str> = source.lines().collect();
+    let only_line = |needle: &str| {
+        let found: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.contains(needle))
+            .map(|(idx, _)| idx)
+            .collect();
+        assert_eq!(found.len(), 1, "{needle}: {found:?}");
+        found[0]
+    };
+    let stop = only_line("async fn stop(self");
+    let clear = only_line(".clear_digest_hook();");
+    let shutdown = only_line(".lock().shutdown();");
+    assert!(
+        stop < clear && clear < shutdown,
+        "stop at line {}, the hook cleared at line {}, the digest shut down at line {}",
+        stop + 1,
+        clear + 1,
+        shutdown + 1
+    );
+}
+
 #[test]
 fn the_stop_budget_is_a_second_under_the_kill_grace() {
     assert_eq!(
@@ -259,12 +306,15 @@ mod with_a_node {
     use crate::mesh::MeshSlot;
     use crate::mesh::events::MeshHookSink;
     use crate::mesh::mesh_cache_dir;
+    use crate::mesh::message::FAREWELL_PATH_READ_SHARE;
     use crate::mesh::test_support::{BesideHungRnsd, TempDir, started_runtime};
     use std::fs::File;
     use std::sync::Weak;
 
     const HELD_INSTANCE_ID: &str = "00112233445566778899aabbccddeeff";
     const FAREWELL_BOUND: Duration = Duration::from_secs(3);
+    const END_OF_RUN_JOIN_WAIT: Duration = Duration::from_secs(1);
+    const FAREWELL_START_SLACK: Duration = Duration::from_millis(400);
 
     /// Records each fire with whether the slot still had its envoy attached then.
     struct EnvoyAtFire {
@@ -311,17 +361,18 @@ mod with_a_node {
         started.relay_handle.abort();
     }
 
-    /// The trusted peer is told once, within three seconds of the stop, even with a join
-    /// still in flight; that join is aborted and lets go of the instance lock it held.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[serial]
-    async fn the_farewell_goes_out_within_three_seconds_with_a_join_in_flight() {
+    /// Finishes with a node installed beside a hung rnsd and a join in flight holding an
+    /// instance lock, then returns how long after `finish` began the stub first saw a
+    /// message. The peer is told exactly once, and the aborted join lets go of its lock.
+    /// The hung rnsd holds every farewell for `FAREWELL_PATH_READ_SHARE` before it goes
+    /// out, so the farewell began at least that long before the returned sighting.
+    async fn farewell_sighted_after(tag: &str, cause: StopCause) -> Duration {
         let _capture = capture::install();
-        let beside = BesideHungRnsd::start("headless-mesh-farewell").await;
+        let beside = BesideHungRnsd::start(tag).await;
         let mut ctx = with_session(mesh_ctx(|_| {}));
         let mesh = HeadlessMesh::attach(&ctx);
         ctx.app.mesh.install(beside.node.runtime.clone()).unwrap();
-        let locks = TempDir::new("headless-mesh-farewell-locks");
+        let locks = TempDir::new(&format!("{tag}-locks"));
         let lock_dir = mesh_cache_dir(&locks.path);
         std::fs::create_dir_all(&lock_dir).unwrap();
         let lock_path = lock_dir.join(format!("{HELD_INSTANCE_ID}.lock"));
@@ -337,7 +388,7 @@ mod with_a_node {
 
         let stub = &beside.stub;
         let begun = Instant::now();
-        let ((), told_after) = tokio::join!(mesh.finish(&mut ctx, StopCause::EndOfRun), async {
+        let ((), told_after) = tokio::join!(mesh.finish(&mut ctx, cause), async {
             let deadline = begun + Duration::from_secs(10);
             while stub.seen().is_empty() && Instant::now() < deadline {
                 sleep(POLL).await;
@@ -346,9 +397,48 @@ mod with_a_node {
         });
 
         assert_eq!(stub.take_farewells().len(), 1);
-        assert!(told_after < FAREWELL_BOUND, "{told_after:?}");
         assert!(ctx.app.mesh.take_joined().is_none());
         assert!(File::open(&lock_path).unwrap().try_lock().is_ok());
         beside.stub.stop().await;
+        told_after
+    }
+
+    /// The trusted peer is told within three seconds of the stop, even with a join still
+    /// in flight.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn the_farewell_goes_out_within_three_seconds_with_a_join_in_flight() {
+        let told_after =
+            farewell_sighted_after("headless-mesh-farewell", StopCause::EndOfRun).await;
+
+        assert!(told_after < FAREWELL_BOUND, "{told_after:?}");
+    }
+
+    /// At the end of a run the farewell starts once the join has had its second, and
+    /// not much later.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn the_end_of_a_run_starts_the_farewell_within_a_second_of_the_stop() {
+        let told_after =
+            farewell_sighted_after("headless-mesh-farewell-end", StopCause::EndOfRun).await;
+
+        let earliest = END_OF_RUN_JOIN_WAIT + FAREWELL_PATH_READ_SHARE;
+        assert!(told_after >= earliest, "{told_after:?}");
+        assert!(
+            told_after < earliest + FAREWELL_START_SLACK,
+            "{told_after:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn a_signal_starts_the_farewell_at_once() {
+        let told_after =
+            farewell_sighted_after("headless-mesh-farewell-signal", StopCause::Signal).await;
+
+        assert!(
+            told_after < FAREWELL_PATH_READ_SHARE + FAREWELL_START_SLACK,
+            "{told_after:?}"
+        );
     }
 }

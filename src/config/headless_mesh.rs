@@ -37,6 +37,9 @@ pub(crate) enum StopCause {
 pub(crate) struct HeadlessMesh {
     host: MeshHost,
     notes: SessionQueue,
+    /// Hangs `stop` just before its last step, so a test can watch the budget cut it off.
+    #[cfg(test)]
+    stuck_before_the_last_clear: bool,
 }
 
 impl HeadlessMesh {
@@ -70,7 +73,18 @@ impl HeadlessMesh {
     pub(super) fn attach(ctx: &RequestContext) -> Self {
         let notes = SessionQueue::new(ctx);
         let host = MeshHost::install(&ctx.app).start_workers(notes.clone());
-        Self { host, notes }
+        Self {
+            host,
+            notes,
+            #[cfg(test)]
+            stuck_before_the_last_clear: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn stuck_before_the_last_clear(mut self) -> Self {
+        self.stuck_before_the_last_clear = true;
+        self
     }
 
     /// The shared host's step after a turn. A headless turn never exits the host from
@@ -118,6 +132,10 @@ impl HeadlessMesh {
         let digest_shutdown = self.host.digest.lock().shutdown();
         digest_shutdown.await;
         self.host.envoy.stop().await;
+        #[cfg(test)]
+        if self.stuck_before_the_last_clear {
+            std::future::pending::<()>().await;
+        }
         slot.clear_hook_sink();
     }
 }
