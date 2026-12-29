@@ -45,8 +45,9 @@ set -euo pipefail
 # kit under /tmp/demo, because sbx prints the kit path. It reaches sbx through
 # /tmp/demo/bin/sbx, which puts back your HOME and TMPDIR, where sbx keeps its
 # login and daemon socket, and logs each box it creates. The demo model then
-# listens on 0.0.0.0 and the demo config names it as host.docker.internal, the
-# only way a box reaches the host. After the tape the logged coyote-work-*
+# listens on 0.0.0.0, and the worker's own copy of the config names it as
+# host.docker.internal, the only way a box reaches the host; the filmed session
+# still dials 127.0.0.1. After the tape the logged coyote-work-*
 # boxes are removed, and no other box is touched; the tape fails when sbx
 # still lists one. The leak scan lets those box names through too.
 #
@@ -682,13 +683,36 @@ peer_setting() {
     || die "${1##*/} has no peer.$2"
 }
 
+# Writes the config dir of a worker peer. A box reaches the host only as
+# host.docker.internal, which the host itself cannot resolve, so only the
+# worker's config.yaml names the demo model there. The box gets a copy of
+# config.yaml, agents, functions, roles and skills, so those are copies too;
+# every other entry, the mesh dir with the filmed session's identity and
+# grants among them, is a link to the shared config dir.
+write_worker_config() {
+  local dir="$demo/.demo/worker-config" port entry
+  port="$(cat "$demo/.demo/port")"
+  [[ -d $conf/mesh ]] || mkdir -m 700 "$conf/mesh"
+  mkdir -m 700 "$dir"
+  for entry in "$conf"/*; do
+    case "${entry##*/}" in
+      config.yaml)
+        sed "s|'http://127.0.0.1:$port/v1'|'http://host.docker.internal:$port/v1'|" "$entry" > "$dir/config.yaml" ;;
+      agents | functions | roles | skills) cp -R "$entry" "$dir/" ;;
+      *) ln -s "$entry" "$dir/" ;;
+    esac
+  done
+  grep -q "host.docker.internal:$port/v1" "$dir/config.yaml" \
+    || die "could not point the worker's config at the demo model"
+}
+
 # Starts the hidden peer of a mesh tape in mode $2. A repl peer joins the
 # mesh once the filmed session has and runs with the peer client's model. A
 # worker peer starts once the filmed session shows the trigger, so a grant
 # made before it is in place; its runs use the demo config's own model, in
 # sbx boxes made from record's copy of the kit. Both run under the
-# launcher's pinned env, with COYOTE_SANDBOX_KIT naming that copy for the
-# worker.
+# launcher's pinned env; the worker also gets COYOTE_SANDBOX_KIT naming that
+# copy and the config dir from write_worker_config.
 start_peer() {
   local meta="$demo/.demo" scenario="$here/scenarios/$1.json" mode="$2" session trigger send
   local helper=(env -i PATH="$PATH" HOME="$demo" python3 "$here/mesh_peer.py"
@@ -698,7 +722,8 @@ start_peer() {
     COYOTE_CONFIG_DIR="$conf" COYOTE_CACHE_DIR="$demo/.cache/coyote")
   trigger="$(peer_setting "$scenario" trigger)"
   if [[ $mode == worker ]]; then
-    coyote+=(COYOTE_SANDBOX_KIT="$meta/kit/${COYOTE_SANDBOX_KIT##*/}")
+    write_worker_config
+    coyote+=(COYOTE_SANDBOX_KIT="$meta/kit/${COYOTE_SANDBOX_KIT##*/}" COYOTE_CONFIG_DIR="$meta/worker-config")
     peer_args="$binary --worker"
     (cd "$demo/work" && exec "${helper[@]}" --mode worker \
       --start-after "$trigger" --joined "Worker node up as " -- \
@@ -986,10 +1011,9 @@ EOF
 }
 
 # $4, when given, is a file of config lines added before the scenario's, so
-# the scenario can still replace them. $5 is the host the demo client dials,
-# 127.0.0.1 unless given.
+# the scenario can still replace them.
 write_config() {
-  local dir="$1" port="$2" scenario="$3" extra="${4:-}" host="${5:-127.0.0.1}"
+  local dir="$1" port="$2" scenario="$3" extra="${4:-}"
   printf 'demo\n' > "$dir/vault-pass"
   chmod 600 "$dir/vault-pass"
   cat > "$dir/config.yaml" << EOF
@@ -1001,7 +1025,7 @@ vault_password_file: '$dir/vault-pass'
 clients:
   - type: openai-compatible
     name: demo
-    api_base: 'http://$host:$port/v1'
+    api_base: 'http://127.0.0.1:$port/v1'
     api_key: 'demo'
     models:
       - name: demo-model
@@ -1335,7 +1359,7 @@ EOF
 
 record() {
   local name="$1" meta="$demo/.demo" scenario="$here/scenarios/$1.json" held="" peer_failed=""
-  local leftover="" peer=no mesh_yaml="" model_host=127.0.0.1 boxes_failed=""
+  local leftover="" peer=no mesh_yaml="" boxes_failed=""
   mkdir -m 700 "$demo" || die "could not create $demo for $name"
   [[ -O "$demo" && ! -L "$demo" ]] || die "$demo is not a directory of yours"
   current="$name"
@@ -1356,7 +1380,6 @@ record() {
     # output is leak-scanned, so the worker gets a copy under the demo HOME.
     mkdir "$meta/kit"
     cp -R "$COYOTE_SANDBOX_KIT" "$meta/kit/"
-    model_host=host.docker.internal
     start_mock "$meta" "$here/scenarios/$name.json" "$name" 0.0.0.0
   else
     start_mock "$meta" "$here/scenarios/$name.json" "$name"
@@ -1365,7 +1388,7 @@ record() {
     setup_mesh "$name" "$meta"
     mesh_yaml="$meta/mesh.yaml"
   fi
-  write_config "$conf" "$(cat "$meta/port")" "$here/scenarios/$name.json" "$mesh_yaml" "$model_host"
+  write_config "$conf" "$(cat "$meta/port")" "$here/scenarios/$name.json" "$mesh_yaml"
   if [[ -z $mesh_yaml && $name == mesh--* ]]; then
     start_rnsd "$name"
     peer="$(scenario_peer "$scenario")"

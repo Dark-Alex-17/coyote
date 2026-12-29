@@ -260,7 +260,8 @@ A tape whose scenario's `peer` object has `"mode": "worker"`, such as `mesh--wor
 (`sbx ls` must work), and `COYOTE_SANDBOX_KIT` set to the absolute path of a dev kit built from your tree, as described
 above, so the box runs the same code as the release binary. The worker reaches sbx through a wrapper in
 `/tmp/demo/bin` that puts back your `HOME` and `TMPDIR`. The demo model listens on `0.0.0.0` for such a tape, because a
-box reaches the host only as `host.docker.internal`. Afterwards the script removes the `coyote-work-*` boxes the tape
+box reaches the host only as `host.docker.internal`; the worker gets its own copy of the config that names the model
+there, while the filmed session still uses `127.0.0.1`. Afterwards the script removes the `coyote-work-*` boxes the tape
 created and leaves every other box alone; the tape fails if `sbx ls` still lists one of them.
 
 A tape's name picks where its images go. A tape named `<area>--<name>`, such as `agents--sql`, shows a feature of another
