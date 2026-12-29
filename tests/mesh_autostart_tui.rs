@@ -420,6 +420,46 @@ fn the_tui_with_no_mesh_skips_the_join_before_the_first_prompt() {
     assert_eq!(relay.accepted.load(Ordering::SeqCst), 0);
 }
 
+/// `--no-mesh` only skips the start-up join: a `.mesh on --yes` typed into the UI
+/// afterwards joins for the session (one start hook), and Ctrl+D
+/// stops that node exactly once.
+#[test]
+fn the_tui_with_no_mesh_still_joins_on_a_typed_mesh_on() {
+    let relay = SilentRelay::start();
+    let dir = fresh_config_dir("mesh-autostart-no-mesh-on");
+    let _guard = TempDirGuard(dir.clone());
+    write_config(&dir, &mesh_config(&dir, relay.port));
+    let mut pty = spawn_mesh_tui(&dir, &["--no-mesh", "--session", "probe"]);
+
+    pty.wait_for("probe", MESH_DEADLINE).unwrap();
+    let typed_at = pty.raw().len();
+    pty.send(b".info\r").unwrap();
+    wait_for_mesh_text(&mut pty, INFO_LAST_ROW, typed_at, "`.info`");
+    assert_eq!(
+        marker_count(&dir, "MESH_STARTED"),
+        0,
+        "no node before `.mesh on`"
+    );
+
+    pty.send(b".mesh on --yes\r").unwrap();
+    // The joined line is redrawn piecemeal over the `.info` table, so the start
+    // hook is the join's observable here, not the text.
+    wait_for_marker(&mut pty, &dir, "MESH_STARTED");
+    pty.read_until_quiet(SETTLE_QUIET, Duration::from_millis(500));
+
+    pty.send(b"\x04").unwrap();
+    let transcript = pty.wait_for("tty-probe-done", MESH_DEADLINE).unwrap();
+    assert_eq!(exit_code(&transcript), 0, "{transcript}");
+    assert_tty_restored(&transcript);
+    wait_for_marker(&mut pty, &dir, "MESH_STOPPED");
+    assert_eq!(
+        marker_count(&dir, "MESH_STARTED"),
+        1,
+        "only the typed `.mesh on`"
+    );
+    assert_eq!(marker_count(&dir, "MESH_STOPPED"), 1);
+}
+
 /// A bulletin without `--yes` asks in a dialog that shows what a bulletin reaches: a
 /// no or an Esc sends nothing, a yes goes on to the empty report of a mesh with no
 /// trusted session, and a `--yes` after the quoted text goes there without asking.
