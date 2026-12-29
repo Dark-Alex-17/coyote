@@ -2,6 +2,9 @@ use super::*;
 use crate::mesh::message::Filing;
 use crate::mesh::steering::review::{self, note_steer_dismissed, note_steer_settled};
 use crate::mesh::steering::{Eligibility, Policy, SteerRef};
+use crate::repl::mesh::JoinedNode;
+use futures_util::FutureExt;
+use tokio::task::JoinError;
 
 /// Where a slot's human-facing lines go: `current`, which starts as `default`, the
 /// `stderr` sink. `default` is kept so a cleared notifier goes back to the very same
@@ -37,6 +40,17 @@ impl Drop for SteerAnnouncing<'_> {
     fn drop(&mut self) {
         self.slot.steer_announced(&self.id);
     }
+}
+
+/// A join started on a task by `MeshSlot::begin_join`, until a request boundary takes
+/// its result.
+enum ParkedJoin {
+    Running(JoinHandle<Result<JoinedNode>>),
+    Finished(Result<JoinedNode>),
+}
+
+fn join_result(joined: Result<Result<JoinedNode>, JoinError>) -> Result<JoinedNode> {
+    joined.context("The mesh join stopped before it finished")?
 }
 
 /// The process-wide home of the running node. Empty until the mesh is turned on; shared by
@@ -100,6 +114,7 @@ pub(crate) struct MeshSlot {
     /// A farewell for this session's own destination was ignored and logged, once per slot.
     own_farewell_told: AtomicBool,
     digest_hook: ArcSwapOption<Arc<dyn MeshDigestHook>>,
+    join: parking_lot::Mutex<Option<ParkedJoin>>,
     #[cfg(test)]
     progress_without_node: bool,
     #[cfg(test)]
@@ -299,6 +314,66 @@ impl MeshSlot {
             }
             None => Ok(false),
         }
+    }
+
+    /// Parks a join running on a task, for `take_joined` to hand to the next request
+    /// boundary; the task installs the node in this slot itself.
+    #[cfg_attr(not(test), expect(dead_code))] // the headless host's join is its first caller
+    pub(crate) fn begin_join(&self, task: JoinHandle<Result<JoinedNode>>) {
+        *self.join.lock() = Some(ParkedJoin::Running(task));
+    }
+
+    /// The parked join's result once its task has finished, handed out once; `None`
+    /// while it runs or when nothing is parked. A task that panicked or was aborted
+    /// comes back as an error. Never waits.
+    pub(crate) fn take_joined(&self) -> Option<Result<JoinedNode>> {
+        let mut parked = self.join.lock();
+        match parked.take()? {
+            ParkedJoin::Finished(result) => Some(result),
+            ParkedJoin::Running(mut task) if task.is_finished() => {
+                // A finished handle still reads as pending once the coop budget is spent.
+                let result = (&mut task).now_or_never().map(join_result);
+                if result.is_none() {
+                    *parked = Some(ParkedJoin::Running(task));
+                }
+                result
+            }
+            running => {
+                *parked = Some(running);
+                None
+            }
+        }
+    }
+
+    /// Waits up to `budget` for the parked join to finish. Past it the task is aborted
+    /// and waited for, so the instance and identity locks it took are released before
+    /// this returns, and the join is parked as failed. Either way the next
+    /// `take_joined` has the result.
+    #[cfg_attr(not(test), expect(dead_code))] // the headless host's finish is its first caller
+    pub(crate) async fn await_join(&self, budget: Duration) {
+        let parked = self.join.lock().take();
+        let mut task = match parked {
+            Some(ParkedJoin::Running(task)) => task,
+            other => {
+                *self.join.lock() = other;
+                return;
+            }
+        };
+        let result = match timeout(budget, &mut task).await {
+            Ok(joined) => join_result(joined),
+            Err(_) => {
+                task.abort();
+                match task.await {
+                    // It finished between the deadline and the abort.
+                    Ok(result) => result,
+                    Err(_) => Err(anyhow!(
+                        "The mesh join did not finish within {}s; this run goes on without the mesh.",
+                        budget.as_secs()
+                    )),
+                }
+            }
+        };
+        *self.join.lock() = Some(ParkedJoin::Finished(result));
     }
 
     /// Re-keys the running node for a forked session and binds the pending questions,
@@ -2484,4 +2559,102 @@ impl EnvoySink for FullEnvoy {
     }
 
     fn interrupt(&self) {}
+}
+
+#[cfg(test)]
+mod join_tests {
+    use super::*;
+    use tokio::sync::oneshot;
+
+    fn joined(line: &str) -> JoinedNode {
+        JoinedNode {
+            instance_id: None,
+            lines: vec![line.to_string()],
+            warnings: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn take_joined_is_none_while_the_join_runs_and_its_result_exactly_once() {
+        let slot = MeshSlot::default();
+        let (open, gate) = oneshot::channel::<()>();
+        slot.begin_join(tokio::spawn(async move {
+            gate.await?;
+            Ok(joined("join-probe"))
+        }));
+
+        assert!(slot.take_joined().is_none());
+        assert!(slot.take_joined().is_none());
+        open.send(()).unwrap();
+        slot.await_join(Duration::from_secs(5)).await;
+
+        let node = slot.take_joined().expect("the finished join").unwrap();
+        assert_eq!(node.lines, ["join-probe"]);
+        assert!(slot.take_joined().is_none());
+    }
+
+    #[tokio::test]
+    async fn take_joined_hands_out_a_task_that_finished_without_being_awaited() {
+        let slot = MeshSlot::default();
+        slot.begin_join(tokio::spawn(async { Ok(joined("join-probe")) }));
+
+        let mut taken = slot.take_joined();
+        while taken.is_none() {
+            tokio::task::yield_now().await;
+            taken = slot.take_joined();
+        }
+
+        assert_eq!(taken.unwrap().unwrap().lines, ["join-probe"]);
+        assert!(slot.take_joined().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_join_task_that_panicked_comes_back_as_an_error() {
+        fn explode() -> Result<JoinedNode> {
+            panic!("join-panic-probe")
+        }
+        let slot = MeshSlot::default();
+        slot.begin_join(tokio::spawn(async { explode() }));
+
+        slot.await_join(Duration::from_secs(5)).await;
+
+        let err = slot.take_joined().expect("the ended join").err().unwrap();
+        assert_eq!(err.to_string(), "The mesh join stopped before it finished");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn await_join_aborts_a_join_past_its_budget_and_drops_what_it_held() {
+        let slot = MeshSlot::default();
+        let (_open, gate) = oneshot::channel::<()>();
+        let held = Arc::new(());
+        let in_task = Arc::clone(&held);
+        slot.begin_join(tokio::spawn(async move {
+            let _held = in_task;
+            gate.await?;
+            Ok(joined("late"))
+        }));
+        let started = tokio::time::Instant::now();
+
+        slot.await_join(Duration::from_secs(30)).await;
+
+        assert!(started.elapsed() >= Duration::from_secs(30));
+        assert_eq!(Arc::strong_count(&held), 1);
+        let err = slot.take_joined().expect("the aborted join").err().unwrap();
+        assert_eq!(
+            err.to_string(),
+            "The mesh join did not finish within 30s; this run goes on without the mesh."
+        );
+        assert!(slot.take_joined().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn await_join_with_nothing_parked_returns_at_once() {
+        let slot = MeshSlot::default();
+        let started = tokio::time::Instant::now();
+
+        slot.await_join(Duration::from_secs(30)).await;
+
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert!(slot.take_joined().is_none());
+    }
 }

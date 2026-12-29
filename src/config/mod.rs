@@ -28,6 +28,9 @@ pub(crate) mod mesh_digest;
 pub(crate) mod mesh_envoy;
 pub(crate) mod mesh_hooks;
 pub(crate) mod mesh_host;
+mod mesh_join;
+#[cfg(test)]
+mod mesh_join_tests;
 pub(crate) mod mesh_pins;
 pub(crate) mod mesh_snapshot;
 pub(crate) mod notices;
