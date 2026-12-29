@@ -35,13 +35,7 @@ pub(super) fn run(run: &TaskRun) -> Result<String> {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let outcome = launch(
-        run,
-        &session_dir,
-        worker_box::exec,
-        io::stdin().lock(),
-        now,
-    )?;
+    let outcome = launch(run, &session_dir, worker_box::exec, io::stdin().lock(), now)?;
     settle(&outcome, write_child_usage)
 }
 
@@ -378,8 +372,8 @@ mod tests {
             InteractionPolicy, OUTCOME_FILE_MAX_BYTES, PLAN_MAX_BYTES, Step,
         };
         use std::collections::BTreeMap;
-        use std::os::unix::fs::{PermissionsExt, symlink};
         use std::io::Write;
+        use std::os::unix::fs::{PermissionsExt, symlink};
         use std::process::{Command, Stdio};
 
         const NOW: u64 = 1_700_000_000;
@@ -797,7 +791,10 @@ mod tests {
             })
             .unwrap_err();
 
-            assert_eq!(err.to_string(), "The worker run failed; its outcome says why.");
+            assert_eq!(
+                err.to_string(),
+                "The worker run failed; its outcome says why."
+            );
             assert_eq!(
                 records::read_usage(&paths, RunId(7)).unwrap(),
                 Some(model::RunUsage::default())

@@ -294,12 +294,8 @@ fn sessions_from(records: Vec<WorkSessionRecord>) -> Result<Vec<Session>> {
 fn session_from(record: WorkSessionRecord) -> Result<Session> {
     let identity = parse_hash(&record.identity)
         .ok_or_else(|| anyhow!("identity {:?} is not an address hash", record.identity))?;
-    let destination = parse_hash(&record.destination).ok_or_else(|| {
-        anyhow!(
-            "session {:?} is not an address hash",
-            record.destination
-        )
-    })?;
+    let destination = parse_hash(&record.destination)
+        .ok_or_else(|| anyhow!("session {:?} is not an address hash", record.destination))?;
     WorkerBoxName::parse(&record.box_name)?;
     let key = WorkSessionKey::new(&identity, &destination, &record.thread);
     if record.key != key.as_str() || record.box_name != key.box_name().as_str() {
@@ -519,7 +515,10 @@ mod tests {
 
         assert_eq!(
             box_names(&evicted),
-            [first.key.box_name().as_str(), second.key.box_name().as_str()]
+            [
+                first.key.box_name().as_str(),
+                second.key.box_name().as_str()
+            ]
         );
         assert_eq!(sessions.sessions.len(), 1);
         assert_eq!(sessions.sessions[0].key, other.key);
@@ -662,10 +661,7 @@ mod tests {
                 "unknown field",
                 r#"{"v": 1, "sessions": [], "x": 1}"#.to_string(),
             ),
-            (
-                "bad box name",
-                record_json(key.as_str(), "coyote-box-0"),
-            ),
+            ("bad box name", record_json(key.as_str(), "coyote-box-0")),
             (
                 "key of another thread",
                 record_json(other_key.as_str(), box_name.as_str()),

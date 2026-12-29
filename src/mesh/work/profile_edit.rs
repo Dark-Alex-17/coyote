@@ -6,9 +6,9 @@
 use super::card::{WorkCardPreview, card_preview};
 use super::fields::ProfileDescriptor;
 use super::profile::{CompiledProfile, ProfileError, ProfileSet};
+use crate::config::Config;
 use crate::config::mesh_block;
 use crate::config::mesh_config::{ProfileConfig, WorkerConfig};
-use crate::config::Config;
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
@@ -632,8 +632,16 @@ clients:
         assert_eq!(names(&plan.after), ["a", "b"]);
         assert_eq!(plan.written_profile.unwrap().name(), "b");
         assert!(plan.card_preview.work.is_some());
-        assert!(plan.diff.contains(&DiffLine::Added("- name: b".to_string())));
-        assert!(!plan.diff.iter().any(|line| matches!(line, DiffLine::Removed(_))));
+        assert!(
+            plan.diff
+                .contains(&DiffLine::Added("- name: b".to_string()))
+        );
+        assert!(
+            !plan
+                .diff
+                .iter()
+                .any(|line| matches!(line, DiffLine::Removed(_)))
+        );
     }
 
     #[test]
@@ -653,7 +661,10 @@ clients:
         assert_eq!(names(&plan.after), ["a", "b"]);
         assert_eq!(plan.after.profiles[0].macro_lines, ["Fix {{r}}"]);
         assert_eq!(plan.written_profile.unwrap().name(), "a");
-        assert!(plan.diff.contains(&DiffLine::Removed("  - Review {{r}}".to_string())));
+        assert!(
+            plan.diff
+                .contains(&DiffLine::Removed("  - Review {{r}}".to_string()))
+        );
 
         let err = replace(&worker(&["a"]), profile("z", &["hi"])).unwrap_err();
         assert_eq!(
@@ -909,7 +920,10 @@ clients:
 
         let edited = fs::read_to_string(&path).unwrap();
         assert_eq!(loaded(&edited), plan.after);
-        assert!(edited.starts_with("mesh:\n  worker:\n    enabled: false\n"), "{edited}");
+        assert!(
+            edited.starts_with("mesh:\n  worker:\n    enabled: false\n"),
+            "{edited}"
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -918,14 +932,16 @@ clients:
         let current = loaded(
             "mesh:\n  worker:\n    profiles:\n    - name: review\n      sandbox: false\n      macro: [\"Review {{r}}\"]\n      params:\n        r: {type: str}\n",
         );
-        let refused = EditError::Invalid(vec![ProfileError::Config(
-            WorkerConfigError::SandboxKey {
+        let refused =
+            EditError::Invalid(vec![ProfileError::Config(WorkerConfigError::SandboxKey {
                 profile: "review".to_string(),
-            },
-        )]);
+            })]);
 
         assert_eq!(list(&current).unwrap_err(), refused);
-        assert_eq!(add(&current, profile("fix", &["Fix {{r}}"])).unwrap_err(), refused);
+        assert_eq!(
+            add(&current, profile("fix", &["Fix {{r}}"])).unwrap_err(),
+            refused
+        );
         assert_eq!(
             set_worker_key(&current, WorkerKey::QueueMax, Some("3")).unwrap_err(),
             refused
@@ -980,7 +996,10 @@ clients:
 
         let err = write(&path, &src, &plan).unwrap_err();
 
-        assert!(err.to_string().contains("changed since it was read"), "{err}");
+        assert!(
+            err.to_string().contains("changed since it was read"),
+            "{err}"
+        );
         assert_untouched(&dir, &path, &changed);
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -1039,8 +1058,14 @@ clients:
 
         let preview = &plan.card_preview;
         assert!(preview.work.is_some());
-        assert!(preview.params_dropped.contains(&"last".to_string()), "{preview:?}");
-        assert!(!preview.params_dropped.contains(&"big0".to_string()), "{preview:?}");
+        assert!(
+            preview.params_dropped.contains(&"last".to_string()),
+            "{preview:?}"
+        );
+        assert!(
+            !preview.params_dropped.contains(&"big0".to_string()),
+            "{preview:?}"
+        );
         let mut packed = Vec::new();
         rmpv::encode::write_value(&mut packed, preview.work.as_ref().unwrap()).unwrap();
         assert!(packed.len() <= WORK_CARD_MAX_BYTES);

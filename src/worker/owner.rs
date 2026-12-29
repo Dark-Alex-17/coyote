@@ -10,9 +10,7 @@ use crate::mesh::events::MeshHooks;
 use crate::mesh::trust::{TrustStore, parse_hash, same_hash};
 use crate::mesh::work::card::{WorkOffer, card_preview};
 use crate::mesh::work::fields::ParamDescriptor;
-use crate::mesh::work::grant::{
-    Acceptance, WorkGrant, Why, acceptance, work_acceptance,
-};
+use crate::mesh::work::grant::{Acceptance, Why, WorkGrant, acceptance, work_acceptance};
 use crate::mesh::work::profile_edit::{self, EditError};
 use crate::mesh::work::queue::{CancelBy, WorkQueue};
 use crate::mesh::work::task::TaskState;
@@ -411,18 +409,10 @@ mod tests {
         let hash = parse_hash(&alice).unwrap();
         let store = store_knowing(&tmp, &[&alice]);
 
-        let applied = apply_grant(
-            &store,
-            runs,
-            &alice,
-            grant(ProfileScope::All, Some(3)),
-        )
-        .await
-        .unwrap();
-        assert!(
-            !applied.group_limit_changed,
-            "there is no group to change"
-        );
+        let applied = apply_grant(&store, runs, &alice, grant(ProfileScope::All, Some(3)))
+            .await
+            .unwrap();
+        assert!(!applied.group_limit_changed, "there is no group to change");
         assert_eq!(
             runs_bridge::requester_group_limit(runs, &hash)
                 .await
@@ -430,25 +420,15 @@ mod tests {
             None
         );
 
-        let applied = apply_grant(
-            &store,
-            runs,
-            &alice,
-            grant(ProfileScope::All, Some(2)),
-        )
-        .await
-        .unwrap();
+        let applied = apply_grant(&store, runs, &alice, grant(ProfileScope::All, Some(2)))
+            .await
+            .unwrap();
         assert!(!applied.group_limit_changed, "there is no group to change");
 
         runs_bridge::ensure_group(runs, &hash, 2).await.unwrap();
-        let applied = apply_grant(
-            &store,
-            runs,
-            &alice,
-            grant(ProfileScope::All, Some(5)),
-        )
-        .await
-        .unwrap();
+        let applied = apply_grant(&store, runs, &alice, grant(ProfileScope::All, Some(5)))
+            .await
+            .unwrap();
         assert!(applied.group_limit_changed);
         assert_eq!(
             runs_bridge::requester_group_limit(runs, &hash)
@@ -457,14 +437,9 @@ mod tests {
             Some(5)
         );
 
-        let applied = apply_grant(
-            &store,
-            runs,
-            &alice,
-            grant(ProfileScope::All, None),
-        )
-        .await
-        .unwrap();
+        let applied = apply_grant(&store, runs, &alice, grant(ProfileScope::All, None))
+            .await
+            .unwrap();
         assert!(!applied.group_limit_changed);
         assert_eq!(
             runs_bridge::requester_group_limit(runs, &hash)
@@ -473,14 +448,9 @@ mod tests {
             Some(5)
         );
 
-        apply_grant(
-            &store,
-            runs,
-            &alice,
-            grant(ProfileScope::All, Some(0)),
-        )
-        .await
-        .unwrap();
+        apply_grant(&store, runs, &alice, grant(ProfileScope::All, Some(0)))
+            .await
+            .unwrap();
         assert_eq!(
             runs_bridge::requester_group_limit(runs, &hash)
                 .await
@@ -501,14 +471,9 @@ mod tests {
         let store = store_knowing(&tmp, &[&alice]);
         runs_bridge::ensure_group(runs, &hash, 2).await.unwrap();
 
-        let applied = apply_grant(
-            &store,
-            runs,
-            &alice,
-            grant(ProfileScope::All, None),
-        )
-        .await
-        .unwrap();
+        let applied = apply_grant(&store, runs, &alice, grant(ProfileScope::All, None))
+            .await
+            .unwrap();
         assert!(!applied.group_limit_changed);
         assert_eq!(
             runs_bridge::requester_group_limit(runs, &hash)
@@ -518,14 +483,9 @@ mod tests {
         );
 
         revoke(&store, &alice).unwrap();
-        let applied = apply_grant(
-            &store,
-            runs,
-            &alice,
-            grant(ProfileScope::All, Some(4)),
-        )
-        .await
-        .unwrap();
+        let applied = apply_grant(&store, runs, &alice, grant(ProfileScope::All, Some(4)))
+            .await
+            .unwrap();
         assert!(applied.group_limit_changed);
         assert_eq!(
             runs_bridge::requester_group_limit(runs, &hash)
@@ -563,15 +523,10 @@ mod tests {
         let store = store_knowing(&tmp, &[&alice]);
 
         for name in ["cod\u{7}ing", "cod\u{200b}ing", "cod\u{202e}ing"] {
-            let err = apply_grant(
-                &store,
-                &no_runs(&tmp),
-                &alice,
-                grant(named(&[name]), None),
-            )
-            .await
-            .unwrap_err()
-            .to_string();
+            let err = apply_grant(&store, &no_runs(&tmp), &alice, grant(named(&[name]), None))
+                .await
+                .unwrap_err()
+                .to_string();
             assert!(err.contains("control or invisible character"), "{err}");
             assert!(!err.contains(name), "the raw name is not echoed: {err:?}");
         }

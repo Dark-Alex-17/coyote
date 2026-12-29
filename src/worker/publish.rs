@@ -224,11 +224,8 @@ mod tests {
                 None,
             );
             let identity = parse_hash(&identity).unwrap();
-            let session = WorkSessionKey::new(
-                &identity,
-                &parse_hash(&destination).unwrap(),
-                &task.thread,
-            );
+            let session =
+                WorkSessionKey::new(&identity, &parse_hash(&destination).unwrap(), &task.thread);
             let cache_dir = tmp.path.join("cache");
             let work_root = WorkerConfig::default().work_root_in(&cache_dir);
             let area = WorkArea::new(&work_root, &identity, &session);

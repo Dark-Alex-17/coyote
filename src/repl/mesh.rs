@@ -9,9 +9,9 @@ mod messaging;
 mod output;
 mod people;
 mod task;
-mod work;
 #[cfg(test)]
 mod test_support;
+mod work;
 
 pub(crate) use access::*;
 pub(crate) use config::*;
@@ -5504,7 +5504,9 @@ mod tests {
                     "--older-than" | "--for" => format!("{flag} 30m"),
                     "--note" | "--intro" | "--confirm" | "--peer" | "--prefix" | "--next"
                     | "--profiles" | "--label" => format!("{flag} x"),
-                    "--concurrency" | "--max-queued" | "--max-tokens-per-day"
+                    "--concurrency"
+                    | "--max-queued"
+                    | "--max-tokens-per-day"
                     | "--run-timeout-secs" => format!("{flag} 1"),
                     "--max-cost-usd-per-day" => format!("{flag} 1.5"),
                     _ => flag.to_string(),
@@ -9716,8 +9718,7 @@ mod tests {
                     run_async(async {
                         let (started, mut ctx, id) =
                             node_with_tia("repl-mesh-work-concurrency-zero").await;
-                        let daemon =
-                            crate::runs::engine::test_daemon::TestDaemon::start().await;
+                        let daemon = crate::runs::engine::test_daemon::TestDaemon::start().await;
                         let info = serde_json::json!({
                             "pid": std::process::id(),
                             "version": env!("CARGO_PKG_VERSION"),
@@ -34968,13 +34969,20 @@ mod tests {
                     disposition: Disposition,
                     fields: Option<Value>,
                 ) {
-                    fx.ctx.app.mesh.deliver_peer(PeerMessage::new(RawPeerMessage {
-                        source_identity: fx.stub.identity_hex(),
-                        source_destination: fx.stub.destination_hex(),
-                        disposition: Some(disposition),
-                        fields,
-                        ..raw_message(PeerKind::Reply, &format!("r-{disposition:?}"), Some(task_id))
-                    }));
+                    fx.ctx
+                        .app
+                        .mesh
+                        .deliver_peer(PeerMessage::new(RawPeerMessage {
+                            source_identity: fx.stub.identity_hex(),
+                            source_destination: fx.stub.destination_hex(),
+                            disposition: Some(disposition),
+                            fields,
+                            ..raw_message(
+                                PeerKind::Reply,
+                                &format!("r-{disposition:?}"),
+                                Some(task_id),
+                            )
+                        }));
                 }
 
                 fn task_ids(fx: &PeerFixture) -> Vec<String> {
@@ -35051,10 +35059,7 @@ mod tests {
                         assert_eq!(work["profile"], json!("coding"));
                         assert_eq!(work["params"], json!({"repo": "coyote", "depth": 3}));
                         let expires = work["expires_at_secs"].as_u64().unwrap();
-                        assert!(
-                            (before + 60..=before + 70).contains(&expires),
-                            "{expires}"
-                        );
+                        assert!((before + 60..=before + 70).contains(&expires), "{expires}");
                         let ids = task_ids(&fx);
                         assert_eq!(ids.len(), 1, "{ids:?}");
                         let id = ids[0].clone();
@@ -35070,7 +35075,9 @@ mod tests {
 
                         out_of(
                             &mut fx.ctx,
-                            &format!(".mesh task send {to} \"review it\" --param repo=coyote --yes"),
+                            &format!(
+                                ".mesh task send {to} \"review it\" --param repo=coyote --yes"
+                            ),
                         )
                         .await
                         .unwrap();
@@ -35176,7 +35183,8 @@ mod tests {
                     run_async(async {
                         let mut fx = PeerFixture::new("repl-mesh-task-refused").await;
                         let to = fx.stub.destination_hex();
-                        let line = format!(".mesh task send {to} \"fix it\" --param depth=deep --yes");
+                        let line =
+                            format!(".mesh task send {to} \"fix it\" --param depth=deep --yes");
                         let no_cap = format!(
                             "{}'s last status card does not list `work`, or no card from it is known, so it is not known to take tasks from you; nothing was sent. `.mesh people status {to}` fetches its card.",
                             with_hash(&fx.who(), &to)
@@ -35227,9 +35235,12 @@ mod tests {
                         );
                         assert!(fx.stub.seen().is_empty(), "{:?}", fx.stub.seen());
 
-                        out_of(&mut fx.ctx, &format!(".mesh task send {to} \"say hi\" --yes"))
-                            .await
-                            .unwrap();
+                        out_of(
+                            &mut fx.ctx,
+                            &format!(".mesh task send {to} \"say hi\" --yes"),
+                        )
+                        .await
+                        .unwrap();
                         let id = task_ids(&fx).remove(0);
                         reply_from_stub(&fx, &id, Disposition::Accepted, None);
                         out_of(&mut fx.ctx, &format!(".mesh task cancel {id} --yes"))
@@ -35254,18 +35265,17 @@ mod tests {
                         );
                         assert_eq!(fx.stub.seen().len(), 2);
 
-                        out_of(&mut fx.ctx, &format!(".mesh task send {to} \"ask me\" --yes"))
-                            .await
-                            .unwrap();
-                        let asked = task_ids(&fx)
-                            .into_iter()
-                            .find(|task| *task != id)
-                            .unwrap();
+                        out_of(
+                            &mut fx.ctx,
+                            &format!(".mesh task send {to} \"ask me\" --yes"),
+                        )
+                        .await
+                        .unwrap();
+                        let asked = task_ids(&fx).into_iter().find(|task| *task != id).unwrap();
                         reply_from_stub(&fx, &asked, Disposition::Escalated, None);
                         assert_eq!(state_of(&mut fx, &asked).await, "escalated");
                         assert_eq!(
-                            refusal(&mut fx.ctx, &format!(".mesh task cancel {asked} --yes"))
-                                .await,
+                            refusal(&mut fx.ctx, &format!(".mesh task cancel {asked} --yes")).await,
                             unheld(&asked)
                         );
                         assert_eq!(fx.stub.seen().len(), 3);

@@ -1890,11 +1890,8 @@ mod tests {
     fn one_requester_over_the_byte_cap_leaves_another_requesters_rows() {
         let fx = capped("artifacts-cap-per-identity");
         let other = parse_hash(&fake_hash(0x5e)).unwrap();
-        let session = WorkSessionKey::new(
-            &other,
-            &parse_hash(&fx.destination).unwrap(),
-            "thread-one",
-        );
+        let session =
+            WorkSessionKey::new(&other, &parse_hash(&fx.destination).unwrap(), "thread-one");
         let other_area = WorkArea::new(&fx.work_root(), &other, &session);
         fs::create_dir_all(other_area.session_dir()).unwrap();
         fs::write(other_area.session_dir().join("theirs.txt"), b"12345678").unwrap();

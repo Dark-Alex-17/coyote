@@ -563,7 +563,11 @@ mod tests {
 
     #[test]
     fn a_profile_name_with_a_control_or_invisible_character_is_refused_at_load() {
-        for name in ["\"cod\\u0007ing\"", "\"cod\\u200bing\"", "\"cod\\u202eing\""] {
+        for name in [
+            "\"cod\\u0007ing\"",
+            "\"cod\\u200bing\"",
+            "\"cod\\u202eing\"",
+        ] {
             let text = format!("granted_at: 2023-11-14T22:13:20Z\nprofiles: [{name}]\n");
             let err = serde_yaml::from_str::<WorkGrant>(&text)
                 .unwrap_err()

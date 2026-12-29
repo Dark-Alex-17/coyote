@@ -5,10 +5,9 @@
 use super::mesh::MeshSandboxPlan;
 use super::mixins::{self, DiscoveredKit};
 use super::{
-    ConfigOverride, CopyPolicy, MIN_SBX_VERSION, SBX_BINARY, StdinMode, bail_if_nested,
-    check_kits, check_sbx_version, copy_host_files_with, create_sandbox_with, exec_args,
-    exit_code, kit, parse_sbx_version, resolve_kit_path, select_config_override,
-    setup_command_for,
+    ConfigOverride, CopyPolicy, MIN_SBX_VERSION, SBX_BINARY, StdinMode, bail_if_nested, check_kits,
+    check_sbx_version, copy_host_files_with, create_sandbox_with, exec_args, exit_code, kit,
+    parse_sbx_version, resolve_kit_path, select_config_override, setup_command_for,
 };
 use crate::config::paths;
 use crate::mesh::work::isolation::WorkerBoxName;
@@ -1744,5 +1743,4 @@ capabilities:
             );
         }
     }
-
 }

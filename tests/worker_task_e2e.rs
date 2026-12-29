@@ -490,9 +490,7 @@ fn accepted_task_id(listed: &str) -> String {
     // output as the task table, so only table rows count.
     let row = listed
         .lines()
-        .find(|line| {
-            line.contains(" accepted ") && !line.trim_start().starts_with("[mesh:work]")
-        })
+        .find(|line| line.contains(" accepted ") && !line.trim_start().starts_with("[mesh:work]"))
         .unwrap_or_else(|| panic!("no accepted task: {listed}"));
     let id = row
         .split(|c: char| !(c.is_ascii_alphanumeric() || "_.-".contains(c)))
@@ -1278,7 +1276,10 @@ fn a_boxed_task_is_answered_and_a_follow_up_on_its_thread_resumes_its_session() 
         "{second}"
     );
     let second_calls = saved_model_calls(&sbx, &worker, thread_id);
-    assert!(second_calls > first_calls, "{first_calls} then {second_calls}");
+    assert!(
+        second_calls > first_calls,
+        "{first_calls} then {second_calls}"
+    );
     let after = tree(&config);
     // The worker itself records when it last saw the sender; the run has no mesh state.
     let trust = config.join("mesh").join("trust.yaml");

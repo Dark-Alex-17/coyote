@@ -129,7 +129,9 @@ impl SbxEnv {
             fs::write(&file, config).unwrap();
             run_ok(&mut self.sh_command(
                 &name,
-                &format!("sudo mkdir -p {BOX_CONFIG_DIR} && sudo chown agent:agent {BOX_CONFIG_DIR}"),
+                &format!(
+                    "sudo mkdir -p {BOX_CONFIG_DIR} && sudo chown agent:agent {BOX_CONFIG_DIR}"
+                ),
             ));
             let mut copy = self.command();
             copy.arg("cp")

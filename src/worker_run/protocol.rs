@@ -619,7 +619,15 @@ mod tests {
 
             for args in [
                 &[stage, "--worker-task", "t1", "--worker-local", "/tmp/state"][..],
-                &[stage, "--worker-task", "t1", "--worker-box", BOX, "--worker-local", "/tmp/state"],
+                &[
+                    stage,
+                    "--worker-task",
+                    "t1",
+                    "--worker-box",
+                    BOX,
+                    "--worker-local",
+                    "/tmp/state",
+                ],
             ] {
                 let err = WorkerRunInvocation::parse(&os(args))
                     .unwrap_err()
@@ -684,10 +692,7 @@ mod tests {
     #[test]
     fn parse_refuses_malformed_or_partial_arguments() {
         let cases: &[(&[&str], &str)] = &[
-            (
-                &["--worker-run=exec", "--worker-task", "t1"],
-                "missing box",
-            ),
+            (&["--worker-run=exec", "--worker-task", "t1"], "missing box"),
             (&["--worker-run=exec", "--worker-box", BOX], "missing task"),
             (&["--worker-run=launch"], "launch alone"),
             (&["--worker-run=exec"], "exec alone"),

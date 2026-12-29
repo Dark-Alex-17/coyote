@@ -298,11 +298,7 @@ impl WorkIntake {
 
     /// The sessions this pushes out are saved as pending removals, which the scheduler
     /// carries out, so no `sbx` call runs here.
-    fn open_session(
-        &self,
-        envelope: &Envelope,
-        now: SystemTime,
-    ) -> anyhow::Result<OpenedSession> {
+    fn open_session(&self, envelope: &Envelope, now: SystemTime) -> anyhow::Result<OpenedSession> {
         // The index is read afresh under the lock and written by rename, so a poisoned
         // lock is still sound.
         let _sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);

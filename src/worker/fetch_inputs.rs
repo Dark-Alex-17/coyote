@@ -253,11 +253,8 @@ mod tests {
     /// An area under `tmp/work` and the inputs dir `create_inputs_dir` made for task `t1`.
     fn area(tmp: &TempDir) -> (WorkArea, WorkerTaskId, TaskInputs) {
         let identity = parse_hash(IDENTITY).unwrap();
-        let session = WorkSessionKey::new(
-            &identity,
-            &parse_hash(DESTINATION).unwrap(),
-            "thread-one",
-        );
+        let session =
+            WorkSessionKey::new(&identity, &parse_hash(DESTINATION).unwrap(), "thread-one");
         let area = WorkArea::new(&tmp.path.join("work"), &identity, &session);
         let task = WorkerTaskId::parse("t1").unwrap();
         fs::create_dir_all(area.session_dir()).unwrap();

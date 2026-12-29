@@ -544,10 +544,7 @@ mod tests {
     #[test]
     fn bad_profiles_refuse_with_every_error_named_by_profile_and_key() {
         let tmp = TempDir::new("worker-bad-profile");
-        let worker = enabled(vec![
-            profile("first", "!ls"),
-            profile("second", "!pwd"),
-        ]);
+        let worker = enabled(vec![profile("first", "!ls"), profile("second", "!pwd")]);
 
         let error = check_startup(&worker, &tmp.path, passes, never_runs).unwrap_err();
 
