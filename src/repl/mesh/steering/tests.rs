@@ -362,8 +362,12 @@ struct SteeringNode {
 
 impl SteeringNode {
     async fn start(tag: &str) -> Self {
+        Self::start_with(tag, true).await
+    }
+
+    async fn start_with(tag: &str, steering_enabled: bool) -> Self {
         let started = started_runtime(tag).await;
-        let app = AppState::test_with(|config| config.mesh.steering.enabled = true);
+        let app = AppState::test_with(|config| config.mesh.steering.enabled = steering_enabled);
         let ctx = RequestContext::new(app, WorkingMode::Repl);
         ctx.app.mesh.install(started.runtime.clone()).unwrap();
         let sighting = derived_sighting(&format!("{tag}-tia"), Some("Tia"));
@@ -575,4 +579,118 @@ fn the_model_hint_names_only_a_model_that_cannot_steer() {
         Some("model: not steering-capable (openai:chat-model)")
     );
     assert_eq!(model_steering_hint_text(true, "openai:chat-model"), None);
+}
+
+/// The grant's warning and question, word for word, before and after a grant is held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn grant_confirm_words_the_warning_and_the_replaced_grant_exactly() {
+    let _guard = TestConfigDirGuard::new("steering-core-words");
+    let node = SteeringNode::start("steering-core-words").await;
+    let store = node.store();
+    let id = node.identity.clone();
+    // The fixture names a session, not the user, so the user reads as the short identity.
+    let user = &id[..8];
+    let warning = format!(
+        "This lets {user} (user ID {id}) steer your working model. A proposal from any session of {user}, whatever model drives it and however it was prompted, is put to the model working for you here, which answers it and acts on it without asking you first. Your own instructions to that model are the only limit on what it may agree to. The grant's bound is 3 per hour."
+    );
+    let question = format!("Let every session of {user} steer your working model?");
+
+    let asked_first =
+        asked(steering_grant_confirm(&node.ctx.app, &store, &id, None, Some(3)).unwrap());
+    assert_eq!(asked_first, (warning.clone(), question.clone()));
+
+    steering_grant_core(&node.cx(), &id, Some(3), None, Consent::Yes).unwrap();
+    let (preview, asked_again) =
+        asked(steering_grant_confirm(&node.ctx.app, &store, &id, None, Some(3)).unwrap());
+    assert_eq!(asked_again, question);
+    let age = preview
+        .strip_prefix(&format!(
+            "{warning} It replaces the grant {user} holds now, made "
+        ))
+        .and_then(|rest| rest.strip_suffix("s ago, bound 3 per hour."))
+        .unwrap_or_else(|| panic!("{preview}"));
+    assert!(
+        !age.is_empty() && age.chars().all(|c| c.is_ascii_digit()),
+        "{preview}"
+    );
+
+    node.stop().await;
+}
+
+/// A grant made while steering is off says how to turn it on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn grant_core_notes_that_steering_is_off() {
+    let _guard = TestConfigDirGuard::new("steering-core-off");
+    let node = SteeringNode::start_with("steering-core-off", false).await;
+
+    let line = steering_grant_core(&node.cx(), &node.identity, Some(3), None, Consent::Yes)
+        .unwrap()
+        .text
+        .plain();
+    assert!(
+        line.ends_with(&format!(
+            ".mesh steering revoke user {} takes it back. (steering is off on this Coyote: set mesh.steering.enabled: true in config.yaml)",
+            node.identity
+        )),
+        "{line}"
+    );
+    assert!(node.store().steering_grant(&node.identity).is_some());
+
+    node.stop().await;
+}
+
+/// Revoking leaves the user's exclusions in place and counts them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn revoke_core_names_the_exclusions_that_stay() {
+    let _guard = TestConfigDirGuard::new("steering-core-revoke-kept");
+    let node = SteeringNode::start("steering-core-revoke-kept").await;
+    let store = node.store();
+    let cx = node.cx();
+    steering_grant_core(&cx, &node.identity, Some(3), None, Consent::Yes).unwrap();
+    steering_exclude_core(&cx, &node.destination).unwrap();
+    let user = &node.identity[..8];
+
+    let line = steering_revoke_core(&cx, &node.identity)
+        .unwrap()
+        .text
+        .plain();
+    let age = line
+        .strip_prefix(&format!("Took back the steering grant of {user}, made "))
+        .and_then(|rest| rest.strip_suffix(
+            "s ago, bound 3 per hour: no session of theirs steers your working model now. Their 1 session-address exclusion stays for a later grant; .mesh steering list shows them."
+        ))
+        .unwrap_or_else(|| panic!("{line}"));
+    assert!(
+        !age.is_empty() && age.chars().all(|c| c.is_ascii_digit()),
+        "{line}"
+    );
+    assert_eq!(store.steering_grant(&node.identity), None);
+    assert!(store.is_excluded(&node.identity, &node.destination));
+
+    node.stop().await;
+}
+
+/// A session address no known user has cannot be excluded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn exclude_core_refuses_a_session_of_no_known_user() {
+    let _guard = TestConfigDirGuard::new("steering-core-unknown");
+    let node = SteeringNode::start("steering-core-unknown").await;
+    let unknown = fake_hash(0x77);
+
+    let Err(err) = steering_exclude_core(&node.cx(), &unknown) else {
+        panic!("a session of no known user was excluded");
+    };
+    assert!(
+        err.to_string().contains(&format!(
+            "No user you know has the session address {unknown}"
+        )),
+        "{err}"
+    );
+    assert!(node.store().steering_records().exclusions.is_empty());
+
+    node.stop().await;
 }
