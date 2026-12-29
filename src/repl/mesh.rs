@@ -20,7 +20,7 @@ pub(crate) use help::*;
 pub(crate) use messaging::*;
 pub(crate) use output::*;
 pub(crate) use people::*;
-use steering::*;
+pub(crate) use steering::*;
 
 pub(crate) use args::ForgetScope;
 pub(crate) use args::parse_duration_text;
