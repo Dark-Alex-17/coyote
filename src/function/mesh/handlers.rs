@@ -1294,7 +1294,7 @@ pub(super) async fn handle_fetch(runtime: &MeshRuntime, args: &Value) -> Result<
     };
     let mut result = fetch_result(peer, &who, path, outcome, &reason).await;
     naming.name(&mut result, identity.as_deref(), peer);
-    // Any answer proves the session heard this one, so only a fetch that got none warns.
+    // Only a fetch that failed warns; one that came back has already cleared the row.
     if failed
         && let Some(warning) =
             reply_code_warning(runtime, &naming, identity.as_deref(), &destination)

@@ -9515,7 +9515,7 @@ mod with_a_node {
             live.stub.stop().await;
         }
 
-        /// Refuses every `/fetch`, so the fetch fails with the stub never having answered it.
+        /// Refuses every `/fetch`, so the fetch fails.
         struct RefusedFetch;
 
         #[async_trait]

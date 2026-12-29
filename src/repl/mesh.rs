@@ -45248,8 +45248,7 @@ mod tests {
                     });
                 }
 
-                /// Refuses every `/fetch`, so the fetch fails with the session never
-                /// having answered it.
+                /// Refuses every `/fetch`, so the fetch fails.
                 struct RefusedFetch;
 
                 #[async_trait::async_trait]
