@@ -9474,12 +9474,12 @@ mod with_a_node {
         }
     }
 
-    /// A send, an ask or a fetch to a session still holding this one's reply code warns
-    /// the model that it cannot hear this session; with no reply code waiting there is no
-    /// warning.
+    /// A send or an ask to a session still holding this one's reply code warns the model
+    /// that it cannot hear this session; with no reply code waiting there is no warning. A
+    /// fetch that comes back proves the session heard this one, so it never warns.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
-    async fn send_ask_and_fetch_warn_while_the_reply_code_waits() {
+    async fn send_and_ask_warn_while_the_reply_code_waits_and_an_answered_fetch_does_not() {
         use crate::mesh::Rfc3339;
         use crate::mesh::connects::{CONNECT_RECORD_VERSION, ConnectRecord, ConnectStore};
         use crate::mesh::invites::InviteScope;
@@ -9525,7 +9525,11 @@ mod with_a_node {
             )
             .await
             .unwrap();
-            assert_eq!(result["warning"], warning.as_str(), "{tool}: {result}");
+            if *tool == "fetch" {
+                assert!(result.get("warning").is_none(), "{tool}: {result}");
+            } else {
+                assert_eq!(result["warning"], warning.as_str(), "{tool}: {result}");
+            }
         }
 
         assert!(live.ctx.app.mesh.stop().await.unwrap());

@@ -460,9 +460,6 @@ pub(crate) async fn fetch_core(
             )));
         }
     };
-    let warnings = reply_code_waiting_warning(&runtime, &destination, &who)
-        .into_iter()
-        .collect();
     out_path_text(&format!(
         "{FETCH_PROGRESS_LEAD}{shown}{FETCH_PROGRESS_FROM}{named}{FETCH_PROGRESS_WAIT}{}{FETCH_PROGRESS_TAIL}",
         FILE_FETCH_REQUEST_TIMEOUT.as_secs()
@@ -525,7 +522,7 @@ pub(crate) async fn fetch_core(
         }
         Err(err) => return Err(quoted_fetch_failure(err, &who)),
     };
-    Ok(CoreOutcome { text, warnings })
+    Ok(text_outcome(text))
 }
 
 /// `.mesh files fetch` typed with no session: the session is picked and the path typed,

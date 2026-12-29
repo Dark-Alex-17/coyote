@@ -45178,11 +45178,11 @@ mod tests {
                     });
                 }
 
-                /// A fetch from a session still holding this one's reply code warns that
-                /// it cannot hear this session; with no reply code waiting it does not.
+                /// A fetch that comes back proves the session heard this one, so a reply
+                /// code still on record brings no warning that it cannot.
                 #[test]
                 #[serial]
-                fn fetch_warns_while_the_reply_code_waits() {
+                fn an_answered_fetch_never_warns_about_the_reply_code() {
                     use crate::mesh::connects::{
                         CONNECT_RECORD_VERSION, ConnectRecord, ConnectStore,
                     };
@@ -45194,10 +45194,6 @@ mod tests {
                         let mut fx = FetchFixture::new("repl-mesh-fetch-pending", true).await;
                         let to = fx.stub.destination_hex();
                         let line = format!(".mesh files fetch {to} docs/a.md");
-                        fx.queue("ok", ok_reply(b"# a\n"));
-                        out_of(&mut fx.ctx, &line).await.unwrap();
-                        assert!(stderr_lines().is_empty(), "{:?}", stderr_lines());
-
                         ConnectStore::new(fx.started.runtime.cache_dir())
                             .record(ConnectRecord {
                                 version: CONNECT_RECORD_VERSION,
@@ -45209,13 +45205,7 @@ mod tests {
                             .unwrap();
                         fx.queue("ok", ok_reply(b"# a\n"));
                         out_of(&mut fx.ctx, &line).await.unwrap();
-                        assert_eq!(
-                            stderr_lines(),
-                            [format!(
-                                "{} has not accepted your reply code yet, so they cannot hear you and this will not reach them. Send them the reply code again: `.mesh connect <code>` with their invite code shows it again.",
-                                with_hash(&fx.named(), &to)
-                            )]
-                        );
+                        assert!(stderr_lines().is_empty(), "{:?}", stderr_lines());
                         fx.stop().await;
                     });
                 }

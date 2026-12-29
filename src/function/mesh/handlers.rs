@@ -494,8 +494,8 @@ pub(super) async fn handle_send(
     }
 }
 
-/// The warning a send, ask or fetch to `destination` carries while that session still
-/// holds this session's reply code, read before the call, which an answer clears.
+/// The warning a send or ask to `destination` carries while that session still holds
+/// this session's reply code, read before the call, which an answer clears.
 fn reply_code_warning(
     runtime: &MeshRuntime,
     naming: &Naming,
@@ -607,7 +607,8 @@ pub(super) async fn handle_ask(
             let who = naming.local(identity.as_deref(), &destination);
             result["departed"] = departed_result(&who, departed, Held::Message, SystemTime::now());
         }
-        if let Some(warning) = warning
+        // A reply clears the reply code, and proves they heard this session.
+        if let Some(warning) = warning.filter(|_| runtime.pending_connect(&destination).is_some())
             && result.is_object()
         {
             result["warning"] = json!(warning);
@@ -1270,9 +1271,7 @@ pub(super) async fn handle_fetch(runtime: &MeshRuntime, args: &Value) -> Result<
         Ok(route) => route,
         Err(refusal) => return Ok(refusal),
     };
-    let warning = reply_code_warning(runtime, &naming, identity.as_deref(), &destination);
     let outcome = runtime.fetch_file(route, path, if_sha256).await;
-    let answered = outcome.is_ok();
     let peer = &record.destination_hash;
     if let Err(err) = &outcome {
         debug!(
@@ -1293,9 +1292,6 @@ pub(super) async fn handle_fetch(runtime: &MeshRuntime, args: &Value) -> Result<
     };
     let mut result = fetch_result(peer, &who, path, outcome, &reason).await;
     naming.name(&mut result, identity.as_deref(), peer);
-    if let Some(warning) = warning.filter(|_| answered) {
-        result["warning"] = json!(warning);
-    }
     Ok(result)
 }
 
