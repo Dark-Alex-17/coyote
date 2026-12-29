@@ -297,6 +297,7 @@ async fn the_write_box_sends_to_the_question_it_opened_on() {
             view.requests.retain(|request| request.key != q3());
         })),
         read_at: fixtures::now(),
+        app: None,
     });
 
     for mut state in [moved, reloaded] {

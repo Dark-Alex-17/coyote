@@ -264,6 +264,7 @@ async fn a_grant_on_a_request_gone_since_the_dialog_opened_is_refused_by_the_cor
     state.set_data(Data {
         view: Box::new(view),
         read_at: SystemTime::now(),
+        app: None,
     });
 
     let job = chosen_in(&mut state, '2');

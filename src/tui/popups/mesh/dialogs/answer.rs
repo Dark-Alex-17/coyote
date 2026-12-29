@@ -1030,6 +1030,7 @@ mod tests {
         popup.set_data(PopupData::Mesh(Data {
             view: Box::new(fixtures::view()),
             read_at: fixtures::now(),
+            app: None,
         }));
         let state = state_of(&mut harness);
         assert_eq!(state.selected_key(), Some(question()));
@@ -1053,6 +1054,7 @@ mod tests {
         popup.set_data(PopupData::Mesh(Data {
             view: Box::new(fixtures::view()),
             read_at: fixtures::now(),
+            app: None,
         }));
         let state = state_of(&mut harness);
         assert_eq!(
@@ -1242,6 +1244,7 @@ mod tests {
                 view.requests.retain(|request| request.key != q3);
             })),
             read_at: fixtures::now(),
+            app: None,
         });
         assert_eq!(written_text(state), Some(Value::Text("soon".to_string())));
         assert_eq!(captured_by(state), Some(Value::Text("q3".to_string())));

@@ -17,6 +17,9 @@ use ratatui_textarea::TextArea;
 use unicode_width::UnicodeWidthStr;
 
 const SELECTED_MARK: &str = "▸";
+/// A radio menu's mark on the highlighted option and on each other one.
+const RADIO_ON: &str = "●"; // debris-exempt: the glyph is drawn
+const RADIO_OFF: &str = "○"; // debris-exempt: the glyph is drawn
 const CUT_MARK: &str = "…"; // debris-exempt: the glyph marks a body cut short
 const RULE: &str = "┄"; // debris-exempt: the glyph draws the preview's rules
 const CURSOR: &str = "▏"; // debris-exempt: the glyph is the typed field's cursor
@@ -102,6 +105,9 @@ struct Menu {
     option_notes: Vec<Option<(String, String)>>,
     /// Framed as any other dialog even with a dangerous option.
     plain_frame: bool,
+    /// The options marked as radio buttons, the highlighted one filled,
+    /// rather than numbered.
+    radio: bool,
 }
 
 impl Dialog {
@@ -194,6 +200,13 @@ impl Dialog {
         self
     }
 
+    /// The menu's options marked as radio buttons, the highlighted one
+    /// filled, in place of their numbers; their digits still choose them.
+    pub(crate) fn radio(mut self) -> Self {
+        self.drawn_as_menu().radio = true;
+        self
+    }
+
     fn drawn_as_menu(&mut self) -> &mut Menu {
         let options = self.options.len();
         debug_assert!(options <= 9, "a menu's options are keyed by one digit each");
@@ -204,6 +217,7 @@ impl Dialog {
                 asides: vec![None; options],
                 option_notes: vec![None; options],
                 plain_frame: false,
+                radio: false,
             })
         })
     }
@@ -509,6 +523,7 @@ impl Widget for DialogView<'_> {
             danger: dialog.danger(),
             width,
             menu: dialog.menu.is_some(),
+            radio: dialog.menu.as_ref().is_some_and(|menu| menu.radio),
             options: &dialog.options,
             asides: dialog.menu.as_ref().map_or(&[], |menu| &menu.asides),
             option_notes: dialog.has_option_notes(),
@@ -535,6 +550,7 @@ impl Widget for TypedConfirmView<'_> {
             danger: true,
             width: WIDE_WIDTH,
             menu: false,
+            radio: false,
             options: &[],
             asides: &[],
             option_notes: false,
@@ -553,6 +569,8 @@ struct Framing<'a> {
     width: u16,
     /// No blank rows inside the border, and the options numbered.
     menu: bool,
+    /// The menu's options marked as radio buttons rather than numbered.
+    radio: bool,
     /// The options the rows show, which `asides` follows index for index.
     options: &'a [DialogOption],
     asides: &'a [Option<String>],
@@ -650,6 +668,7 @@ fn render_frame<'a>(
                 let marks = OptionMarks {
                     number,
                     selected: *selected,
+                    radio: framing.radio,
                     aside: framing.aside(option),
                 };
                 draw_menu_option(buf, inner, option, &marks, theme);
@@ -691,12 +710,13 @@ fn draw_option(buf: &mut Buffer, area: Rect, option: &DialogOption, selected: bo
 struct OptionMarks<'a> {
     number: usize,
     selected: bool,
+    radio: bool,
     aside: Option<&'a str>,
 }
 
 /// A menu's option across the whole inside of the frame: the mark in the
-/// blank by the border, then its number and its label, and its aside
-/// against the text's right edge, the label cut short of it.
+/// blank by the border, then its number or radio mark and its label, and
+/// its aside against the text's right edge, the label cut short of it.
 fn draw_menu_option(
     buf: &mut Buffer,
     inner: Rect,
@@ -707,6 +727,7 @@ fn draw_menu_option(
     let &OptionMarks {
         number,
         selected,
+        radio,
         aside,
     } = marks;
     let mut style = if option.danger {
@@ -714,20 +735,24 @@ fn draw_menu_option(
     } else {
         Style::new()
     };
+    let mark_style = if radio {
+        theme.your_turn
+    } else {
+        theme.option_highlight
+    };
     if selected {
         buf.set_style(inner, theme.selection);
-        buf.set_stringn(inner.x, inner.y, SELECTED_MARK, 1, theme.option_highlight);
+        buf.set_stringn(inner.x, inner.y, SELECTED_MARK, 1, mark_style);
         style = style.add_modifier(Modifier::BOLD);
     }
     let room = |x: u16| usize::from(inner.right().saturating_sub(x));
     let number_x = inner.x + 2;
-    buf.set_stringn(
-        number_x,
-        inner.y,
-        number.to_string(),
-        room(number_x),
-        theme.option_highlight,
-    );
+    let mark = match (radio, selected) {
+        (false, _) => number.to_string(),
+        (true, true) => RADIO_ON.to_string(),
+        (true, false) => RADIO_OFF.to_string(),
+    };
+    buf.set_stringn(number_x, inner.y, mark, room(number_x), mark_style);
     let label_x = number_x + 3;
     let text_end = inner.right().saturating_sub(1);
     let aside = aside.map(|aside| {
@@ -1238,6 +1263,36 @@ mod tests {
         assert_ne!(corner(&plain), red);
         let (x, y) = found(&plain, "Drop").unwrap();
         assert_eq!(plain[(x, y)].fg, red);
+    }
+
+    #[test]
+    fn a_radio_menu_fills_the_mark_of_the_highlighted_option_only() {
+        let theme = dark_truecolor_theme();
+        let mut menu = three_way_menu().radio();
+        let marks = |menu: &Dialog| {
+            let buf = drawn_menu(menu, &theme);
+            ["Send", "Edit", "Cancel"].map(|label| {
+                let (x, y) = found(&buf, &format!("{label}  ")).unwrap();
+                buf[(x - 3, y)].symbol().to_string()
+            })
+        };
+        assert_eq!(marks(&menu), [RADIO_ON, RADIO_OFF, RADIO_OFF]);
+        menu.on_key(PopupKey::Down);
+        assert_eq!(marks(&menu), [RADIO_OFF, RADIO_ON, RADIO_OFF]);
+        let radios = drawn_menu(&menu, &theme);
+        let (x, y) = found(&radios, "Edit  ").unwrap();
+        assert_eq!(radios[(x - 5, y)].symbol(), SELECTED_MARK);
+        for mark in [x - 5, x - 3] {
+            assert_eq!(radios[(mark, y)].fg, theme.your_turn.fg.unwrap());
+        }
+        assert_eq!(
+            menu.on_key(PopupKey::Act('3')),
+            Some(DialogAnswer::Chose(2))
+        );
+
+        let numbered = drawn_menu(&three_way_menu(), &theme);
+        let (x, y) = found(&numbered, "Edit").unwrap();
+        assert_eq!(numbered[(x - 3, y)].symbol(), "2");
     }
 
     #[test]

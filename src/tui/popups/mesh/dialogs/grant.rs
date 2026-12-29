@@ -647,6 +647,7 @@ mod tests {
                     .retain(|request| request.key != RequestKey::Inbound(MessageId::new("fr")));
             })),
             read_at: fixtures::now(),
+            app: None,
         });
         assert!(state.modal.is_some());
         assert_eq!(line_of(&mut state, 6), Choice::Refuse.line("fr"));
