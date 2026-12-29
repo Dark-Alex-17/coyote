@@ -16,14 +16,14 @@ pub(super) async fn turn_on(ctx: &mut RequestContext, rest: Option<&str>) -> Res
     .await
 }
 
-/// Whether the REPL should join on its own right now: config.yaml asked for it, nothing
-/// in this run said otherwise (`.mesh off` rewrites the in-memory `mesh.enabled`, and
-/// `.mesh on` restores it), no node is running, and this is the REPL itself rather than a
-/// macro step or a one-shot run. `Repl::run` asks at start and `after_session_entered`
-/// asks behind every path that enters a session; the join itself then refuses without a
-/// session.
+/// Whether this session should join on its own right now: config.yaml asked for it,
+/// nothing in this run said otherwise (`.mesh off` rewrites the in-memory `mesh.enabled`,
+/// and `.mesh on` restores it), no node is running, and this is a top-level session of
+/// any mode rather than an envoy run, a child, or a macro. `Repl::run` asks at start and
+/// `after_session_entered` asks behind every path that enters a session; the join itself
+/// then refuses without a session.
 pub(crate) fn autostart_wanted(ctx: &RequestContext) -> bool {
-    ctx.working_mode.is_repl()
+    ctx.owns_mesh_session()
         && !ctx.macro_flag
         && ctx.mesh_enabled_in_config
         && ctx.app.config.mesh.enabled

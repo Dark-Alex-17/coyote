@@ -10820,7 +10820,11 @@ mod steer_delivery_tests {
         assert_eq!(session.unhanded(), slice::from_ref(&handle));
 
         session.ctx.working_mode = WorkingMode::Cmd;
-        assert!(session.unhanded().is_empty(), "a headless run");
+        assert_eq!(
+            session.unhanded(),
+            slice::from_ref(&handle),
+            "a top-level headless run takes it"
+        );
         session.ctx.working_mode = WorkingMode::Repl;
         session.ctx.current_depth = 1;
         session.ctx.self_agent_id = Some("child-1".into());
