@@ -2756,7 +2756,7 @@ fn the_steering_section_quotes_the_help_notes_and_the_grant_warning() {
         source_reads::string_literals(&source_reads::fn_body(path, "model_steering_hint_text"))
             .iter()
             .find(|literal| literal.starts_with("model: "))
-            .map(|hint| format!("`{}`", hint.replace("{}", "<model>")))
+            .map(|hint| format!("`{}`", hint.replace("{model_id}", "<model>")))
             .unwrap_or_else(|| panic!("{path}'s model_steering_hint_text formats no hint")),
     ];
     needles.extend(

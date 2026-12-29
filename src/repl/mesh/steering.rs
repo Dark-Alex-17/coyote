@@ -241,7 +241,7 @@ fn model_steering_hint(ctx: &RequestContext) -> Option<String> {
 
 /// `model: not steering-capable (<model_id>)` unless the model can take a steer.
 pub(crate) fn model_steering_hint_text(model_can_steer: bool, model_id: &str) -> Option<String> {
-    (!model_can_steer).then(|| format!("model: not steering-capable ({})", model_id))
+    (!model_can_steer).then(|| format!("model: not steering-capable ({model_id})"))
 }
 
 /// Takes back the grant alone and says so; the user's exclusions stay for a later grant.
