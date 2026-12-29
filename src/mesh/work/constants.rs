@@ -23,6 +23,7 @@ pub(crate) const WORK_SESSION_TTL_SECS: u64 = 2_592_000;
 pub(crate) const WORK_ARTIFACT_GRANT_TTL_SECS: u64 = 604_800;
 pub(crate) const WORK_ARTIFACT_GRANT_USES: usize = 3;
 pub(crate) const WORK_ARTIFACT_MAX_BYTES_PER_IDENTITY: u64 = 268_435_456;
+pub(crate) const WORK_ARTIFACT_MAX_PER_TASK: usize = 1_000;
 
 /// Records the work queue holds, tombstones included, before it admits no more. Not a
 /// spec value: a record stays under 1 KiB with every id at its cap, so this keeps the
@@ -133,6 +134,7 @@ mod tests {
         assert_eq!(WORK_ARTIFACT_GRANT_TTL_SECS, 604_800);
         assert_eq!(WORK_ARTIFACT_GRANT_USES, 3);
         assert_eq!(WORK_ARTIFACT_MAX_BYTES_PER_IDENTITY, 268_435_456);
+        assert_eq!(WORK_ARTIFACT_MAX_PER_TASK, 1_000);
     }
 
     #[test]

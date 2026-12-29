@@ -7,9 +7,9 @@ use crate::config::mesh_config::{MeshFetch, WorkerConfig};
 use crate::mesh::grants::GrantStore;
 use crate::mesh::message::{OutboundPeer, PEER_CONTENT_MAX_CHARS, PartLimits};
 use crate::mesh::wire_path::WirePath;
-use crate::mesh::work::area::WorkArea;
+use crate::mesh::work::area::{Collected, WorkArea};
 use crate::mesh::work::artifacts::{
-    ArtifactIndex, Offered, Publication, PublishGate, listing, plan,
+    ArtifactIndex, Offered, Publication, PublishGate, content_tail,
 };
 use crate::mesh::work::task::TaskRecord;
 use crate::mesh::{display_text, read_capped_nofollow, write_atomically};
@@ -36,9 +36,11 @@ pub(crate) struct FinishedRun<'a> {
 }
 
 /// The `Answered` reply for `run`. Its content is the answer, cut to leave room for the
-/// paths of granted files the reply has no part for, and a cut answer also goes out whole
-/// as a summary file. Publishing the same task again, as a resend after a crash does,
-/// rebuilds the same reply and grants nothing new.
+/// paths of granted files the reply has no part for or, when those do not all fit, the
+/// path of the granted manifest file listing them, and for the count of outputs it
+/// withheld. A cut answer also goes out whole as a summary file. Publishing the same
+/// task again, as a resend after a crash does, rebuilds the same reply and grants
+/// nothing new.
 pub(crate) fn answered_with_artifacts(
     run: &FinishedRun<'_>,
     index: &ArtifactIndex,
@@ -52,21 +54,12 @@ pub(crate) fn answered_with_artifacts(
         inline_max_bytes: fetch.inline_max_bytes,
     };
     let answer = display_text(run.answer, usize::MAX).unwrap_or_default();
-    let offered = if index.holds(&task.id)? {
-        // The rows hold everything but the bytes of a summary that went inline.
-        held_summary(run, &limits).into_iter().collect()
+    let held = index.holds(&task.id)?;
+    let collected = if held {
+        Collected::default()
     } else {
-        let collected = run
-            .area
-            .collect_outputs(run.outputs.iter().map(String::as_str), fetch.max_bytes)?;
-        let mut offered: Vec<Offered> = collected.iter().map(Offered::file).collect();
-        let listed = plan(run.area, &offered, &limits, PEER_CONTENT_MAX_CHARS).listed;
-        if !fits_whole(&answer, &listing(&listed)) {
-            let summary = summary(run, &limits)?;
-            offered.retain(|offer| offer.name != summary.name);
-            offered.insert(0, summary);
-        }
-        offered
+        run.area
+            .collect_outputs(run.outputs.iter().map(String::as_str), fetch.max_bytes)?
     };
     let publication = Publication {
         task: &task.id,
@@ -74,12 +67,36 @@ pub(crate) fn answered_with_artifacts(
         area: run.area,
         limits: &limits,
         retention: Duration::from_secs(worker.artifact_retention_days.saturating_mul(SECS_PER_DAY)),
+        grant_uses: worker.artifact_grant_uses,
         listing_budget: PEER_CONTENT_MAX_CHARS,
+        max_file_bytes: fetch.max_bytes,
+        skipped: collected.skipped,
         now,
         gate: run.gate,
     };
+    let offered = if held {
+        // The rows hold everything but the bytes of a summary that went inline.
+        held_summary(run, &limits).into_iter().collect()
+    } else {
+        let mut offered: Vec<Offered> = collected.artifacts.iter().map(Offered::file).collect();
+        let plan = index.plan(&publication, &offered)?;
+        let tail = content_tail(&plan.listed, plan.manifest.as_ref(), plan.withheld);
+        if !fits_whole(&answer, &tail) {
+            let summary = summary(run, &limits)?;
+            offered.retain(|offer| offer.name != summary.name);
+            offered.insert(0, summary);
+        }
+        offered
+    };
     let published = index.publish(&publication, &offered, grants)?;
-    let content = content(&answer, &listing(&published.listed));
+    let content = content(
+        &answer,
+        &content_tail(
+            &published.listed,
+            published.manifest.as_ref(),
+            published.withheld,
+        ),
+    );
     Ok(answered_reply(
         &task.id,
         &task.thread,
@@ -485,5 +502,132 @@ mod tests {
         );
         assert!(fx.served(&fx.task.destination, &listed[1]));
         assert_eq!(fx.reply(ANSWER), reply);
+    }
+
+    #[test]
+    fn outputs_past_the_content_listing_are_all_named_in_a_manifest_the_content_names() {
+        let mut fx = Fixture::new("publish-manifest");
+        fx.worker.artifact_grant_uses = 2;
+        let names: Vec<String> = (0..80).map(|n| format!("out/f{n:03}.txt")).collect();
+        for name in &names {
+            fx.write(name, b"x");
+        }
+
+        let reply = fx.reply(ANSWER);
+
+        let share = |name: &str| {
+            let path = fx.area.share_path(&WirePath::parse(name).unwrap()).unwrap();
+            path.as_str().to_string()
+        };
+        let manifest_name = format!("artifacts-{TASK}.txt");
+        let manifest = format!("{}/{manifest_name}", fx.task.requester);
+        let bytes = fs::read(fx.area.identity_root().join(&manifest_name)).unwrap();
+        let lines = String::from_utf8(bytes.clone()).unwrap();
+        let in_manifest: Vec<&str> = lines.lines().collect();
+        let expected: Vec<String> = names[7..].iter().map(|name| share(name)).collect();
+        assert_eq!(in_manifest, expected);
+        assert_eq!(
+            reply.content,
+            format!(
+                "{ANSWER} {} more files are listed by path in {manifest}.",
+                in_manifest.len()
+            )
+        );
+        let parts = files(&reply);
+        assert_eq!(parts.len(), 8);
+        assert_eq!(parts[7], (manifest_name.as_str(), true, None));
+        assert_eq!(inline_bytes(&reply, &manifest_name), bytes);
+        let granted = fx.grants.list().unwrap();
+        assert_eq!(granted.len(), in_manifest.len() + 1);
+        assert!(granted.iter().all(|grant| grant.paths[0].uses == 2));
+        assert!(fx.served(&fx.task.destination, &manifest));
+        assert!(fx.served(&fx.task.destination, in_manifest[0]));
+        assert_eq!(fx.reply(ANSWER), reply);
+    }
+
+    #[test]
+    fn a_long_answer_is_cut_so_the_manifest_path_and_count_fit() {
+        let fx = Fixture::new("publish-manifest-cut");
+        for n in 0..80 {
+            fx.write(&format!("out/f{n:03}.txt"), b"x");
+        }
+        let answer = "word ".repeat(1_000);
+
+        let reply = fx.reply(&answer);
+
+        let manifest = format!("{}/artifacts-{TASK}.txt", fx.task.requester);
+        let sentence = format!(" 74 more files are listed by path in {manifest}.");
+        assert!(reply.content.ends_with(&sentence), "{}", reply.content);
+        assert!(reply.content.chars().count() <= PEER_CONTENT_MAX_CHARS);
+        let head = reply.content.strip_suffix(&sentence).unwrap();
+        assert!(!head.is_empty() && answer.starts_with(head));
+        assert_eq!(files(&reply)[0], (SUMMARY_NAME, true, None));
+        assert_eq!(inline_bytes(&reply, SUMMARY_NAME), answer.as_bytes());
+        assert_eq!(fx.reply(&answer), reply);
+    }
+
+    #[test]
+    fn a_denied_output_is_withheld_and_the_content_says_how_many() {
+        let mut fx = Fixture::new("publish-withheld");
+        fx.write("out/report.txt", b"all green");
+        fx.write("out/server.key", b"secret");
+        fx.outputs = vec!["out/report.txt".to_string(), "out/server.key".to_string()];
+
+        let reply = fx.reply(ANSWER);
+
+        assert_eq!(reply.content, format!("{ANSWER} 1 output was withheld."));
+        assert_eq!(files(&reply), [("out/report.txt", true, None)]);
+        assert!(fx.grants.list().unwrap().is_empty());
+        assert_eq!(fx.reply(ANSWER), reply);
+    }
+
+    #[test]
+    fn a_run_whose_only_output_is_denied_still_says_it_was_withheld() {
+        let mut fx = Fixture::new("publish-only-withheld");
+        fx.write("out/.env", b"TOKEN=secret");
+        fx.outputs = vec!["out/.env".to_string()];
+
+        let reply = fx.reply(ANSWER);
+
+        assert_eq!(reply.content, format!("{ANSWER} 1 output was withheld."));
+        assert!(files(&reply).is_empty());
+        assert!(fx.grants.list().unwrap().is_empty());
+        assert_eq!(fx.reply(ANSWER), reply);
+    }
+
+    #[test]
+    fn an_output_over_the_serving_limit_is_withheld_and_the_content_says_so() {
+        let mut fx = Fixture::new("publish-over-limit");
+        fx.fetch.max_bytes = 16;
+        fx.write("out/report.txt", b"all green");
+        fx.write("out/big.bin", &[b'x'; 17]);
+
+        let reply = fx.reply(ANSWER);
+
+        assert_eq!(reply.content, format!("{ANSWER} 1 output was withheld."));
+        assert_eq!(files(&reply), [("out/report.txt", true, None)]);
+        assert_eq!(fx.reply(ANSWER), reply);
+    }
+
+    #[test]
+    fn an_artifact_grant_allows_exactly_the_configured_fetches() {
+        let mut fx = Fixture::new("publish-grant-uses");
+        fx.worker.artifact_grant_uses = 5;
+        fx.fetch.inline_max_bytes = 1;
+        fx.write("out/report.txt", b"all green");
+
+        fx.reply(ANSWER);
+
+        let path = fx
+            .area
+            .share_path(&WirePath::parse("out/report.txt").unwrap())
+            .unwrap();
+        for fetch in 1..=5 {
+            assert!(
+                fx.served(&fx.task.destination, path.as_str()),
+                "fetch {fetch}"
+            );
+        }
+        assert!(!fx.served(&fx.task.destination, path.as_str()));
     }
 }

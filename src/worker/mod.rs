@@ -105,7 +105,9 @@ pub async fn run_worker(ctx: RequestContext) -> Result<()> {
     )
     .await?;
     let runs = RunsPaths::under(&cache_dir).with_config_dir(&config_dir);
-    let index = Arc::new(ArtifactIndex::new(&cache_dir, &work_root));
+    let index = Arc::new(
+        ArtifactIndex::new(&cache_dir, &work_root).with_observer(reports.eviction_observer()),
+    );
     let grants = runtime.serving().grants();
     let built = Scheduler::new(SchedulerSetup {
         index: Arc::clone(&index),

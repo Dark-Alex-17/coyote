@@ -693,6 +693,18 @@ pub(crate) fn work_worker_budget_hit(peer: &str, task_id: &str, tokens: u64) -> 
     Notification::new(Source::Work, text)
 }
 
+pub(crate) fn work_worker_artifacts_evicted(peer: &str, count: usize, bytes: u64) -> Notification {
+    let files = match count {
+        1 => "1 artifact file".to_string(),
+        count => format!("{count} artifact files"),
+    };
+    let text = NoticeText::default()
+        .frame(format!("removed {files} ({bytes} bytes) of "))
+        .peer(peer)
+        .frame(" early to keep that user within the artifact byte cap");
+    Notification::new(Source::Work, text)
+}
+
 pub(crate) fn command_error_text(err: &anyhow::Error, prefix: CommandPrefix) -> String {
     if err.downcast_ref::<MeshVerbError>().is_none() {
         return pretty_error(err);
@@ -1326,6 +1338,22 @@ mod tests {
             assert_eq!(
                 lines(work_worker_budget_hit("Sam", "job7", 12000)),
                 ["[mesh:work] task job7 from Sam hit its token budget after 12000 tokens"]
+            );
+        }
+
+        #[test]
+        fn worker_artifacts_evicted_counts_the_files_and_bytes() {
+            assert_eq!(
+                lines(work_worker_artifacts_evicted("Sam", 3, 4096)),
+                [
+                    "[mesh:work] removed 3 artifact files (4096 bytes) of Sam early to keep that user within the artifact byte cap"
+                ]
+            );
+            assert_eq!(
+                lines(work_worker_artifacts_evicted("Sam", 1, 12)),
+                [
+                    "[mesh:work] removed 1 artifact file (12 bytes) of Sam early to keep that user within the artifact byte cap"
+                ]
             );
         }
 

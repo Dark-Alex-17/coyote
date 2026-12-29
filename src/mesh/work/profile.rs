@@ -1118,6 +1118,9 @@ mod tests {
             E::Config(C::MaxCostOutOfRange { cost }) => {
                 vec![format!("mesh.worker.max_cost_usd_per_day is {cost}")]
             }
+            E::Config(C::ArtifactGrantUsesZero) => {
+                vec!["mesh.worker.artifact_grant_uses is 0".to_string()]
+            }
             E::UnknownDefaultProfile { name } => {
                 vec![format!("mesh.worker.default_profile is '{name}'")]
             }
@@ -1350,6 +1353,13 @@ mod tests {
                 WorkerConfigError::MaxCostOutOfRange {
                     cost: "-1".to_string(),
                 },
+            ),
+            (
+                WorkerConfig {
+                    artifact_grant_uses: 0,
+                    ..worker(Vec::new())
+                },
+                WorkerConfigError::ArtifactGrantUsesZero,
             ),
         ];
         let str_only: [(&'static str, ConfigType, ParamConfig); 3] = [

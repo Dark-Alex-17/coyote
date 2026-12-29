@@ -52,11 +52,12 @@ pub(crate) enum WorkerKey {
     MaxCostUsdPerDay,
     RunTimeoutSecs,
     ArtifactRetentionDays,
+    ArtifactGrantUses,
     SessionTtlDays,
 }
 
 impl WorkerKey {
-    pub(crate) const ALL: [Self; 9] = [
+    pub(crate) const ALL: [Self; 10] = [
         Self::Enabled,
         Self::WorkRoot,
         Self::MaxQueuedPerIdentity,
@@ -65,6 +66,7 @@ impl WorkerKey {
         Self::MaxCostUsdPerDay,
         Self::RunTimeoutSecs,
         Self::ArtifactRetentionDays,
+        Self::ArtifactGrantUses,
         Self::SessionTtlDays,
     ];
 
@@ -79,6 +81,7 @@ impl WorkerKey {
             Self::MaxCostUsdPerDay => "max_cost_usd_per_day",
             Self::RunTimeoutSecs => "run_timeout_secs",
             Self::ArtifactRetentionDays => "artifact_retention_days",
+            Self::ArtifactGrantUses => "artifact_grant_uses",
             Self::SessionTtlDays => "session_ttl_days",
         }
     }
@@ -87,7 +90,9 @@ impl WorkerKey {
         match self {
             Self::Enabled => "true or false",
             Self::WorkRoot => "a directory path",
-            Self::MaxQueuedPerIdentity | Self::QueueMax => "a whole number up to 4294967295",
+            Self::MaxQueuedPerIdentity | Self::QueueMax | Self::ArtifactGrantUses => {
+                "a whole number up to 4294967295"
+            }
             Self::MaxTokensPerDay
             | Self::RunTimeoutSecs
             | Self::ArtifactRetentionDays
@@ -303,6 +308,7 @@ fn assign(worker: &mut WorkerConfig, key: WorkerKey, value: Option<&str>) -> Res
         max_cost_usd_per_day,
         run_timeout_secs,
         artifact_retention_days,
+        artifact_grant_uses,
         session_ttl_days,
         default_profile: _,
         profiles: _,
@@ -331,6 +337,9 @@ fn assign(worker: &mut WorkerConfig, key: WorkerKey, value: Option<&str>) -> Res
         }
         WorkerKey::ArtifactRetentionDays => {
             *artifact_retention_days = parsed(key, value, defaults.artifact_retention_days)?;
+        }
+        WorkerKey::ArtifactGrantUses => {
+            *artifact_grant_uses = parsed(key, value, defaults.artifact_grant_uses)?;
         }
         WorkerKey::SessionTtlDays => {
             *session_ttl_days = parsed(key, value, defaults.session_ttl_days)?;
@@ -732,6 +741,7 @@ clients:
                 "max_cost_usd_per_day",
                 "run_timeout_secs",
                 "artifact_retention_days",
+                "artifact_grant_uses",
                 "session_ttl_days",
             ]
         );
@@ -750,6 +760,7 @@ clients:
             (WorkerKey::MaxCostUsdPerDay, "2.5"),
             (WorkerKey::RunTimeoutSecs, "60"),
             (WorkerKey::ArtifactRetentionDays, "3"),
+            (WorkerKey::ArtifactGrantUses, "5"),
             (WorkerKey::SessionTtlDays, "4"),
         ] {
             let plan = set_worker_key(&current, key, Some(text)).unwrap();
