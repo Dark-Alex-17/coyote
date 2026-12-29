@@ -3947,7 +3947,7 @@ impl QuestionRow {
             when_label: ASKED_LABEL,
             when: record.received_at.time(),
             id: record.id.clone(),
-            body: String::new(),
+            body: record.reason.clone(),
             envoy_question: String::new(),
             extra: vec![("", plural(record.paths.len(), "path", "paths"))],
             expires_in: time_left(&record.received_at, now),
@@ -5030,7 +5030,7 @@ mod tests {
         let access = access_row("acc-1");
         assert_eq!(access.state, "access request");
         assert_eq!(access.when_label, "asked");
-        assert_eq!(access.body, "");
+        assert_eq!(access.body, "need the struct");
         assert_eq!(access.envoy_question, "");
         assert_eq!(access.extra, [("", "2 paths".to_string())]);
         assert_eq!(access.expires_in, left);
@@ -10173,7 +10173,7 @@ mod tests {
                                 requests[2].question,
                                 format!(
                                     "Ask {} for 2 path(s): docs/a.md, docs/b c.md?",
-                                    short(&destination)
+                                    runtime.who_at(&destination)
                                 )
                             );
 
@@ -12429,7 +12429,7 @@ mod tests {
                         .find(|line| line.contains("for Bob"))
                         .unwrap_or_else(|| panic!("{list}"));
                     assert!(
-                        row.contains("one session") && row.contains("in 23h"),
+                        row.contains("one session") && row.contains("in 1d"),
                         "{list}"
                     );
 
@@ -15842,9 +15842,8 @@ mod tests {
             /// The refusal names `.mesh files grant <id>` and `.mesh files refuse <id>` and comes before
             /// any "Sending" notice, so nothing goes on the wire and the request stays filed
             /// for the human to decide. `.mesh files requests` lists the access row apart from the
-            /// questions, with its path count and the two verbs, and never a path or the
-            /// reason (peer text goes to no model and, on this surface, to no screen
-            /// either). The question rows still answer.
+            /// questions, with its reason quoted as a question body is, its path count and
+            /// the two verbs, and never a path. The question rows still answer.
             #[test]
             #[serial]
             fn answer_refuses_an_access_id_and_pending_lists_it_without_paths() {
@@ -15879,7 +15878,7 @@ mod tests {
                                     "secret/probe-leak-plan.md".to_string(),
                                     "src/probe-leak-x.rs".to_string(),
                                 ],
-                                reason: "probe-leak-reason".to_string(),
+                                reason: "need the struct".to_string(),
                                 session_thread: String::new(),
                             },
                             now,
@@ -15887,13 +15886,13 @@ mod tests {
                         .unwrap();
 
                     // Only an access row: both question sections read `none`, the access
-                    // entry is the only one, and nothing peer-supplied but the id shows.
+                    // entry is the only one, and no path shows.
                     pending_out(&mut ctx, ".").await.unwrap();
                     let text = stdout_lines().join("\n");
                     let out: Vec<&str> = text.lines().collect();
                     assert!(
                         !text.contains("probe-leak"),
-                        "a path or the reason leaked into `.mesh files requests`: {text}"
+                        "a path leaked into `.mesh files requests`: {text}"
                     );
                     let access_title = out
                         .iter()
@@ -15919,6 +15918,7 @@ mod tests {
                     assert_eq!(
                         &out[access_title + 2..],
                         [
+                            "     \"need the struct\"",
                             "     2 paths",
                             "`.mesh files help` says what access requests and grants mean.",
                             "Asked by your sessions: none",
@@ -17264,7 +17264,7 @@ mod tests {
 
                     let out = out_of(&mut ctx, ".mesh access requests").await.unwrap();
 
-                    assert!(out.contains("3 requests."), "{out}");
+                    assert!(out.contains("2 requests."), "{out}");
                     assert!(out.contains("Trusted "), "{out}");
                     assert_eq!(prompt_script::prompts_asked(), 2);
                     let requests = prompt_script::requests();
@@ -31665,7 +31665,7 @@ mod tests {
                  {
                     let config = MeshConfig::default();
                     let clause = |shared: Option<MatchCount>| {
-                        render_on_preview(&config, "work", false, shared)
+                        render_on_preview(&config, "work", None, shared)
                             .lines()
                             .find(|line| line.starts_with("  files:"))
                             .map(str::to_string)
@@ -33956,7 +33956,7 @@ mod tests {
                             "a.md, b.md, main.rs once each; sub/c.md denied"
                         );
                         let config = MeshConfig::default();
-                        let preview = render_on_preview(&config, "work", false, Some(count));
+                        let preview = render_on_preview(&config, "work", None, Some(count));
                         let clause = preview
                             .lines()
                             .find(|line| line.starts_with("  files:"))
@@ -36505,7 +36505,7 @@ mod tests {
                                 refusal(&mut fx.ctx, ".mesh files request maki-laptop x").await;
 
                             assert!(
-                                err.starts_with(&format!("Ask {} for 1 path(s): x? ", fx.dest())),
+                                err.starts_with(&format!("Ask {} for 1 path(s): x? ", fx.who())),
                                 "{err}"
                             );
                             assert_nothing_asked(&fx, &access);
@@ -36531,7 +36531,7 @@ mod tests {
                                 err,
                                 format!(
                                     "Ask {} for 1 path(s): a.md? Standard input is not a terminal, so there is no prompt to answer; pass --yes to confirm.",
-                                    fx.dest()
+                                    fx.who()
                                 )
                             );
                             assert_nothing_asked(&fx, &access);
@@ -36569,8 +36569,8 @@ mod tests {
                             assert_eq!(
                                 *asked.lock(),
                                 [
-                                    format!("Ask {} for 2 path(s): a.md, b.md?", fx.dest()),
-                                    format!("Ask {} for 1 path(s): a.md?", fx.dest()),
+                                    format!("Ask {} for 2 path(s): a.md, b.md?", fx.who()),
+                                    format!("Ask {} for 1 path(s): a.md?", fx.who()),
                                 ]
                             );
                             assert_nothing_asked(&fx, &access);
@@ -37023,8 +37023,9 @@ mod tests {
                 }
 
                 /// Picking Grant once in the requests walk does what `.mesh files grant <id>`
-                /// does and prints the same lines after the listing; the question and its
-                /// help carry the request and what each answer does.
+                /// does; the paths and reason come before the question rather than again
+                /// after Grant, and the question and its help carry the request and what
+                /// each answer does.
                 #[test]
                 #[serial]
                 fn requests_walk_grant_once_grants_as_the_typed_verb_does() {
@@ -37053,6 +37054,7 @@ mod tests {
                         assert!(out.starts_with("Access requests (1)"), "{out}");
                         let tail = [
                             "Paths asked for: `src/x.rs`, `docs/y.md`.".to_string(),
+                            "Reason: \"need it\"".to_string(),
                             sending(&fx),
                             String::new(),
                             format!(
@@ -45172,6 +45174,48 @@ mod tests {
                         assert_eq!(field(&heard[0], "path"), Some(&Value::from("docs/a.md")));
                         assert_eq!(field(&heard[0], "if_sha256"), Some(&Value::Nil));
                         assert_eq!(prompt_script::prompts_asked(), 0);
+                        fx.stop().await;
+                    });
+                }
+
+                /// A fetch from a session still holding this one's reply code warns that
+                /// it cannot hear this session; with no reply code waiting it does not.
+                #[test]
+                #[serial]
+                fn fetch_warns_while_the_reply_code_waits() {
+                    use crate::mesh::connects::{
+                        CONNECT_RECORD_VERSION, ConnectRecord, ConnectStore,
+                    };
+
+                    let _guard = TestConfigDirGuard::new("repl-mesh-fetch-pending");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install(&[]);
+                    run_async(async {
+                        let mut fx = FetchFixture::new("repl-mesh-fetch-pending", true).await;
+                        let to = fx.stub.destination_hex();
+                        let line = format!(".mesh files fetch {to} docs/a.md");
+                        fx.queue("ok", ok_reply(b"# a\n"));
+                        out_of(&mut fx.ctx, &line).await.unwrap();
+                        assert!(stderr_lines().is_empty(), "{:?}", stderr_lines());
+
+                        ConnectStore::new(fx.started.runtime.cache_dir())
+                            .record(ConnectRecord {
+                                version: CONNECT_RECORD_VERSION,
+                                destination: to.clone(),
+                                identity: Some(fx.stub.identity_hex()),
+                                scope: InviteScope::Session,
+                                created: Rfc3339::at(SystemTime::now()),
+                            })
+                            .unwrap();
+                        fx.queue("ok", ok_reply(b"# a\n"));
+                        out_of(&mut fx.ctx, &line).await.unwrap();
+                        assert_eq!(
+                            stderr_lines(),
+                            [format!(
+                                "{} has not accepted your reply code yet, so they cannot hear you and this will not reach them. Send them the reply code again: `.mesh connect <code>` with their invite code shows it again.",
+                                with_hash(&fx.named(), &to)
+                            )]
+                        );
                         fx.stop().await;
                     });
                 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::mesh::doctor::reply_code_waiting_tail;
 use crate::mesh::pending::SentBy;
 
 /// Command hints in the result's top-level prose (`message`, `next_action`) are written
@@ -419,6 +420,7 @@ pub(super) async fn handle_send(
     }
     let known = runtime.identity_at(&destination);
     let thread = sent_thread(&out);
+    let warning = reply_code_warning(runtime, &naming, known.as_deref(), &destination);
     let (sent, identity) = slot
         .send_tracked(
             runtime,
@@ -483,10 +485,29 @@ pub(super) async fn handle_send(
                 };
                 result["departed"] = departed_result(&who, departed, held, SystemTime::now());
             }
+            if let Some(warning) = warning {
+                result["warning"] = json!(warning);
+            }
             Ok(result)
         }
         Err(err) => Ok(named_send_error(&err, &naming, identity.as_deref())),
     }
+}
+
+/// The warning a send, ask or fetch to `destination` carries while that session still
+/// holds this session's reply code, read before the call, which an answer clears.
+fn reply_code_warning(
+    runtime: &MeshRuntime,
+    naming: &Naming,
+    identity: Option<&str>,
+    destination: &str,
+) -> Option<String> {
+    runtime.pending_connect(destination)?;
+    Some(format!(
+        "{}{}",
+        naming.local(identity, destination),
+        reply_code_waiting_tail()
+    ))
 }
 
 /// A `to` or `peer` that is not a full session address names no session the call could
@@ -541,6 +562,7 @@ pub(super) async fn handle_ask(
     };
     let identity = runtime.identity_at(&destination);
     let naming = Naming::of_runtime(runtime);
+    let warning = reply_code_warning(runtime, &naming, identity.as_deref(), &destination);
 
     let now = SystemTime::now();
     let thread = out.thread.clone().unwrap_or_else(|| out.id.clone());
@@ -585,6 +607,11 @@ pub(super) async fn handle_ask(
             let who = naming.local(identity.as_deref(), &destination);
             result["departed"] = departed_result(&who, departed, Held::Message, SystemTime::now());
         }
+        if let Some(warning) = warning
+            && result.is_object()
+        {
+            result["warning"] = json!(warning);
+        }
         return Ok(result);
     }
     let mut result = json!({
@@ -603,6 +630,9 @@ pub(super) async fn handle_ask(
     if let Some(departed) = outcome.departed {
         let who = naming.local(identity.as_deref(), &destination);
         result["departed"] = departed_result(&who, departed, Held::Message, SystemTime::now());
+    }
+    if let Some(warning) = warning {
+        result["warning"] = json!(warning);
     }
     Ok(result)
 }
@@ -1240,7 +1270,9 @@ pub(super) async fn handle_fetch(runtime: &MeshRuntime, args: &Value) -> Result<
         Ok(route) => route,
         Err(refusal) => return Ok(refusal),
     };
+    let warning = reply_code_warning(runtime, &naming, identity.as_deref(), &destination);
     let outcome = runtime.fetch_file(route, path, if_sha256).await;
+    let answered = outcome.is_ok();
     let peer = &record.destination_hash;
     if let Err(err) = &outcome {
         debug!(
@@ -1261,6 +1293,9 @@ pub(super) async fn handle_fetch(runtime: &MeshRuntime, args: &Value) -> Result<
     };
     let mut result = fetch_result(peer, &who, path, outcome, &reason).await;
     naming.name(&mut result, identity.as_deref(), peer);
+    if let Some(warning) = warning.filter(|_| answered) {
+        result["warning"] = json!(warning);
+    }
     Ok(result)
 }
 

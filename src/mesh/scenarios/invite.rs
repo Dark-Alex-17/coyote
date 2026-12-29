@@ -1,7 +1,7 @@
 use crate::mesh::invite::{AcceptOutcome, AcceptRefusal, InviteCode, ReplyCode, TOKEN_LEN};
 use crate::mesh::message::{
     OutboundPeer, PeerKind, PeerMessage, PeerRouting, PeerSurface, PeerVia, SendError, SendOutcome,
-    from_request_body, is_received_reply, own_session_refusal, peer_lxmf_message, to_request_body,
+    from_request_body, is_received_reply, peer_lxmf_message, to_request_body,
 };
 use crate::mesh::propagation_fetch::{Delivery, InboundMessage, InboundSink, LoggingInboundSink};
 use crate::mesh::request::MESSAGE_PATH;
@@ -316,7 +316,10 @@ async fn own_session_and_blocked_user_refusals_trust_nobody_and_keep_the_invite(
     let err = rig
         .connect(&InviteCode::new(rig.own_b(), *invite.token()), now)
         .unwrap_err();
-    assert_eq!(err.to_string(), own_session_refusal(&b_instance));
+    assert_eq!(
+        err.to_string(),
+        "This is your own invite code: the person you are inviting runs `.mesh connect` with it."
+    );
     assert!(rig.trust_b.records().is_empty());
 
     let outcome = rig

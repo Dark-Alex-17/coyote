@@ -217,6 +217,24 @@ async fn doctor_with_the_mesh_off_prints_the_mesh_off_report() {
 
 #[tokio::test]
 #[serial]
+async fn doctor_after_mesh_off_in_a_session_set_to_start_says_it_is_set_to_start() {
+    let app = AppState::test_with(|config| config.mesh.enabled = false);
+    let mut ctx = RequestContext::new(app, WorkingMode::Repl);
+    ctx.mesh_enabled_in_config = true;
+    let (text, result) = run_captured(&mut ctx, create_abort_signal(), Some("doctor")).await;
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        text,
+        "Checking this session's mesh:
+  FAIL  mesh on: the mesh is set to start but is not running in this session
+        next step: run `.mesh on`
+Summary: 1 failed, 0 to look at, 0 passed.
+"
+    );
+}
+
+#[tokio::test]
+#[serial]
 async fn doctor_refuses_a_second_argument_and_prints_nothing() {
     let (text, result) = run_doctor("doctor a b").await;
     let err = result.unwrap_err().to_string();

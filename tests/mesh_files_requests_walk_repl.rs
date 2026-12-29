@@ -315,6 +315,14 @@ fn once_standing_and_refuse_decide_in_place_with_their_share_file_effects() {
         .unwrap_or_else(|| panic!("no question: {walk}"));
     let question = &walk[question_at..];
     assert!(question.contains("for 1 path ("), "{question}");
+    let before_menu = &walk[..question_at];
+    let paths_at = before_menu
+        .find("Paths asked for: `src/once.rs`.")
+        .unwrap_or_else(|| panic!("the paths are not shown before the menu: {walk}"));
+    let reason_at = before_menu
+        .find("Reason: \"need it\"")
+        .unwrap_or_else(|| panic!("the reason is not shown before the menu: {walk}"));
+    assert!(paths_at < reason_at, "{walk}");
     for option in OPTIONS {
         assert!(
             question.contains(option),
@@ -325,6 +333,10 @@ fn once_standing_and_refuse_decide_in_place_with_their_share_file_effects() {
     let asker_user8 = question["Access request from ".len()..][..8].to_string();
     owner.pick(0);
     let decided = owner.settle(30);
+    assert!(
+        !decided.contains("Paths asked for:"),
+        "the paths are shown again after Grant: {decided}"
+    );
     assert!(
         decided.contains(&format!("Granted {id}: 1 path for {}", asker.addr8))
             && decided.contains("each fetchable once"),

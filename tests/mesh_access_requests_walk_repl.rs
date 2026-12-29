@@ -280,7 +280,7 @@ fn block_decline_and_trust_take_requests_off_and_only_decline_records_nothing() 
     let mut session = start(&probe);
 
     let table = list(&mut session);
-    assert!(table.contains("4 requests."), "{table}");
+    assert!(table.contains("3 requests."), "{table}");
     question(&mut session, "Request", &blocked);
     pick(&mut session, 2);
     let out = wait_for_text(&mut session, r"Blocked [^\r\n]*lifts it\.");

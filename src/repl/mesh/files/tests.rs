@@ -4,6 +4,26 @@ use crate::repl::mesh::tests::{table_footer, table_rows};
 use std::path::PathBuf;
 use std::time::Duration;
 
+/// The request's question names the session `<user> / <session>`, as the trust
+/// confirmation does, with the paths in the order typed.
+#[test]
+fn the_request_question_names_the_user_and_session() {
+    let valid = validate_access(
+        "id",
+        vec!["docs/a.md".to_string(), "docs/b.md".to_string()],
+        "",
+    )
+    .unwrap();
+    let who = Who {
+        user: "Ann".to_string(),
+        session: "laptop".to_string(),
+    };
+    assert_eq!(
+        request_question(&who, &valid),
+        "Ask Ann / laptop for 2 path(s): docs/a.md, docs/b.md?"
+    );
+}
+
 mod request_outcome {
     use super::*;
     use crate::mesh::message::Departure;

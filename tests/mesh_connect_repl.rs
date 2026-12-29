@@ -747,8 +747,10 @@ fn a_code_naming_this_session_is_refused() {
             !out.contains("type to filter"),
             "asked the scope first: {out}"
         );
-        assert!(out.contains(&own[..8]), "{line}: {out}");
-        assert!(out.contains("own"), "{line}: {out}");
+        assert!(
+            out.contains("This is your own invite code: the person you are inviting runs `.mesh connect` with it."),
+            "{line}: {out}"
+        );
         assert_refused_quietly(&out, &probe, None);
     }
     assert!(!trust_file(&probe).contains(&own), "{}", trust_file(&probe));

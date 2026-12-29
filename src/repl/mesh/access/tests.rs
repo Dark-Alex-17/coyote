@@ -526,13 +526,15 @@ mod with_a_node {
         let _script = prompt_script::install_picks(&[]);
         run_async(async {
             let mut fx = Connecting::start("connect-own").await;
-            let own = fx.started.runtime.current_destination_hash();
             let line = format!("connect {}", InviteCode::new(fx.own_session(), TOKEN));
             let before = fx.records();
 
             let (out, result) = connect_line(&mut fx.ctx, &line).await;
 
-            assert_eq!(result.unwrap_err().to_string(), own_session_refusal(&own));
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "This is your own invite code: the person you are inviting runs `.mesh connect` with it."
+            );
             assert!(out.is_empty(), "{out}");
             assert_eq!(prompt_script::prompts_asked(), 0);
             assert_eq!(fx.records(), before);
@@ -793,7 +795,10 @@ fn knock_listing_shows_label_identity_age_and_intro() {
     );
     let records = vec![
         knock(Some("Bea"), Some("hello there"), "2026-09-21T14:13:20Z"),
-        knock(None, None, "not a time"),
+        KnockRecord {
+            destination_hash: "34".repeat(16),
+            ..knock(None, None, "not a time")
+        },
     ];
     let text = render_knocks(&Namer::default(), &records, now, &[]).plain();
     assert_eq!(
@@ -874,6 +879,28 @@ fn knock_listing_appends_the_rate_limit_drops_per_identity() {
             "{KNOCK_DROPS_REMEMBERED}+ request(s) from efefefef dropped in the last 10 min (rate limit; the next one is accepted now); their earlier requests are listed above, .mesh access trust session {} on one of them trusts it",
             "12".repeat(16)
         )
+    );
+}
+
+/// Two requests from one session are one row, showing the newest, as the walk asks about
+/// them once.
+#[test]
+fn knock_listing_lists_a_session_that_asked_twice_once() {
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_790_000_120);
+    let records = vec![
+        knock(Some("Bea"), Some("hello there"), "2026-09-21T14:13:20Z"),
+        knock(Some("Bea"), Some("first try"), "2026-09-21T14:03:20Z"),
+    ];
+    let text = render_knocks(&Namer::default(), &records, now, &[]).plain();
+    let rows = table_rows(&text);
+    assert_eq!(rows.len(), 1, "{text}");
+    assert_eq!(rows[0][3], "hello there", "{text}");
+    assert_eq!(
+        table_footer(&text),
+        [
+            "1 request. Names and intros are those sessions' own text; .mesh access trust session <who> trusts one."
+        ],
+        "{text}"
     );
 }
 

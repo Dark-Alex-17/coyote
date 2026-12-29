@@ -9474,6 +9474,64 @@ mod with_a_node {
         }
     }
 
+    /// A send, an ask or a fetch to a session still holding this one's reply code warns
+    /// the model that it cannot hear this session; with no reply code waiting there is no
+    /// warning.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn send_ask_and_fetch_warn_while_the_reply_code_waits() {
+        use crate::mesh::Rfc3339;
+        use crate::mesh::connects::{CONNECT_RECORD_VERSION, ConnectRecord, ConnectStore};
+        use crate::mesh::invites::InviteScope;
+
+        let mut live = trusted_stub("mesh-tool-reply-code-waits").await;
+        live.stub.serve(FETCH_PATH, shared_fetch());
+        let to = live.to.clone();
+        let calls = [
+            ("send", json!({"to": to, "message": "hello"})),
+            ("ask", json!({"to": to, "message": "what now?"})),
+            ("fetch", json!({"peer": to, "path": SHARED_PATH})),
+        ];
+        for (tool, args) in &calls {
+            let result = handle_mesh_tool(
+                &mut live.ctx,
+                &format!("{MESH_FUNCTION_PREFIX}{tool}"),
+                args,
+            )
+            .await
+            .unwrap();
+            assert!(result.get("warning").is_none(), "{tool}: {result}");
+        }
+
+        let who = live.started.runtime.who_at(&to);
+        let warning = format!(
+            "{who} has not accepted your reply code yet, so they cannot hear you and this will not reach them. Send them the reply code again: `.mesh connect <code>` with their invite code shows it again."
+        );
+        for (tool, args) in &calls {
+            // The stub answers each call, which spends the row, so each call gets its own.
+            ConnectStore::new(live.started.runtime.cache_dir())
+                .record(ConnectRecord {
+                    version: CONNECT_RECORD_VERSION,
+                    destination: to.clone(),
+                    identity: Some(live.stub.identity_hex()),
+                    scope: InviteScope::Session,
+                    created: Rfc3339::at(SystemTime::now()),
+                })
+                .unwrap();
+            let result = handle_mesh_tool(
+                &mut live.ctx,
+                &format!("{MESH_FUNCTION_PREFIX}{tool}"),
+                args,
+            )
+            .await
+            .unwrap();
+            assert_eq!(result["warning"], warning.as_str(), "{tool}: {result}");
+        }
+
+        assert!(live.ctx.app.mesh.stop().await.unwrap());
+        live.stub.stop().await;
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
     async fn fetch_stages_a_peers_file_fences_its_text_and_names_the_access_call_for_an_unshared_one()

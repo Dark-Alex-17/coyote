@@ -1098,7 +1098,8 @@ mod tests {
                     .replace("not_trusted_by_peer", "")
                     .replace("`peer`", "")
                     .replace("\"peer\":", "")
-                    .replace("setakeownershipprivilege", "");
+                    .replace("setakeownershipprivilege", "")
+                    .replace("the person you are inviting", "");
                 USER_MODEL_WORDS
                     .iter()
                     .find(|word| prose.contains(*word))

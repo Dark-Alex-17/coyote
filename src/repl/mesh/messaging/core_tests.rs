@@ -598,6 +598,63 @@ mod live {
         fx.stop().await;
     }
 
+    /// A session still holding this one's reply code cannot hear it, so the send warns,
+    /// and still goes out; with no reply code waiting there is no warning.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn message_core_warns_while_the_reply_code_waits_and_sends_anyway() {
+        use crate::mesh::connects::{CONNECT_RECORD_VERSION, ConnectRecord, ConnectStore};
+        use crate::mesh::invites::InviteScope;
+
+        let _guard = TestConfigDirGuard::new("messaging-core-send-pending");
+        let fx = Stubbed::new("messaging-core-send-pending").await;
+        let to = fx.stub.destination_hex();
+        let identity = fx.stub.identity_hex();
+        let abort = create_abort_signal();
+        let cx = CoreCx {
+            app: &fx.app,
+            abort: &abort,
+            prompter: &crate::prompt::ScriptedPrompter::refusing(),
+        };
+        let message = || MessageToSend {
+            target: &to,
+            destination: &to,
+            identity: &identity,
+            first_contact: false,
+            text: "hello",
+            attachment: None,
+        };
+
+        let (_, outcome) = capture_core(message_core(&cx, message(), Consent::Yes)).await;
+        assert!(outcome.unwrap().warnings.is_empty());
+
+        ConnectStore::new(fx.started.runtime.cache_dir())
+            .record(ConnectRecord {
+                version: CONNECT_RECORD_VERSION,
+                destination: to.clone(),
+                identity: Some(identity.clone()),
+                scope: InviteScope::Session,
+                created: Rfc3339::at(SystemTime::now()),
+            })
+            .unwrap();
+        let (_, outcome) = capture_core(message_core(&cx, message(), Consent::Yes)).await;
+        let warnings: Vec<String> = outcome
+            .unwrap()
+            .warnings
+            .iter()
+            .map(NoticeText::plain)
+            .collect();
+        let who = crate::mesh::people::with_hash(&fx.started.runtime.who_at(&to).to_string(), &to);
+        assert_eq!(
+            warnings,
+            [format!(
+                "{who} has not accepted your reply code yet, so they cannot hear you and this will not reach them. Send them the reply code again: `.mesh connect <code>` with their invite code shows it again."
+            )]
+        );
+        assert_eq!(fx.stub.seen().len(), 2, "the message still goes out");
+        fx.stop().await;
+    }
+
     /// The notice that says where the answer goes is printed while the core runs, before
     /// the send; the line it ends with comes back as its text.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

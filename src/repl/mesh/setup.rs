@@ -132,6 +132,7 @@ async fn run_setup(
     let original =
         fs::read_to_string(path).with_context(|| format!("Failed to read {}", path.display()))?;
     let current = mesh_block::current(&original)?;
+    mesh_block::check_editable(&original)?;
     let now = mesh_setup::effective(&current)?;
 
     let answers = match ask_answers(prompter, &now)? {
@@ -1052,18 +1053,7 @@ clients:
         let (_listener, port) = listening();
         let wizard = Wizard::new(
             &format!("  {{display_name: old, rnsd: {{port: {port}}}}}\n"),
-            prompt_script::install_answers(
-                &[true],
-                &[Some("Ada")],
-                &[
-                    keep("old"),
-                    keep(&format!("port {port}")),
-                    selected("No"),
-                    selected(BRIEF_OPTIONS[0].1),
-                    keep_list(0),
-                    selected(ONLY_THIS_NETWORK),
-                ],
-            ),
+            prompt_script::install_answers(&[], &[], &[]),
         );
         let mut ctx = ctx();
         let before = ctx.app.config.mesh.clone();
@@ -1071,6 +1061,7 @@ clients:
         let err = setup(&mut ctx, None).await.unwrap_err().to_string();
 
         assert!(err.contains("flow mapping"), "{err}");
+        assert_eq!(prompt_script::prompts_asked(), 0);
         wizard.assert_untouched();
         assert_eq!(ctx.app.config.mesh, before);
     }
