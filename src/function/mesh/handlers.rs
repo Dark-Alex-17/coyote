@@ -494,9 +494,9 @@ pub(super) async fn handle_send(
     }
 }
 
-/// The warning a send, an ask or an unanswered fetch to `destination` carries while that
-/// session still holds this session's reply code; a send or ask reads it before the call,
-/// which an answer clears, and a fetch after it.
+/// The warning a send, an ask or a failed fetch to `destination` carries while that
+/// session still holds this session's reply code; a send or ask reads it before the
+/// call, a fetch after it.
 fn reply_code_warning(
     runtime: &MeshRuntime,
     naming: &Naming,
