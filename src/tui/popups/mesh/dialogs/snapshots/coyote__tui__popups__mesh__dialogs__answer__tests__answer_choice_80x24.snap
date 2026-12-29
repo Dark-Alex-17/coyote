@@ -1,0 +1,28 @@
+---
+source: src/tui/popups/mesh/dialogs/answer.rs
+expression: harness.draw()
+---
+"> ┌ Answer ephemeris (Maki) ─────────────────────────────────────────────────┐  "
+"  │ ▌ Should I rebase parser-fix onto main first, or wait for your merge? I… │  "
+"I │                                                                          │  "
+"  │▸ 1  Answer                                                               │  "
+"P │     Write a reply; it goes to Maki as your answer                        │  "
+"• │  2  Answer and attach a file                                             │  "
+"• │     The file goes with the reply                                         │  "
+"  │  3  Dismiss                                                              │  "
+"  │     Maki hears that you declined                                         │  "
+"  │  4  Dismiss silently                                                     │  "
+"R │     Maki hears nothing                                                   │  "
+"  │                                                                          │  "
+"  │ Same as .mesh envoy answer q3 "…"                                        │  "
+"  └ ↑↓ choose  1-4 pick  Enter select  c command to composer  Esc cancel ────┘  "
+" └ ↑↓ scroll  d details  Esc back to the list ────────────────────────────────┘ "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"Alt+M = close mesh  ? = keys  Alt+A = notifications                             "
+"───────────────────────────────────────────────────────────────────── your turn "
+" Type a prompt or a .command; Enter sends                                       "
+"                                                                                "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"openai:test-model . no session . agents 0 . jobs 0                              "

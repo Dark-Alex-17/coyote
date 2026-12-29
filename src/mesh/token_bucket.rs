@@ -50,7 +50,6 @@ impl TokenBucket {
             .or(Some(now));
     }
 
-    /// Refills, then spends one token if the bucket has one.
     pub(crate) fn try_take(&mut self, now: Instant) -> bool {
         self.refill(now);
         if self.tokens == 0 {

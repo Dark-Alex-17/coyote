@@ -9,7 +9,7 @@ pub(super) fn log_aged_out_peers(aged_out: &[String]) {
 pub(super) async fn sweep_peers(runtime: Weak<MeshRuntime>, cancel: CancellationToken) {
     spawn_periodic(
         Duration::from_secs(HEARTBEAT_SECS),
-        // The first tick of an interval fires immediately; the table was already swept on load.
+        // The table was already swept on load.
         FirstTick::Skip,
         runtime,
         cancel,
@@ -48,7 +48,7 @@ pub(super) async fn sweep_envoy_memory(
 ) {
     run_periodic(
         Duration::from_secs(HEARTBEAT_SECS),
-        // The first tick of an interval fires immediately; the store was already pruned at start.
+        // The store was already pruned at start.
         FirstTick::Skip,
         cancel,
         || {
@@ -62,10 +62,9 @@ pub(super) async fn sweep_envoy_memory(
 }
 
 /// Deletes every instance's envoy memory store left unused for `days` days, once at join
-/// (the interval's first tick fires at once) and every `ENVOY_STORE_SWEEP_SECS` after.
-/// `current` names the instance this node serves at each tick, since a re-key moves it;
-/// that store and every store whose session the instance registry says is running are
-/// kept. `now` is the time each tick judges by. Stops when `current` has no node left or
+/// and every `ENVOY_STORE_SWEEP_SECS` after. `current` names the instance this node serves
+/// at each tick, since a re-key moves it; that store and every store whose session the
+/// instance registry says is running are kept. Stops when `current` has no node left or
 /// `cancel` fires.
 pub(super) async fn sweep_unused_envoy_stores(
     cache_dir: PathBuf,
@@ -189,8 +188,7 @@ fn log_unused_envoy_stores(swept: Result<UnusedStoreSweep, tokio::task::JoinErro
 pub(super) async fn sweep_pending(slot: Weak<MeshSlot>, cancel: CancellationToken) {
     spawn_periodic(
         Duration::from_secs(HEARTBEAT_SECS),
-        // The first tick of an interval fires immediately, which would put expiry lines in
-        // the middle of `.mesh on`'s output; the first heartbeat or `.mesh envoy questions` sweeps.
+        // A sweep at once would put expiry lines in the middle of `.mesh on`'s output.
         FirstTick::Skip,
         slot,
         cancel,
@@ -199,13 +197,6 @@ pub(super) async fn sweep_pending(slot: Weak<MeshSlot>, cancel: CancellationToke
     .await;
 }
 
-/// A node loaded from the persisted table may have no path yet, and a link needs one: this
-/// transport does not rebroadcast announces, so the path comes only from an answered
-/// request. One request, waited on for `PATH_REQUEST_TIMEOUT`; without an answer the link
-/// fails as it would have. Stopping the node ends the wait with `cancelled`, the caller's
-/// own error for a stop. Whether a request was sent: the post or fetch that follows opens
-/// its link as one whose path was already asked for when it was, so it never waits again
-/// outside this cancellable wait.
 /// Whether a fetch moves the pinned rotation on: a rotating fetch does unless it left
 /// more to come there, which the drain that follows takes from the same node; a fetch
 /// from a named node, as a typed sync makes, never does.
@@ -213,6 +204,11 @@ pub(super) fn moves_fetch_turn(rotating: bool, outcome: &Result<FetchReport, Syn
     rotating && !outcome.as_ref().is_ok_and(FetchReport::more_to_come)
 }
 
+/// A node loaded from the persisted table may have no path yet, and a link needs one: this
+/// transport does not rebroadcast announces, so the path comes only from an answered
+/// request. Without an answer within `PATH_REQUEST_TIMEOUT` the link fails as it would
+/// have; a stop ends the wait with `cancelled`. Returns whether a request was sent, so the
+/// post or fetch that follows never waits for a path again outside this cancellable wait.
 pub(super) async fn request_path_to_node<E>(
     transport: &Transport,
     node: &PropagationNode,
@@ -432,7 +428,7 @@ pub(super) async fn persist_tables_periodically(
 ) {
     run_periodic(
         Duration::from_secs(PEER_PERSIST_INTERVAL_SECS),
-        // The first tick of an interval fires immediately; nothing has changed since load.
+        // Nothing has changed since load.
         FirstTick::Skip,
         cancel,
         move || {

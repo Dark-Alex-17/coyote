@@ -63,6 +63,8 @@ mod text;
 mod token_bucket;
 pub(crate) mod trust;
 mod upstream;
+#[cfg(test)]
+pub(crate) mod vocabulary;
 mod wire;
 mod wire_extent;
 #[cfg(test)]
@@ -115,6 +117,8 @@ pub(crate) use propagation_nodes::{
 pub(crate) use protocol::MESH_PROTOCOL_VERSION;
 pub(crate) use request::{RequestOptions, redact_hashes, short};
 pub(crate) use rfc3339::Rfc3339;
+#[cfg(test)]
+pub(crate) use routes::say_progress;
 pub(crate) use routes::with_progress;
 #[cfg(test)]
 pub(crate) use text::CUT_MARKER;
@@ -868,7 +872,6 @@ mod tests {
         }
     }
 
-    /// The redaction violations in one log invocation.
     fn redaction_violations(invocation: &str) -> Vec<String> {
         let mut violations = Vec::new();
         let mut code_so_far = String::new();

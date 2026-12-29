@@ -440,7 +440,7 @@ fn with_the_flag_the_checkouts_own_relay_runs_and_nothing_is_fetched_for_it() {
         home.reticulum_config().is_file(),
         "the sibling relay did not write the config:\n{out}"
     );
-    assert!(out.contains("rnsd already installed"), "{out}");
+    assert!(out.contains("Mesh service already installed"), "{out}");
     assert!(out.contains("Done. Try: coyote --help"), "{out}");
     let requests = tools.requests();
     assert!(
@@ -503,13 +503,13 @@ fn with_the_flag_and_no_sibling_a_failed_relay_is_an_error_on_stderr_and_exit_3(
         "the relay's error reaches stderr:\n{err}"
     );
     assert!(
-        err.contains("[coyote-install] Error: mesh setup stopped at your existing Reticulum config: that config needs the settings above (or move it aside); coyote itself is installed."),
+        err.contains("[coyote-install] Error: mesh setup stopped at your existing mesh service config: that config needs the settings above (or move it aside); coyote itself is installed."),
         "{err}"
     );
     assert!(!err.contains("Retry with"), "{err}");
 
     // Exit 2 without it (no way to install rnsd, an unsupported OS) keeps the retry.
-    tools.serve_relay("echo 'no way to install rnsd' >&2\nexit 2\n");
+    tools.serve_relay("echo 'no way to install the mesh service' >&2\nexit 2\n");
     let (code, out, err) = run(&mut home.install(&bash, &copy, &["--with-mesh"], &tools));
     assert_eq!(code, 3, "stdout:\n{out}\nstderr:\n{err}");
     assert!(
@@ -519,7 +519,7 @@ fn with_the_flag_and_no_sibling_a_failed_relay_is_an_error_on_stderr_and_exit_3(
 }
 
 /// The explanation the relay prints before its exit 2 on a config that cannot serve Coyote.
-const CONFIG_GAP_SENTENCE: &str = "[coyote-mesh] Error: Your Reticulum config at /home/me/.reticulum/config has enable_transport off, so this rnsd would not serve Coyote. Add the settings above (or move the file aside and run this script again), then run it again.";
+const CONFIG_GAP_SENTENCE: &str = "[coyote-mesh] Error: Your mesh service config at /home/me/.reticulum/config has enable_transport off, so this rnsd would not serve Coyote. Add the settings above (or move the file aside and run this script again), then run it again.";
 
 /// A relay stub that stops the way the real one does on such a config.
 fn config_gap_relay() -> String {
@@ -537,7 +537,7 @@ fn an_rnsd_already_in_bin_dir_means_an_upgrade_so_neither_prompt_nor_pointer_rep
     assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
     assert!(home.bin_dir().join("coyote").is_file());
     assert!(
-        pointer_lines(&out).is_empty() && !out.contains("Reticulum daemon"),
+        pointer_lines(&out).is_empty() && !out.contains("mesh service"),
         "an upgrade is not pointed at the mesh setup again:\n{out}"
     );
     assert!(!out.contains("[y/N]"), "{out}");
@@ -783,7 +783,7 @@ fn the_powershell_installer_points_fetches_and_exits_3_the_same_way_as_the_bash_
     assert_eq!(pointers.len(), 1, "exactly one pointer line:\n{out}");
     assert!(pointers[0].contains("-WithMesh"), "{}", pointers[0]);
     assert!(
-        !out.contains("Set up the local Reticulum daemon for Coyote mesh now?"),
+        !out.contains("Set up the mesh service for Coyote mesh now?"),
         "no prompt under CI:\n{out}"
     );
     assert!(
@@ -808,7 +808,7 @@ fn the_powershell_installer_points_fetches_and_exits_3_the_same_way_as_the_bash_
         pointers[0]
     );
     assert!(
-        !out.contains("Set up the local Reticulum daemon for Coyote mesh now?"),
+        !out.contains("Set up the mesh service for Coyote mesh now?"),
         "root is never prompted:\n{out}"
     );
 
@@ -865,7 +865,7 @@ fn the_powershell_installer_points_fetches_and_exits_3_the_same_way_as_the_bash_
     assert_eq!(code, 3, "stdout:\n{out}\nstderr:\n{err}");
     assert!(err.contains(CONFIG_GAP_SENTENCE), "{err}");
     assert!(
-        err.contains("[coyote-install] Error: mesh setup stopped at your existing Reticulum config: that config needs the settings above (or move it aside); coyote itself is installed."),
+        err.contains("[coyote-install] Error: mesh setup stopped at your existing mesh service config: that config needs the settings above (or move it aside); coyote itself is installed."),
         "{err}"
     );
     assert!(!err.contains("Retry with"), "{err}");
@@ -878,7 +878,7 @@ fn the_powershell_installer_points_fetches_and_exits_3_the_same_way_as_the_bash_
     let (code, out, err) = driver.run(&pwsh, &home, &[]);
     assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
     assert!(
-        pointer_lines(&out).is_empty() && !out.contains("Reticulum daemon"),
+        pointer_lines(&out).is_empty() && !out.contains("mesh service"),
         "{out}"
     );
     assert!(!driver.requests().contains("mesh-relay.sh"));
@@ -1019,7 +1019,7 @@ fn install_answering(cmd: Command, answer: &str) -> (i32, String) {
     expect_or_dump(
         &mut session,
         &mut transcript,
-        "Set up the local Reticulum daemon for Coyote mesh now? [y/N] ",
+        "Set up the mesh service for Coyote mesh now? [y/N] ",
     );
     session.send(answer).expect("answer the prompt");
     expect_or_dump(&mut session, &mut transcript, "Done. Try: coyote --help");

@@ -7,6 +7,7 @@ use crate::mesh::notify::{
 };
 use crate::mesh::people::WHO_MAX_CHARS;
 use crate::mesh::wire_path::WirePath;
+use crate::mesh::work::constants::WORK_PROFILE_MAX_CHARS;
 use crate::mesh::work::fields::{AcceptedFields, FailureReason, ProgressFields};
 use crate::mesh::work::profile::ProfileSet;
 use async_trait::async_trait;
@@ -260,19 +261,16 @@ impl MeshSlot {
         Ok(())
     }
 
-    /// Takes the node out of the slot and shuts it down, letting go of its pending
-    /// questions with it: they stay on disk for the next install of that instance.
-    /// First, while the node is still in the slot, every trusted peer that has not left
-    /// is told it is leaving (`MeshRuntime::send_farewell`), which never takes longer than
-    /// `FAREWELL_BUDGET`; `.mesh off`, `.exit session|agent` and the REPL's own exit all
-    /// stop through here, so each says goodbye once. An envoy reply that goes out during
-    /// that budget reaches the peer after the farewell; the peer files it as usual.
-    /// Detaching before the shutdown grace means a reply served during the grace lands as
-    /// an ordinary message and its question stays open on disk, which is the price of
-    /// never writing a stopped node's file. An envoy run in flight is cut short once the
-    /// node is taken: its reply would go out through the node being stopped. `Ok(false)` when nothing
-    /// was running. The caller refreshes the session's tool catalog afterwards so the
-    /// `mesh__*` tools go with the node.
+    /// Takes the node out of the slot and shuts it down; its pending questions stay on
+    /// disk for the next install of that instance. First, while the node is still in the
+    /// slot, every trusted peer that has not left is told it is leaving
+    /// (`MeshRuntime::send_farewell`, bounded by `FAREWELL_BUDGET`); every way of stopping
+    /// comes through here, so each says goodbye once. Detaching before the shutdown grace
+    /// means a reply served during the grace lands as an ordinary message and its question
+    /// stays open on disk, which is the price of never writing a stopped node's file. An
+    /// envoy run in flight is cut short, since its reply would go out through the node
+    /// being stopped. `Ok(false)` when nothing was running. The caller refreshes the
+    /// session's tool catalog afterwards so the `mesh__*` tools go with the node.
     pub(crate) async fn stop(&self) -> Result<bool> {
         if let Some(runtime) = self.get() {
             runtime.send_farewell().await;
@@ -297,20 +295,16 @@ impl MeshSlot {
     }
 
     /// Re-keys the running node for a forked session and binds the pending questions,
-    /// the grants, the sent-threads list, the card refusals and the envoy's memory to
-    /// the fork's own files, since a fork asks its own questions, answers its own access
-    /// requests, continues its own threads, keeps its own card-fetch stops and remembers
-    /// its own peer threads, and must not collect, hand out, continue or read the
-    /// original's; a no-op while the mesh is off. The fork's
-    /// files are adopted before the node re-keys so a reply or fetch the fork's
-    /// destination serves at once finds them, and a re-key that fails puts the
-    /// original's back, since the original is what stays served.
-    /// Questions peers escalated before the fork are copied into the fork's inbound file
-    /// so `.mesh envoy answer` still finds them after the switch. A fork pending file this
+    /// grants, sent-threads list, card refusals and envoy memory to the fork's own files,
+    /// since a fork must not collect, hand out, continue or read the original's; a no-op
+    /// while the mesh is off. The fork's files are adopted before the node re-keys so a
+    /// reply or fetch the fork's destination serves at once finds them, and a re-key that
+    /// fails puts the original's back, since the original is what stays served. Questions
+    /// peers escalated before the fork are copied into the fork's inbound file so
+    /// `.mesh envoy answer` still finds them after the switch. A fork pending file this
     /// Coyote cannot read is logged and the fork starts with no questions pending, as
-    /// `install` does: the node must not be reported as failed for a cache file. A fork
-    /// grants, sent-threads or card-refusals file that cannot be opened refuses the
-    /// re-key, as it would refuse `start`.
+    /// `install` does; a fork grants, sent-threads or card-refusals file that cannot be
+    /// opened refuses the re-key, as it would refuse `start`.
     pub(crate) async fn rekey(&self, rekey: ForkRekey) -> Result<()> {
         let Some(runtime) = self.get() else {
             return Ok(());
@@ -466,7 +460,6 @@ impl MeshSlot {
         self.brief_board.set_user_brief(text, self, &self.hooks);
     }
 
-    #[cfg(test)]
     pub(crate) fn user_brief(&self) -> Option<Arc<String>> {
         self.brief_board.user_brief()
     }
@@ -606,43 +599,32 @@ impl MeshSlot {
     /// flood heavy enough to fill the queue skip the driver's rate limiter. `false` only
     /// for that drop.
     pub(crate) fn push_idle(&self, note: IdleNotify) -> bool {
-        self.push_idle_marked(note, |notification| notification)
+        self.push_idle_marked(note, crate::mesh::idle::NoticeMark::Plain)
     }
 
     /// `push_idle` for the line saying the envoy put a peer's question to the human,
-    /// with `answer` the command that answers it, if any. With no driver the line keeps
-    /// that mark and the command on its way to the sink, which shows it as needing an
-    /// answer; a driver coalesces it as the plain message line it is.
+    /// with `answer` the command that answers it, if any. The line keeps that mark and
+    /// the command on its way to the sink, which shows it as needing an answer; a driver
+    /// neither folds nor rate-limits it.
     pub(crate) fn push_idle_escalation(
         &self,
         note: IdleNotify,
         answer: Option<NoticeText>,
     ) -> bool {
-        self.push_idle_marked(note, |notification| {
-            let notification = notification.escalated();
-            match answer {
-                Some(answer) => notification.with_next_step(answer),
-                None => notification,
-            }
-        })
+        self.push_idle_marked(note, crate::mesh::idle::NoticeMark::Escalation(answer))
     }
 
     /// `push_idle` for a line repeating what another line already put to the human.
-    /// With no driver it reaches the sink marked log-only; a driver coalesces it as
-    /// any other line.
+    /// It reaches the sink marked log-only; a driver coalesces it as any other line.
     fn push_idle_log_only(&self, note: IdleNotify) -> bool {
-        self.push_idle_marked(note, Notification::log_only)
+        self.push_idle_marked(note, crate::mesh::idle::NoticeMark::LogOnly)
     }
 
-    fn push_idle_marked(
-        &self,
-        note: IdleNotify,
-        mark: impl FnOnce(Notification) -> Notification,
-    ) -> bool {
+    fn push_idle_marked(&self, note: IdleNotify, mark: crate::mesh::idle::NoticeMark) -> bool {
         match self.idle.load_full() {
-            Some(sink) => sink.push(note).is_ok(),
+            Some(sink) => sink.push_marked(note, mark).is_ok(),
             None => {
-                self.notify(mark(Notification::new(note.source, note.text)));
+                self.notify(mark.apply(Notification::new(note.source, note.text)));
                 true
             }
         }
@@ -761,6 +743,10 @@ impl MeshSlot {
             state: PendingState::Open,
             reply: None,
             kind: open.kind,
+            profile: open
+                .profile
+                .and_then(|profile| display_text(profile, WORK_PROFILE_MAX_CHARS)),
+            sent_by: open.sent_by,
         })
     }
 
@@ -779,6 +765,7 @@ impl MeshSlot {
         destination: &str,
         identity: &str,
         out: &OutboundPeer,
+        sent_by: SentBy,
         now: SystemTime,
     ) {
         if out.kind != PeerKind::Message || out.in_reply_to.is_some() {
@@ -786,6 +773,7 @@ impl MeshSlot {
         }
         let opened = self.open_correlation(CorrelationOpen {
             kind: CorrelationKind::Message,
+            sent_by,
             destination,
             identity,
             id: &out.id,
@@ -793,6 +781,7 @@ impl MeshSlot {
             question: &out.content,
             now,
             timeout: DEFAULT_COLLECT_TIMEOUT,
+            profile: None,
         });
         if let Err(err) = opened {
             warn!(
@@ -829,7 +818,13 @@ impl MeshSlot {
             Some(TrackedOpen::Message {
                 destination,
                 identity,
-            }) => self.open_message_correlation(destination, identity, send.out, SystemTime::now()),
+            }) => self.open_message_correlation(
+                destination,
+                identity,
+                send.out,
+                send.sent_by,
+                SystemTime::now(),
+            ),
             Some(TrackedOpen::Required(open)) => self.open_correlation(open)?,
             None => {}
         }
@@ -870,13 +865,11 @@ impl MeshSlot {
 
     /// Lets go of the escalated questions and access requests that have outlived
     /// `PENDING_TTL`, one idle line each, so the person at the keyboard learns what went
-    /// without an answer. Run on the heartbeat and first thing under `.mesh messaging sent`,
-    /// `.mesh envoy questions`, `.mesh files requests`, `.mesh envoy answer`,
-    /// `.mesh messaging follow-up`, `.mesh envoy dismiss`, `.mesh files grant` and
-    /// `.mesh files refuse`, so a row that
-    /// expired never renders and an expired id reads as no question or request once its
-    /// expiry line has been pushed. A store that cannot be read or rewritten is logged
-    /// and left for the next sweep: nothing here may stop the node.
+    /// without an answer. Run on the heartbeat and first thing under every `.mesh` verb
+    /// that lists or settles a pending question or request, so an expired row never
+    /// renders and an expired id reads as no question or request once its expiry line has
+    /// been pushed. A store that cannot be read or rewritten is logged and left for the
+    /// next sweep: nothing here may stop the node.
     pub(crate) fn sweep_expired_pending(&self, now: SystemTime) {
         let Some(store) = self.inbound_store() else {
             return;
@@ -1063,17 +1056,19 @@ impl MeshSlot {
                 Instant::now(),
             );
         if owed {
-            self.send_refusal_reply(&destination, &id, Some(&thread), &refusal);
+            self.send_refusal_reply(&destination, &identity, &id, Some(&thread), &refusal);
         }
     }
 
-    /// Sends the peer at `destination` the typed refusal of its message `id`, off the
-    /// request path since this runs where nothing may await. A reply that cannot go is
-    /// logged; the REPL has its line and the inbox the original. `thread` is the
-    /// original's when the caller still has it; `None` means the original was its own.
+    /// Sends the peer at `destination`, admitted as `proven`, the typed refusal of its
+    /// message `id`, off the request path since this runs where nothing may await. A
+    /// reply that cannot go is logged; the REPL has its line and the inbox the original.
+    /// `thread` is the original's when the caller still has it; `None` means the
+    /// original was its own.
     fn send_refusal_reply(
         &self,
         destination: &str,
+        proven: &str,
         id: &str,
         thread: Option<&str>,
         refusal: &PeerRefusal,
@@ -1092,9 +1087,10 @@ impl MeshSlot {
         match (self.get(), tokio::runtime::Handle::try_current()) {
             (Some(runtime), Ok(handle)) => {
                 let destination = destination.to_string();
+                let proven = proven.to_string();
                 let id = id.to_string();
                 handle.spawn(async move {
-                    if let Err(err) = runtime.send_peer(&destination, &out).await {
+                    if let Err(err) = runtime.send_peer_reply(&destination, &proven, &out).await {
                         warn!(
                             "Mesh refusal of {id} to instance {dest8} could not be sent: {}",
                             redact_hashes(&err.log_text())
@@ -1528,10 +1524,15 @@ impl MeshSlot {
             .with_thread(Some(record.thread.clone()))?
             .with_disposition(reply_kind.disposition(), None);
         take_question(store, record)?;
-        // The question came from this peer, so it was heard and is not asked for.
+        // The question came from this peer, so the reply is never a first contact.
         let first_contact = false;
         let outcome = match runtime
-            .send_peer_lending_reference(&record.peer_destination, &reply, first_contact)
+            .send_peer_lending_reference(
+                &record.peer_destination,
+                &reply,
+                first_contact,
+                Some(&record.peer_identity),
+            )
             .await
         {
             Ok(outcome) => outcome,
@@ -1543,24 +1544,18 @@ impl MeshSlot {
     }
 
     /// The owner's late answer, or the refusal `.mesh envoy dismiss` sent, joins the thread
-    /// the envoy remembers, as the turn after the escalation line the run stored when
-    /// it ended without an answer of its own, and after whatever a run in the thread
-    /// wrote meanwhile. Written only once the send succeeded: a
-    /// send that fails puts the question back, and the answer is remembered when it
-    /// is next sent. An answer the run itself held and wrote before a send that then
-    /// failed is already the thread's last turn, so a retry of it adds nothing. A
-    /// thread the store does not hold gets no record: an answer with no question before
-    /// it is not a conversation. The session is the one the run used: the record names
-    /// it when the escalation filed it, and a session gone since gets nothing. A record
-    /// filed before it named its session falls back to the run's footprint: a new
-    /// session always wrote under the question's own id and a resumed one never did, so
-    /// a record under the id is the session, and only with none there is it the wire
-    /// thread. Choosing afresh could pick a thread that became held after the run, hours
-    /// before this answer. The conversation is the one held from the instance that
-    /// asked, never another instance of the same identity. No standing is re-checked
-    /// here: the send that just succeeded was authorized, and an append that never
-    /// creates a thread cannot undo a sweep. A record that cannot be read or saved is
-    /// left as it is.
+    /// the envoy remembers, after the escalation line the run stored and whatever a run in
+    /// the thread wrote meanwhile. Written only once the send succeeded, so a failed send
+    /// is remembered when it is next sent; an answer the run itself already wrote is not
+    /// added twice. A thread the store does not hold gets no record: an answer with no
+    /// question before it is not a conversation. The session is the one the run used, as
+    /// the record names it. A record filed before it named its session falls back to the
+    /// run's footprint: a new session always wrote under the question's own id and a
+    /// resumed one never did, so a record under the id is the session, and only with none
+    /// there is it the wire thread; choosing afresh could pick a thread that became held
+    /// after the run. No standing is re-checked here: the send that just succeeded was
+    /// authorized, and an append that never creates a thread cannot undo a sweep. A record
+    /// that cannot be read or saved is left as it is.
     pub(super) fn remember_human_answer(&self, record: &InboundRecord, spoken: &str) {
         let Some(store) = self.envoy_memory() else {
             return;
@@ -1754,6 +1749,11 @@ impl MeshSlot {
                 let answered = self.correlations.answer(id, reply);
                 if let Some(outcome) = answered {
                     message.thread = thread;
+                    if outcome == Answered::TaskResult
+                        && message.disposition() == Disposition::Refused
+                    {
+                        message.retry_after = None;
+                    }
                     if !matches!(outcome, Answered::Escalated | Answered::Accepted)
                         && let Some(runtime) = self.get()
                     {
@@ -2159,11 +2159,11 @@ impl PeerSurface for MeshSlot {
     /// without being counted: a session past its limit must still be able to answer a
     /// `mesh__ask` or a `mesh__send`, and the correlation only accepts the one reply (one
     /// escalation, then the answer), from the identity it was sent to, so the exemption
-    /// is spent with it. On a link, a message or
-    /// question the envoy would run is refused before the hourly count is consulted
-    /// when the sender already has a run in flight, when its token or cost window for
-    /// the hour is already spent, or when the envoy's queue is full: the link caller's
-    /// code is the refusal, nothing is filed, and the refused message is not counted. A
+    /// is spent with it. On a link, a message or question the envoy would run is refused
+    /// before the hourly count is consulted when the sender already has a run in flight,
+    /// when its token or cost window for the hour is already spent, or when the envoy's
+    /// queue is full: the link caller's code is the refusal, nothing is filed, and the
+    /// refused message is not counted. A
     /// bulletin, an interim notice (a message carrying `in_reply_to`), a reply to a
     /// question nobody here asked, and anything that arrived store-and-forward see the
     /// hourly count alone; what the envoy then refuses is handled where it is offered.
@@ -2208,6 +2208,7 @@ impl PeerSurface for MeshSlot {
                 {
                     self.send_refusal_reply(
                         request.source_destination,
+                        identity,
                         request.message_id,
                         request.thread,
                         &refusal,
@@ -2352,7 +2353,7 @@ impl ReplySender for MeshSlot {
         let runtime = self.get().context("mesh is off")?;
         let handle = tokio::runtime::Handle::try_current()?;
         handle
-            .block_on(runtime.send_peer(destination, &reply))
+            .block_on(runtime.send_peer_first_contact(destination, &reply, false))
             .map(drop)
             .map_err(|err| anyhow!(err.log_text()))
     }

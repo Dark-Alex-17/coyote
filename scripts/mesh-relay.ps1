@@ -57,14 +57,14 @@ $StopWaitSeconds = 10
 $TrueValue = '(yes|true|on|1)(\s|#|$)'
 
 function Write-Usage {
-  Write-Output 'coyote mesh relay setup (Windows): install rnsd, write its config, run it as a Scheduled Task'
+  Write-Output 'coyote mesh relay setup (Windows): install rnsd, the mesh service, write its config, and run it as a Scheduled Task'
   Write-Output ''
   Write-Output 'Options:'
-  Write-Output '  -Relay <host:port>      Also dial your team''s relay (TCPClientInterface)'
+  Write-Output '  -Relay <host:port>      Also connect to your team''s relay'
   Write-Output "  -Version <X>            rns version to install (default: $($DefaultRnsSpec.Substring(5)))"
   Write-Output '  -BinDir <path>          Where rnsd.cmd goes (default: %LOCALAPPDATA%\coyote\bin)'
   Write-Output '  -NoService              Skip the Scheduled Task'
-  Write-Output '  -KeepRnsd               Keep an older rnsd that is already installed instead of upgrading it to the pinned version'
+  Write-Output '  -KeepRnsd               Keep an older mesh service that is already installed instead of upgrading it to the pinned version'
   Write-Output '  -DryRun                 Print the plan and write nothing'
   Write-Output '  -AllowRoot              Permit running as Administrator'
   Write-Output '  -Help                   Show help'
@@ -195,7 +195,7 @@ function Get-ConfigText {
 }
 
 function Write-FirewallWarning {
-  Write-Info 'Firewall: AutoInterface listens for LAN peers, and with enable_transport this rnsd forwards traffic for any Reticulum peer on the LAN (and on to the Team Relay when one is configured). Windows will ask whether python/rnsd may accept incoming connections; allow it or discovery of LAN hosts will not work.'
+  Write-Info 'Firewall: the mesh service listens for sessions on the local network and forwards traffic for other sessions there (and on to the team relay when one is set). Windows will ask whether python/rnsd may accept incoming connections; allow it, or sessions on the local network cannot find each other.'
 }
 
 # True when the config has an AutoInterface stanza that is not switched off; comments and
@@ -298,7 +298,7 @@ function Assert-ConfigServesCoyote {
     if ($gap) { $gap += ' and enable_transport is off' } else { $gap = 'has enable_transport off' }
   }
   if (-not $gap) { return }
-  Write-Failure "Your Reticulum config at $script:RnsConfig $gap, so this rnsd would not serve Coyote. Add the settings above (or move the file aside and run this script again), then run it again."
+  Write-Failure "Your mesh service config at $script:RnsConfig $gap, so this rnsd would not serve Coyote. Add the settings above (or move the file aside and run this script again), then run it again."
   exit 2
 }
 
@@ -396,7 +396,7 @@ function Add-TeamRelay {
   $stanza = $interfaces.Substring($interfaces.IndexOf("  # Your team's relay"))
   $text = ((Get-ConfigLinesWithoutTeamRelay -Path $script:RnsConfig) -join "`n") + "`n`n" + $stanza + "`n"
   if ($text -ceq [IO.File]::ReadAllText($script:RnsConfig)) {
-    Write-Info "$script:RnsConfig already dials ${script:RelayHost}:$script:RelayPort as its [[Team Relay]]; not touched"
+    Write-Info "$script:RnsConfig already connects to ${script:RelayHost}:$script:RelayPort as its [[Team Relay]]; not touched"
     return
   }
   if ($DryRun) {
@@ -445,11 +445,10 @@ function Write-Config {
       return
     }
     if ($own) {
-      # The config this script wrote: nothing to merge, so no stanzas to print.
       Write-Info "$script:RnsConfig is the one this script wrote (already there); not touched"
       if ($stanzas.PublicDials -gt 0) {
-        $nodes = if ($stanzas.PublicDials -eq 1) { 'node' } else { 'nodes' }
-        Write-Info "Note: this config also dials $($stanzas.PublicDials) public Reticulum $nodes; your announces reach them, with mesh.display_name when it is set."
+        $nodes = if ($stanzas.PublicDials -eq 1) { 'relay' } else { 'relays' }
+        Write-Info "Note: this config also connects to $($stanzas.PublicDials) public $nodes; they see your sessions online, with mesh.display_name when it is set."
       }
       if (Test-ConfigEnablesAutoInterface -Path $script:RnsConfig) { Write-FirewallWarning }
       return
@@ -460,8 +459,8 @@ function Write-Config {
     Write-Output (Get-InterfaceText)
     Write-Output ''
     if ($stanzas.PublicDials -gt 0) {
-      $nodes = if ($stanzas.PublicDials -eq 1) { 'node' } else { 'nodes' }
-      Write-Info "Note: this config also dials $($stanzas.PublicDials) public Reticulum $nodes; your announces reach them, with mesh.display_name when it is set."
+      $nodes = if ($stanzas.PublicDials -eq 1) { 'relay' } else { 'relays' }
+      Write-Info "Note: this config also connects to $($stanzas.PublicDials) public $nodes; they see your sessions online, with mesh.display_name when it is set."
     }
     Assert-ConfigServesCoyote -ServesSessions $stanzas.ServesSessions -Transport $stanzas.Transport
     if (Test-ConfigEnablesAutoInterface -Path $script:RnsConfig) { Write-FirewallWarning }
@@ -517,7 +516,7 @@ function Resolve-InstallRung {
     $script:PythonFile = 'python'
     return
   }
-  Write-Failure 'no way to install rnsd: need uv, pipx, or Python >= 3.9 (winget install astral-sh.uv, or winget install Python.Python.3.12)'
+  Write-Failure 'no way to install the mesh service: need uv, pipx, or Python >= 3.9 (winget install astral-sh.uv, or winget install Python.Python.3.12)'
   exit 2
 }
 
@@ -611,7 +610,7 @@ function Resolve-ExistingVersion {
   $script:ExistingVersion = Get-RnsdVersion -Path $script:ExistingRnsd
   if (-not $script:ExistingVersion) { return }
   if ($script:PinVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') {
-    Write-Info "Version: $script:RnsSpec is not X.Y.Z, so the installed rnsd $script:ExistingVersion is kept as is"
+    Write-Info "Version: $script:RnsSpec is not X.Y.Z, so the installed mesh service $script:ExistingVersion is kept as is"
     return
   }
   $script:VersionVerdict = Compare-Version -Have $script:ExistingVersion -Pin $script:PinVersion
@@ -623,11 +622,11 @@ function Resolve-ExistingVersion {
 function Get-PresentDescription {
   switch ($script:VersionVerdict) {
     'older' {
-      if ($script:KeepExisting) { return "reuse $script:ExistingRnsd (already works; rnsd $script:ExistingVersion kept by -KeepRnsd, the pin is $script:PinVersion)" }
-      if ($script:RnsdOwner -eq 'unknown') { return "reuse $script:ExistingRnsd (already works; rnsd $script:ExistingVersion is older than the pin $script:PinVersion and its installer is unknown; upgrade it yourself or pass -KeepRnsd)" }
-      return "upgrade rnsd $script:ExistingVersion -> $script:PinVersion via $(Get-UpgradeCommand)"
+      if ($script:KeepExisting) { return "reuse $script:ExistingRnsd (already works; mesh service $script:ExistingVersion kept by -KeepRnsd, the pin is $script:PinVersion)" }
+      if ($script:RnsdOwner -eq 'unknown') { return "reuse $script:ExistingRnsd (already works; mesh service $script:ExistingVersion is older than the pin $script:PinVersion and its installer is unknown; upgrade it yourself or pass -KeepRnsd)" }
+      return "upgrade the mesh service $script:ExistingVersion -> $script:PinVersion via $(Get-UpgradeCommand)"
     }
-    'newer' { return "reuse $script:ExistingRnsd (already works; rnsd $script:ExistingVersion is newer than the version this script was tested with, $script:PinVersion)" }
+    'newer' { return "reuse $script:ExistingRnsd (already works; mesh service $script:ExistingVersion is newer than the version this script was tested with, $script:PinVersion)" }
     default { return "reuse $script:ExistingRnsd (already works)" }
   }
 }
@@ -667,7 +666,7 @@ function Resolve-RealRnsd {
 function Write-Shim {
   param([string]$Real)
   if ($Real -eq $script:RnsdCmd) {
-    Write-Failure "no rnsd found for $script:RnsdCmd to call; the shim would invoke itself"
+    Write-Failure "no mesh service found for $script:RnsdCmd to call; the shim would invoke itself"
     exit 2
   }
   New-Item -ItemType Directory -Force -Path $script:BinDirResolved | Out-Null
@@ -709,21 +708,21 @@ function Install-RnsdUpgrade {
     'older' {
       if ($script:KeepExisting) { return }
       if ($script:RnsdOwner -eq 'unknown') {
-        Write-Info "WARNING: rnsd $script:ExistingVersion at $script:ExistingRnsd is older than the pinned $script:PinVersion and this script cannot tell what installed it; upgrade it yourself (for example: uv tool install --force --python 3.12 `"$script:RnsSpec`" or pipx install --force `"$script:RnsSpec`") and re-run, or pass -KeepRnsd"
+        Write-Info "WARNING: the mesh service $script:ExistingVersion at $script:ExistingRnsd is older than the pinned $script:PinVersion and this script cannot tell what installed it; upgrade it yourself (for example: uv tool install --force --python 3.12 `"$script:RnsSpec`" or pipx install --force `"$script:RnsSpec`") and re-run, or pass -KeepRnsd"
         return
       }
-      Write-Info "Upgrading rnsd $script:ExistingVersion -> $script:PinVersion with $script:RnsdOwner"
+      Write-Info "Upgrading the mesh service $script:ExistingVersion -> $script:PinVersion with $script:RnsdOwner"
       if ((Invoke-OwnerUpgrade) -ne 0) {
         Write-Failure "$script:RnsdOwner upgrade failed"
         exit 2
       }
       $after = Get-RnsdVersion -Path $script:ExistingRnsd
       if ($after -and (Compare-Version -Have $after -Pin $script:PinVersion) -eq 'older') {
-        Write-Info "WARNING: rnsd still reports $after after the upgrade; check that $script:ExistingRnsd is the binary $script:RnsdOwner manages"
+        Write-Info "WARNING: the mesh service still reports $after after the upgrade; check that $script:ExistingRnsd is the binary $script:RnsdOwner manages"
       }
     }
     'newer' {
-      Write-Info "WARNING: rnsd $script:ExistingVersion is newer than the version this script was tested with ($script:PinVersion); continuing"
+      Write-Info "WARNING: the mesh service $script:ExistingVersion is newer than the version this script was tested with ($script:PinVersion); continuing"
     }
   }
 }
@@ -731,7 +730,7 @@ function Install-RnsdUpgrade {
 function Install-Rnsd {
   switch ($script:InstallRung) {
     'present' {
-      Write-Info "rnsd already installed: $script:ExistingRnsd"
+      Write-Info "Mesh service already installed: $script:ExistingRnsd"
       Install-RnsdUpgrade
       if ($script:ExistingRnsd -ne $script:RnsdCmd) {
         Write-Shim -Real $script:ExistingRnsd
@@ -789,7 +788,7 @@ function Install-Rnsd {
     exit 2
   }
   $versionLine = (& $script:RnsdCmd --version | Select-Object -First 1)
-  Write-Info "rnsd ready: $script:RnsdCmd ($versionLine)"
+  Write-Info "Mesh service ready: $versionLine at $script:RnsdCmd"
 
   $pathParts = ($env:Path -split ';') | Where-Object { $_ -ne '' }
   if ($pathParts -notcontains $script:BinDirResolved) {
@@ -826,34 +825,33 @@ function Test-LoopbackPort {
 
 # Before the exit 3: which config the daemon read and the tail of its log.
 function Write-ReadinessReport {
-  Write-Info "The service starts rnsd with --config $script:RnsDir, so it read $script:RnsConfig"
+  Write-Info "The mesh service runs with --config $script:RnsDir, so it read $script:RnsConfig"
   if (-not (Test-Path -LiteralPath $script:LogFile -PathType Leaf)) { return }
   Write-Info "Last 10 lines of ${script:LogFile}:"
   Get-Content -LiteralPath $script:LogFile -Tail 10 | Write-Output
   $reported = @(Select-String -LiteralPath $script:LogFile -Pattern 'Configuration loaded from' | Select-Object -Last 1)
   if ($reported.Count -gt 0) {
-    Write-Info "The daemon reported: $($reported[0].Line)"
+    Write-Info "The mesh service reported: $($reported[0].Line)"
   }
 }
 
 function Wait-Ready {
-  Write-Info "Waiting for rnsd on 127.0.0.1:$ListenPort"
+  Write-Info "Waiting for the mesh service on 127.0.0.1:$ListenPort"
   $deadline = [DateTime]::UtcNow.AddSeconds($ReadyTimeoutSeconds)
   # Readiness is the relay port this script opens; Coyote itself attaches over the shared instance.
   do {
     if (Test-LoopbackPort) {
-      Write-Info "rnsd is listening on 127.0.0.1:$ListenPort"
+      Write-Info "The mesh service is listening on 127.0.0.1:$ListenPort"
       return
     }
     $left = ($deadline - [DateTime]::UtcNow).TotalMilliseconds
     if ($left -gt 0) { Start-Sleep -Milliseconds ([int][Math]::Min(1000, $left)) }
   } while ([DateTime]::UtcNow -lt $deadline)
   Write-ReadinessReport
-  Write-Failure "rnsd did not open 127.0.0.1:$ListenPort within ${ReadyTimeoutSeconds}s. Logs: $script:LogFile"
+  Write-Failure "the mesh service did not open 127.0.0.1:$ListenPort within ${ReadyTimeoutSeconds}s. Logs: $script:LogFile"
   exit 3
 }
 
-# True once 127.0.0.1:$ListenPort is closed, polled for up to $StopWaitSeconds.
 function Wait-LoopbackPortClosed {
   $deadline = [DateTime]::UtcNow.AddSeconds($StopWaitSeconds)
   do {
@@ -937,12 +935,12 @@ function Install-Service {
   }
   if ($existing.State -eq 'Running') {
     if ($script:RelayAdded) {
-      Write-Info "Restarting '$TaskName' so it dials the new [[Team Relay]]..."
+      Write-Info "Restarting '$TaskName' so it connects to the new [[Team Relay]]..."
       Stop-ScheduledTask -TaskName $TaskName
       # Stopping the task ends cmd.exe; the rnsd it started outlives it with the old config.
       Invoke-RnsdTreeKill | Out-Null
       if (-not (Wait-LoopbackPortClosed)) {
-        Write-Info "rnsd is still running from before: 127.0.0.1:$ListenPort stayed open for $StopWaitSeconds s after Stop-ScheduledTask, so '$TaskName' was not started again. End that rnsd and the processes under it with: taskkill.exe /PID (Get-NetTCPConnection -LocalPort $ListenPort -State Listen).OwningProcess /T /F, then run: Start-ScheduledTask -TaskName '$TaskName'"
+        Write-Info "The mesh service is still running from before: 127.0.0.1:$ListenPort stayed open for $StopWaitSeconds s after Stop-ScheduledTask, so '$TaskName' was not started again. End that mesh service and the processes under it with: taskkill.exe /PID (Get-NetTCPConnection -LocalPort $ListenPort -State Listen).OwningProcess /T /F, then run: Start-ScheduledTask -TaskName '$TaskName'"
         Write-Info "Logs: $script:LogFile"
         return
       }
@@ -957,7 +955,7 @@ function Install-Service {
     # A task that was only stopped, not its process tree, leaves its rnsd running with the old
     # config; started on top of it, the task would not be the rnsd that serves.
     if ((Invoke-RnsdTreeKill) -gt 0) {
-      Write-Info "Ended an rnsd left running on $script:RnsDir by a stopped '$TaskName'"
+      Write-Info "Ended a mesh service left running on $script:RnsDir by a stopped '$TaskName'"
       Wait-LoopbackPortClosed | Out-Null
     }
     Start-ScheduledTask -TaskName $TaskName
@@ -977,19 +975,19 @@ function Write-NextStep {
     switch ($script:RnsdReload) {
       'restarted' { Write-Info "Added [[Team Relay]] -> $relay to $script:RnsConfig and restarted '$TaskName'." }
       'started' { Write-Info "Added [[Team Relay]] -> $relay to $script:RnsConfig and started '$TaskName'." }
-      default { Write-Info "Added [[Team Relay]] -> $relay to $script:RnsConfig. Restart rnsd so it dials the relay: $(Get-RestartCommand)" }
+      default { Write-Info "Added [[Team Relay]] -> $relay to $script:RnsConfig. Restart the mesh service so it connects to the relay: $(Get-RestartCommand)" }
     }
   }
   $rnstatus = if (Test-Path -LiteralPath $script:RnstatusCmd -PathType Leaf) { $script:RnstatusCmd } else { 'rnstatus' }
-  Write-Info "Diagnostics: '$rnstatus' attaches to the shared instance and lists its interfaces; run it in Windows Terminal"
-  Write-Info "Matching coyote config: nothing to add; Coyote attaches to this rnsd's shared instance by default (set mesh.rnsd only for a non-default instance or port)."
+  Write-Info "Diagnostics: '$rnstatus' shows the mesh service and what it is connected to; run it in Windows Terminal"
+  Write-Info "Matching coyote config: nothing to add; Coyote uses this mesh service by default (set mesh.rnsd only for a non-default mesh service or port)."
   if ($script:RelayForHandEdit) {
     Write-Info "Next: add the [[Team Relay]] stanza above to $script:RnsConfig, then $(Get-RestartCommand)"
   } else {
     Write-Info 'Next: start coyote and run `.mesh on`'
   }
   if ($script:RelayHost) {
-    Write-Info 'A propagation node is optional. If your team uses one (any lxmd or public store-and-forward node), add its destination hash (not the relay host:port) to mesh.propagation_nodes in config.yaml; .mesh config show lists the propagation nodes heard, with their hashes.'
+    Write-Info 'A mailbox server is optional. If your team uses one, add its session address (not the relay host:port) to mesh.propagation_nodes in config.yaml; .mesh config show lists the mailbox servers seen, with their addresses.'
   }
 }
 
@@ -1032,7 +1030,7 @@ $script:KeepExisting = [bool]$KeepRnsd
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $isAdmin = ([Security.Principal.WindowsPrincipal]$identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if ($isAdmin -and -not $AllowRoot) {
-  Write-Failure 'running as Administrator is a usage error: rnsd, its config and its task belong to your user. Re-run from a normal PowerShell, or pass -AllowRoot.'
+  Write-Failure 'running as Administrator is a usage error: the mesh service, its config and its task belong to your user. Re-run from a normal PowerShell, or pass -AllowRoot.'
   exit 1
 }
 
@@ -1046,10 +1044,10 @@ if (-not $env:USERPROFILE) {
 $xdgRnsDir = Join-Path $env:USERPROFILE '.config\reticulum'
 if (Test-Path -LiteralPath (Join-Path $xdgRnsDir 'config') -PathType Leaf) {
   $script:RnsDir = $xdgRnsDir
-  $script:RnsDirReason = "rnsd reads $xdgRnsDir because it already holds a config"
+  $script:RnsDirReason = "the mesh service reads $xdgRnsDir because it already holds a config"
 } else {
   $script:RnsDir = Join-Path $env:USERPROFILE '.reticulum'
-  $script:RnsDirReason = "rnsd reads $script:RnsDir (no config under $xdgRnsDir)"
+  $script:RnsDirReason = "the mesh service reads $script:RnsDir (no config under $xdgRnsDir)"
 }
 $script:RnsConfig = Join-Path $script:RnsDir 'config'
 if ($env:COYOTE_CONFIG_DIR) {

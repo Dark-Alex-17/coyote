@@ -1,19 +1,22 @@
-//! A form of text, secret, select and list fields.
+//! A form of text, secret, select, list, several-line and pick fields.
 
+use super::frame::{HintLadder, hint_line};
+use crate::tui::help::MARGIN;
 use crate::tui::new_field;
 use crate::tui::notices::cut;
 use crate::tui::popups::PopupKey;
 use crate::tui::theme::Theme;
 use crate::tui::thread_tree::window_start;
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Margin, Rect};
 use ratatui::style::{Modifier, Style};
-use ratatui::widgets::Widget;
-use ratatui_textarea::TextArea;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Clear, Widget};
+use ratatui_textarea::{CursorMove, DataCursor, TextArea};
 use std::cell::Cell;
 use std::fmt;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// The columns a label gets before the value column, unless the form
 /// sets its own.
@@ -28,6 +31,17 @@ const ERROR_INDENT: &str = "  ";
 const OK: &str = "✓ ";
 const WARN: &str = "⚠ ";
 const THUMB: &str = "┃";
+const RULE: &str = "┄"; // debris-exempt: the glyph draws the rule over a box's notes
+/// The widest a form asked in a box grows, as wide as the rags and client-add forms.
+const FORM_WIDTH: u16 = 76;
+/// The columns a label takes in a form asked in a box, before its well.
+const WELL_LABEL_WIDTH: u16 = 10;
+/// The empty rows a several-line field shows past its text, and the most
+/// rows it grows to.
+const LINES_SPARE: usize = 2;
+const LINES_MAX: usize = 8;
+/// The borders and a blank inside each side.
+const BOX_CHROME: u16 = 4;
 
 /// One entry of a form: an input, or a section heading or a note drawn
 /// between the inputs.
@@ -39,6 +53,12 @@ pub(crate) struct Field {
     placeholder: Option<String>,
     help: Option<String>,
     error: Option<String>,
+    /// The keys a form asked in a box names while this field has the focus.
+    keys: Option<HintLadder<'static>>,
+    /// The rows of text a several-line field shows in a box, if fixed.
+    rows: Option<usize>,
+    /// Faded words at the right of a several-line field's label row in a box.
+    label_tag: Option<String>,
 }
 
 enum Kind {
@@ -53,6 +73,12 @@ enum Kind {
         chosen: usize,
     },
     List(Vec<Item>),
+    /// Several lines of text; Enter starts a new one.
+    Lines(Box<TextArea<'static>>),
+    /// One of a list of rows, found by typing what it says.
+    Pick(Box<Pick>),
+    /// A value the form carries for its caller and never draws.
+    Hidden(String),
 }
 
 struct Item {
@@ -66,6 +92,96 @@ impl Item {
             input: input(false, text),
             tag: None,
         }
+    }
+}
+
+/// The rows a pick field lists: what they are found and picked by, and
+/// each drawn in the theme the form is drawn in.
+pub(crate) trait PickRows: Send {
+    fn count(&self) -> usize;
+    /// What picking the row gives; `None` for a row that cannot be picked,
+    /// which groups the deeper rows under it.
+    fn key(&self, row: usize) -> Option<&str>;
+    fn depth(&self, row: usize) -> u16;
+    /// What typing finds the row by.
+    fn search(&self, row: usize) -> &str;
+    /// What the field shows once the row is picked, and faded words at its
+    /// right.
+    fn picked(&self, row: usize) -> (&str, Option<&str>);
+    /// The row as listed, and the tag at its right edge.
+    fn draw(&self, row: usize, theme: &Theme) -> (Line<'static>, Option<Span<'static>>);
+}
+
+struct Pick {
+    query: TextArea<'static>,
+    rows: Box<dyn PickRows>,
+    highlighted: Option<usize>,
+    picked: Option<usize>,
+}
+
+impl Pick {
+    /// The rows the query finds, each with the rows it sits under.
+    fn shown(&self) -> Vec<usize> {
+        let query = self.query.lines().join(" ").trim().to_lowercase();
+        let count = self.rows.count();
+        let mut shown = vec![false; count];
+        for at in 0..count {
+            let found = self.rows.search(at).to_lowercase().contains(&query);
+            if self.rows.key(at).is_none() || !found {
+                continue;
+            }
+            shown[at] = true;
+            let mut depth = self.rows.depth(at);
+            for parent in (0..at).rev() {
+                if self.rows.depth(parent) < depth {
+                    shown[parent] = true;
+                    depth = self.rows.depth(parent);
+                }
+            }
+        }
+        (0..count).filter(|&at| shown[at]).collect()
+    }
+
+    fn pickable(&self) -> Vec<usize> {
+        self.shown()
+            .into_iter()
+            .filter(|&at| self.rows.key(at).is_some())
+            .collect()
+    }
+
+    /// The highlight kept on its row while the query still shows it, else
+    /// on the picked row while it is shown, else on the first.
+    fn retarget(&mut self) {
+        let pickable = self.pickable();
+        let shown = |at: &usize| pickable.contains(at);
+        self.highlighted = self
+            .highlighted
+            .filter(shown)
+            .or_else(|| self.picked.filter(shown))
+            .or_else(|| pickable.first().copied());
+    }
+
+    fn step(&mut self, forward: bool) {
+        let pickable = self.pickable();
+        let at = self
+            .highlighted
+            .and_then(|highlighted| pickable.iter().position(|&at| at == highlighted));
+        let next = match (at, forward) {
+            (Some(at), true) => (at + 1).min(pickable.len().saturating_sub(1)),
+            (Some(at), false) => at.saturating_sub(1),
+            (None, _) => 0,
+        };
+        self.highlighted = pickable.get(next).copied();
+    }
+
+    /// Picks the highlighted row, if a row is, and empties the query.
+    fn pick(&mut self) -> bool {
+        let Some(highlighted) = self.highlighted else {
+            return false;
+        };
+        self.picked = Some(highlighted);
+        self.query = input(false, "");
+        true
     }
 }
 
@@ -119,6 +235,9 @@ impl Field {
             placeholder: None,
             help: None,
             error: None,
+            keys: None,
+            rows: None,
+            label_tag: None,
         }
     }
 
@@ -128,6 +247,12 @@ impl Field {
 
     pub(crate) fn note(text: &str) -> Self {
         Self::new(text, Kind::Note)
+    }
+
+    /// A value read back with `FormState::value` that takes no row and no
+    /// focus, for what the caller needs when the form is submitted.
+    pub(crate) fn hidden(label: &str, value: &str) -> Self {
+        Self::new(label, Kind::Hidden(value.to_string()))
     }
 
     pub(crate) fn text(label: &str, value: &str) -> Self {
@@ -161,6 +286,24 @@ impl Field {
         )
     }
 
+    /// Text of several lines, Enter starting each new one.
+    pub(crate) fn lines(label: &str, value: &str) -> Self {
+        Self::new(label, Kind::Lines(Box::new(input(false, value))))
+    }
+
+    pub(crate) fn pick(label: &str, rows: Box<dyn PickRows>, picked: Option<&str>) -> Self {
+        let picked =
+            picked.and_then(|key| (0..rows.count()).find(|&row| rows.key(row) == Some(key)));
+        let mut pick = Pick {
+            query: input(false, ""),
+            rows,
+            highlighted: None,
+            picked,
+        };
+        pick.retarget();
+        Self::new(label, Kind::Pick(Box::new(pick)))
+    }
+
     pub(crate) fn required(mut self) -> Self {
         self.required = true;
         self
@@ -183,6 +326,13 @@ impl Field {
         self
     }
 
+    /// The keys a form asked in a box names while this field has the focus,
+    /// in place of the form's own.
+    pub(crate) fn keys(mut self, keys: HintLadder<'static>) -> Self {
+        self.keys = Some(keys);
+        self
+    }
+
     /// Marks a list's item at `item`.
     pub(crate) fn tag(mut self, item: usize, tag: Tag) -> Self {
         if let Kind::List(items) = &mut self.kind
@@ -193,8 +343,22 @@ impl Field {
         self
     }
 
+    /// A several-line field asked in a box shows `rows` rows of text,
+    /// scrolling past them, rather than growing with its text.
+    pub(crate) fn rows(mut self, rows: usize) -> Self {
+        self.rows = Some(rows.max(1));
+        self
+    }
+
+    /// Faded words at the right of a several-line field's label row, when
+    /// the form is asked in a box.
+    pub(crate) fn label_tag(mut self, tag: &str) -> Self {
+        self.label_tag = Some(tag.to_string());
+        self
+    }
+
     fn is_input(&self) -> bool {
-        !matches!(self.kind, Kind::Section | Kind::Note)
+        !matches!(self.kind, Kind::Section | Kind::Note | Kind::Hidden(_))
     }
 
     /// How many places in it the focus can be: one per list item plus
@@ -202,17 +366,18 @@ impl Field {
     fn stops(&self) -> usize {
         match &self.kind {
             _ if self.locked => 0,
-            Kind::Section | Kind::Note => 0,
+            Kind::Section | Kind::Note | Kind::Hidden(_) => 0,
             Kind::List(items) => items.len() + 1,
-            Kind::Text { .. } | Kind::Select { .. } => 1,
+            Kind::Text { .. } | Kind::Select { .. } | Kind::Lines(_) | Kind::Pick(_) => 1,
         }
     }
 
     fn is_empty(&self) -> bool {
         match &self.kind {
-            Kind::Text { input, .. } => input.is_empty(),
+            Kind::Text { input, .. } | Kind::Lines(input) => input.is_empty(),
             Kind::List(items) => items.iter().all(|item| item.input.is_empty()),
-            Kind::Section | Kind::Note | Kind::Select { .. } => false,
+            Kind::Pick(pick) => pick.picked.is_none(),
+            Kind::Section | Kind::Note | Kind::Select { .. } | Kind::Hidden(_) => false,
         }
     }
 }
@@ -243,6 +408,83 @@ fn wrapped(text: &str, width: usize) -> Vec<String> {
         .collect()
 }
 
+/// A row of a several-line field's text as a box shows it: the line it is
+/// part of and the characters of that line it holds, `start..end`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Wrapped {
+    line: usize,
+    start: usize,
+    end: usize,
+}
+
+/// `lines` broken into rows `width` columns wide, after the last space that
+/// fits where a row has one; a space that would overflow ends its row.
+/// Width 0 leaves each line whole.
+fn soft_wrap(lines: &[String], width: usize) -> Vec<Wrapped> {
+    let mut rows = Vec::new();
+    for (line, text) in lines.iter().enumerate() {
+        let chars: Vec<char> = text.chars().collect();
+        if width == 0 {
+            rows.push(Wrapped {
+                line,
+                start: 0,
+                end: chars.len(),
+            });
+            continue;
+        }
+        let (mut start, mut used, mut space) = (0, 0, None);
+        for (at, &c) in chars.iter().enumerate() {
+            let cols = c.width().unwrap_or(0);
+            if used + cols > width && at > start {
+                let end = match space {
+                    _ if c == ' ' => at + 1,
+                    Some(space) => space + 1,
+                    None => at,
+                };
+                rows.push(Wrapped { line, start, end });
+                start = end;
+                space = None;
+                if end > at {
+                    used = 0;
+                    continue;
+                }
+                used = chars[end..at].iter().filter_map(|c| c.width()).sum();
+            }
+            if c == ' ' {
+                space = Some(at);
+            }
+            used += cols;
+        }
+        rows.push(Wrapped {
+            line,
+            start,
+            end: chars.len(),
+        });
+    }
+    rows
+}
+
+/// The row of `rows` the cursor at `(line, col)` is drawn on; a cursor
+/// where a row breaks starts the next.
+fn cursor_row(rows: &[Wrapped], DataCursor(line, col): DataCursor) -> usize {
+    rows.iter()
+        .rposition(|row| row.line == line && row.start <= col)
+        .unwrap_or(0)
+}
+
+/// What a key did to a form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FormEvent {
+    /// Ctrl+S: save what the form holds.
+    Submit,
+    /// Enter picked a row of a pick field, and the focus moved on.
+    Picked,
+    /// The form used the key.
+    Taken,
+    /// The form had no use for the key, as with Esc or an action letter.
+    Unused,
+}
+
 /// A form's fields, the one with the focus and the banner over them.
 pub(crate) struct FormState {
     fields: Vec<Field>,
@@ -256,6 +498,9 @@ pub(crate) struct FormState {
     /// a scroll moves by and stops at.
     page: Cell<usize>,
     bottom: Cell<usize>,
+    /// The columns a several-line field's rows wrap at in the last box
+    /// drawn, what Up and Down move by; 0 before a box is drawn.
+    wrap: Cell<usize>,
 }
 
 impl FormState {
@@ -269,6 +514,7 @@ impl FormState {
             scroll: 0,
             page: Cell::new(0),
             bottom: Cell::new(0),
+            wrap: Cell::new(0),
         };
         state.focus = state.stops().first().copied();
         state
@@ -332,6 +578,9 @@ impl FormState {
         if self.focus.is_none() {
             return self.scroll(key);
         }
+        if let Some(taken) = self.own_key(key) {
+            return taken;
+        }
         match key {
             PopupKey::Tab | PopupKey::Down => self.step(true),
             PopupKey::BackTab | PopupKey::Up => self.step(false),
@@ -348,6 +597,103 @@ impl FormState {
             | PopupKey::Filter
             | PopupKey::Esc => false,
         }
+    }
+
+    /// Applies a key as `handle` does, except Ctrl+S, which asks to save.
+    /// The form checks nothing on it; the caller validates with `submit`.
+    pub(crate) fn on_key(&mut self, key: PopupKey) -> FormEvent {
+        match key {
+            PopupKey::Text(event)
+                if event.code == KeyCode::Char('s')
+                    && event.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                FormEvent::Submit
+            }
+            PopupKey::Enter if self.focused_pick().is_some_and(|pick| pick.pick()) => {
+                self.step(true);
+                FormEvent::Picked
+            }
+            key if self.handle(key) => FormEvent::Taken,
+            _ => FormEvent::Unused,
+        }
+    }
+
+    /// The keys the focused field names, if it names its own.
+    pub(crate) fn keys(&self) -> Option<HintLadder<'static>> {
+        self.focus.and_then(|stop| self.fields[stop.field].keys)
+    }
+
+    /// The form with the focus on the input labelled `label`.
+    pub(crate) fn focused(mut self, label: &str) -> Self {
+        if let Some(field) = self.input_at(label) {
+            self.focus_field(field);
+        }
+        self
+    }
+
+    /// Empties the input labelled `label`, a pick field's pick included,
+    /// and gives it the focus.
+    pub(crate) fn clear(&mut self, label: &str) {
+        let Some(field) = self.input_at(label) else {
+            return;
+        };
+        match &mut self.fields[field].kind {
+            Kind::Text {
+                input: text,
+                masked,
+            } => **text = input(*masked, ""),
+            Kind::Lines(text) => **text = input(false, ""),
+            Kind::List(items) => items.clear(),
+            Kind::Pick(pick) => {
+                pick.picked = None;
+                pick.highlighted = None;
+                pick.query = input(false, "");
+                pick.retarget();
+            }
+            Kind::Section | Kind::Note | Kind::Select { .. } | Kind::Hidden(_) => {}
+        }
+        self.focus_field(field);
+    }
+
+    fn input_at(&self, label: &str) -> Option<usize> {
+        self.fields
+            .iter()
+            .position(|field| field.is_input() && field.label == label)
+    }
+
+    fn focused_pick(&mut self) -> Option<&mut Pick> {
+        let stop = self.focus?;
+        match &mut self.fields[stop.field].kind {
+            Kind::Pick(pick) => Some(pick),
+            _ => None,
+        }
+    }
+
+    /// The keys a several-line or pick field takes for itself: in the
+    /// lines, Enter starts a new one and Up and Down move between the rows
+    /// they wrap to; in a pick, Up and Down move the highlight and Enter
+    /// picks.
+    fn own_key(&mut self, key: PopupKey) -> Option<bool> {
+        let stop = self.focus?;
+        let code = match (&mut self.fields[stop.field].kind, key) {
+            (Kind::Lines(_), PopupKey::Enter) => KeyCode::Enter,
+            (Kind::Lines(input), PopupKey::Up | PopupKey::Down) => {
+                move_row(input, self.wrap.get(), key == PopupKey::Down);
+                return Some(true);
+            }
+            (Kind::Pick(pick), PopupKey::Up | PopupKey::Down) => {
+                pick.step(key == PopupKey::Down);
+                return Some(true);
+            }
+            (Kind::Pick(pick), PopupKey::Enter) => {
+                if pick.pick() {
+                    self.step(true);
+                }
+                return Some(true);
+            }
+            _ => return None,
+        };
+        Some(self.type_key(KeyEvent::from(code)))
     }
 
     /// Whether every required field is filled. If one is not, the first
@@ -390,14 +736,14 @@ impl FormState {
         true
     }
 
-    /// What the input labelled `label` holds.
+    /// What the input or hidden value labelled `label` holds.
     pub(crate) fn value(&self, label: &str) -> Option<Value> {
-        let field = self
-            .fields
-            .iter()
-            .find(|field| field.is_input() && field.label == label)?;
+        let field = self.fields.iter().find(|field| {
+            (field.is_input() || matches!(field.kind, Kind::Hidden(_))) && field.label == label
+        })?;
         match &field.kind {
             Kind::Section | Kind::Note => None,
+            Kind::Hidden(value) => Some(Value::Text(value.clone())),
             Kind::Text { input, masked } => {
                 let text = input.lines().join("\n");
                 Some(if *masked {
@@ -416,6 +762,22 @@ impl FormState {
                     .map(|item| item.input.lines().join("\n"))
                     .collect(),
             )),
+            Kind::Lines(input) => Some(Value::Text(input.lines().join("\n"))),
+            Kind::Pick(pick) => Some(Value::Text(
+                pick.picked
+                    .and_then(|at| pick.rows.key(at))
+                    .map(str::to_string)
+                    .unwrap_or_default(),
+            )),
+        }
+    }
+
+    /// The text the field labelled `label` holds; empty when it is missing,
+    /// masked or a list.
+    pub(crate) fn text(&self, label: &str) -> String {
+        match self.value(label) {
+            Some(Value::Text(text)) => text,
+            _ => String::new(),
         }
     }
 
@@ -529,7 +891,15 @@ impl FormState {
         };
         let Field { kind, error, .. } = &mut self.fields[stop.field];
         let input = match kind {
-            Kind::Text { input, .. } => input,
+            Kind::Text { input, .. } | Kind::Lines(input) => input,
+            Kind::Pick(pick) => {
+                if pick.query.input(key) {
+                    pick.picked = None;
+                    pick.retarget();
+                    *error = None;
+                }
+                return true;
+            }
             Kind::List(items) => {
                 if stop.slot == items.len() {
                     if !matches!(key.code, KeyCode::Char(_)) {
@@ -539,7 +909,7 @@ impl FormState {
                 }
                 &mut items[stop.slot].input
             }
-            Kind::Section | Kind::Note | Kind::Select { .. } => return false,
+            Kind::Section | Kind::Note | Kind::Select { .. } | Kind::Hidden(_) => return false,
         };
         if input.input(key) {
             *error = None;
@@ -571,6 +941,7 @@ impl FormState {
                     rows.push(Row::Section(field));
                 }
                 Kind::Note => rows.extend(wrapped(&entry.label, width).into_iter().map(Row::Note)),
+                Kind::Hidden(_) => {}
                 kind => {
                     if rows
                         .last()
@@ -722,11 +1093,28 @@ impl FormView<'_> {
             Style::new()
         };
         match &field.kind {
-            Kind::Section | Kind::Note => {}
-            Kind::Text { input, .. } => {
+            Kind::Section | Kind::Note | Kind::Hidden(_) => {}
+            Kind::Text { input, .. } | Kind::Lines(input) => {
                 let placeholder = field.placeholder.as_deref();
                 self.draw_input(input, placeholder, focused, style, (x, line.y, room), buf);
             }
+            Kind::Pick(pick) => match pick.picked.filter(|_| !focused) {
+                Some(at) => {
+                    let (label, _) = pick.rows.picked(at);
+                    buf.set_stringn(x, line.y, cut(label, room), room, style);
+                }
+                None => {
+                    let placeholder = field.placeholder.as_deref();
+                    self.draw_input(
+                        &pick.query,
+                        placeholder,
+                        focused,
+                        style,
+                        (x, line.y, room),
+                        buf,
+                    );
+                }
+            },
             Kind::Select { options, chosen } => {
                 let option = options.get(*chosen).map_or("", String::as_str);
                 let text = format!("‹ {option} ›"); // debris-exempt: the select's brackets
@@ -837,6 +1225,584 @@ impl FormView<'_> {
             }
         }
     }
+
+    /// A row of a form asked in a box, `line` the text width inside its
+    /// border and blank.
+    fn draw_well_row(&self, row: &WellRow, line: Rect, buf: &mut Buffer) {
+        let room = usize::from(line.width);
+        match row {
+            WellRow::Blank => {}
+            WellRow::Section(field) => {
+                let title = &self.state.fields[*field].label;
+                buf.set_stringn(line.x, line.y, title, room, self.theme.heading);
+            }
+            WellRow::Note(text) => {
+                buf.set_stringn(line.x, line.y, text, room, self.theme.faded);
+            }
+            WellRow::Rule => {
+                buf.set_stringn(
+                    line.x,
+                    line.y,
+                    RULE.repeat(room),
+                    room,
+                    self.theme.separator,
+                );
+            }
+            WellRow::Error(text) => {
+                let x = line
+                    .x
+                    .saturating_add(WELL_LABEL_WIDTH + 1)
+                    .min(line.right());
+                let room = usize::from(line.right() - x);
+                buf.set_stringn(x, line.y, text, room, self.error_style());
+            }
+            WellRow::Label(field) => self.draw_lines_label(*field, line, buf),
+            WellRow::Value(field) => self.draw_well_value(*field, line, buf),
+            WellRow::Line { field, row: at } => self.draw_well_line(*field, *at, line, buf),
+            WellRow::Pick { field, row } => self.draw_pick_row(*field, *row, line, buf),
+        }
+    }
+
+    fn is_focused(&self, field: usize) -> bool {
+        self.state.focus.is_some_and(|stop| stop.field == field)
+    }
+
+    /// A several-line field's label over its well, its tag at the right.
+    fn draw_lines_label(&self, field: usize, line: Rect, buf: &mut Buffer) {
+        let mut label = line;
+        if let Some(tag) = &self.state.fields[field].label_tag {
+            let width = u16::try_from(tag.width()).unwrap_or(u16::MAX);
+            let x = line.right().saturating_sub(width).max(line.x);
+            buf.set_stringn(
+                x,
+                line.y,
+                tag,
+                usize::from(line.right() - x),
+                self.theme.faded,
+            );
+            label.width = x.saturating_sub(line.x + 1);
+        }
+        self.draw_well_label(field, label, buf);
+    }
+
+    fn draw_well_label(&self, field: usize, line: Rect, buf: &mut Buffer) {
+        let style = if self.is_focused(field) {
+            self.theme.option_highlight
+        } else {
+            self.theme.faded
+        };
+        let label = &self.state.fields[field].label;
+        let room = usize::from(line.width);
+        buf.set_stringn(line.x, line.y, cut(label, room), room, style);
+    }
+
+    /// The label, then the value in a well to the row's end, with a pick
+    /// field's faded words at the well's right.
+    fn draw_well_value(&self, field: usize, line: Rect, buf: &mut Buffer) {
+        let label_width = WELL_LABEL_WIDTH.min(line.width);
+        self.draw_well_label(field, Rect::new(line.x, line.y, label_width - 1, 1), buf);
+        let well = Rect::new(line.x + label_width, line.y, line.width - label_width, 1);
+        if well.width < 2 {
+            return;
+        }
+        buf.set_style(well, self.theme.surface_base);
+        let entry = &self.state.fields[field];
+        let focused = self.is_focused(field);
+        let value = Style::new().add_modifier(Modifier::BOLD);
+        let placeholder = entry.placeholder.as_deref();
+        let at = (well.x + 1, line.y, usize::from(well.width - 2));
+        let room = at.2;
+        let right = match &entry.kind {
+            Kind::Text { input, .. } | Kind::Lines(input) => {
+                self.draw_input(input, placeholder, focused, value, at, buf);
+                None
+            }
+            Kind::Select { options, chosen } => {
+                let option = options.get(*chosen).map_or("", String::as_str);
+                let text = format!("‹ {option} ›"); // debris-exempt: the select's brackets
+                buf.set_stringn(at.0, at.1, cut(&text, room), room, value);
+                None
+            }
+            Kind::List(items) => {
+                let text = items
+                    .iter()
+                    .map(|item| item.input.lines().join(" "))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                buf.set_stringn(at.0, at.1, cut(&text, room), room, value);
+                None
+            }
+            Kind::Pick(pick) => match pick.picked.filter(|_| !focused) {
+                Some(picked) => {
+                    let (label, note) = pick.rows.picked(picked);
+                    buf.set_stringn(at.0, at.1, cut(label, room), room, value);
+                    note
+                }
+                None => {
+                    self.draw_input(&pick.query, None, focused, value, at, buf);
+                    placeholder
+                }
+            },
+            Kind::Section | Kind::Note | Kind::Hidden(_) => None,
+        };
+        if let Some(right) = right {
+            let width = u16::try_from(right.width()).unwrap_or(u16::MAX);
+            let x = well.right().saturating_sub(width + 1).max(at.0);
+            let room = usize::from(well.right() - x);
+            buf.set_stringn(x, line.y, right, room, self.theme.faded);
+        }
+    }
+
+    /// The row `at` of a several-line field's wrapped text in a well across
+    /// the row, with the cursor on its row while the field has the focus.
+    fn draw_well_line(&self, field: usize, at: usize, line: Rect, buf: &mut Buffer) {
+        let Kind::Lines(input) = &self.state.fields[field].kind else {
+            return;
+        };
+        buf.set_style(line, self.theme.surface_base);
+        let rows = soft_wrap(input.lines(), self.state.wrap.get());
+        let Some(shown) = rows.get(at) else {
+            return;
+        };
+        let x = line.x + 1;
+        let room = usize::from(line.width.saturating_sub(2));
+        let text: String = input.lines()[shown.line]
+            .chars()
+            .take(shown.end)
+            .skip(shown.start)
+            .collect();
+        let cursor = input.cursor();
+        if !self.is_focused(field) || cursor_row(&rows, cursor) != at {
+            buf.set_stringn(x, line.y, cut(&text, room), room, Style::new());
+            return;
+        }
+        let split = text
+            .char_indices()
+            .nth(cursor.1 - shown.start)
+            .map_or(text.len(), |(at, _)| at);
+        let (before, after) = text.split_at(split);
+        let (x, _) = buf.set_stringn(x, line.y, before, room, Style::new());
+        let room = room.saturating_sub(before.width());
+        let (x, _) = buf.set_stringn(x, line.y, CURSOR, room, self.theme.option_highlight);
+        let room = room.saturating_sub(CURSOR.width());
+        buf.set_stringn(x, line.y, after, room, Style::new());
+    }
+
+    /// A row an open pick field lists, indented to its depth, its tag at
+    /// the right; the highlight spans the box from border to border.
+    fn draw_pick_row(&self, field: usize, row: usize, line: Rect, buf: &mut Buffer) {
+        let Kind::Pick(pick) = &self.state.fields[field].kind else {
+            return;
+        };
+        if pick.highlighted == Some(row) {
+            let band = Rect::new(line.x.saturating_sub(1), line.y, line.width + 2, 1);
+            buf.set_style(band, self.theme.selection);
+            buf.set_stringn(band.x, line.y, MARK, 1, self.theme.option_highlight);
+        }
+        let (text, tag) = pick.rows.draw(row, self.theme);
+        let x = line
+            .x
+            .saturating_add(pick.rows.depth(row) * 2)
+            .min(line.right());
+        let mut end = line.right();
+        if let Some(tag) = &tag {
+            let width = u16::try_from(tag.width()).unwrap_or(u16::MAX);
+            end = line.right().saturating_sub(width).max(x);
+            buf.set_span(end, line.y, tag, line.right() - end);
+        }
+        buf.set_line(x, line.y, &text, end.saturating_sub(x + 1));
+    }
+}
+
+/// A form asked in a box of its own over a screen, as a dialog is asked.
+pub(crate) struct FormDialog {
+    pub(crate) state: FormState,
+    title: String,
+    /// Faded words at the right of the top border, such as whom the form
+    /// writes to.
+    note: String,
+    /// The keys named while the focused field names none of its own.
+    hints: HintLadder<'static>,
+    rule_above_notes: bool,
+    /// A note after the form's own, made from what the form holds each
+    /// time the box is drawn.
+    live_note: Option<LiveNote>,
+}
+
+type LiveNote = Box<dyn Fn(&FormState) -> String + Send>;
+
+impl FormDialog {
+    pub(crate) fn new(
+        title: impl Into<String>,
+        note: impl Into<String>,
+        state: FormState,
+        hints: HintLadder<'static>,
+    ) -> Self {
+        Self {
+            state,
+            title: title.into(),
+            note: note.into(),
+            hints,
+            rule_above_notes: false,
+            live_note: None,
+        }
+    }
+
+    pub(crate) fn rule_above_notes(mut self) -> Self {
+        self.rule_above_notes = true;
+        self
+    }
+
+    pub(crate) fn live_note(
+        mut self,
+        note: impl Fn(&FormState) -> String + Send + 'static,
+    ) -> Self {
+        self.live_note = Some(Box::new(note));
+        self
+    }
+
+    /// `rows` with the live note after them and the rule over the notes
+    /// they end with.
+    fn with_notes(&self, mut rows: Vec<WellRow>, width: u16) -> Vec<WellRow> {
+        if let Some(note) = &self.live_note {
+            let text = note(&self.state);
+            rows.extend(
+                wrapped(&text, usize::from(width))
+                    .into_iter()
+                    .map(WellRow::Note),
+            );
+        }
+        let notes = rows
+            .iter()
+            .rev()
+            .take_while(|row| matches!(row, WellRow::Note(_)))
+            .count();
+        if self.rule_above_notes && notes > 0 {
+            rows.insert(rows.len() - notes, WellRow::Rule);
+        }
+        rows
+    }
+}
+
+/// A row of a form asked in a box.
+enum WellRow {
+    Blank,
+    Section(usize),
+    Note(String),
+    Rule,
+    /// A field's label, and its value in a well beside it.
+    Value(usize),
+    /// A several-line field's label, over its well.
+    Label(usize),
+    /// A row of a several-line field's well, showing its text's wrapped
+    /// row `row`.
+    Line {
+        field: usize,
+        row: usize,
+    },
+    /// A row an open pick field lists.
+    Pick {
+        field: usize,
+        row: usize,
+    },
+    Error(String),
+}
+
+impl FormState {
+    /// Lays the form out as a box shows it, `width` columns wide: each
+    /// input a blank row from the next, a focused pick field with the rows
+    /// its query finds under it instead, as many as fit under the field in
+    /// `height` rows and with the highlighted one among them.
+    fn well_rows(&self, width: u16, height: usize) -> Vec<WellRow> {
+        let mut rows = Vec::new();
+        for (field, entry) in self.fields.iter().enumerate() {
+            let focused = self.focus.is_some_and(|stop| stop.field == field);
+            match &entry.kind {
+                Kind::Section => rows.push(WellRow::Section(field)),
+                Kind::Hidden(_) => {}
+                Kind::Note => rows.extend(
+                    wrapped(&entry.label, usize::from(width))
+                        .into_iter()
+                        .map(WellRow::Note),
+                ),
+                Kind::Lines(input) => {
+                    rows.push(WellRow::Label(field));
+                    let (first, count) = self.lines_window(input, entry.rows);
+                    rows.extend((first..first + count).map(|row| WellRow::Line { field, row }));
+                }
+                Kind::Pick(pick) if focused => {
+                    rows.push(WellRow::Value(field));
+                    let shown = pick.shown();
+                    let room = height.saturating_sub(1).max(1);
+                    let at = pick
+                        .highlighted
+                        .and_then(|highlighted| shown.iter().position(|&row| row == highlighted))
+                        .unwrap_or(0);
+                    rows.extend(
+                        shown
+                            .into_iter()
+                            .skip(window_start(at, room))
+                            .take(room)
+                            .map(|row| WellRow::Pick { field, row }),
+                    );
+                }
+                _ => rows.push(WellRow::Value(field)),
+            }
+            if let Some(error) = &entry.error {
+                rows.push(WellRow::Error(format!("{ERROR}{error}")));
+            }
+            let open_pick = focused && matches!(entry.kind, Kind::Pick(_));
+            if entry.is_input() && !open_pick {
+                rows.push(WellRow::Blank);
+            }
+        }
+        rows
+    }
+
+    /// The first of `rows` shown in `height` rows: far enough down to show
+    /// the focused field from its label to its cursor's line or its pick
+    /// highlight, and the error under it.
+    fn well_top(&self, rows: &[WellRow], height: usize) -> usize {
+        let Some(focus) = self.focus else {
+            return 0;
+        };
+        let field = focus.field;
+        let Some(start) = rows
+            .iter()
+            .position(|row| matches!(row, WellRow::Value(at) | WellRow::Label(at) if *at == field))
+        else {
+            return 0;
+        };
+        let (cursor, highlighted) = match &self.fields[field].kind {
+            Kind::Lines(input) => {
+                let rows = soft_wrap(input.lines(), self.wrap.get());
+                (Some(cursor_row(&rows, input.cursor())), None)
+            }
+            Kind::Pick(pick) => (None, pick.highlighted),
+            _ => (None, None),
+        };
+        let anchor = rows
+            .iter()
+            .rposition(|row| match row {
+                WellRow::Line { field: at, row } => *at == field && Some(*row) == cursor,
+                WellRow::Pick { field: at, row } => *at == field && Some(*row) == highlighted,
+                _ => false,
+            })
+            .unwrap_or(start);
+        let errors = rows[anchor + 1..]
+            .iter()
+            .take_while(|row| matches!(row, WellRow::Error(_)))
+            .count();
+        let bottom = rows.len().saturating_sub(height);
+        window_start(anchor + errors, height)
+            .min(start)
+            .min(bottom)
+            .max(window_start(anchor, height))
+    }
+
+    /// The first wrapped row a several-line field's well shows and how many
+    /// rows it has: `fixed`, else two past the text up to `LINES_MAX`,
+    /// keeping the cursor's row in view.
+    fn lines_window(&self, input: &TextArea, fixed: Option<usize>) -> (usize, usize) {
+        let rows = soft_wrap(input.lines(), self.wrap.get());
+        let used = if input.is_empty() { 0 } else { rows.len() };
+        let count = fixed.unwrap_or((used + LINES_SPARE).min(LINES_MAX));
+        let cursor = cursor_row(&rows, input.cursor());
+        (window_start(cursor, count), count)
+    }
+}
+
+/// The columns a several-line field's text wraps at in a box whose text is
+/// `text_width` wide: its well's blank each side and a column for the
+/// cursor after a full row.
+fn wrap_width(text_width: u16) -> usize {
+    usize::from(text_width)
+        .saturating_sub(2 + CURSOR.width())
+        .max(1)
+}
+
+/// Moves the cursor of `input`, wrapped at `width`, to the row above or
+/// below, as near its column as that row allows; past the first or last
+/// row it stays.
+fn move_row(input: &mut TextArea, width: usize, down: bool) {
+    let rows = soft_wrap(input.lines(), width);
+    let DataCursor(line, col) = input.cursor();
+    let at = cursor_row(&rows, input.cursor());
+    let Some(next) = (if down {
+        Some(at + 1)
+    } else {
+        at.checked_sub(1)
+    }) else {
+        return;
+    };
+    let Some(&target) = rows.get(next) else {
+        return;
+    };
+    let offset: usize = input.lines()[line]
+        .chars()
+        .take(col)
+        .skip(rows[at].start)
+        .filter_map(|c| c.width())
+        .sum();
+    let mut used = 0;
+    let mut to = target.start;
+    for c in input.lines()[target.line]
+        .chars()
+        .take(target.end)
+        .skip(target.start)
+    {
+        used += c.width().unwrap_or(0);
+        if used > offset {
+            break;
+        }
+        to += 1;
+    }
+    let breaks = rows
+        .get(next + 1)
+        .is_some_and(|after| after.line == target.line);
+    if breaks && to == target.end && to > target.start {
+        to -= 1;
+    }
+    let jump = |at: usize| u16::try_from(at).unwrap_or(u16::MAX);
+    input.move_cursor(CursorMove::Jump(jump(target.line), jump(to)));
+}
+
+/// The form dialog centred in `upper`, the screen above the status line,
+/// as tall as its rows need and a row clear of the top where it can be, on
+/// a band of the chrome surface a column wider on each side.
+pub(crate) struct FormDialogView<'a> {
+    pub(crate) dialog: &'a FormDialog,
+    pub(crate) theme: &'a Theme,
+}
+
+impl Widget for FormDialogView<'_> {
+    fn render(self, upper: Rect, buf: &mut Buffer) {
+        let dialog = self.dialog;
+        let theme = self.theme;
+        let room = upper.inner(MARGIN).intersection(*buf.area());
+        let width = FORM_WIDTH.min(room.width.saturating_sub(2));
+        if width <= BOX_CHROME || room.height < 3 {
+            return;
+        }
+        let text_width = width - BOX_CHROME;
+        dialog.state.wrap.set(wrap_width(text_width));
+        let rows = dialog.with_notes(
+            dialog
+                .state
+                .well_rows(text_width, usize::from(room.height - 2)),
+            text_width,
+        );
+        let height = u16::try_from(rows.len())
+            .unwrap_or(u16::MAX)
+            .saturating_add(2)
+            .min(room.height);
+        let top = dialog.state.well_top(&rows, usize::from(height - 2));
+        let area = Rect {
+            x: upper.x + (upper.width - width) / 2,
+            y: room.y
+                + ((room.height - height) / 2)
+                    .max(1)
+                    .min(room.height - height),
+            width,
+            height,
+        };
+        let band = Rect {
+            x: area.x.saturating_sub(1),
+            width: area.width + 2,
+            ..area
+        }
+        .intersection(room);
+        Clear.render(band, buf);
+        buf.set_style(band, theme.surface_chrome);
+        let hints = dialog.state.keys().unwrap_or(dialog.hints);
+        let mut block = Block::bordered()
+            .title(Span::styled(format!(" {} ", dialog.title), theme.heading))
+            .title_bottom(hint_line(hints, width, theme));
+        if !dialog.note.is_empty() {
+            block = block
+                .title(Line::styled(format!(" {} ", dialog.note), theme.faded).right_aligned());
+        }
+        buf.set_style(area, theme.surface_raised);
+        block.render(area, buf);
+        let view = FormView {
+            state: &dialog.state,
+            theme,
+        };
+        let x = area.x + 2;
+        for (y, row) in (area.y + 1..area.bottom() - 1).zip(&rows[top..]) {
+            view.draw_well_row(row, Rect::new(x, y, text_width, 1), buf);
+        }
+    }
+}
+
+/// The rows of the box titled `title` in a whole screen drawn into
+/// `buffer`, checked to sit where a form dialog sits in the screen above
+/// the first rule across its width, the area the TUI draws pop-ups in.
+/// For pop-ups' tests that draw a form at several terminal sizes.
+#[cfg(test)]
+pub(crate) fn assert_placed_as_a_form(buffer: &Buffer, title: &str) -> Vec<String> {
+    let screen = buffer.area;
+    let rule = screen
+        .rows()
+        .position(|row| row.positions().all(|at| buffer[at].symbol() == "─")) // debris-exempt: the drawn rule
+        .unwrap_or_else(|| panic!("no rule across the screen"));
+    let upper = Rect {
+        height: u16::try_from(rule).unwrap_or(u16::MAX),
+        ..screen
+    };
+    let room = upper.inner(MARGIN);
+    let area = boxed(buffer, title);
+    assert_eq!(
+        area.intersection(room),
+        area,
+        "{area:?} spills out of {room:?}"
+    );
+    assert_eq!(
+        area.width,
+        FORM_WIDTH.min(room.width - 2),
+        "{area:?} in {room:?}"
+    );
+    assert!(
+        (area.x - room.x).abs_diff(room.right() - area.right()) <= 1,
+        "{area:?} is not centred in {room:?}"
+    );
+    let spare = room.height - area.height;
+    assert_eq!(
+        area.y - room.y,
+        (spare / 2).max(1).min(spare),
+        "{area:?} in {room:?}"
+    );
+    area.rows()
+        .map(|row| row.positions().map(|at| buffer[at].symbol()).collect())
+        .collect()
+}
+
+/// The box in `buffer` whose top border starts with `title`: from its top
+/// left corner to the first top right one after it and down to the bottom
+/// left one under it.
+#[cfg(test)]
+fn boxed(buffer: &Buffer, title: &str) -> Rect {
+    use ratatui::layout::Position;
+    let area = buffer.area;
+    let shows = |x: u16, y: u16, text: &str| {
+        (x..).zip(text.chars()).all(|(x, c)| {
+            buffer
+                .cell((x, y))
+                .is_some_and(|cell| cell.symbol().chars().eq([c]))
+        })
+    };
+    let corner = format!("┌ {title} "); // debris-exempt: the box's drawn corner
+    let Position { x, y } = area
+        .positions()
+        .find(|at| shows(at.x, at.y, &corner))
+        .unwrap_or_else(|| panic!("no box titled {title}"));
+    let right = (x + 1..area.right())
+        .find(|&at| shows(at, y, "┐")) // debris-exempt: the box's drawn corner
+        .unwrap_or_else(|| panic!("the box titled {title} has no right corner"));
+    let bottom = (y + 1..area.bottom())
+        .find(|&at| shows(x, at, "└")) // debris-exempt: the box's drawn corner
+        .unwrap_or_else(|| panic!("the box titled {title} has no bottom"));
+    Rect::new(x, y, right + 1 - x, bottom + 1 - y)
 }
 
 #[cfg(test)]
@@ -1209,6 +2175,36 @@ mod tests {
     }
 
     #[test]
+    fn a_hidden_value_is_read_back_but_takes_no_row_and_no_focus() {
+        let state = FormState::new(vec![Field::hidden("Id", "q3"), Field::text("Name", "Ada")]);
+        assert_eq!(state.value("Id"), Some(Value::Text("q3".to_string())));
+        assert_eq!(focused(&state), ("Name", 0));
+        assert!(matches!(
+            state.rows(60)[..],
+            [Row::Value(Stop { field: 1, .. })]
+        ));
+        assert!(matches!(
+            state.well_rows(60, 10)[..],
+            [WellRow::Value(1), WellRow::Blank]
+        ));
+    }
+
+    #[test]
+    fn text_reads_a_text_or_hidden_field_and_is_empty_for_the_rest() {
+        let state = FormState::new(vec![
+            Field::hidden("Id", "q3"),
+            Field::text("Name", "Ada"),
+            Field::secret("Token", "s3cret"),
+            Field::list("Arguments", &["--db"]),
+        ]);
+        assert_eq!(state.text("Id"), "q3");
+        assert_eq!(state.text("Name"), "Ada");
+        assert_eq!(state.text("Token"), "");
+        assert_eq!(state.text("Arguments"), "");
+        assert_eq!(state.text("Missing"), "");
+    }
+
+    #[test]
     fn a_select_starts_on_its_last_option_when_chosen_is_past_it() {
         let mut state = FormState::new(vec![Field::select("Transport", &["stdio", "http"], 5)]);
         assert_eq!(
@@ -1278,6 +2274,21 @@ mod tests {
             state.value("Transport"),
             Some(Value::Text("sse".to_string()))
         );
+    }
+
+    /// Ctrl+S asks to save without touching the text; a plain 's' is typed
+    /// like any other letter.
+    #[test]
+    fn ctrl_s_submits_and_other_keys_are_taken_or_left() {
+        let mut state = FormState::new(vec![Field::text("Name", "")]);
+        let ctrl_s = PopupKey::Text(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert_eq!(state.on_key(ctrl_s), FormEvent::Submit);
+        assert_eq!(state.value("Name"), Some(Value::Text(String::new())));
+
+        assert_eq!(state.on_key(key(KeyCode::Char('s'))), FormEvent::Taken);
+        assert_eq!(state.on_key(key(KeyCode::Char('x'))), FormEvent::Taken);
+        assert_eq!(state.value("Name"), Some(Value::Text("sx".to_string())));
+        assert_eq!(state.on_key(PopupKey::Esc), FormEvent::Unused);
     }
 
     /// Enter or a typed character on the add row starts an item that
@@ -1396,5 +2407,261 @@ mod tests {
             assert!(fg.is_some(), "{needle:?} has no colour");
             assert_eq!(fg, role.fg, "{needle:?}");
         }
+    }
+
+    struct Numbered(Vec<String>);
+
+    impl PickRows for Numbered {
+        fn count(&self) -> usize {
+            self.0.len()
+        }
+
+        fn key(&self, row: usize) -> Option<&str> {
+            Some(&self.0[row])
+        }
+
+        fn depth(&self, _row: usize) -> u16 {
+            0
+        }
+
+        fn search(&self, row: usize) -> &str {
+            &self.0[row]
+        }
+
+        fn picked(&self, row: usize) -> (&str, Option<&str>) {
+            (&self.0[row], None)
+        }
+
+        fn draw(&self, row: usize, _theme: &Theme) -> (Line<'static>, Option<Span<'static>>) {
+            (Line::from(self.0[row].clone()), None)
+        }
+    }
+
+    fn numbered(count: usize) -> Box<dyn PickRows> {
+        Box::new(Numbered(
+            (0..count).map(|row| format!("peer {row:02}")).collect(),
+        ))
+    }
+
+    fn draw_dialog(state: FormState, width: u16, height: u16) -> Terminal<TestBackend> {
+        draw_box(
+            &FormDialog::new("Write", "", state, &[&["Esc cancel"]]),
+            width,
+            height,
+        )
+    }
+
+    fn draw_box(dialog: &FormDialog, width: u16, height: u16) -> Terminal<TestBackend> {
+        let theme = Theme::fallback(false);
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| {
+                let view = FormDialogView {
+                    dialog,
+                    theme: &theme,
+                };
+                frame.render_widget(view, frame.area());
+            })
+            .unwrap();
+        terminal
+    }
+
+    #[test]
+    fn a_short_box_keeps_the_focused_field_in_view() {
+        let mut fields: Vec<Field> = (0..8)
+            .map(|at| Field::text(&format!("Field {at}"), ""))
+            .collect();
+        fields.push(Field::lines("Message", "last words"));
+        let mut state = FormState::new(fields);
+        focus(&mut state, "Message", 0);
+
+        let shown = text(&draw_dialog(state, 60, 12));
+
+        assert!(shown.contains("Message"), "{shown}");
+        assert!(shown.contains("last words"), "{shown}");
+    }
+
+    #[test]
+    fn a_short_box_keeps_the_pick_highlight_in_view() {
+        let mut state = FormState::new(vec![Field::pick("To", numbered(30), None)]);
+        for _ in 0..20 {
+            assert!(state.handle(PopupKey::Down));
+        }
+        let Kind::Pick(pick) = &state.fields[0].kind else {
+            unreachable!("the only field is a pick");
+        };
+        let highlighted = pick.rows.search(pick.highlighted.unwrap()).to_string();
+
+        let shown = text(&draw_dialog(state, 60, 12));
+
+        assert!(shown.contains("To"), "{shown}");
+        assert!(shown.contains(&highlighted), "{highlighted} in {shown}");
+    }
+
+    #[test]
+    fn a_tiny_terminal_draws_the_dialog_without_panicking() {
+        for width in 1..24 {
+            for height in 1..10 {
+                let mut pick = FormState::new(vec![Field::pick("To", numbered(12), None)]);
+                assert!(pick.handle(PopupKey::Down));
+                draw_dialog(pick, width, height);
+                let lines = FormState::new(vec![
+                    Field::text("Subject", "hi"),
+                    Field::lines("Message", "one\ntwo\nthree"),
+                ]);
+                draw_dialog(lines, width, height);
+            }
+        }
+    }
+
+    const LONG_LINE: &str = "one two three four five six seven eight nine ten";
+
+    fn message_box(fields: Vec<Field>) -> FormDialog {
+        FormDialog::new("Write", "", FormState::new(fields), &[&["Esc cancel"]])
+    }
+
+    fn rows_of(terminal: &Terminal<TestBackend>) -> Vec<String> {
+        text(terminal)
+            .lines()
+            .map(|row| row.trim_matches('"').to_string())
+            .collect()
+    }
+
+    #[test]
+    fn a_long_line_wraps_in_the_box_with_the_cursor_on_its_last_row() {
+        let mut dialog = message_box(vec![Field::lines("Message", "")]);
+        type_text(&mut dialog.state, LONG_LINE);
+
+        let rows = rows_of(&draw_box(&dialog, 40, 12));
+
+        let first = rows
+            .iter()
+            .position(|row| row.contains("one two three four five six"))
+            .unwrap_or_else(|| panic!("{rows:#?}"));
+        assert!(!rows[first].contains("seven"), "{rows:#?}");
+        assert!(
+            rows[first + 1].contains(&format!("seven eight nine ten{CURSOR}")),
+            "{rows:#?}"
+        );
+        assert_eq!(
+            dialog.state.value("Message"),
+            Some(Value::Text(LONG_LINE.to_string()))
+        );
+    }
+
+    #[test]
+    fn up_and_down_move_by_wrapped_row_and_keep_the_column() {
+        let mut dialog = message_box(vec![Field::lines("Message", "")]);
+        type_text(&mut dialog.state, LONG_LINE);
+        draw_box(&dialog, 40, 12);
+
+        assert!(dialog.state.handle(PopupKey::Up));
+        type_text(&mut dialog.state, "X");
+        assert!(dialog.state.handle(key(KeyCode::Home)));
+        assert!(dialog.state.handle(PopupKey::Down));
+        type_text(&mut dialog.state, "Y");
+
+        assert_eq!(
+            dialog.state.value("Message"),
+            Some(Value::Text(
+                "one two three four fXive six Yseven eight nine ten".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn soft_wrap_breaks_after_a_space_and_splits_a_word_too_long_for_a_row() {
+        let lines = [
+            "aaa bbb ccc".to_string(),
+            String::new(),
+            "abcdefgh".to_string(),
+        ];
+        let rows: Vec<(usize, usize, usize)> = soft_wrap(&lines, 5)
+            .into_iter()
+            .map(|row| (row.line, row.start, row.end))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (0, 0, 4),
+                (0, 4, 8),
+                (0, 8, 11),
+                (1, 0, 0),
+                (2, 0, 5),
+                (2, 5, 8)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_box_is_centred_with_fixed_rows_a_tag_and_a_ruled_live_note() {
+        let lines = Field::lines("Message", "").rows(3).label_tag("Markdown");
+        let mut dialog = message_box(vec![lines])
+            .rule_above_notes()
+            .live_note(|state| match state.value("Message") {
+                Some(Value::Text(text)) => format!("Says {}", text.replace('\n', " ")),
+                _ => String::new(),
+            });
+        type_text(&mut dialog.state, "one");
+        for line in ["two", "three", "four", "five"] {
+            assert!(dialog.state.handle(PopupKey::Enter));
+            type_text(&mut dialog.state, line);
+        }
+
+        let rows = rows_of(&draw_box(&dialog, 80, 24));
+
+        let top = rows
+            .iter()
+            .position(|row| row.contains("┌ Write")) // debris-exempt: the box's drawn corner
+            .unwrap_or_else(|| panic!("{rows:#?}"));
+        assert_eq!(top, 7, "{rows:#?}");
+        assert_eq!(rows[top].find('┌'), Some(2), "{rows:#?}"); // debris-exempt: the box's drawn corner
+        assert_eq!(rows[top].chars().position(|c| c == '┐'), Some(77)); // debris-exempt: the box's drawn corner
+        assert!(rows[top + 1].contains("Message"), "{rows:#?}");
+        assert!(
+            rows[top + 1].trim_end().ends_with("Markdown │"), // debris-exempt: the box's drawn border
+            "{rows:#?}"
+        );
+        assert!(rows[top + 2].contains("three"), "{rows:#?}");
+        assert!(
+            rows[top + 4].contains(&format!("five{CURSOR}")),
+            "{rows:#?}"
+        );
+        assert!(rows[top + 6].contains(&RULE.repeat(72)), "{rows:#?}");
+        assert!(
+            rows[top + 7].contains("Says one two three four five"),
+            "{rows:#?}"
+        );
+        assert!(rows[top + 8].contains('└'), "{rows:#?}"); // debris-exempt: the box's drawn corner
+    }
+
+    #[test]
+    fn a_fixed_text_area_scrolls_inside_a_box_cut_to_a_short_terminal() {
+        let mut fields: Vec<Field> = ["To", "About", "When"].map(Field::note).into();
+        fields.push(Field::lines("Message", "").rows(4));
+        let mut dialog = message_box(fields);
+        type_text(&mut dialog.state, "one");
+        for line in ["two", "three", "four"] {
+            assert!(dialog.state.handle(PopupKey::Enter));
+            type_text(&mut dialog.state, line);
+        }
+
+        let rows = rows_of(&draw_box(&dialog, 80, 10));
+
+        let top = rows
+            .iter()
+            .position(|row| row.contains("┌ Write")) // debris-exempt: the box's drawn corner
+            .unwrap_or_else(|| panic!("{rows:#?}"));
+        let bottom = rows
+            .iter()
+            .position(|row| row.contains('└')) // debris-exempt: the box's drawn corner
+            .unwrap_or_else(|| panic!("{rows:#?}"));
+        assert_eq!((top, bottom), (1, 8), "{rows:#?}");
+        assert!(
+            rows[top..bottom]
+                .iter()
+                .any(|row| row.contains(&format!("four{CURSOR}"))),
+            "{rows:#?}"
+        );
     }
 }

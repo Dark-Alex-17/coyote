@@ -500,7 +500,9 @@ fn fuzz_codec_corpus_files_carrying_wire_identifiers_are_built_from_the_live_con
     use super::announce::{ANNOUNCE_MAGIC, AnnounceAppData};
     use super::knock::{KNOCK_TYPE, KnockMessage, decode_knock_message};
     use super::message::{PEER_MESSAGE_TYPE, PeerLxmf, decode_peer_lxmf};
-    use super::pending::{CorrelationKind, PENDING_RECORD_VERSION, PendingRecord, PendingState};
+    use super::pending::{
+        CorrelationKind, PENDING_RECORD_VERSION, PendingRecord, PendingState, SentBy,
+    };
     use lxmf_core::constants::{FIELD_CUSTOM_DATA, FIELD_CUSTOM_TYPE};
     use oracles::{
         TAG_ANNOUNCE, TAG_KNOCK_FIELDS, TAG_PEER_FIELDS, TAG_PENDING, inbound_with, unpack_whole,
@@ -532,6 +534,8 @@ fn fuzz_codec_corpus_files_carrying_wire_identifiers_are_built_from_the_live_con
             state: PendingState::Open,
             reply: None,
             kind: CorrelationKind::Ask,
+            profile: None,
+            sent_by: SentBy::Human,
         };
         let mut object = serde_json::to_value(&record).unwrap();
         object["later_field"] = serde_json::Value::from("refused");
@@ -941,8 +945,7 @@ fn fuzz_wire_path_oracle_names_the_grammar_rules_in_the_order_they_are_checked()
 /// The decoder and the fuzz oracle both read the version at a
 /// magic-length-relative offset. Every prefix of a valid announce, the exact one-short
 /// header (magic + 1 byte) and the exact header (magic + 2 bytes) must agree between the
-/// two, and the header-only announce must decode as its big-endian version with no name;
-/// an announce in the old four-byte-magic layout is another application for both.
+/// two, and the header-only announce must decode as its big-endian version with no name.
 #[test]
 fn announce_decoder_and_oracle_agree_at_the_magic_relative_header_boundary() {
     use super::announce::{ANNOUNCE_MAGIC, AnnounceAppData};
@@ -991,8 +994,7 @@ fn announce_decoder_and_oracle_agree_at_the_magic_relative_header_boundary() {
     for len in 0..=foreign_layout.len() {
         agree(&foreign_layout[..len]);
     }
-    // A SCOPE-prefixed announce padded to the old total header width still needs the full
-    // seven header bytes.
+    // A six-byte SCOPE-prefixed announce still needs the full seven header bytes.
     let mut padded = ANNOUNCE_MAGIC.to_vec();
     padded.push(0x00);
     assert_eq!(padded.len(), 6);

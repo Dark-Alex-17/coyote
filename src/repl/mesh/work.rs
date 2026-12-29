@@ -11,7 +11,7 @@ use std::time::UNIX_EPOCH;
 
 const GRANTS_TABLE_HEADER: [&str; 7] = [
     "user",
-    "user hash",
+    "user ID",
     "profiles",
     "limits",
     "label",

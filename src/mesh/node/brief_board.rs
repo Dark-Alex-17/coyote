@@ -22,9 +22,6 @@ use super::*;
 /// refuses once the epoch has moved on, so a digest of one session cannot land after the
 /// switch to another. Both run under `reassembly`, so the check and the store are one step.
 ///
-/// `last_progress_capture` is when a progress point inside a turn last captured a
-/// snapshot.
-///
 /// `pending_progress` is the latest snapshot a progress point captured too soon after
 /// the last one. While it is set, `trailing_armed` marks the one timer task that will
 /// publish it once the interval has passed. Every `publish` clears it under the same

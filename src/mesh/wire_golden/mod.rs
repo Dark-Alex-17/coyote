@@ -287,7 +287,6 @@ fn encoder_records() -> Vec<(String, Vec<u8>)> {
     .collect()
 }
 
-/// `peer` with the id its constructor minted replaced by `id`.
 fn with_id(mut peer: OutboundPeer, id: &str) -> OutboundPeer {
     peer.id = id.to_string();
     peer

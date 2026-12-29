@@ -338,7 +338,7 @@ fn session_from(record: WorkSessionRecord) -> Result<Session> {
         .ok_or_else(|| anyhow!("identity {:?} is not an address hash", record.identity))?;
     let destination = parse_hash(&record.destination).ok_or_else(|| {
         anyhow!(
-            "destination {:?} is not an address hash",
+            "session {:?} is not an address hash",
             record.destination
         )
     })?;
@@ -347,7 +347,7 @@ fn session_from(record: WorkSessionRecord) -> Result<Session> {
     let key = WorkSessionKey::new(&identity, &destination, &record.thread, isolation);
     if record.key != key.as_str() || record.box_name != key.box_name().as_str() {
         bail!(
-            "session {:?} with box {:?} does not match the key its identity, destination, thread and isolation give",
+            "session {:?} with box {:?} does not match the key its user, session, thread and isolation give",
             record.key,
             record.box_name
         );

@@ -49,8 +49,8 @@ pub(crate) fn started_notice(task_id: &str, thread: &str) -> Result<OutboundPeer
 }
 
 /// The one reply that closes a task. `answer` is the text of an `Answered` outcome; every
-/// other outcome carries its own text. A refusal reads exactly as the node's own refusal
-/// replies do.
+/// other outcome carries its own text. A refusal reads as the node's own refusal replies
+/// do.
 pub(crate) fn terminal_reply(
     task_id: &str,
     thread: &str,
@@ -134,7 +134,6 @@ fn failure_text(reason: FailureReason) -> &'static str {
 mod tests {
     use super::*;
     use crate::mesh::limits::RefusalReason;
-    use crate::mesh::work::constants::WORK_RETRY_AFTER_CAPACITY;
     use crate::mesh::work::fields::{FieldsRefusal, SessionFlag};
     use serde_json::json;
 
@@ -233,18 +232,12 @@ mod tests {
     }
 
     #[test]
-    fn a_profile_refusal_waits_out_capacity() {
+    fn a_profile_refusal_names_its_reason_and_no_wait() {
         for refusal in [FieldsRefusal::NoProfile, FieldsRefusal::InvalidParams] {
             let reply = terminal(&refusal.into());
             assert_eq!(reply.disposition, Some(Disposition::Refused));
-            assert_eq!(reply.retry_after, Some(WORK_RETRY_AFTER_CAPACITY as u32));
-            assert_eq!(
-                reply.fields,
-                Some(json!({
-                    "refusal": refusal.as_str(),
-                    "retry_after_secs": WORK_RETRY_AFTER_CAPACITY,
-                }))
-            );
+            assert_eq!(reply.retry_after, None);
+            assert_eq!(reply.fields, Some(json!({"refusal": refusal.as_str()})));
         }
     }
 

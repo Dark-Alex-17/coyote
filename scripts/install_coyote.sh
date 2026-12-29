@@ -25,7 +25,7 @@ usage() {
   echo "Options:"
   echo "  --version <tag>         Release tag (default: latest)"
   echo "  --bin-dir <dir>         Install directory (default: /usr/local/bin or ~/.local/bin)"
-  echo "  --with-mesh             Also set up the local Reticulum daemon (rnsd) for Coyote mesh"
+  echo "  --with-mesh             Also set up the mesh service (rnsd) for Coyote mesh"
   echo "  -h, --help              Show help"
   echo
   echo "Exits 3 when --with-mesh was given and the mesh setup failed; coyote itself is still installed."
@@ -82,7 +82,7 @@ smoke_test() {
 }
 
 mesh_pointer() {
-  log "Coyote mesh needs a local Reticulum daemon; set it up any time with: curl -fsSL ${MESH_RELAY_URL} | bash   (or re-run this installer with --with-mesh)${1:-}"
+  log "Coyote mesh needs the mesh service on this machine; set it up any time with: curl -fsSL ${MESH_RELAY_URL} | bash   (or re-run this installer with --with-mesh)${1:-}"
 }
 
 # Runs the relay script and returns its exit code (1 when it could not be fetched),
@@ -114,7 +114,7 @@ run_mesh_relay() {
   { BIN_DIR="$BIN_DIR" bash "$relay" 2>&1 1>&3 3>&- | tee "$errors" >&2; } 3>&1 || rc=${PIPESTATUS[0]}
   if [[ "$rc" -eq 2 ]] && grep -q 'so this rnsd would not serve Coyote' "$errors"; then
     MESH_CONFIG_GAP=1
-    MESH_FAILURE="mesh setup stopped at your existing Reticulum config: that config needs the settings above (or move it aside)"
+    MESH_FAILURE="mesh setup stopped at your existing mesh service config: that config needs the settings above (or move it aside)"
   elif [[ "$rc" -ne 0 ]]; then
     MESH_FAILURE="mesh setup exited with code ${rc}"
   fi
@@ -363,7 +363,7 @@ main() {
     if [[ "$(id -u)" -eq 0 ]]; then
       mesh_pointer " - run it as your normal user, not with sudo"
     elif [[ -t 0 && -t 1 ]]; then
-      read -r -p "Set up the local Reticulum daemon for Coyote mesh now? [y/N] " answer || answer=""
+      read -r -p "Set up the mesh service for Coyote mesh now? [y/N] " answer || answer=""
       case "$answer" in
         y|Y|yes|YES|Yes)
           if ! run_mesh_relay; then

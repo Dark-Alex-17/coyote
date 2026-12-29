@@ -23,7 +23,7 @@ pub(super) async fn register_destination(
         .await
         .map_err(|_| {
             anyhow!(
-                "The mesh transport did not register destination {} in time",
+                "The mesh transport did not register session address {} in time",
                 hash.to_hex_string()
             )
         })?;
@@ -34,12 +34,12 @@ pub(super) async fn register_destination(
             .await
             .is_ok();
         bail!(
-            "The mesh transport registered destination {} but did not attach its announce data in time; {}",
+            "The mesh transport registered session address {} but did not attach the details other sessions see in time; {}",
             hash.to_hex_string(),
             if released {
                 "it was deregistered again"
             } else {
-                "it could not be deregistered either, so the session serves it without announce data"
+                "it could not be deregistered either, so the session serves it without those details"
             }
         );
     }
@@ -302,9 +302,11 @@ impl OwnEntryMarks {
 }
 
 /// What `MeshSlot::open_correlation` files: the question sent to one peer and when its
-/// reply is due. `question` is the raw text; the opener shortens it for display.
+/// reply is due. `question` and `profile` are raw text; the opener shortens them for
+/// display.
 pub(crate) struct CorrelationOpen<'a> {
     pub kind: CorrelationKind,
+    pub sent_by: SentBy,
     pub destination: &'a str,
     pub identity: &'a str,
     pub id: &'a str,
@@ -312,6 +314,7 @@ pub(crate) struct CorrelationOpen<'a> {
     pub question: &'a str,
     pub now: SystemTime,
     pub timeout: Duration,
+    pub profile: Option<&'a str>,
 }
 
 /// How `MeshSlot::send_tracked` puts a message on the wire; `Error` is what the send
@@ -365,7 +368,7 @@ impl SendMode for ForegroundLending {
         out: &OutboundPeer,
     ) -> Result<SendOutcome> {
         runtime
-            .send_peer_lending_reference(to, out, self.first_contact)
+            .send_peer_lending_reference(to, out, self.first_contact, None)
             .await
     }
 }
@@ -386,6 +389,7 @@ pub(crate) enum TrackedOpen<'a> {
 /// remembers `thread`.
 pub(crate) struct TrackedSend<'a> {
     pub open: Option<TrackedOpen<'a>>,
+    pub sent_by: SentBy,
     pub to: &'a str,
     pub out: &'a OutboundPeer,
     pub thread: Option<&'a str>,
@@ -394,37 +398,39 @@ pub(crate) struct TrackedSend<'a> {
 /// The correlated reply that closes a peer's message `id` with a typed refusal:
 /// `budget_exhausted` whatever the budget, `retry_after` how long to wait, and `fields`
 /// naming the reason and repeating the wait for readers of the old shape. A loop-guard
-/// refusal is built `refused`, since it is never sent, and so are profile and parameter
-/// refusals, which no wait cures. The reply inherits `thread`, or names the original as
-/// its own root.
+/// refusal is built `refused` with its wait, since it is never sent. Profile and parameter
+/// refusals are `refused` with no wait at all, in `retry_after` or in `fields`: waiting
+/// does not change the outcome of the same request. The reply inherits `thread`, or names
+/// the original as its own root.
 pub(crate) fn refusal_reply(
     id: &str,
     thread: Option<&str>,
     refusal: &PeerRefusal,
 ) -> Result<OutboundPeer, SendError> {
-    let disposition = match refusal.reason {
-        RefusalReason::LoopGuard | RefusalReason::NoProfile | RefusalReason::InvalidParams => {
-            Disposition::Refused
-        }
+    let retry_after = u32::try_from(refusal.retry_after_secs()).unwrap_or(u32::MAX);
+    let (disposition, retry_after, fields) = match refusal.reason {
+        RefusalReason::NoProfile | RefusalReason::InvalidParams => (
+            Disposition::Refused,
+            None,
+            serde_json::json!({"refusal": refusal.reason.as_str()}),
+        ),
+        RefusalReason::LoopGuard => (Disposition::Refused, Some(retry_after), refusal.fields()),
         RefusalReason::RateLimited
         | RefusalReason::EnvoyBusy
         | RefusalReason::EnvoyStopping
         | RefusalReason::PeerConcurrency
         | RefusalReason::TokenCeiling
         | RefusalReason::CostCeiling
-        | RefusalReason::WorkQueueFull => Disposition::BudgetExhausted,
+        | RefusalReason::WorkQueueFull => (
+            Disposition::BudgetExhausted,
+            Some(retry_after),
+            refusal.fields(),
+        ),
     };
-    let retry_after = u32::try_from(refusal.retry_after_secs()).unwrap_or(u32::MAX);
     let text = refusal.reason.peer_text(refusal.window);
-    OutboundPeer::new(
-        PeerKind::Reply,
-        text,
-        None,
-        Some(id),
-        Some(refusal.fields()),
-    )?
-    .with_thread(Some(thread.unwrap_or(id).to_string()))
-    .map(|out| out.with_disposition(disposition, Some(retry_after)))
+    OutboundPeer::new(PeerKind::Reply, text, None, Some(id), Some(fields))?
+        .with_thread(Some(thread.unwrap_or(id).to_string()))
+        .map(|out| out.with_disposition(disposition, retry_after))
 }
 
 /// Takes `record` out of `store` before anything is sent for it, so two processes
@@ -502,72 +508,6 @@ pub(crate) fn dismiss_held_by_envoy(id: &str) -> anyhow::Error {
         &[],
         &[("id", id)],
     ))
-}
-
-#[cfg(test)]
-mod held_and_declined_quoting_tests {
-    use super::*;
-    use crate::config::CommandPrefix;
-    use crate::render::{MeshVerbError, command_error_text};
-
-    fn shown(err: anyhow::Error, prefix: CommandPrefix) -> String {
-        command_error_text(&MeshVerbError::wrap(err), prefix)
-    }
-
-    /// A send that failed with a sentence quoting the peer's `.vault`.
-    fn send_failure() -> anyhow::Error {
-        QuotingError::wrap(
-            NoticeText::default()
-                .frame("No path to ")
-                .peer(".vault")
-                .frame(" is known; `.mesh people list` lists what this node has heard from"),
-        )
-    }
-
-    #[test]
-    fn under_dot_the_hold_and_decline_errors_read_as_they_did() {
-        assert_eq!(
-            shown(answer_held_by_envoy(".vault"), CommandPrefix::Dot),
-            "Error: `.vault` is being answered by the envoy right now, so no file can go with an answer yet; answer without `--attach`, or wait for its hold to lapse, then .mesh envoy answer .vault --attach <path>."
-        );
-        let declined = decline_not_told(".session", ".vault", &send_failure());
-        assert_eq!(
-            declined.to_string(),
-            "Could not tell .session that you declined (No path to .vault is known; `.mesh people list` lists what this node has heard from); .vault stays pending. Retry, or remove it without a message with .mesh envoy dismiss .vault --silent."
-        );
-        assert_eq!(
-            shown(declined, CommandPrefix::Dot),
-            format!(
-                "Error: {}",
-                decline_not_told(".session", ".vault", &send_failure())
-            )
-        );
-    }
-
-    #[test]
-    fn under_slash_the_hold_and_decline_errors_keep_peer_text_and_slash_their_hints() {
-        assert_eq!(
-            shown(answer_held_by_envoy(".vault"), CommandPrefix::Slash),
-            "Error: `.vault` is being answered by the envoy right now, so no file can go with an answer yet; answer without `--attach`, or wait for its hold to lapse, then /mesh envoy answer .vault --attach <path>."
-        );
-        assert_eq!(
-            shown(
-                decline_not_told(".session", ".vault", &send_failure()),
-                CommandPrefix::Slash
-            ),
-            "Error: Could not tell .session that you declined (No path to .vault is known; `/mesh people list` lists what this node has heard from); .vault stays pending. Retry, or remove it without a message with /mesh envoy dismiss .vault --silent."
-        );
-    }
-
-    #[test]
-    fn a_decline_keeps_each_link_of_an_unquoted_send_failure() {
-        let err =
-            anyhow!("`.mesh people list` shows when it was last heard").context("The link failed");
-        assert_eq!(
-            shown(decline_not_told("Tia", "p1", &err), CommandPrefix::Slash),
-            "Error: Could not tell Tia that you declined (The link failed: `/mesh people list` shows when it was last heard); p1 stays pending. Retry, or remove it without a message with /mesh envoy dismiss p1 --silent."
-        );
-    }
 }
 
 /// What `mesh.message.received` and `mesh.bulletin.received` say about a message, taken
@@ -722,81 +662,155 @@ fn refusal_phrase(reason: RefusalReason, path: RefusalPath) -> &'static str {
     use RefusalPath::{Filed, Link, Task};
     match (reason, path) {
         (RefusalReason::WorkQueueFull, Task(StoreAndForward)) => {
-            "a task was refused, the work queue is full; arrived store-and-forward, the sender is told once per window"
+            "a task was refused, the work queue is full; arrived through a mailbox server, the sender is told once per window"
         }
         (RefusalReason::WorkQueueFull, Task(Direct)) => {
             "a task was refused, the work queue is full; the sender is told by reply"
         }
         (RefusalReason::NoProfile, Task(StoreAndForward)) => {
-            "a task named a profile it may not use; arrived store-and-forward, the sender is told once per window"
+            "a task named a profile it may not use; arrived through a mailbox server, the sender is told once per window"
         }
         (RefusalReason::NoProfile, Task(Direct)) => {
             "a task named a profile it may not use; the sender is told by reply"
         }
         (RefusalReason::InvalidParams, Task(StoreAndForward)) => {
-            "a task sent parameters the profile does not accept; arrived store-and-forward, the sender is told once per window"
+            "a task sent parameters the profile does not accept; arrived through a mailbox server, the sender is told once per window"
         }
         (RefusalReason::InvalidParams, Task(Direct)) => {
             "a task sent parameters the profile does not accept; the sender is told by reply"
         }
         (RefusalReason::TokenCeiling, Task(StoreAndForward)) => {
-            "a task was refused, over its daily token ceiling; arrived store-and-forward, the sender is told once per window"
+            "a task was refused, over its daily token ceiling; arrived through a mailbox server, the sender is told once per window"
         }
         (RefusalReason::TokenCeiling, Task(Direct)) => {
             "a task was refused, over its daily token ceiling; the sender is told by reply"
         }
         (RefusalReason::CostCeiling, Task(StoreAndForward)) => {
-            "a task was refused, over its daily cost ceiling; arrived store-and-forward, the sender is told once per window"
+            "a task was refused, over its daily cost ceiling; arrived through a mailbox server, the sender is told once per window"
         }
         (RefusalReason::CostCeiling, Task(Direct)) => {
             "a task was refused, over its daily cost ceiling; the sender is told by reply"
         }
         (_, Task(StoreAndForward)) => {
-            "a task was refused; arrived store-and-forward, the sender is told once per window"
+            "a task was refused; arrived through a mailbox server, the sender is told once per window"
         }
         (_, Task(Direct)) => "a task was refused; the sender is told by reply",
         (RefusalReason::RateLimited, Filed(PeerVia::StoreAndForward)) => {
-            "over the hourly message limit; arrived store-and-forward, the sender is told once an hour"
+            "over the hourly message limit; arrived through a mailbox server, the sender is told once an hour"
         }
-        (RefusalReason::RateLimited, Link) => "over the hourly message limit, refused on its link",
+        (RefusalReason::RateLimited, Link) => {
+            "over the hourly message limit, refused on its connection"
+        }
         (RefusalReason::RateLimited, Filed(PeerVia::Direct)) => {
             "over the hourly message limit, filed in the inbox"
         }
-        (RefusalReason::EnvoyBusy, Link) => "the envoy queue is full, refused on its link",
+        (RefusalReason::EnvoyBusy, Link) => "the envoy queue is full, refused on its connection",
         (RefusalReason::EnvoyBusy, Filed(_)) => "the envoy queue is full, filed in the inbox",
-        (RefusalReason::EnvoyStopping, Link) => "the envoy is stopping, refused on its link",
+        (RefusalReason::EnvoyStopping, Link) => "the envoy is stopping, refused on its connection",
         (RefusalReason::EnvoyStopping, Filed(_)) => "the envoy is stopping, filed in the inbox",
         (RefusalReason::PeerConcurrency, Link) => {
-            "already has a message with the envoy, refused on its link"
+            "already has a message with the envoy, refused on its connection"
         }
         (RefusalReason::PeerConcurrency, Filed(_)) => {
             "already has a message with the envoy, filed in the inbox"
         }
-        (RefusalReason::TokenCeiling, Link) => "over its hourly token ceiling, refused on its link",
+        (RefusalReason::TokenCeiling, Link) => {
+            "over its hourly token ceiling, refused on its connection"
+        }
         (RefusalReason::TokenCeiling, Filed(_)) => {
             "over its hourly token ceiling, filed in the inbox"
         }
-        (RefusalReason::CostCeiling, Link) => "over its hourly cost ceiling, refused on its link",
+        (RefusalReason::CostCeiling, Link) => {
+            "over its hourly cost ceiling, refused on its connection"
+        }
         (RefusalReason::CostCeiling, Filed(_)) => {
             "over its hourly cost ceiling, filed in the inbox"
         }
         (RefusalReason::LoopGuard, Link) => {
-            "sent a reply the envoy will not answer, refused on its link"
+            "sent a reply the envoy will not answer, refused on its connection"
         }
         (RefusalReason::LoopGuard, Filed(_)) => {
             "sent a reply the envoy will not answer, filed in the inbox"
         }
-        (RefusalReason::WorkQueueFull, Link) => "the work queue is full, refused on its link",
+        (RefusalReason::WorkQueueFull, Link) => "the work queue is full, refused on its connection",
         (RefusalReason::WorkQueueFull, Filed(_)) => "the work queue is full, filed in the inbox",
-        (RefusalReason::NoProfile, Link) => "named a profile it may not use, refused on its link",
+        (RefusalReason::NoProfile, Link) => {
+            "named a profile it may not use, refused on its connection"
+        }
         (RefusalReason::NoProfile, Filed(_)) => {
             "named a profile it may not use, filed in the inbox"
         }
         (RefusalReason::InvalidParams, Link) => {
-            "sent parameters the profile does not accept, refused on its link"
+            "sent parameters the profile does not accept, refused on its connection"
         }
         (RefusalReason::InvalidParams, Filed(_)) => {
             "sent parameters the profile does not accept, filed in the inbox"
         }
+    }
+}
+
+#[cfg(test)]
+mod held_and_declined_quoting_tests {
+    use super::*;
+    use crate::config::CommandPrefix;
+    use crate::mesh::notify::{MeshVerbError, command_error_text};
+
+    fn shown(err: anyhow::Error, prefix: CommandPrefix) -> String {
+        command_error_text(&MeshVerbError::wrap(err), prefix)
+    }
+
+    /// A send that failed with a sentence quoting the peer's `.vault`.
+    fn send_failure() -> anyhow::Error {
+        QuotingError::wrap(
+            NoticeText::default()
+                .frame("No path to ")
+                .peer(".vault")
+                .frame(" is known; `.mesh people list` lists what this node has heard from"),
+        )
+    }
+
+    #[test]
+    fn under_dot_the_hold_and_decline_errors_read_as_they_did() {
+        assert_eq!(
+            shown(answer_held_by_envoy(".vault"), CommandPrefix::Dot),
+            "Error: `.vault` is being answered by the envoy right now, so no file can go with an answer yet; answer without `--attach`, or wait for its hold to lapse, then .mesh envoy answer .vault --attach <path>."
+        );
+        let declined = decline_not_told(".session", ".vault", &send_failure());
+        assert_eq!(
+            declined.to_string(),
+            "Could not tell .session that you declined (No path to .vault is known; `.mesh people list` lists what this node has heard from); .vault stays pending. Retry, or remove it without a message with .mesh envoy dismiss .vault --silent."
+        );
+        assert_eq!(
+            shown(declined, CommandPrefix::Dot),
+            format!(
+                "Error: {}",
+                decline_not_told(".session", ".vault", &send_failure())
+            )
+        );
+    }
+
+    #[test]
+    fn under_slash_the_hold_and_decline_errors_keep_peer_text_and_slash_their_hints() {
+        assert_eq!(
+            shown(answer_held_by_envoy(".vault"), CommandPrefix::Slash),
+            "Error: `.vault` is being answered by the envoy right now, so no file can go with an answer yet; answer without `--attach`, or wait for its hold to lapse, then /mesh envoy answer .vault --attach <path>."
+        );
+        assert_eq!(
+            shown(
+                decline_not_told(".session", ".vault", &send_failure()),
+                CommandPrefix::Slash
+            ),
+            "Error: Could not tell .session that you declined (No path to .vault is known; `/mesh people list` lists what this node has heard from); .vault stays pending. Retry, or remove it without a message with /mesh envoy dismiss .vault --silent."
+        );
+    }
+
+    #[test]
+    fn a_decline_keeps_each_link_of_an_unquoted_send_failure() {
+        let err =
+            anyhow!("`.mesh people list` shows when it was last heard").context("The link failed");
+        assert_eq!(
+            shown(decline_not_told("Tia", "p1", &err), CommandPrefix::Slash),
+            "Error: Could not tell Tia that you declined (The link failed: `/mesh people list` shows when it was last heard); p1 stays pending. Retry, or remove it without a message with /mesh envoy dismiss p1 --silent."
+        );
     }
 }

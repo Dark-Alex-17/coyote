@@ -119,7 +119,7 @@ fn a_rerun_over_an_earlier_rnsd_cmd_adds_rnstatus_cmd_and_names_it() {
     );
     assert!(
         run.stdout.contains(&format!(
-            "Diagnostics: '{}' attaches to the shared instance and lists its interfaces; run it in Windows Terminal",
+            "Diagnostics: '{}' shows the mesh service and what it is connected to; run it in Windows Terminal",
             shim.display()
         )),
         "{transcript}"
@@ -137,7 +137,7 @@ fn without_an_rnstatus_exe_no_shim_is_written_and_diagnostics_names_plain_rnstat
     );
     assert!(
         run.stdout.contains(
-            "Diagnostics: 'rnstatus' attaches to the shared instance and lists its interfaces; run it in Windows Terminal"
+            "Diagnostics: 'rnstatus' shows the mesh service and what it is connected to; run it in Windows Terminal"
         ),
         "{transcript}"
     );

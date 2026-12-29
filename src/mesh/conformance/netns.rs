@@ -372,7 +372,6 @@ impl Supervised {
         }
     }
 
-    /// Whether the program has exited within `timeout`.
     fn exited_within(&mut self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {

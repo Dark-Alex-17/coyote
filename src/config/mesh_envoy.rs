@@ -25,7 +25,7 @@ use crate::mesh::brief::{Brief, SESSION_LABEL, USER_LABEL};
 use crate::mesh::envoy::{EnvoyJob, EnvoySink, fence_peer_text};
 use crate::mesh::envoy_sessions::{EnvoyMemoryError, EnvoyRole, EnvoySessions, EnvoyTurn};
 use crate::mesh::events::MeshEvent;
-use crate::mesh::idle::{IdleNotify, Origin};
+use crate::mesh::idle::{IdleNotify, NoticeOrigin};
 use crate::mesh::inbox::inbox_relative;
 use crate::mesh::limits::{PeerRefusal, RefusalReason};
 use crate::mesh::message::{
@@ -148,8 +148,8 @@ pub(crate) fn compose_envoy_input(
 /// resumed thread is told its remembered turns are earlier answers and the brief is
 /// current as of `snapshot_at`, the capture it was reassembled from, which a progress
 /// point inside a turn keeps newer than the digest. A fresh run with a fresh digest or
-/// none gets nothing, so its prompt is the one it had before thread memory existed. The
-/// resumed notes contain the fresh ones.
+/// none gets nothing, so its prompt is the same as with the memory off. The resumed
+/// notes contain the fresh ones.
 fn handoff_age_notes(
     resumed: bool,
     brief: Option<&Brief>,
@@ -1273,7 +1273,7 @@ impl EnvoyRunner {
         app.mesh.push_idle_escalation(
             IdleNotify {
                 source: Source::Message,
-                origin: Origin::Peer(short(&message.source_identity).to_string()),
+                origin: NoticeOrigin::Peer(short(&message.source_identity).to_string()),
                 text: line,
                 model_note: None,
                 progress: false,
@@ -1305,7 +1305,11 @@ impl EnvoyRunner {
         let unsent = match (app.mesh.get(), escalated_notice(message)) {
             (Some(runtime), Ok(out)) => {
                 let sent = bounded_send(
-                    runtime.send_peer(&message.source_destination, &out),
+                    runtime.send_peer_reply(
+                        &message.source_destination,
+                        &message.source_identity,
+                        &out,
+                    ),
                     bound.cancel,
                     bound.remaining,
                 )
@@ -1340,7 +1344,7 @@ impl EnvoyRunner {
         app.mesh.push_idle(IdleNotify {
             source: Source::Message,
             progress: false,
-            origin: Origin::Peer(short(&message.source_identity).to_string()),
+            origin: NoticeOrigin::Peer(short(&message.source_identity).to_string()),
             text: NoticeText::default()
                 .frame("the envoy could not tell ")
                 .peer(app.mesh.sender(message))
@@ -1433,7 +1437,7 @@ impl EnvoyRunner {
                 envoy_reply(&outcome, human_answer.as_deref(), reply_text, &message),
             ) {
                 (Some(runtime), Ok(out)) => runtime
-                    .send_peer(&message.source_destination, &out)
+                    .send_peer_reply(&message.source_destination, &message.source_identity, &out)
                     .await
                     .err()
                     .map(|err| (err.to_string(), err.log_text())),
@@ -1457,7 +1461,7 @@ impl EnvoyRunner {
             let line = IdleNotify {
                 source: Source::Message,
                 progress: false,
-                origin: Origin::Peer(short(&message.source_identity).to_string()),
+                origin: NoticeOrigin::Peer(short(&message.source_identity).to_string()),
                 text: NoticeText::default()
                     .frame("the envoy's reply to ")
                     .peer(app.mesh.sender(&message))
@@ -2036,7 +2040,7 @@ mod tests {
     #[cfg(unix)]
     use crate::mesh::test_support::{
         PeerStub, StartedRuntime, TransportRelay, closed_port, started_runtime_on,
-        started_runtime_on_with, wait_for_peer, wait_past_the_second_of,
+        started_runtime_on_with, started_session_of, wait_for_peer, wait_past_the_second_of,
     };
     use crate::mesh::{destination_address, hex_lower};
     use crate::supervisor::mailbox::EnvelopePayload;
@@ -2177,6 +2181,17 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    /// Whether every run for the sender `identity` (hex) has given its reservation
+    /// back. A run posts its reply before it drops the reservation, so a test that
+    /// sends that sender's next job waits for both, or the job is refused as a second
+    /// run in flight.
+    fn slot_back(app: &AppState, identity: &str) -> bool {
+        app.mesh
+            .limits()
+            .window_of(identity, Instant::now())
+            .is_none_or(|window| window.in_flight == 0)
     }
 
     fn peer_of(envelope: &crate::supervisor::mailbox::Envelope) -> &PeerMessage {
@@ -5197,7 +5212,7 @@ mod tests {
         assert_eq!(pushed[expired_at].source, Source::Message);
         assert_eq!(
             pushed[expired_at].origin,
-            Origin::Peer(short(&hex_lower(&[0xef; 16])).to_string()),
+            NoticeOrigin::Peer(short(&hex_lower(&[0xef; 16])).to_string()),
             "keyed on the expired row's own asker"
         );
         let advertised_at = pushed
@@ -5566,7 +5581,7 @@ mod tests {
         let a_dest8 = short(&a_destination);
         assert_eq!(
             idle.count(&format!(
-                "{a8} / {a_dest8}: already has a message with the envoy, refused on its link; further peer_concurrency refusals from this session are folded for the hour"
+                "{a8} / {a_dest8}: already has a message with the envoy, refused on its connection; further peer_concurrency refusals from this session are folded for the hour"
             )),
             1,
             "{:?}",
@@ -5602,7 +5617,7 @@ mod tests {
         );
         assert_eq!(
             idle.count(&format!(
-                "{a8} / {a_dest8}: over the hourly message limit; arrived store-and-forward, the sender is told once an hour; further rate_limited refusals from this session are folded for the hour"
+                "{a8} / {a_dest8}: over the hourly message limit; arrived through a mailbox server, the sender is told once an hour; further rate_limited refusals from this session are folded for the hour"
             )),
             1,
             "{:?}",
@@ -7783,7 +7798,7 @@ mod tests {
         );
         assert_eq!(
             idle.count(&format!(
-                "{} / {}: over the hourly message limit; arrived store-and-forward, the sender is told once an hour; further rate_limited refusals from this session are folded for the hour",
+                "{} / {}: over the hourly message limit; arrived through a mailbox server, the sender is told once an hour; further rate_limited refusals from this session are folded for the hour",
                 short(&identity),
                 short(&to)
             )),
@@ -9874,8 +9889,6 @@ mod tests {
         }
 
         async fn start_through(tag: &str, app_b: Arc<AppState>, relay: TransportRelay) -> Self {
-            use crate::config::WorkingMode;
-            use crate::function::mesh::mesh_function_declarations;
             use crate::mesh::trust::TrustOptions;
 
             let a = started_runtime_on(&format!("{tag}-a"), relay.port).await;
@@ -9908,20 +9921,59 @@ mod tests {
             // Each grant can start a card fetch toward the other node; wait it out on both sides.
             wait_for_peer(&a.runtime, &to_b).await;
             wait_for_peer(&b.runtime, &to_a).await;
-            let mut ctx = RequestContext::new(app_a, WorkingMode::Cmd);
+            Self {
+                relay,
+                a,
+                b,
+                ctx: Self::model_ctx(app_a),
+                app_b,
+                to_b,
+            }
+        }
+
+        /// Node B runs on a copy of A's identity, so the self-trust seed each start writes
+        /// trusts the other session with no trust command. Once they have met, B's row
+        /// for A ages out as it would after `PEER_TTL`, and the relay rebroadcasts no
+        /// announce again, so B holds no row for A while A holds B's.
+        async fn start_own_session_unheard_by_b(tag: &str, app_b: Arc<AppState>) -> Self {
+            use crate::mesh::PEER_TTL;
+
+            let relay = TransportRelay::start_on_with_retries(closed_port().await, 0).await;
+            let a = started_runtime_on(&format!("{tag}-a"), relay.port).await;
+            let b = started_session_of(&format!("{tag}-b"), relay.port, &a, |_| {}).await;
+            let app_a = test_app();
+            app_a.mesh.install(a.runtime.clone()).unwrap();
+            app_b.mesh.install(b.runtime.clone()).unwrap();
+            let to_a = a.runtime.current_destination_hash();
+            let to_b = b.runtime.current_destination_hash();
+            wait_for_peer(&a.runtime, &to_b).await;
+            wait_for_peer(&b.runtime, &to_a).await;
+            assert_eq!(
+                b.runtime.peers().sweep(SystemTime::now() + PEER_TTL),
+                std::slice::from_ref(&to_a)
+            );
+            assert!(b.runtime.peers().get(&to_a).is_none());
+            Self {
+                relay,
+                a,
+                b,
+                ctx: Self::model_ctx(app_a),
+                app_b,
+                to_b,
+            }
+        }
+
+        fn model_ctx(app: Arc<AppState>) -> RequestContext {
+            use crate::config::WorkingMode;
+            use crate::function::mesh::mesh_function_declarations;
+
+            let mut ctx = RequestContext::new(app, WorkingMode::Cmd);
             ctx.declared_function_names.extend(
                 mesh_function_declarations()
                     .into_iter()
                     .map(|declaration| declaration.name),
             );
-            Self {
-                relay,
-                a,
-                b,
-                ctx,
-                app_b,
-                to_b,
-            }
+            ctx
         }
 
         async fn tool(&mut self, action: &str, args: serde_json::Value) -> serde_json::Value {
@@ -10665,6 +10717,43 @@ mod tests {
         source.remove_dir();
     }
 
+    /// Two sessions of one user, trusted to each other only by the self-trust seed, and
+    /// the answering node B holds no row for the asker A. The envoy's answer still
+    /// reaches A: admitting the ask proved A's identity, so B asks the network for A and
+    /// replies.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn the_envoy_answer_reaches_an_own_session_the_answerer_has_no_row_for() {
+        let _cfg = TestConfigDirGuard::new("mesh-envoy-two-nodes-own-unheard");
+        let (source, _source) = stub_envoy_source();
+        let app_b = app_holding_for(60);
+        let mut peer =
+            AskingPeer::start_own_session_unheard_by_b("two-nodes-own-unheard", Arc::clone(&app_b))
+                .await;
+        let runner = EnvoyRunner::start_with(
+            Arc::clone(&app_b),
+            drive_of(|_, _, _| async move { Ok("four".to_string()) }),
+        );
+        runner.attach();
+
+        let id = peer.ask("what is 2+2?").await;
+        let replied = peer.collect(&id, 20).await;
+        assert_collected(&replied, &id, &peer.to_b, "answered", "four");
+        assert!(
+            peer.b
+                .runtime
+                .peers()
+                .get(&peer.a.runtime.current_destination_hash())
+                .is_some(),
+            "the reply's path request filed A's row on B"
+        );
+
+        runner.stop().await;
+        peer.stop().await;
+        source.remove_dir();
+    }
+
     /// Over two real nodes, `mesh__send` with `kind: "note"` on a question B asked of A
     /// reaches B as an interim note: B's correlation stays open with no answer to take,
     /// nothing is filed on B, B's envoy sees no job, and the note sits in B's inbox as a
@@ -10677,7 +10766,7 @@ mod tests {
         use crate::function::mesh::INTERIM_NOTE_KEEPS_THE_QUESTION_OPEN;
         use crate::mesh::pending::{
             CorrelationKind, DEFAULT_COLLECT_TIMEOUT, PENDING_RECORD_VERSION, PendingRecord,
-            PendingState,
+            PendingState, SentBy,
         };
         use crate::mesh::test_support::RecordingEnvoy;
 
@@ -10714,6 +10803,8 @@ mod tests {
                 state: PendingState::Open,
                 reply: None,
                 kind: CorrelationKind::Ask,
+                profile: None,
+                sent_by: SentBy::Human,
             })
             .unwrap();
 
@@ -10793,7 +10884,7 @@ mod tests {
     async fn the_next_step_after_a_kind_note_works_as_written_with_no_kind_at_all() {
         use crate::mesh::pending::{
             CorrelationKind, DEFAULT_COLLECT_TIMEOUT, PENDING_RECORD_VERSION, PendingRecord,
-            PendingState,
+            PendingState, SentBy,
         };
         use crate::mesh::test_support::RecordingEnvoy;
 
@@ -10829,6 +10920,8 @@ mod tests {
                 state: PendingState::Open,
                 reply: None,
                 kind: CorrelationKind::Ask,
+                profile: None,
+                sent_by: SentBy::Human,
             })
             .unwrap();
 
@@ -11232,8 +11325,8 @@ mod tests {
         source.remove_dir();
     }
 
-    /// No form of the old marker makes a decline: bare, behind markdown or with only
-    /// blanks after it, the text is the answer; only the refuse tool declines.
+    /// No form of a `REFUSED:` marker makes a decline: bare, behind markdown or with
+    /// only blanks after it, the text is the answer; only the refuse tool declines.
     #[test]
     fn the_marker_in_any_form_is_an_answer() {
         for text in [
@@ -11555,9 +11648,10 @@ mod tests {
         .into_iter()
         .enumerate()
         {
+            let identity = job.message.source_identity.clone();
             assert!(runner.accept(job).is_ok());
             wait_until("the reply to land", || {
-                idle.count("envoy replied:") == n + 1
+                idle.count("envoy replied:") == n + 1 && slot_back(&app, &identity)
             })
             .await;
         }
@@ -11635,9 +11729,10 @@ mod tests {
         .into_iter()
         .enumerate()
         {
+            let identity = job.message.source_identity.clone();
             assert!(runner.accept(job).is_ok());
             wait_until("the reply to land", || {
-                idle.count("envoy replied:") == n + 1
+                idle.count("envoy replied:") == n + 1 && slot_back(&app, &identity)
             })
             .await;
         }
@@ -11721,9 +11816,10 @@ mod tests {
             .into_iter()
             .enumerate()
             {
+                let identity = job.message.source_identity.clone();
                 assert!(runner.accept(job).is_ok());
                 wait_until("the reply to land", || {
-                    idle.count("envoy replied:") == n + 1
+                    idle.count("envoy replied:") == n + 1 && slot_back(&app, &identity)
                 })
                 .await;
             }
@@ -11770,9 +11866,10 @@ mod tests {
             .into_iter()
             .enumerate()
             {
+                let identity = job.message.source_identity.clone();
                 assert!(runner.accept(job).is_ok());
                 wait_until("the reply to land", || {
-                    idle.count("envoy replied:") == n + 1
+                    idle.count("envoy replied:") == n + 1 && slot_back(&app, &identity)
                 })
                 .await;
             }
@@ -12434,9 +12531,10 @@ mod tests {
         .into_iter()
         .enumerate()
         {
+            let identity = job.message.source_identity.clone();
             assert!(runner.accept(job).is_ok());
             wait_until("the reply to land", || {
-                idle.count("envoy replied:") == n + 1
+                idle.count("envoy replied:") == n + 1 && slot_back(&app, &identity)
             })
             .await;
         }
@@ -13368,9 +13466,10 @@ mod tests {
         .into_iter()
         .enumerate()
         {
+            let identity = job.message.source_identity.clone();
             assert!(runner.accept(job).is_ok());
             wait_until("the reply to land", || {
-                idle.count("envoy replied:") == n + 1
+                idle.count("envoy replied:") == n + 1 && slot_back(&app, &identity)
             })
             .await;
         }
@@ -13431,9 +13530,10 @@ mod tests {
         .into_iter()
         .enumerate()
         {
+            let identity = job.message.source_identity.clone();
             assert!(runner.accept(job).is_ok());
             wait_until("the reply to land", || {
-                idle.count("envoy replied:") == n + 1
+                idle.count("envoy replied:") == n + 1 && slot_back(&app, &identity)
             })
             .await;
         }
@@ -13500,9 +13600,10 @@ mod tests {
             let idle = RecordingIdleSink::attach(app);
             let runner = EnvoyRunner::start_with(Arc::clone(app), drive);
             for (n, job) in jobs.into_iter().enumerate() {
+                let identity = job.message.source_identity.clone();
                 assert!(runner.accept(job).is_ok());
                 wait_until("the reply to land", || {
-                    idle.count("envoy replied:") == n + 1
+                    idle.count("envoy replied:") == n + 1 && slot_back(app, &identity)
                 })
                 .await;
             }
@@ -13711,9 +13812,10 @@ mod tests {
         .into_iter()
         .enumerate()
         {
+            let identity = job.message.source_identity.clone();
             assert!(runner.accept(job).is_ok());
             wait_until("the reply to land", || {
-                idle.count("envoy replied:") == n + 1
+                idle.count("envoy replied:") == n + 1 && slot_back(&app, &identity)
             })
             .await;
         }
@@ -13775,9 +13877,10 @@ mod tests {
         .into_iter()
         .enumerate()
         {
+            let identity = job.message.source_identity.clone();
             assert!(runner.accept(job).is_ok());
             wait_until("the reply to land", || {
-                idle.count("envoy replied:") == n + 1
+                idle.count("envoy replied:") == n + 1 && slot_back(&app, &identity)
             })
             .await;
         }

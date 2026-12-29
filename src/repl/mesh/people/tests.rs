@@ -1,6 +1,7 @@
 use super::*;
 use crate::config::{CommandPrefix, LivePrefix, live_prefix_override};
 use crate::mesh::test_support::Compatibility;
+use crate::repl::mesh::test_support::fits_a_screen_job;
 use crate::repl::mesh::tests::{
     PEERS_SNAPSHOT, deny_record, fixed_now, key_change_line_of, key_change_lines, knock, peer,
     render_peers, row_separator, snapshot_namer, table_footer, table_header, table_rows,
@@ -37,7 +38,7 @@ fn peers_marks_a_stale_row_and_explains_the_state() {
     assert!(
         render_peers(&[], now)
             .plain()
-            .starts_with("No users or sessions heard yet")
+            .starts_with("No users or sessions seen yet")
     );
     let old = PeerRecord {
         destination_hash: "ef".repeat(16),
@@ -70,7 +71,7 @@ fn peers_marks_a_stale_row_and_explains_the_state() {
             "hops",
             "last seen",
             "state",
-            "hashes"
+            "user ID / address"
         ],
         "{text}"
     );
@@ -84,7 +85,7 @@ fn peers_marks_a_stale_row_and_explains_the_state() {
     assert_eq!(rows[0][4], "5s ago", "{text}");
     assert_eq!(rows[0][5], "", "a current row has no state: {text}");
     assert_eq!(rows[0][6], "cdcdcdcd / abababab", "{text}");
-    let stale = "(stale: no announce for 2 heartbeats; forgotten after about 3 h)";
+    let stale = "(stale: not seen for 2 heartbeats; forgotten after about 3 h)";
     assert_eq!(rows[2][2], "blocked (session)", "{text}");
     assert_eq!(rows[2][4], "2h ago", "{text}");
     assert_eq!(
@@ -216,7 +217,7 @@ fn peers_table_snapshot() {
         super::render_peers(&rows, &snapshot_namer(), now, CommandPrefix::Dot).plain(),
         PEERS_SNAPSHOT.replace(
             "{row separator}",
-            &row_separator(&[12, 16, 11, 6, 11, 163, 21])
+            &row_separator(&[12, 16, 11, 6, 11, 188, 21])
         )
     );
 }
@@ -259,7 +260,7 @@ fn peers_marks_a_superseded_row_by_its_successor() {
         destination_hash: destination.repeat(16),
         ..peer(name, seen_secs_ago, now)
     };
-    let superseded = "(superseded by 12121212: same user announced a new session)";
+    let superseded = "(superseded by 12121212: same user seen on a new session)";
 
     let live = at("ef", Some("Bob"), 40);
     let new = at("12", Some("Bob"), 5);
@@ -516,7 +517,7 @@ fn peers_marks_a_record_whose_instance_was_announced_under_another_identity() {
     let ann = &marks[0];
     assert!(
         ann.starts_with(&format!(
-            "{dest8} key changed: announced under the key of user {} 2m ago",
+            "{dest8} key changed: seen under the key of user {} 2m ago",
             short(&seen_identity)
         )),
         "{text}"
@@ -557,7 +558,7 @@ fn peers_marks_a_record_whose_instance_was_announced_under_another_identity() {
     );
     assert!(
         bob.ends_with(&format!(
-            "then .mesh access trust session <its new session once heard>; otherwise .mesh access block user {seen_identity}; .mesh access unblock session {} lifts the block, .mesh access forget user {} erases the old key, the block on it included",
+            "then .mesh access trust session <its new session once seen>; otherwise .mesh access block user {seen_identity}; .mesh access unblock session {} lifts the block, .mesh access forget user {} erases the old key, the block on it included",
             "ab".repeat(16),
             "cd".repeat(16)
         )),
@@ -649,7 +650,7 @@ fn peers_lists_a_marked_record_after_its_row_aged_out() {
     assert_eq!(marks.len(), 2, "{text}");
     assert!(
         marks[0].starts_with(&format!(
-            "{} key changed: announced under the key of user {} 1h ago; the grant stays with user {}",
+            "{} key changed: seen under the key of user {} 1h ago; the grant stays with user {}",
             short(&old_destination),
             short(&seen_identity),
             short(&bound_identity)
@@ -668,7 +669,7 @@ fn peers_lists_a_marked_record_after_its_row_aged_out() {
     assert!(marks[1].starts_with("66666666 key changed: "), "{text}");
     assert!(
         marks[1].contains(&format!(
-            "then .mesh access trust session <its new session once heard>; otherwise .mesh access block user {seen_identity}; .mesh access revoke "
+            "then .mesh access trust session <its new session once seen>; otherwise .mesh access block user {seen_identity}; .mesh access revoke "
         )),
         "a mark whose successor is not heard still says what to do: {text}"
     );
@@ -755,7 +756,7 @@ fn peers_lists_a_denied_and_marked_unheard_record_once_as_blocked_instance() {
     let mark = key_change_line_of(&text);
     assert!(
         mark.starts_with(&format!(
-            "{} key changed: announced under the key of user {} 2m ago; the old key stays refused under user {}",
+            "{} key changed: seen under the key of user {} 2m ago; the old key stays refused under user {}",
             short(&old_destination),
             short(&seen_identity),
             "88".repeat(4)
@@ -856,7 +857,7 @@ fn peer_detail_covers_a_peer_a_knocker_and_both() {
     )
     .plain();
     assert!(
-        text.starts_with(&format!("session hash: {destination}\n")),
+        text.starts_with(&format!("session address: {destination}\n")),
         "{text}"
     );
     assert!(text.contains("trust: trusted"), "{text}");
@@ -921,10 +922,183 @@ fn peer_detail_covers_a_peer_a_knocker_and_both() {
         now,
     )
     .plain();
-    assert_eq!(text.matches("user hash:").count(), 1, "{text}");
+    assert_eq!(text.matches("user ID:").count(), 1, "{text}");
     assert!(text.contains("name: Ann"), "{text}");
     assert!(
         text.contains("asked to be trusted:") && text.contains("intro: hi"),
         "{text}"
     );
+}
+
+#[test]
+fn the_async_people_cores_fit_a_screen_job() {
+    fits_a_screen_job(|cx| Box::pin(async move { people_list_core(&cx).await }));
+    fits_a_screen_job(|cx| {
+        Box::pin(async move { people_info_core(&cx, &InfoSubject::User(String::new())).await })
+    });
+    fits_a_screen_job(|cx| Box::pin(async move { people_status_core(&cx, "", "").await }));
+    fits_a_screen_job(|cx| Box::pin(async move { people_name_core(&cx, "", None).await }));
+}
+
+#[cfg(unix)]
+mod with_a_node {
+    use super::*;
+    use crate::config::AppState;
+    use crate::mesh::hex_lower;
+    use crate::mesh::test_support::{PeerSighting, started_runtime};
+    use crate::testing::TestConfigDirGuard;
+    use crate::utils::create_abort_signal;
+    use std::future::Future;
+
+    fn run_async<F: Future>(f: F) -> F::Output {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(f)
+    }
+
+    #[test]
+    #[serial]
+    fn a_people_core_prints_nothing_and_returns_its_text() {
+        let _guard = TestConfigDirGuard::new("repl-mesh-people-core-quiet");
+        let _capture = capture::install();
+        run_async(async {
+            let started = started_runtime("repl-mesh-people-core-quiet").await;
+            let app = AppState::test_with(|_| {});
+            app.mesh.install(started.runtime.clone()).unwrap();
+            let abort = create_abort_signal();
+            let cx = CoreCx {
+                app: &app,
+                abort: &abort,
+                prompter: &crate::prompt::ScriptedPrompter::refusing(),
+            };
+            let identity = hex_lower(&[0x3c; 16]);
+
+            let named = people_name_core(&cx, &identity, Some("Zed")).await.unwrap();
+            assert!(capture::lines().is_empty(), "{:?}", capture::lines());
+            assert!(named.warnings.is_empty());
+            assert!(named.text.plain().contains("Zed"), "{}", named.text);
+
+            let cleared = people_name_core(&cx, &identity, None).await.unwrap();
+            assert!(capture::lines().is_empty(), "{:?}", capture::lines());
+            assert!(cleared.warnings.is_empty());
+            assert_ne!(cleared.text, NoticeText::default());
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn session_name_apply_labels_a_session_and_refuses_a_label_another_own_session_has() {
+        let _guard = TestConfigDirGuard::new("repl-mesh-session-name-core");
+        let _capture = capture::install();
+        run_async(async {
+            let started = started_runtime("repl-mesh-session-name-core").await;
+            let runtime = started.runtime.clone();
+            let app = AppState::test_with(|_| {});
+            app.mesh.install(runtime.clone()).unwrap();
+            let abort = create_abort_signal();
+            let cx = CoreCx {
+                app: &app,
+                abort: &abort,
+                prompter: &crate::prompt::ScriptedPrompter::refusing(),
+            };
+            runtime.rename_session("probe");
+            let me = runtime.fingerprint().to_string();
+            let own = runtime.current_destination_hash();
+            assert_eq!(
+                runtime.own_sessions().get(&own).map(String::as_str),
+                Some("probe")
+            );
+            let other = hex_lower(&[0x6d; 16]);
+            let label = |runtime: &MeshRuntime| {
+                runtime
+                    .namer()
+                    .people()
+                    .session(&me, &other)
+                    .map(|alias| alias.text.clone())
+            };
+
+            let labelled = session_name_apply(&cx, &me, &other, Some("build")).unwrap();
+            assert!(capture::lines().is_empty(), "{:?}", capture::lines());
+            assert!(labelled.warnings.is_empty());
+            assert_eq!(label(&runtime).as_deref(), Some("build"));
+
+            let Err(err) = session_name_apply(&cx, &me, &other, Some(" PROBE ")) else {
+                panic!("a label another own session has is refused");
+            };
+            assert_eq!(err.to_string(), NAME_TAKEN);
+            assert_eq!(label(&runtime).as_deref(), Some("build"));
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn people_name_core_refuses_your_own_user_and_stores_nothing() {
+        let _guard = TestConfigDirGuard::new("repl-mesh-people-name-core-self");
+        let _capture = capture::install();
+        run_async(async {
+            let started = started_runtime("repl-mesh-people-name-core-self").await;
+            let runtime = started.runtime.clone();
+            let app = AppState::test_with(|_| {});
+            app.mesh.install(runtime.clone()).unwrap();
+            let abort = create_abort_signal();
+            let cx = CoreCx {
+                app: &app,
+                abort: &abort,
+                prompter: &crate::prompt::ScriptedPrompter::refusing(),
+            };
+            let me = runtime.fingerprint().to_string();
+
+            assert!(people_name_core(&cx, &me, Some("Zed")).await.is_err());
+            assert!(capture::lines().is_empty(), "{:?}", capture::lines());
+            assert!(runtime.namer().people().person(&me).is_none());
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn info_core_returns_an_unreadable_knock_cache_as_a_warning() {
+        let _guard = TestConfigDirGuard::new("repl-mesh-people-core-knocks");
+        let _capture = capture::install();
+        run_async(async {
+            let started = started_runtime("repl-mesh-people-core-knocks").await;
+            let app = AppState::test_with(|_| {});
+            app.mesh.install(started.runtime.clone()).unwrap();
+            let abort = create_abort_signal();
+            let cx = CoreCx {
+                app: &app,
+                abort: &abort,
+                prompter: &crate::prompt::ScriptedPrompter::refusing(),
+            };
+            let known = hex_lower(&[0x5a; 16]);
+            started.runtime.peers().observe(
+                PeerSighting {
+                    destination_hash: known.clone(),
+                    identity_hash: hex_lower(&[0x5b; 16]),
+                    name_hash: String::new(),
+                    public_key: None,
+                    display_name: Some("Kay".to_string()),
+                    protocol_version: 1,
+                },
+                SystemTime::now(),
+            );
+            let cache_path = started.runtime.knock_gate().cache().path().to_path_buf();
+            std::fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
+            std::fs::write(&cache_path, "{this is not a knock record\n").unwrap();
+
+            let outcome = people_info_core(&cx, &InfoSubject::Session(known.clone()))
+                .await
+                .unwrap();
+            assert!(capture::lines().is_empty(), "{:?}", capture::lines());
+            assert!(outcome.text.plain().contains(&known), "{}", outcome.text);
+            assert_eq!(outcome.warnings.len(), 1, "{:?}", outcome.warnings);
+            assert!(
+                !outcome.text.plain().contains(&outcome.warnings[0].plain()),
+                "{}",
+                outcome.text
+            );
+        });
+    }
 }

@@ -40,7 +40,7 @@ function Get-MeshCommand {
 }
 
 function Write-MeshPointer([string]$Suffix = '') {
-  Write-Info "Coyote mesh needs a local Reticulum daemon; set it up any time with: $(Get-MeshCommand)   (or re-run this installer with -WithMesh)$Suffix"
+  Write-Info "Coyote mesh needs the mesh service on this machine; set it up any time with: $(Get-MeshCommand)   (or re-run this installer with -WithMesh)$Suffix"
 }
 
 function Test-OwnedByMe([string]$Path) {
@@ -122,7 +122,7 @@ function Invoke-MeshRelay {
   }
   if ($rc -eq 2 -and ($errors -join "`n").Contains('so this rnsd would not serve Coyote')) {
     $script:MeshConfigGap = $true
-    $script:MeshFailure = 'mesh setup stopped at your existing Reticulum config: that config needs the settings above (or move it aside)'
+    $script:MeshFailure = 'mesh setup stopped at your existing mesh service config: that config needs the settings above (or move it aside)'
   }
   if ($rc -ne 0 -and -not $script:MeshFailure) { $script:MeshFailure = "mesh setup exited with code $rc" }
   $script:MeshRc = $rc
@@ -352,7 +352,7 @@ try {
     if ($isAdmin) {
       Write-MeshPointer ' - run it as your normal user, not as Administrator'
     } elseif ([Environment]::UserInteractive -and -not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected -and -not $env:CI) {
-      $choice = $Host.UI.PromptForChoice('Coyote mesh', 'Set up the local Reticulum daemon for Coyote mesh now?', @('&Yes', '&No'), 1)
+      $choice = $Host.UI.PromptForChoice('Coyote mesh', 'Set up the mesh service for Coyote mesh now?', @('&Yes', '&No'), 1)
       if ($choice -eq 0) {
         Invoke-MeshRelay
         if ($script:MeshRc -ne 0) {

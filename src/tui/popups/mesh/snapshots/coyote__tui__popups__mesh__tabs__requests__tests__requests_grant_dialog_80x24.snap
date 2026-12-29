@@ -1,0 +1,28 @@
+---
+source: src/tui/popups/mesh/tabs/requests.rs
+expression: harness.draw()
+---
+"> ┌ Grant Bea's request? ────────────────────────────────────────────────────┐  "
+"  │ laptop (Bea) asks for 2 paths: docs/plan.md, docs/rollout.md. It's all   │  "
+"I │ or nothing: to give fewer, refuse and let Bea ask again.                 │  "
+"  │                                                                          │  "
+"P │  1  Once, for 30 minutes                                       --for 30m │  "
+"• │▸ 2  Once, for 2 hours                                           --for 2h │  "
+"• │  3  Once, for 1 day                                             --for 1d │  "
+"  │  4  Once, for another length…                          --for <up to 30d> │  "
+"  │  5  Always, in this workspace's share list        --standing --workspace │  "
+"  │  6  Always, in your global share list                --standing --global │  "
+"R │  7  Refuse                                         .mesh files refuse fr │  "
+"  │ ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄ │  "
+"  │ Same as .mesh files grant fr --for 2h                                    │  "
+"  └ ↑↓ choose  Enter select  c command to composer  Esc cancel ──────────────┘  "
+" └ ↑↓ scroll  d details  Esc back to the list ────────────────────────────────┘ "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"Alt+M = close mesh  ? = keys  Alt+A = notifications                             "
+"───────────────────────────────────────────────────────────────────── your turn "
+" Type a prompt or a .command; Enter sends                                       "
+"                                                                                "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"openai:test-model . no session . agents 0 . jobs 0                              "

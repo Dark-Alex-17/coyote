@@ -855,20 +855,20 @@ fn under_no_color_a_selection_is_reversed() {
 }
 
 #[test]
-fn the_footer_names_no_mouse_mode_and_alt_m_toggles_the_rich_view() {
+fn the_footer_names_no_mouse_mode_and_alt_u_toggles_the_rich_view() {
     let mut harness = Harness::standalone(80, 24);
-    assert_eq!(harness.app.handle_key(alt_char('m')), None);
+    assert_eq!(harness.app.handle_key(alt_char('u')), None);
     assert!(!harness.app.renderer.rich);
     harness.app.handle_key(ctrl(KeyCode::Char('t')));
-    assert_eq!(harness.app.handle_key(alt_char('m')), None);
+    assert_eq!(harness.app.handle_key(alt_char('u')), None);
     assert!(
         !harness.app.renderer.rich,
-        "the transcript view keeps Alt+M"
+        "the transcript view keeps Alt+U"
     );
     harness
         .app
         .handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-    harness.app.handle_key(alt_char('m'));
+    harness.app.handle_key(alt_char('u'));
     assert!(harness.app.renderer.rich);
     let frame = harness.draw();
     assert!(!frame.contains("mouse"), "{frame}");

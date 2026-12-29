@@ -52,7 +52,7 @@ use crate::mesh::peers::{
 };
 use crate::mesh::pending::{
     CorrelationKind, INBOUND_RECORD_VERSION, InboundKind, InboundRecord, PENDING_RECORD_VERSION,
-    PendingRecord, PendingState,
+    PendingRecord, PendingState, SentBy,
 };
 use crate::mesh::propagation::{
     MAX_ACCEPTED_STAMP_COST, OutboundMessage, PropagationError, PropagationNode,
@@ -4253,6 +4253,8 @@ fn code_vectors() -> Vec<Vector> {
                         state: PendingState::Open,
                         reply: None,
                         kind: CorrelationKind::Ask,
+                        profile: None,
+                        sent_by: SentBy::Human,
                     },
                 )?;
                 refuses_an_unknown_key(
@@ -11005,6 +11007,8 @@ fn question(id: &str, thread: &str) -> PendingRecord {
         state: PendingState::Open,
         reply: None,
         kind: CorrelationKind::Ask,
+        profile: None,
+        sent_by: SentBy::Human,
     }
 }
 
@@ -11805,14 +11809,17 @@ fn disp_vectors() -> Vec<Vector> {
             "capacity-refusal-reply-carries-disposition-retry-after-and-fields",
             Kind::Valid,
             Case::Custom(|| {
-                for reason in RefusalReason::ALL {
+                for reason in RefusalReason::ALL.into_iter().filter(|reason| {
+                    !matches!(
+                        reason,
+                        RefusalReason::NoProfile | RefusalReason::InvalidParams
+                    )
+                }) {
                     let refusal = PeerRefusal::capacity(reason);
                     let out = refusal_reply("q-1", Some("t-1"), &refusal)
                         .map_err(|err| err.to_string())?;
                     let expected = match reason {
-                        RefusalReason::LoopGuard
-                        | RefusalReason::NoProfile
-                        | RefusalReason::InvalidParams => Disposition::Refused,
+                        RefusalReason::LoopGuard => Disposition::Refused,
                         _ => Disposition::BudgetExhausted,
                     };
                     let name = reason.as_str();
@@ -11848,6 +11855,34 @@ fn disp_vectors() -> Vec<Vector> {
                     rooted.thread.as_deref(),
                     Some("q-1"),
                 )
+            }),
+        ),
+        row(
+            "profile-and-parameter-refusal-reply-carries-no-retry-after",
+            Kind::Valid,
+            Case::Custom(|| {
+                for reason in [RefusalReason::NoProfile, RefusalReason::InvalidParams] {
+                    let out = refusal_reply("q-1", Some("t-1"), &PeerRefusal::capacity(reason))
+                        .map_err(|err| err.to_string())?;
+                    let name = reason.as_str();
+                    same(
+                        &format!("{name}: disposition"),
+                        out.disposition,
+                        Some(Disposition::Refused),
+                    )?;
+                    same(&format!("{name}: no retry_after"), out.retry_after, None)?;
+                    same(
+                        &format!("{name}: fields name the refusal and no wait"),
+                        out.fields,
+                        Some(serde_json::json!({ "refusal": name })),
+                    )?;
+                    same(
+                        &format!("{name}: a reply in the question's thread"),
+                        (out.kind, out.in_reply_to.as_deref(), out.thread.as_deref()),
+                        (PeerKind::Reply, Some("q-1"), Some("t-1")),
+                    )?;
+                }
+                Ok(())
             }),
         ),
         row(
