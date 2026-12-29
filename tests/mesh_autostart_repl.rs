@@ -199,6 +199,23 @@ impl Probe {
         self
     }
 
+    /// Flips the fixture's `function_calling_support: true` to `false`, the setting
+    /// config validation refuses beside `mesh.enabled: true`.
+    fn without_function_calling(self) -> Self {
+        let path = self.config_dir.join("config.yaml");
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("function_calling_support: true\n"), "{text}");
+        fs::write(
+            &path,
+            text.replace(
+                "function_calling_support: true\n",
+                "function_calling_support: false\n",
+            ),
+        )
+        .unwrap();
+        self
+    }
+
     /// The rnsd config dir a probe's binary reads in place of the developer's.
     fn rnsd_config_dir(&self) -> PathBuf {
         self.temp_root.join("rnsd-config")
@@ -1069,7 +1086,7 @@ fn no_mesh_skips_the_autostart_and_a_typed_mesh_on_still_joins() {
 
 /// `--no-mesh` holds across a context rebuilt mid-run: no refusal at start without a
 /// session, `.agent plain a` enters a session without joining, and after `.exit agent`
-/// the next `.session b` does not join either.
+/// the next `.session b` does not join either until a typed `.mesh on`.
 #[test]
 fn no_mesh_holds_across_an_agent_session_and_its_exit() {
     let relay = SilentRelay::start();
@@ -1111,14 +1128,22 @@ fn no_mesh_holds_across_an_agent_session_and_its_exit() {
         MESH_OFF_PATTERN,
         &prompt_b,
     );
+    assert_eq!(probe.marker_count("MESH_STARTED"), 0);
+
+    let on = command_prints(&mut session, ".mesh on --yes", MESH_ON_SUMMARY, &prompt_b);
+    assert!(on.contains(ON_PREVIEW), "a typed `.mesh on`: {on:?}");
+    probe.wait_for_marker("MESH_STARTED");
 
     let status = exit_clean(&mut session);
+    probe.wait_for_marker("MESH_STOPPED");
     assert!(matches!(status, WaitStatus::Exited(_, 0)), "{status:?}");
-    assert_eq!(probe.marker_count("MESH_STARTED"), 0);
+    assert_eq!(probe.marker_count("MESH_STARTED"), 1, "only the `.mesh on`");
+    assert_eq!(probe.marker_count("MESH_STOPPED"), 1);
 }
 
 /// A one-shot run (a prompt argument) under `mesh.enabled: true` with `--no-mesh` and a
 /// session answers on the dry-run model, exits 0 and starts no node.
+/// One-shot runs do not autostart yet, so this pins the outcome for when they do.
 #[test]
 fn a_one_shot_run_with_no_mesh_starts_no_node() {
     let relay = SilentRelay::start();
@@ -1137,6 +1162,84 @@ fn a_one_shot_run_with_no_mesh_starts_no_node() {
         !stdout.contains(MESH_ON_SUMMARY) && !stderr.contains(MESH_ON_SUMMARY),
         "{stdout}\n{stderr}"
     );
+    assert_eq!(probe.marker_count("MESH_STARTED"), 0);
+}
+
+/// `mesh.enabled: true` beside `function_calling_support: false` is refused at
+/// startup, but `--no-mesh` turns the mesh off before that check, so the run proceeds.
+#[test]
+fn no_mesh_passes_startup_with_mesh_enabled_and_function_calling_off() {
+    let relay = SilentRelay::start();
+    let probe =
+        Probe::new("no-mesh-no-function-calling", true, relay.port).without_function_calling();
+    let output = probe
+        .one_shot_command()
+        .args(["--no-mesh", "qz-no-mesh-no-function-calling"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+    assert!(!stderr.contains("mesh.enabled is true"), "{stderr}");
+    assert!(
+        stdout.contains("qz-no-mesh-no-function-calling"),
+        "{stdout}"
+    );
+    assert_eq!(probe.marker_count("MESH_STARTED"), 0);
+}
+
+/// Started straight into an agent session (`--agent plain --session a`) under
+/// `mesh.enabled: true`, `--no-mesh` still starts no node: the mesh reads as off and
+/// no start hook fires before the REPL exits.
+#[test]
+fn no_mesh_with_an_agent_session_at_start_starts_no_node() {
+    let relay = SilentRelay::start();
+    let probe = Probe::new("no-mesh-agent-start", true, relay.port).with_agent("plain");
+    let mut command = probe.command();
+    command.args(["--no-mesh", "--agent", "plain", "--session", "a"]);
+    let mut session = spawn_repl(command);
+    let prompt_plain_a = agent_session_prompt("plain", "a");
+
+    let startup = strip_escapes(&wait_for(&mut session, &prompt_plain_a));
+    assert!(
+        !startup.contains(MESH_ON_SUMMARY) && !startup.contains(NEEDS_SESSION),
+        "{startup:?}"
+    );
+    command_prints(
+        &mut session,
+        ".mesh people list",
+        MESH_OFF_PATTERN,
+        &prompt_plain_a,
+    );
+
+    let status = exit_clean(&mut session);
+    assert!(matches!(status, WaitStatus::Exited(_, 0)), "{status:?}");
+    assert_eq!(probe.marker_count("MESH_STARTED"), 0);
+}
+
+/// The real binary lists `--no-mesh` in `--help` and refuses it beside
+/// `--memory-migrate` with a usage error, before any mesh work.
+#[test]
+fn the_binary_lists_no_mesh_in_help_and_refuses_it_beside_memory_migrate() {
+    let relay = SilentRelay::start();
+    let probe = Probe::new("no-mesh-cli", true, relay.port);
+
+    let help = probe.one_shot_command().arg("--help").output().unwrap();
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    assert!(help.status.success(), "{help_text}");
+    assert!(help_text.contains("--no-mesh"), "{help_text}");
+
+    for args in [
+        ["--no-mesh", "--memory-migrate", "workspace"],
+        ["--memory-migrate", "workspace", "--no-mesh"],
+    ] {
+        let output = probe.one_shot_command().args(args).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(stderr.contains("cannot be used with"), "{args:?}: {stderr}");
+        assert!(stderr.contains("--no-mesh"), "{args:?}: {stderr}");
+    }
     assert_eq!(probe.marker_count("MESH_STARTED"), 0);
 }
 

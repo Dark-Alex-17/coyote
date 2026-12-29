@@ -281,7 +281,11 @@ async fn async_main() -> Result<()> {
 
     let abort_signal = create_abort_signal();
     let start_mcp_servers = cli.agent.is_none() && cli.role.is_none();
-    let cfg = Config::load_with_interpolation(info_flag, readout_flag).await?;
+    let mut cfg = Config::load_with_interpolation(info_flag, readout_flag).await?;
+    // Before `from_config*`, which refuses `mesh.enabled` without function calling.
+    if cli.no_mesh {
+        cfg.mesh.enabled = false;
+    }
     let mut app_config = if readout_flag {
         AppConfig::from_config_lenient(cfg)?
     } else {
@@ -292,9 +296,6 @@ async fn async_main() -> Result<()> {
     }
     if cli.no_workspace_macros {
         app_config.no_workspace_macros = true;
-    }
-    if cli.no_mesh {
-        app_config.mesh.enabled = false;
     }
     app_config.ui = Some(config::run_ui(
         cli.macro_name.is_some(),
