@@ -1,8 +1,8 @@
 use super::types::{METHOD_NOT_FOUND, PARSE_ERROR, Request, Response};
-use crate::client::call_chat_completions_streaming;
 use crate::config::{Input, RenderMode, RequestContext, publish_mesh_snapshot};
-use crate::function::agents::{GuardrailAction, check_pending_tasks_guardrail};
+use crate::graph::llm::{CompletionFuture, CompletionRunner};
 use crate::mesh::snapshot::TurnState;
+use crate::turn::{TurnDriver, TurnMode};
 use crate::utils;
 use crate::utils::AbortSignal;
 use anyhow::Result;
@@ -14,6 +14,7 @@ pub(crate) struct AcpServerState {
     ctx: Option<RequestContext>,
     abort: AbortSignal,
     session_active: bool,
+    runner: Box<CompletionRunner<'static>>,
 }
 
 pub async fn run_acp_server(ctx: RequestContext, abort: AbortSignal) -> Result<()> {
@@ -22,6 +23,7 @@ pub async fn run_acp_server(ctx: RequestContext, abort: AbortSignal) -> Result<(
         ctx: Some(ctx),
         abort,
         session_active: false,
+        runner: Box::new(acp_completion_runner()),
     };
 
     run_acp_server_with_state(tokio::io::stdin(), tokio::io::stdout(), state).await
@@ -40,6 +42,31 @@ where
         ctx: None,
         abort: create_abort_signal(),
         session_active: false,
+        runner: Box::new(acp_completion_runner()),
+    };
+
+    run_acp_server_with_state(reader, writer, state).await
+}
+
+#[cfg(all(test, unix))]
+pub(crate) async fn run_acp_server_with_runner<R, W>(
+    ctx: RequestContext,
+    runner: Box<CompletionRunner<'static>>,
+    reader: R,
+    writer: W,
+) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    use crate::utils::{create_abort_signal, drain_acp_permissions};
+
+    drain_acp_permissions();
+    let state = AcpServerState {
+        ctx: Some(ctx),
+        abort: create_abort_signal(),
+        session_active: false,
+        runner,
     };
 
     run_acp_server_with_state(reader, writer, state).await
@@ -186,8 +213,9 @@ async fn handle_session_prompt(req: Request, state: &mut AcpServerState) -> Resp
     };
 
     let abort = state.abort.clone();
+    let runner = state.runner.as_mut();
     publish_mesh_snapshot(ctx, TurnState::working_now());
-    let outcome = run_prompt_turn(ctx, &text, abort).await;
+    let outcome = run_prompt_turn(ctx, &text, abort, runner).await;
     publish_mesh_snapshot(ctx, TurnState::idle_now());
     match outcome {
         Ok(output) => Response::ok(
@@ -202,36 +230,35 @@ async fn run_prompt_turn(
     ctx: &mut RequestContext,
     text: &str,
     abort: AbortSignal,
+    runner: &mut CompletionRunner<'_>,
 ) -> Result<String> {
     ctx.render_mode = RenderMode::Silent;
-    let mut input = Input::from_str(ctx, text, None)?;
-    loop {
-        ctx.before_chat_completion(&input)?;
-        let client = input.create_client()?;
-        let (output, tool_results) =
-            call_chat_completions_streaming(&input, client.as_ref(), ctx, abort.clone()).await?;
-        let app = Arc::clone(&ctx.app.config);
-        ctx.after_chat_completion(app.as_ref(), &input, &output, &tool_results)?;
-        if !tool_results.is_empty() {
-            input = input.merge_tool_results(output, tool_results);
-            let (next, _) = ctx.maybe_checkpoint_tool_loop(input)?;
-            input = next;
-            continue;
-        }
-        match check_pending_tasks_guardrail(ctx) {
-            GuardrailAction::Inject(prompt) => {
-                input = Input::from_str(ctx, &prompt, None)?;
-            }
-            GuardrailAction::ForceTerminate(ids) => {
-                warn!(
-                    "Pending-agent guardrail force-cancelled {} agent(s): {:?}",
-                    ids.len(),
-                    ids
-                );
-                return Ok(output);
-            }
-            GuardrailAction::NoAction => return Ok(output),
-        }
+    let input = Input::from_str(ctx, text, None)?;
+    let mut driver = TurnDriver {
+        runner,
+        mode: TurnMode::Headless,
+    };
+    driver.run_turn(ctx, abort, input, false, None).await?;
+    // The turn's final reply, chat or graph, is the last message it recorded.
+    Ok(ctx
+        .last_message
+        .as_ref()
+        .map(|message| message.output.clone())
+        .unwrap_or_default())
+}
+
+/// One model call as ACP makes it. It always streams, whatever the input's
+/// `stream` setting, so the reply goes only to the silent sink and never to
+/// stdout, which carries nothing but JSON-RPC.
+fn acp_completion_runner()
+-> impl for<'a> FnMut(&'a Input, &'a mut RequestContext, AbortSignal) -> CompletionFuture<'a> + Send
+{
+    |input, ctx, abort| {
+        Box::pin(async move {
+            ctx.before_chat_completion(input)?;
+            let client = input.create_client()?;
+            crate::client::call_chat_completions_streaming(input, client.as_ref(), ctx, abort).await
+        })
     }
 }
 
@@ -673,5 +700,176 @@ mod tests {
 
         assert_eq!(second["id"], 2);
         assert_eq!(second["error"]["code"], -32602);
+    }
+
+    /// A prompt turn on a context over a live node that a trusted peer,
+    /// granted steering, may steer.
+    #[cfg(unix)]
+    mod steering {
+        use super::*;
+        use crate::config::{AppConfig, AppState, WorkingMode};
+        use crate::function::{ToolCall, eval_tool_calls};
+        use crate::graph::llm::test_support::{boxed_completion, completion_runner};
+        use crate::mesh::Rfc3339;
+        use crate::mesh::pending::{InboundRecord, SteerProposal};
+        use crate::mesh::steering::answer;
+        use crate::mesh::test_support::envoy_model::function_calling_model;
+        use crate::mesh::test_support::{PeerStub, started_runtime_on_with};
+        use crate::mesh::trust::TrustOptions;
+        use crate::testing::{AtomicFlagGuard, TestConfigDirGuard};
+        use crate::turn::SilentSink;
+        use crate::utils::{ACP_SERVER, HEADLESS};
+        use parking_lot::Mutex;
+        use rns_transport::iface::tcp_server::TcpServer;
+        use serial_test::serial;
+        use std::collections::HashSet;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, SystemTime};
+
+        fn file_steer(ctx: &RequestContext, identity: &str, destination: &str) {
+            let now = SystemTime::now();
+            let record = InboundRecord {
+                received_at: Rfc3339::at(now),
+                ..InboundRecord::steer_fixture(identity, destination, "s1").with_proposal(
+                    SteerProposal {
+                        title: Some("Steer s1".to_string()),
+                        content: "acp-steer-probe".to_string(),
+                        fields: None,
+                        parts: Vec::new(),
+                        files_withheld: 0,
+                    },
+                )
+            };
+            ctx.app
+                .mesh
+                .inbound_store()
+                .unwrap()
+                .upsert(record, now)
+                .unwrap();
+        }
+
+        /// One round calling a tool nobody declares, so the turn goes back to the model.
+        fn unknown_tool_round(ctx: &mut RequestContext) -> CompletionFuture<'_> {
+            boxed_completion(async move {
+                let call =
+                    ToolCall::new("unknown_tool".to_string(), json!({}), Some("id-1".into()));
+                let results = eval_tool_calls(ctx, vec![call]).await?;
+                Ok((String::new(), results))
+            })
+        }
+
+        /// The steer entries on the newest tool round's notifications.
+        fn delivered_steers(input: &Input) -> Vec<String> {
+            let rounds = input
+                .tool_calls()
+                .as_ref()
+                .expect("the input carries the tool rounds");
+            let newest = rounds.tool_results.last().unwrap();
+            newest.output["system_notifications"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|note| note["event"] == "steer")
+                .map(|note| note["text"].as_str().unwrap().to_string())
+                .collect()
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn a_steer_filed_mid_prompt_is_handed_to_the_model_at_the_next_request() {
+            let tag = "acp-prompt-steer";
+            let _config = TestConfigDirGuard::new(tag);
+            let _headless = AtomicFlagGuard::set(&HEADLESS, true);
+            let _acp = AtomicFlagGuard::set(&ACP_SERVER, true);
+            let peer =
+                PeerStub::listen(&format!("{tag}-peer"), TcpServer::DEFAULT_CLIENT_MTU).await;
+            let started = started_runtime_on_with(tag, peer.port(), |config| {
+                config.steering.enabled = true;
+            })
+            .await;
+            let runtime = started.runtime.clone();
+            let mut config = AppConfig {
+                function_calling_support: true,
+                ..Default::default()
+            };
+            config.mesh.enabled = true;
+            let app = AppState {
+                config: Arc::new(config),
+                ..AppState::test_default()
+            };
+            let mut ctx = RequestContext::new(Arc::new(app), WorkingMode::Cmd);
+            ctx.ui = Arc::new(SilentSink);
+            ctx.model = function_calling_model();
+            ctx.app.mesh.install(runtime.clone()).unwrap();
+            peer.trust(&runtime.current_destination_hash(), runtime.fingerprint());
+            peer.announce(Some("Peer")).await;
+            let destination = peer.destination_hex();
+            peer.wait_to_be_filed(&runtime.peers(), &destination).await;
+            runtime
+                .trust()
+                .trust_destination(
+                    ctx.app.mesh.as_ref(),
+                    &destination,
+                    TrustOptions::default(),
+                    SystemTime::now(),
+                )
+                .unwrap();
+            peer.wait_until_reachable(&runtime).await;
+            let identity = peer.identity_hex();
+            runtime
+                .trust()
+                .grant_steering(&identity, None, SystemTime::now())
+                .unwrap();
+            let app = Arc::clone(&ctx.app);
+
+            let calls = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&calls);
+            let seen: Arc<Mutex<(HashSet<String>, Vec<String>)>> = Arc::default();
+            let kept = Arc::clone(&seen);
+            let runner = completion_runner(move |input, ctx, _abort| {
+                if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+                    file_steer(ctx, &identity, &destination);
+                    return unknown_tool_round(ctx);
+                }
+                *kept.lock() = (input.declared_function_names(), delivered_steers(input));
+                boxed_completion(async { Ok(("done".to_string(), vec![])) })
+            });
+            let lines = concat!(
+                r#"{"jsonrpc":"2.0","id":1,"method":"session/new","params":{}}"#,
+                "\n",
+                r#"{"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{"text":"hi"}}"#,
+                "\n",
+            );
+            let mut output = Vec::new();
+
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                run_acp_server_with_runner(ctx, Box::new(runner), lines.as_bytes(), &mut output),
+            )
+            .await
+            .expect("the prompt turn did not finish within 10s")
+            .unwrap();
+
+            let s = String::from_utf8(output).unwrap();
+            let responses: Vec<Value> = s
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(responses.len(), 2, "{s}");
+            assert_eq!(responses[1]["id"], 2, "{s}");
+            assert_eq!(responses[1]["result"]["stopReason"], "end_turn", "{s}");
+            assert_eq!(responses[1]["result"]["output"], "done", "{s}");
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+            let (declared, steers) = seen.lock().clone();
+            assert!(
+                declared.contains(&answer::declaration().name),
+                "{declared:?}"
+            );
+            assert_eq!(steers.len(), 1, "{steers:?}");
+            assert!(steers[0].contains("acp-steer-probe"), "{}", steers[0]);
+            assert!(app.mesh.stop().await.unwrap());
+            peer.stop().await;
+            started.relay_handle.abort();
+        }
     }
 }
