@@ -4,6 +4,7 @@ use crate::mesh::steering::review::{self, note_steer_dismissed, note_steer_settl
 use crate::mesh::steering::{Eligibility, Policy, SteerRef};
 use crate::repl::mesh::JoinedNode;
 use futures_util::FutureExt;
+use std::task::{Poll, ready};
 use tokio::task::JoinError;
 
 /// Where a slot's human-facing lines go: `current`, which starts as `default`, the
@@ -317,10 +318,14 @@ impl MeshSlot {
     }
 
     /// Parks a join running on a task, for `take_joined` to hand to the next request
-    /// boundary; the task installs the node in this slot itself.
-    #[cfg_attr(not(test), expect(dead_code))] // the headless host's join is its first caller
+    /// boundary; the task installs the node in this slot itself. A join still running
+    /// from before is aborted, since nothing could take its result any more; a finished
+    /// one nobody took is dropped.
     pub(crate) fn begin_join(&self, task: JoinHandle<Result<JoinedNode>>) {
-        *self.join.lock() = Some(ParkedJoin::Running(task));
+        let replaced = self.join.lock().replace(ParkedJoin::Running(task));
+        if let Some(ParkedJoin::Running(stale)) = replaced {
+            stale.abort();
+        }
     }
 
     /// The parked join's result once its task has finished, handed out once; `None`
@@ -348,32 +353,47 @@ impl MeshSlot {
     /// Waits up to `budget` for the parked join to finish. Past it the task is aborted
     /// and waited for, so the instance and identity locks it took are released before
     /// this returns, and the join is parked as failed. Either way the next
-    /// `take_joined` has the result.
-    #[cfg_attr(not(test), expect(dead_code))] // the headless host's finish is its first caller
+    /// `take_joined` has the result. The task is polled where it is parked, so dropping
+    /// this future mid-wait leaves the join parked as it was, still running or already
+    /// aborted, for a later `take_joined` or `await_join` to settle.
     pub(crate) async fn await_join(&self, budget: Duration) {
-        let parked = self.join.lock().take();
-        let mut task = match parked {
-            Some(ParkedJoin::Running(task)) => task,
-            other => {
-                *self.join.lock() = other;
-                return;
-            }
-        };
-        let result = match timeout(budget, &mut task).await {
-            Ok(joined) => join_result(joined),
-            Err(_) => {
-                task.abort();
-                match task.await {
-                    // It finished between the deadline and the abort.
-                    Ok(result) => result,
-                    Err(_) => Err(anyhow!(
-                        "The mesh join did not finish within {}s; this run goes on without the mesh.",
-                        budget.as_secs()
-                    )),
-                }
-            }
-        };
-        *self.join.lock() = Some(ParkedJoin::Finished(result));
+        if timeout(budget, self.settle_running_join(join_result))
+            .await
+            .is_ok()
+        {
+            return;
+        }
+        if let Some(ParkedJoin::Running(task)) = self.join.lock().as_ref() {
+            task.abort();
+        }
+        self.settle_running_join(|joined| match joined {
+            // It finished between the deadline and the abort.
+            Ok(result) => result,
+            Err(_) => Err(anyhow!(
+                "The mesh join did not finish within {}s; this run goes on without the mesh.",
+                budget.as_secs()
+            )),
+        })
+        .await;
+    }
+
+    /// Resolves once no join is running, parking a running one's outcome, read through
+    /// `settle`, as finished. The handle never leaves the slot, and it is swapped for its
+    /// outcome under the same lock that saw it finish, so it is never polled again.
+    async fn settle_running_join(
+        &self,
+        settle: impl Fn(Result<Result<JoinedNode>, JoinError>) -> Result<JoinedNode>,
+    ) {
+        std::future::poll_fn(|cx| {
+            let mut parked = self.join.lock();
+            let Some(ParkedJoin::Running(task)) = parked.as_mut() else {
+                return Poll::Ready(());
+            };
+            let joined = ready!(task.poll_unpin(cx));
+            *parked = Some(ParkedJoin::Finished(settle(joined)));
+            Poll::Ready(())
+        })
+        .await;
     }
 
     /// Re-keys the running node for a forked session and binds the pending questions,
@@ -2656,5 +2676,50 @@ mod join_tests {
 
         assert_eq!(started.elapsed(), Duration::ZERO);
         assert!(slot.take_joined().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_new_join_aborts_the_one_still_running() {
+        let slot = MeshSlot::default();
+        let (_open, gate) = oneshot::channel::<()>();
+        let (held, dropped) = oneshot::channel::<()>();
+        slot.begin_join(tokio::spawn(async move {
+            let _held = held;
+            gate.await?;
+            Ok(joined("stale"))
+        }));
+
+        slot.begin_join(tokio::spawn(async { Ok(joined("fresh")) }));
+
+        assert!(dropped.await.is_err(), "the stale join was aborted");
+        slot.await_join(Duration::from_secs(5)).await;
+        let node = slot.take_joined().expect("the fresh join").unwrap();
+        assert_eq!(node.lines, ["fresh"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_wait_leaves_the_join_parked_and_running() {
+        let slot = MeshSlot::default();
+        let (open, gate) = oneshot::channel::<()>();
+        slot.begin_join(tokio::spawn(async move {
+            gate.await?;
+            Ok(joined("after-the-wait"))
+        }));
+
+        let cut_short = timeout(
+            Duration::from_secs(1),
+            slot.await_join(Duration::from_secs(30)),
+        )
+        .await;
+
+        assert!(cut_short.is_err());
+        assert!(slot.take_joined().is_none(), "the join is still running");
+        open.send(()).unwrap();
+        slot.await_join(Duration::from_secs(5)).await;
+        let node = slot
+            .take_joined()
+            .expect("the join outlived the dropped wait")
+            .unwrap();
+        assert_eq!(node.lines, ["after-the-wait"]);
     }
 }

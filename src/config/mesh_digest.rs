@@ -1325,20 +1325,19 @@ mod tests {
             refresh_at + 1
         );
 
-        // The full-screen UI owns its context between turns and refreshes through the entry
-        // that takes it by reference, from one place: its host's step after every line,
-        // which hands it to the shared step to run after the observe and behind the exit
-        // gate. The injectable entry has one caller too, the host's test seam. Its shutdown
-        // clears the slot's hook before it takes the driver's task, and comes after that
-        // refresh.
+        // The hosts that own their context between turns (the full-screen UI and the
+        // headless runs) refresh through the entry that takes it by reference, from one
+        // place: the shared host's step after every turn, which hands it to the inner
+        // step to run after the observe and behind the exit gate. The injectable entry
+        // has one caller too, the shared host's test seam. The full-screen UI's shutdown
+        // clears the slot's hook before it takes the driver's task.
         let owned_call = [".maybe_refresh_at_", "boundary("].concat();
         let seam_call = [".maybe_refresh_at_", "boundary_with("].concat();
-        let host_rs = src.join("tui/mesh_host.rs");
-        assert!(
-            sources.contains(&host_rs),
-            "{} not scanned",
-            host_rs.display()
-        );
+        let host_rs = src.join("config/mesh_host.rs");
+        let tui_host_rs = src.join("tui/mesh_host.rs");
+        for file in [&host_rs, &tui_host_rs] {
+            assert!(sources.contains(file), "{} not scanned", file.display());
+        }
         let only_site = |call: &str| {
             let mut sites = Vec::new();
             for path in &sources {
@@ -1363,42 +1362,48 @@ mod tests {
         };
         let owned_at = &only_site(&owned_call);
         let seam_at = only_site(&seam_call);
-        let host = String::from_utf8_lossy(&fs::read(&host_rs).unwrap()).into_owned();
+        let read_lines =
+            |path: &Path| String::from_utf8_lossy(&fs::read(path).unwrap()).into_owned();
+        let host = read_lines(&host_rs);
         let host_lines: Vec<&str> = host.lines().collect();
         let only_line = |needle: &str| {
             let found = line_indices(&host_lines, needle);
             assert_eq!(found.len(), 1, "{needle}: {found:?}");
             found[0]
         };
-        let after_line = only_line(&["fn after_", "line("].concat());
-        let after_line_with = only_line(&["fn after_", "line_with<"].concat());
-        let after_line_then = only_line(&["fn after_", "line_then("].concat());
+        let after_turn = only_line(&["fn after_", "turn("].concat());
+        let after_turn_with = only_line(&["fn after_", "turn_with<"].concat());
+        let after_turn_then = only_line(&["fn after_", "turn_then("].concat());
         assert!(
-            after_line < *owned_at && *owned_at < after_line_with,
-            "{owned_call} at line {} belongs to after_line",
+            after_turn < *owned_at && *owned_at < after_turn_with,
+            "{owned_call} at line {} belongs to after_turn",
             owned_at + 1
         );
         assert!(
-            host_lines[after_line_with - 1].contains("#[cfg(test)]"),
+            host_lines[after_turn_with - 1].contains("#[cfg(test)]"),
             "the injectable step is a test seam"
         );
         assert!(
-            after_line_with < seam_at && seam_at < after_line_then,
-            "{seam_call} at line {} belongs to after_line_with",
+            after_turn_with < seam_at && seam_at < after_turn_then,
+            "{seam_call} at line {} belongs to after_turn_with",
             seam_at + 1
         );
         let host_observe = only_line(&["digest.observe_", "session(ctx);"].concat());
         let host_gate = only_line("if !exiting");
         let host_boundary = only_line(&["boundary(&mut ", "digest);"].concat());
         assert!(
-            after_line_then < host_observe && host_observe < host_gate && host_gate < host_boundary,
-            "the shared step observes, then gates on the exit, then runs the boundary"
+            after_turn_then < host_observe && host_observe < host_gate && host_gate < host_boundary,
+            "the inner step observes, then gates on the exit, then runs the boundary"
         );
-        let shutdown_fn = only_line(&["async fn shut", "down(&self"].concat());
-        let host_shutdown = line_indices(&host_lines, &shutdown);
+        let tui_host = read_lines(&tui_host_rs);
+        let tui_host_lines: Vec<&str> = tui_host.lines().collect();
+        let shutdown_fns = line_indices(&tui_host_lines, &["async fn shut", "down(&self"].concat());
+        assert_eq!(shutdown_fns.len(), 1, "{shutdown_fns:?}");
+        let shutdown_fn = shutdown_fns[0];
+        let host_shutdown = line_indices(&tui_host_lines, &shutdown);
         assert_eq!(host_shutdown.len(), 1, "{host_shutdown:?}");
         let clear_hook: Vec<usize> =
-            line_indices(&host_lines, &["clear_digest_", "hook();"].concat())
+            line_indices(&tui_host_lines, &["clear_digest_", "hook();"].concat())
                 .into_iter()
                 .filter(|idx| shutdown_fn < *idx && *idx < host_shutdown[0])
                 .collect();
@@ -1407,7 +1412,6 @@ mod tests {
             1,
             "the slot's digest hook is cleared before the driver shuts down"
         );
-        assert!(host_shutdown[0] > host_boundary);
     }
 
     fn line_indices(lines: &[&str], needle: &str) -> Vec<usize> {

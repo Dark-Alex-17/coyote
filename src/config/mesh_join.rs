@@ -20,6 +20,22 @@ impl RequestContext {
         self.refresh_mesh_tools(&app);
     }
 
+    /// The join parked on the slot, once its task has finished: a node that came up is
+    /// adopted and handed back, a refused join is one stderr line and `None`, as is a
+    /// join still running or none parked.
+    pub(crate) fn adopt_finished_join(&mut self) -> Option<JoinedNode> {
+        match self.app.mesh.take_joined()? {
+            Ok(node) => {
+                self.adopt_joined_node(&node);
+                Some(node)
+            }
+            Err(err) => {
+                err_text(&format!("{err:#}"));
+                None
+            }
+        }
+    }
+
     /// Settles the join parked on the slot once its task has finished; nothing happens
     /// while it runs or when none is parked. A node that came up is adopted, its mesh
     /// tools are declared on `input` from this request on, the published snapshot is
@@ -27,17 +43,9 @@ impl RequestContext {
     /// stderr. A refused join is one stderr line and the session goes on without the
     /// mesh.
     pub(crate) fn settle_mesh_join(&mut self, input: &mut Input) {
-        let Some(joined) = self.app.mesh.take_joined() else {
+        let Some(node) = self.adopt_finished_join() else {
             return;
         };
-        let node = match joined {
-            Ok(node) => node,
-            Err(err) => {
-                err_text(&format!("{err:#}"));
-                return;
-            }
-        };
-        self.adopt_joined_node(&node);
         let mesh_tools = self
             .select_functions(input.role())
             .into_iter()
