@@ -346,7 +346,7 @@ jobs:
 
     - name: Worker Task E2E
       if: env.SBX_SECRETS == 'true'
-      run: cargo test --test worker_task_e2e
+      run: cargo test --test worker_task_e2e --test worker_binary
       env:
         COYOTE_TEST_REQUIRE_RNSD: '1'
         COYOTE_TEST_REQUIRE_SBX: '1'
