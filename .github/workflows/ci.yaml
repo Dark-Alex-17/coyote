@@ -27,9 +27,6 @@ jobs:
         tool: cargo-nextest
     - name: Host
       run: nproc; uname -a; cat /proc/cpuinfo | grep 'model name' | head -1
-    - name: Alone
+    - name: Full suite as CI runs it
       if: success() || failure()
-      run: cargo nextest run --bin coyote --profile ci --success-output immediate --stress-count 3 the_access_decisions_reach_a_requester_known_only_from_the_persisted_peer_table
-    - name: With the mesh_envoy neighbours
-      if: success() || failure()
-      run: cargo nextest run --bin coyote --profile ci --success-output immediate -E 'test(/config::mesh_envoy::tests::/)'
+      run: cargo nextest run --all --profile ci -E 'not group(pty)' --success-output final --failure-output final 2>&1 | grep -E 'DIAG|access_decisions_reach|panicked at|well inside|Summary|FAIL \['
