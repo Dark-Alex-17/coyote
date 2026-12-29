@@ -7,7 +7,7 @@
 //! Every worker profile here is boxed, so the worker prepares a real sbx box for each
 //! session from the dev kit `COYOTE_SANDBOX_KIT` names. A task is answered by
 //! `coyote --worker-run` in its box on the dry-run model, and a follow-up on the same
-//! thread sees the first turn.
+//! thread resumes the session its box saved.
 //!
 //! Skipped when no `rnsd` is on the PATH; a test that starts a worker is also skipped
 //! without a signed-in sbx and a dev kit (`support::sbx`).
@@ -1170,12 +1170,45 @@ fn a_task_on_a_boxed_profile_is_answered_from_a_real_sbx_box() {
     assert!(seen.iter().any(|line| line == STOPPED_LINE), "{seen:#?}");
 }
 
+/// The model calls the session of thread `thread` has saved in its box, which must be
+/// the worker's only work session.
+fn saved_model_calls(sbx: &SbxEnv, worker: &Node, thread: &str) -> u64 {
+    let index = worker
+        .dirs()
+        .cache
+        .join("mesh")
+        .join("work")
+        .join("sessions.json");
+    let index: serde_json::Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
+    let sessions = index["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1, "{index}");
+    assert_eq!(sessions[0]["thread"], thread, "{index}");
+    let box_name = sessions[0]["box_name"].as_str().unwrap();
+    let key = sessions[0]["key"].as_str().unwrap();
+    let saved = sbx.sh(
+        box_name,
+        &format!("cat /home/agent/.config/coyote/sessions/w-{key}.yaml"),
+    );
+    let text = String::from_utf8_lossy(&saved.stdout);
+    assert!(
+        saved.status.success(),
+        "{text}{}",
+        String::from_utf8_lossy(&saved.stderr)
+    );
+    let session: serde_yaml::Value = serde_yaml::from_slice(&saved.stdout).unwrap();
+    session["usage_by_model"]["dryrun:dry-model"]["calls"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("{text}"))
+}
+
 /// The run is `coyote --worker-run` in the session's box, on the dry-run model, which
-/// answers with the messages it was sent: the task's text, through `{{prompt}}`, and on
-/// a second task in the same thread the first turn too, since that run resumes the
-/// session the box saved. The worker's config dir is left as it was.
+/// answers with the messages it was sent: the task's text, through `{{prompt}}`. A
+/// second task in the same thread resumes the session the box saved, in the same box.
+/// The dry-run model saves no messages to a session, so the resume shows as the saved
+/// session's model calls going on counting from the first run's. The worker's config
+/// dir is left as it was.
 #[test]
-fn a_boxed_task_is_answered_and_a_follow_up_on_its_thread_sees_the_first_turn() {
+fn a_boxed_task_is_answered_and_a_follow_up_on_its_thread_resumes_its_session() {
     let Some(relay) = RnsdRelay::start("boxed-thread") else {
         eprintln!("skipped: no rnsd on the PATH");
         return;
@@ -1222,8 +1255,10 @@ fn a_boxed_task_is_answered_and_a_follow_up_on_its_thread_sees_the_first_turn() 
     let text = full_reply_text(&sender, reply);
     assert!(text.contains(TASK_TEXT), "{reply}");
     assert!(!text.contains(FOLLOW_UP_TEXT), "{reply}");
-
     let thread_id = first["thread"].as_str().unwrap();
+    let first_calls = saved_model_calls(&sbx, &worker, thread_id);
+    assert!(first_calls > 0);
+
     command_until(
         &mut session,
         &format!(
@@ -1234,10 +1269,12 @@ fn a_boxed_task_is_answered_and_a_follow_up_on_its_thread_sees_the_first_turn() 
     );
     let second = answered_record(&sender, FOLLOW_UP_TEXT);
     assert_eq!(second["reply"]["disposition"], "answered", "{second}");
-    let text = full_reply_text(&sender, &second["reply"]);
-    for turn in [TASK_TEXT, FOLLOW_UP_TEXT] {
-        assert!(text.contains(turn), "{second}");
-    }
+    assert!(
+        full_reply_text(&sender, &second["reply"]).contains(FOLLOW_UP_TEXT),
+        "{second}"
+    );
+    let second_calls = saved_model_calls(&sbx, &worker, thread_id);
+    assert!(second_calls > first_calls, "{first_calls} then {second_calls}");
     let after = tree(&config);
     // The worker itself records when it last saw the sender; the run has no mesh state.
     let trust = config.join("mesh").join("trust.yaml");
