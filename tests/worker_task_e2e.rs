@@ -605,6 +605,31 @@ fn pending_records(sender: &Node) -> Vec<serde_json::Value> {
     records
 }
 
+/// A reply's `content` followed by the text of its staged `summary.md` file part. A long
+/// reply keeps only a truncated `content`; its full text arrives as that part.
+fn full_reply_text(sender: &Node, reply: &serde_json::Value) -> String {
+    let mut text = reply["content"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{reply}"))
+        .to_owned();
+    for part in reply["parts"].as_array().into_iter().flatten() {
+        if part["type"] != "file" || part["name"] != "summary.md" {
+            continue;
+        }
+        let staged = Path::new(part["staged"].as_str().unwrap_or_else(|| panic!("{reply}")));
+        let path = if staged.is_absolute() {
+            staged.to_path_buf()
+        } else {
+            sender.dirs().cache.join(staged)
+        };
+        text.push('\n');
+        text.push_str(
+            &fs::read_to_string(&path).unwrap_or_else(|err| panic!("{path:?}: {err}: {reply}")),
+        );
+    }
+    text
+}
+
 #[test]
 fn a_granted_task_is_accepted_and_queued_in_the_senders_work_group() {
     let Some(relay) = RnsdRelay::start("worker-task") else {
@@ -1194,9 +1219,9 @@ fn a_boxed_task_is_answered_and_a_follow_up_on_its_thread_sees_the_first_turn() 
         dump_tree(&worker.dirs().cache.join("runs"));
     }
     assert_eq!(reply["disposition"], "answered", "{reply}");
-    let content = reply["content"].as_str().unwrap();
-    assert!(content.contains(TASK_TEXT), "{reply}");
-    assert!(!content.contains(FOLLOW_UP_TEXT), "{reply}");
+    let text = full_reply_text(&sender, reply);
+    assert!(text.contains(TASK_TEXT), "{reply}");
+    assert!(!text.contains(FOLLOW_UP_TEXT), "{reply}");
 
     let thread_id = first["thread"].as_str().unwrap();
     command_until(
@@ -1209,9 +1234,9 @@ fn a_boxed_task_is_answered_and_a_follow_up_on_its_thread_sees_the_first_turn() 
     );
     let second = answered_record(&sender, FOLLOW_UP_TEXT);
     assert_eq!(second["reply"]["disposition"], "answered", "{second}");
-    let content = second["reply"]["content"].as_str().unwrap();
+    let text = full_reply_text(&sender, &second["reply"]);
     for turn in [TASK_TEXT, FOLLOW_UP_TEXT] {
-        assert!(content.contains(turn), "{second}");
+        assert!(text.contains(turn), "{second}");
     }
     let after = tree(&config);
     // The worker itself records when it last saw the sender; the run has no mesh state.
