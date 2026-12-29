@@ -79,7 +79,7 @@ impl Drop for ArtifactSweep {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::mesh_config::WorkerConfig;
+    use crate::config::mesh_config::{MAX_FETCH_FILE_BYTES, WorkerConfig};
     use crate::mesh::message::PartLimits;
     use crate::mesh::test_support::{TempDir, fake_hash, t_epoch};
     use crate::mesh::trust::parse_hash;
@@ -140,6 +140,7 @@ mod tests {
                 retention: Duration::from_secs(3_600),
                 grant_uses: 3,
                 listing_budget: 4_000,
+                max_file_bytes: MAX_FETCH_FILE_BYTES,
                 now,
                 gate: &PublishGate::default(),
             };

@@ -700,7 +700,7 @@ pub(crate) fn work_worker_artifacts_evicted(peer: &str, count: usize, bytes: u64
     let text = NoticeText::default()
         .frame(format!("removed {files} ({bytes} bytes) of "))
         .peer(peer)
-        .frame(" early to stay within the per-requester byte cap");
+        .frame(" early to keep that user within the artifact byte cap");
     Notification::new(Source::Work, text)
 }
 
@@ -1226,13 +1226,13 @@ mod tests {
             assert_eq!(
                 lines(work_worker_artifacts_evicted("Sam", 3, 4096)),
                 [
-                    "[mesh:work] removed 3 artifact files (4096 bytes) of Sam early to stay within the per-requester byte cap"
+                    "[mesh:work] removed 3 artifact files (4096 bytes) of Sam early to keep that user within the artifact byte cap"
                 ]
             );
             assert_eq!(
                 lines(work_worker_artifacts_evicted("Sam", 1, 12)),
                 [
-                    "[mesh:work] removed 1 artifact file (12 bytes) of Sam early to stay within the per-requester byte cap"
+                    "[mesh:work] removed 1 artifact file (12 bytes) of Sam early to keep that user within the artifact byte cap"
                 ]
             );
         }

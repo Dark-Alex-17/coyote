@@ -1884,24 +1884,37 @@ pub(crate) fn is_broad_pattern(pattern: &str) -> bool {
 /// constants, so one that fails to compile is a bug and hides everything.
 pub(crate) struct CompletionFilter {
     config_dir_names: Vec<String>,
-    builtin: Option<GlobSet>,
+    builtin: BuiltinDeny,
 }
 
 impl CompletionFilter {
     pub(crate) fn new(workspace_config_dir_names: &[String], case_insensitive: bool) -> Self {
-        let patterns = builtin_deny_patterns(workspace_config_dir_names);
         Self {
             config_dir_names: workspace_config_dir_names.to_vec(),
-            builtin: compile(patterns.iter().map(String::as_str), case_insensitive).ok(),
+            builtin: BuiltinDeny::new(workspace_config_dir_names, case_insensitive),
         }
     }
 
     pub(crate) fn is_hidden(&self, relative: &str) -> bool {
-        self.config_dir_names.iter().any(|name| name == relative)
-            || self
-                .builtin
-                .as_ref()
-                .is_none_or(|builtin| builtin.is_match(relative))
+        self.config_dir_names.iter().any(|name| name == relative) || self.builtin.names(relative)
+    }
+}
+
+/// The built-in deny judged by name alone, for a caller with no `ShareSet` to ask. No
+/// I/O. The patterns are this module's own constants, so a set that fails to compile is
+/// a bug and names everything.
+pub(crate) struct BuiltinDeny(Option<GlobSet>);
+
+impl BuiltinDeny {
+    pub(crate) fn new(workspace_config_dir_names: &[String], case_insensitive: bool) -> Self {
+        let patterns = builtin_deny_patterns(workspace_config_dir_names);
+        Self(compile(patterns.iter().map(String::as_str), case_insensitive).ok())
+    }
+
+    pub(crate) fn names(&self, relative: &str) -> bool {
+        self.0
+            .as_ref()
+            .is_none_or(|builtin| builtin.is_match(relative))
     }
 }
 

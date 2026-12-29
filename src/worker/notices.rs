@@ -867,10 +867,10 @@ mod tests {
             worker.lines(),
             [
                 format!(
-                    "[mesh:work] removed 2 artifact files (12 bytes) of {first} early to stay within the per-requester byte cap"
+                    "[mesh:work] removed 2 artifact files (12 bytes) of {first} early to keep that user within the artifact byte cap"
                 ),
                 format!(
-                    "[mesh:work] removed 1 artifact file (8 bytes) of {second} early to stay within the per-requester byte cap"
+                    "[mesh:work] removed 1 artifact file (8 bytes) of {second} early to keep that user within the artifact byte cap"
                 ),
             ]
         );

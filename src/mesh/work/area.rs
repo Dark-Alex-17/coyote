@@ -132,6 +132,7 @@ pub(crate) struct Artifact {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WorkArea {
+    identity_dir: PathBuf,
     session_dir: PathBuf,
     /// `<identity>/<session>`: the session dir relative to the work root.
     share_prefix: String,
@@ -140,9 +141,11 @@ pub(crate) struct WorkArea {
 impl WorkArea {
     /// `work_root` is `WorkerConfig::work_root`, so the default stays in one place.
     pub(crate) fn new(work_root: &Path, identity: &AddressHash, session: &WorkSessionKey) -> Self {
-        let session_dir = Self::identity_dir(work_root, identity).join(session.as_str());
+        let identity_dir = Self::identity_dir(work_root, identity);
+        let session_dir = identity_dir.join(session.as_str());
         let identity = identity.to_hex_string();
         Self {
+            identity_dir,
             session_dir,
             share_prefix: format!("{identity}/{}", session.as_str()),
         }
@@ -229,6 +232,19 @@ impl WorkArea {
     pub(crate) fn share_path(&self, relative: &WirePath) -> Result<WirePath> {
         WirePath::parse(&format!("{}/{}", self.share_prefix, relative.as_str()))
             .context("A work output has no wire path under the work root")
+    }
+
+    /// The requester's own directory, which holds every session of theirs.
+    pub(crate) fn identity_root(&self) -> &Path {
+        &self.identity_dir
+    }
+
+    /// `name`, a file directly in `identity_root()`, as the wire path a requester fetches
+    /// it by when the work root is the share root.
+    pub(crate) fn identity_share_path(&self, name: &WirePath) -> Result<WirePath> {
+        let identity = self.share_prefix.split('/').next().unwrap_or_default();
+        WirePath::parse(&format!("{identity}/{}", name.as_str()))
+            .context("A work file has no wire path under the work root")
     }
 
     pub(crate) fn inputs_dir(&self, task: &WorkerTaskId) -> PathBuf {
