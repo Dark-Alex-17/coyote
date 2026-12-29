@@ -33,15 +33,16 @@ pub(super) fn is_undo(line: &str, prefix: crate::config::CommandPrefix) -> bool 
 const EXCHANGE_MODIFYING_COMMANDS: [&str; 2] = [".continue", ".regenerate"];
 
 /// Whether the cell opened an exchange `.undo` would take back: a user
-/// line or a command turn whose request reached the model, the command
-/// not in `EXCHANGE_MODIFYING_COMMANDS`. A request that failed or was
-/// interrupted before any reply still counts: the session keeps the user
-/// message with an interrupted-response marker. A turn that failed
-/// before the request (no API key, a usage bail on bare `.file`) or
-/// never asks the model (`.info`) recorded nothing, so it is looked past.
+/// line, a steer turn's header or a command turn whose request reached
+/// the model, the command not in `EXCHANGE_MODIFYING_COMMANDS`. A request
+/// that failed or was interrupted before any reply still counts: the
+/// session keeps the user message with an interrupted-response marker. A
+/// turn that failed before the request (no API key, a usage bail on bare
+/// `.file`) or never asks the model (`.info`) recorded nothing, so it is
+/// looked past.
 pub(super) fn opens_exchange(cell: &Cell, prefix: crate::config::CommandPrefix) -> bool {
     match cell {
-        Cell::User { opened, .. } => *opened,
+        Cell::User { opened, .. } | Cell::Steer { opened, .. } => *opened,
         Cell::Command { name, opened, .. } => {
             *opened
                 && command_word(name, prefix)
@@ -70,9 +71,10 @@ fn is_mid_turn(cell: &Cell) -> bool {
 
 /// What the composer gets back when the transcript is taken back to cell
 /// `at`: the line typed, the command, or every line of a mid-turn run,
-/// one per line as the session joins them; None for a cell that starts no
-/// undo step. The composer gets no images with it, so a line's
-/// placeholders naming its images are left out.
+/// one per line as the session joins them, and nothing for a steer turn,
+/// whose opening nobody typed; None for a cell that starts no undo step.
+/// The composer gets no images with it, so a line's placeholders naming
+/// its images are left out.
 fn undo_step_text(
     cells: &[Cell],
     at: usize,
@@ -99,6 +101,7 @@ fn undo_step_text(
         ),
         Cell::User { text, images, .. } => Some(strip_recorded_placeholders(text, *images)),
         Cell::Command { name, .. } => Some(name.clone()),
+        Cell::Steer { .. } => Some(String::new()),
         _ => None,
     }
 }

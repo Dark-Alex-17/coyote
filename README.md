@@ -66,7 +66,7 @@ Coming from [AIChat](https://github.com/sigoden/aichat)? Follow the [migration g
 * [Agents](https://github.com/Dark-Alex-17/coyote/wiki/Agents): Leverage AI agents to perform complex tasks and workflows, including sub-agent spawning, teammate messaging, and user interaction tools.
     * [Graph Agents](https://github.com/Dark-Alex-17/coyote/wiki/Graph-Agents): Define an agent as a declarative, YAML-driven workflow. A directed graph of typed nodes (LLM calls, scripts, approvals, user input, RAG retrieval, sub-agent spawns).
 * [Background Jobs](https://github.com/Dark-Alex-17/coyote/wiki/Background-Jobs): Run long tool calls (builds, test suites, slow MCP calls) in the background with the `job__*` tools while the model keeps working, and completion arrives as a push notification.
-* [Hooks](https://github.com/Dark-Alex-17/coyote/wiki/Hooks): Run your own fire-and-forget commands when lifecycle events fire. Turns, tools, LLM requests, agents, sub-agent escalations, mesh peers, and more (56 events). Perfect for desktop notifications, activity logging, and downstream automation; hooks never block Coyote or change its behavior.
+* [Hooks](https://github.com/Dark-Alex-17/coyote/wiki/Hooks): Run your own fire-and-forget commands when lifecycle events fire. Turns, tools, LLM requests, agents, sub-agent escalations, mesh peers, and more (59 events). Perfect for desktop notifications, activity logging, and downstream automation; hooks never block Coyote or change its behavior.
 * [Todo System](https://github.com/Dark-Alex-17/coyote/wiki/TODO-System): Built-in task tracking for improved LLM reliability with smaller models.
 * [Environment Variables](https://github.com/Dark-Alex-17/coyote/wiki/Environment-Variables): Override and customize your Coyote configuration at runtime with environment variables.
 * [Client Configurations](https://github.com/Dark-Alex-17/coyote/wiki/Clients): Configuration instructions for various LLM providers.
@@ -452,6 +452,9 @@ sessions leaves it), and `.mesh envoy memory forget <identity|all> [thread]` wip
 | `mesh.envoy_memory.max_bytes`     | `65536`         | Most bytes of turn text kept per thread; the oldest exchange goes first, and kept turns that do not fit the envoy model's context are left out of the run, oldest first, and stay remembered; must be `1` or more |
 | `mesh.envoy_memory.ttl_hours`     | `168`           | Hours a thread is remembered after its last written exchange; must be `1` or more                                                                                            |
 | `mesh.envoy_memory.prune_unused_after_days` | `null` | Days a session's whole store may go unused (its envoy neither loading nor saving a thread) before any session that joins the mesh deletes it, at join and once a day after, even with memory off; `null` keeps only each session's own pruning; must be `1` or more |
+| `mesh.steering.enabled`           | `false`         | The node opt-in for trusted peers steering this node's sessions; changed only in the config file, no command flips it                                                      |
+| `mesh.steering.max_per_hour`      | `6`             | Steers accepted from one sending identity per hour; `0` = unlimited                                                                                                          |
+| `mesh.steering.autonomous_turns`  | `false`         | Default for whether a steer may start a turn on its own; a session's own setting always wins, and a session without one follows this                                       |
 
 ---
 

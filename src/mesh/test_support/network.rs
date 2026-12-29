@@ -6,9 +6,9 @@ use crate::mesh::announce::AnnounceAppData;
 use crate::mesh::brief::Digest;
 use crate::mesh::card::{
     BRANCH_MAX_CHARS, CardSource, DISPLAY_NAME_MAX_CHARS, OBJECTIVE_MAX_CHARS, REPO_NAME_MAX_CHARS,
-    StatusCard, TODO_GOAL_MAX_CHARS, build_card,
+    RequesterCard, StatusCard, TODO_GOAL_MAX_CHARS, build_card,
 };
-use crate::mesh::envoy::{EnvoyJob, EnvoySink};
+use crate::mesh::envoy::{ClosedQuestion, EnvoyJob, EnvoySink};
 use crate::mesh::events::{MeshHookSink, MeshHooks, RecordingHookSink};
 use crate::mesh::idle::{IdleNotify, IdleSink, NoticeOrigin};
 use crate::mesh::knock::{
@@ -1380,8 +1380,11 @@ impl CardSource for FixtureSource {
         None
     }
 
-    fn caps(&self) -> Vec<String> {
-        Vec::new()
+    fn view(&self, _requester: Option<&crate::mesh::card::Requester>) -> RequesterCard {
+        RequesterCard {
+            caps: Vec::new(),
+            extra_fields: Vec::new(),
+        }
     }
 }
 
@@ -1470,8 +1473,8 @@ impl EnvoySink for CountingEnvoy {
         Ok(())
     }
 
-    fn answer(&self, _id: &str, _text: &str) -> bool {
-        false
+    fn answer_closed(&self, closed: ClosedQuestion, _text: &str) -> Result<(), ClosedQuestion> {
+        Err(closed)
     }
 
     fn holds(&self, _id: &str) -> bool {

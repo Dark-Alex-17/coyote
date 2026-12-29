@@ -1,0 +1,47 @@
+{
+  "note": "The hidden reviewer session of the same user waits until planner is on the mesh, rejoins so planner hears it, and asks planner to move the release once planner has shown no question waiting. planner's envoy is the model here: it escalates with user__input, so the REPL prints the question for the user.",
+  "config": "save_session: false\n",
+  "peer": {
+    "session": "reviewer",
+    "same_user": true,
+    "steps": [
+      {
+        "until": ".mesh people list",
+        "expect": "you\\s*┆\\s*planner\\s*┆",
+        "timeout_s": 60
+      },
+      {
+        "send": ".mesh off --yes"
+      },
+      {
+        "send": ".mesh on --yes"
+      },
+      {
+        "expect": "Joined the mesh as you / reviewer \\("
+      },
+      {
+        "send": "!sleep 5"
+      },
+      {
+        "send": ".mesh messaging send planner --yes \"Can we move the release to Friday? The docs need two more days.\""
+      },
+      {
+        "expect": "Sent",
+        "timeout_s": 60
+      }
+    ]
+  },
+  "replies": [
+    {
+      "match": "move the release to Friday",
+      "tool_calls": [
+        {
+          "name": "user__input",
+          "arguments": {
+            "question": "Move the release to Friday so the docs can land?"
+          }
+        }
+      ]
+    }
+  ]
+}

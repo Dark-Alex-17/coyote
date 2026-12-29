@@ -127,3 +127,6 @@ The harness is unix-only, and so is the `interop` module (`#[cfg(unix)]`). That 
 about the mesh: product code under `src/mesh/` is never cfg-gated, and Windows mesh behaviour
 is covered by the unit tests and the platform-independent vectors. CI runs this suite in the
 informational `Mesh Interop` job on Linux only.
+There it runs through `retry-failed.sh`, which re-runs only the tests that failed, at most
+twice, and lists every test that needed a retry in the step summary under "Flaky interop tests
+retried".

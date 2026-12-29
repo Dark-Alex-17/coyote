@@ -303,6 +303,7 @@ pub(crate) fn untrust_user_confirm(
         user,
         every_session,
         theirs,
+        their,
         ..
     } = &words;
     let expected = revoke_token(identity);
@@ -342,6 +343,9 @@ pub(crate) fn untrust_user_confirm(
             "  ({n} sessions of {theirs} are blocked, and stay so)"
         )),
     }
+    if let Some((records, _)) = steering_records(their, &preview.delegations) {
+        lines.push(format!("  {records}"));
+    }
     lines.push(revoke_known_tail(&namer, identity, user));
     lines.push(format!(
         "{DRY_RUN_NOTHING_CHANGED} To revoke, run: .mesh access revoke user {identity} --confirm {expected}"
@@ -366,7 +370,12 @@ pub(crate) async fn untrust_user_core(
     store.untrust_identity(mesh, identity, true)?;
     let namer = trust_namer(cx.app, &store);
     let words = UserWords::of(&namer, identity);
-    let UserWords { user, theirs, .. } = &words;
+    let UserWords {
+        user,
+        theirs,
+        their,
+        ..
+    } = &words;
     let expected = revoke_token(identity);
     let token = match consent {
         Consent::Token(token) => token,
@@ -386,13 +395,15 @@ pub(crate) async fn untrust_user_core(
             "the trust in every session of {theirs} and in {} is gone",
             plural(n, "session on its own", "sessions on their own")
         ),
+        (false, 0) => format!("no session of {theirs} was trusted"),
         (false, n) => format!(
             "the trust in {} of {theirs} is gone",
             plural(n, "session", "sessions")
         ),
     };
+    let steering = steering_records_line(their, &revoked.delegations, true);
     Ok(said(format!(
-        "Revoked {user}: {what}. {known_tail} .mesh access trust user {identity} trusts them again."
+        "Revoked {user}: {what}.{steering} {known_tail} .mesh access trust user {identity} trusts them again."
     )))
 }
 
@@ -636,6 +647,9 @@ fn forget_erased_lines(
     if forgotten.names {
         lines.push("  the names of this user and their sessions".to_string());
     }
+    if let Some((records, _)) = steering_records("their", &forgotten.delegations) {
+        lines.push(format!("  {records}"));
+    }
     if knocks > 0 {
         lines.push(format!(
             "  {}",
@@ -863,6 +877,11 @@ pub(crate) fn block_user_confirm(
     {
         memory_clause.push_str(&format!(" {stores}."));
     }
+    memory_clause.push_str(&steering_records_line(
+        their,
+        &store.delegations_of(identity),
+        false,
+    ));
     let disclosure = format!(
         "{}This blocks {user}: every session of {theirs}, now and later, is refused, {their} requests to be trusted are dropped without a word, and any trust you gave {} goes{memory_clause}",
         via_session_clause(&namer, identity, target.via),
@@ -888,12 +907,19 @@ pub(crate) async fn block_user_core(
     let mesh: &dyn LiveMesh = cx.app.mesh.as_ref();
     let namer = trust_namer(cx.app, &store);
     let words = UserWords::of(&namer, identity);
-    let UserWords { user, theirs, .. } = &words;
+    let UserWords {
+        user,
+        theirs,
+        their,
+        ..
+    } = &words;
     let memory = store.remembered_envoy_threads(identity);
-    let removed = store.block_identity(mesh, identity, note, SystemTime::now())?;
+    let blocked = store.block_identity(mesh, identity, note, SystemTime::now())?;
+    let removed = &blocked.removed;
     reset_knock_surfacing(cx.app, identity);
     let mut lines = vec![format!(
-        "Blocked {user}: every session of {theirs} is refused. .mesh access unblock user {identity} lifts it."
+        "Blocked {user}: every session of {theirs} is refused.{} .mesh access unblock user {identity} lifts it.",
+        steering_records_line(their, &blocked.delegations, true)
     )];
     if !removed.is_empty() {
         lines.push(format!(

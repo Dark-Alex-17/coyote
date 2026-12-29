@@ -280,26 +280,34 @@ const NODE_OFF_LINE: &str = "mesh: off - .mesh on joins";
 
 pub(super) fn show_config(ctx: &RequestContext) {
     let abort = crate::utils::create_abort_signal();
-    say_outcome_always(show_config_apply(&CoreCx {
-        app: &ctx.app,
-        abort: &abort,
-        prompter: ctx.prompter.as_ref(),
-    }));
+    let session_row = (SESSION_STEERING_ROW.to_string(), session_steering_text(ctx));
+    say_outcome_always(show_config_apply(
+        &CoreCx {
+            app: &ctx.app,
+            abort: &abort,
+            prompter: ctx.prompter.as_ref(),
+        },
+        Some(session_row),
+    ));
 }
 
+/// The settings table without the session row: a core has no session to read it from.
 pub(crate) async fn show_config_core(cx: &CoreCx<'_>, _consent: Consent) -> Result<CoreOutcome> {
-    Ok(show_config_apply(cx))
+    Ok(show_config_apply(cx, None))
 }
 
-fn show_config_apply(cx: &CoreCx<'_>) -> CoreOutcome {
+fn show_config_apply(cx: &CoreCx<'_>, session_row: Option<(String, String)>) -> CoreOutcome {
     let node = cx.app.mesh.get();
     let mut rows = mesh_settings_rows(&cx.app.config.mesh);
+    // The rows ahead of `reach` mirror the `mesh:` rows of `.info` while the node runs, and the
+    // node-off table ends on `reach`, so the session row moves to stay out of both.
     match node {
         Some(runtime) => {
             rows.push((
                 "reach".to_string(),
                 reach_row_of_states(&runtime.interface_states()),
             ));
+            rows.extend(session_row);
             let predecessors = identity::predecessors(&MeshPaths::from_env().identity_path);
             rows.extend(node_fact_rows(
                 &runtime,
@@ -309,6 +317,7 @@ fn show_config_apply(cx: &CoreCx<'_>) -> CoreOutcome {
         }
         None => {
             MeshOutput.say(NODE_OFF_LINE);
+            rows.extend(session_row);
             rows.push((
                 "reach".to_string(),
                 reach_line(&reach_facts_of_config(&cx.app.config.mesh)),

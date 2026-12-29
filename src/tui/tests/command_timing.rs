@@ -36,6 +36,11 @@ const DISPATCHER_ONLY: &[&str] = &[
     ".mesh envoy brief auto",
     ".mesh envoy brief manual",
     ".mesh envoy brief off",
+    ".mesh steering exclude",
+    ".mesh steering include",
+    ".mesh steering on",
+    ".mesh steering off",
+    ".mesh steering autonomous",
     ".mesh config rotate-identity",
 ];
 
@@ -326,6 +331,10 @@ const MESH_NOW: &[(&str, &str)] = &[
     ("access", "forget"),
     ("access", "requests"),
     ("access", "ask"),
+    ("steering", "grant"),
+    ("steering", "revoke"),
+    ("steering", "list"),
+    ("steering", "log"),
     ("messaging", "send"),
     ("messaging", "broadcast"),
     ("messaging", "inbox"),
@@ -350,7 +359,16 @@ const MESH_NOW: &[(&str, &str)] = &[
 ];
 
 /// The `.mesh` commands that wait for the turn, by (group, verb).
-const MESH_QUEUED: &[(&str, &str)] = &[("", "on"), ("", "off"), ("config", "rotate-identity")];
+const MESH_QUEUED: &[(&str, &str)] = &[
+    ("", "on"),
+    ("", "off"),
+    ("steering", "exclude"),
+    ("steering", "include"),
+    ("steering", "on"),
+    ("steering", "off"),
+    ("steering", "autonomous"),
+    ("config", "rotate-identity"),
+];
 
 /// Every `.mesh` command is classified here on purpose, so one added to the
 /// mesh dispatch fails until someone decides whether it may run beside a turn.

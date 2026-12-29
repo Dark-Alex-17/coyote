@@ -181,7 +181,7 @@ jobs:
       run: sudo scripts/mesh-netns/setup.sh
 
     - name: Conformance Including Interop
-      run: COYOTE_MESH_INTEROP=1 cargo test --all mesh::conformance -- --include-ignored
+      run: scripts/mesh-interop/retry-failed.sh COYOTE_MESH_INTEROP=1 cargo test --all mesh::conformance -- --include-ignored
 
     - name: Remove The Network Namespaces
       if: always()

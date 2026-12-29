@@ -27,6 +27,21 @@ pub(super) struct LineSnapshot {
 
 pub(super) type SharedLineSnapshot = Arc<Mutex<LineSnapshot>>;
 
+/// Whether the prompt holds a draft, as the highlighter last saw the line, for the idle
+/// steer watch, which needs nothing else of it.
+#[derive(Clone)]
+pub(crate) struct DraftView(SharedLineSnapshot);
+
+impl DraftView {
+    pub(super) fn new(snapshot: SharedLineSnapshot) -> Self {
+        Self(snapshot)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.lock().line.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PlaceholderDelete {
     Back,

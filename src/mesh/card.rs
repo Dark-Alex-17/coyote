@@ -7,6 +7,7 @@ use crate::mesh::request::{
 };
 use crate::mesh::route::Route;
 use crate::mesh::snapshot::{MeshSnapshot, TurnState};
+use crate::mesh::steering::Policy;
 use crate::mesh::trust::{Decision, TrustStore};
 use crate::mesh::wire::{Dupes, MapBuilder, MapReader};
 use crate::mesh::{destination_address, display_text, redact_hashes};
@@ -14,6 +15,8 @@ use crate::mesh::{destination_address, display_text, redact_hashes};
 use async_trait::async_trait;
 use rmpv::Value;
 use rns_transport::destination::DestinationDesc;
+use rns_transport::hash::AddressHash;
+use rns_transport::identity::Identity;
 use std::fmt;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -62,6 +65,24 @@ pub(crate) const ADVERTISED_USER_LABEL: &str = "advertised user: ";
 /// Most `/status` requests in flight at once from one caller: a `mesh__peers` listing
 /// with its cards, or the background card fetches.
 pub(crate) const STATUS_MAX_CONCURRENCY: usize = 4;
+/// Every key `StatusCard` encodes, in the order it writes them. An extra field under
+/// one of these is left out: peers read a repeated key differently.
+const BASE_CARD_KEYS: [&str; 12] = [
+    "v",
+    "display_name",
+    "session",
+    "person_name",
+    "objective",
+    "state",
+    "repo",
+    "todo",
+    "about",
+    "caps",
+    "snapshot_age_secs",
+    "served_at_secs",
+];
+/// The cap a requester the session would take steers from is shown, after `fetch`.
+const STEER_CAP: &str = "steer";
 
 /// What a trusted peer learns about this session when it asks `/status`.
 ///
@@ -126,7 +147,15 @@ pub(crate) struct CardTodo {
 }
 
 impl StatusCard {
+    #[cfg(test)]
     pub(crate) fn to_value(&self) -> Value {
+        self.encode(&[])
+    }
+
+    /// The one card encoder. `extra_fields` go after `caps` and before
+    /// `snapshot_age_secs`, in order; with none the bytes are the base card's. An extra
+    /// field whose key the base card or an earlier extra field already uses is left out.
+    fn encode(&self, extra_fields: &[(String, Value)]) -> Value {
         let mut card = MapBuilder::default();
         card.push("v", STATUS_CARD_VERSION);
         card.push_opt("display_name", self.display_name.as_deref());
@@ -154,6 +183,17 @@ impl StatusCard {
         if !self.caps.is_empty() {
             let caps = self.caps.iter().map(|cap| Value::from(cap.as_str()));
             card.push("caps", Value::Array(caps.collect()));
+        }
+        let mut extra_keys: Vec<&str> = Vec::new();
+        for (key, value) in extra_fields {
+            if BASE_CARD_KEYS.contains(&key.as_str()) || extra_keys.contains(&key.as_str()) {
+                warn!(
+                    "Mesh /status left out the extra card field `{key}`: the card already carries that key"
+                );
+                continue;
+            }
+            extra_keys.push(key);
+            card.push(key, value.clone());
         }
         card.push_opt("snapshot_age_secs", self.snapshot_age_secs);
         card.push("served_at_secs", self.served_at_secs);
@@ -399,6 +439,73 @@ pub(crate) fn build_card(
     caps: &[String],
     now: SystemTime,
 ) -> StatusCard {
+    build_requester_card(
+        snapshot,
+        objective_override,
+        digest_objective,
+        display_name,
+        about,
+        RequesterCard {
+            caps: caps.to_vec(),
+            extra_fields: Vec::new(),
+        },
+        now,
+    )
+    .card
+}
+
+/// A peer asking for the card, as the dispatcher proved it on the link.
+pub(crate) struct Requester {
+    pub identity: Identity,
+    pub destination: AddressHash,
+}
+
+/// `fetch` for every requester, then `steer` for one `policy` would take steers from.
+/// The owner's own view (`None`) never shows `steer`, and the policy is loaded only for
+/// a requester.
+fn requester_caps(requester: Option<&Requester>, policy: impl FnOnce() -> Policy) -> Vec<String> {
+    let mut caps = vec!["fetch".to_string()];
+    if let Some(requester) = requester
+        && policy().may_steer(
+            &requester.identity.address_hash.to_hex_string(),
+            &requester.destination.to_hex_string(),
+        )
+    {
+        caps.push(STEER_CAP.to_string());
+    }
+    caps
+}
+
+pub(crate) struct RequesterCard {
+    pub caps: Vec<String>,
+    /// Written after `caps` and before `snapshot_age_secs`, in this order.
+    pub extra_fields: Vec<(String, Value)>,
+}
+
+/// A card as served to one requester. The extra fields live beside `StatusCard` rather
+/// than in it, since a decoded card never carries them.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ServedCard {
+    pub card: StatusCard,
+    pub extra_fields: Vec<(String, Value)>,
+}
+
+impl ServedCard {
+    pub(crate) fn to_value(&self) -> Value {
+        self.card.encode(&self.extra_fields)
+    }
+}
+
+/// `build_card` with the caps and extra fields of one requester's view.
+pub(crate) fn build_requester_card(
+    snapshot: Option<&MeshSnapshot>,
+    objective_override: Option<&str>,
+    digest_objective: Option<&str>,
+    display_name: Option<&str>,
+    about: Option<&str>,
+    view: RequesterCard,
+    now: SystemTime,
+) -> ServedCard {
     let objective = snapshot.and_then(|snapshot| {
         [
             objective_override,
@@ -447,7 +554,7 @@ pub(crate) fn build_card(
             total: count(total),
         })
     });
-    StatusCard {
+    let card = StatusCard {
         display_name: display_name.and_then(|name| display_text(name, DISPLAY_NAME_MAX_CHARS)),
         session: snapshot
             .and_then(|snapshot| snapshot.session.as_deref())
@@ -458,9 +565,13 @@ pub(crate) fn build_card(
         repo,
         todo,
         about: about.and_then(|about| display_text(about, ABOUT_MAX_CHARS)),
-        caps: caps.to_vec(),
+        caps: view.caps,
         snapshot_age_secs: snapshot.map(|snapshot| snapshot.age(now).as_secs()),
         served_at_secs: unix_secs(now),
+    };
+    ServedCard {
+        card,
+        extra_fields: view.extra_fields,
     }
 }
 
@@ -514,7 +625,12 @@ pub(crate) trait CardSource: Send + Sync {
     fn session_label(&self) -> Option<String> {
         None
     }
-    fn caps(&self) -> Vec<String>;
+    /// What `requester` is shown beyond the shared card. `None` is the owner's own view,
+    /// and a requester the source grants nothing extra must get exactly that.
+    fn view(&self, requester: Option<&Requester>) -> RequesterCard;
+    fn caps(&self) -> Vec<String> {
+        self.view(None).caps
+    }
 }
 
 impl CardSource for MeshSlot {
@@ -554,8 +670,11 @@ impl CardSource for MeshSlot {
             .and_then(|runtime| runtime.shared_session_label())
     }
 
-    fn caps(&self) -> Vec<String> {
-        vec!["fetch".to_string()]
+    fn view(&self, requester: Option<&Requester>) -> RequesterCard {
+        RequesterCard {
+            caps: requester_caps(requester, || Policy::load(self)),
+            extra_fields: Vec::new(),
+        }
     }
 }
 
@@ -572,14 +691,25 @@ impl StatusHandler {
         Self { source }
     }
 
+    pub(crate) fn card(&self, now: SystemTime) -> StatusCard {
+        self.serve(None, now).card
+    }
+
+    pub(crate) fn card_for(&self, requester: Requester, now: SystemTime) -> ServedCard {
+        self.serve(Some(&requester), now)
+    }
+
     /// The digest's objective is judged against the one snapshot this card is built from,
     /// so a mode change between two reads of the slot cannot mix them.
-    pub(crate) fn card(&self, now: SystemTime) -> StatusCard {
+    fn serve(&self, requester: Option<&Requester>, now: SystemTime) -> ServedCard {
         let Some(source) = self.source.upgrade() else {
             debug!(
                 "Mesh /status served the minimal card: the session slot behind the provider is gone"
             );
-            return build_card(None, None, None, None, None, &[], now);
+            return ServedCard {
+                card: build_card(None, None, None, None, None, &[], now),
+                extra_fields: Vec::new(),
+            };
         };
         let snapshot = source.snapshot();
         let objective_override = source.objective_override();
@@ -589,28 +719,38 @@ impl StatusHandler {
             .and_then(|snapshot| digest_objective_for(snapshot, digest.as_deref()));
         let display_name = source.display_name();
         let about = source.about();
-        build_card(
+        let view = source.view(requester);
+        let served = build_requester_card(
             snapshot.as_deref(),
             objective_override.as_deref().map(String::as_str),
             digest_objective.as_deref(),
             display_name.as_deref(),
             about.as_deref(),
-            &source.caps(),
+            view,
             now,
-        )
-        .with_configured_names(
-            source.person_name().as_deref(),
-            source.shared_session().as_deref(),
-            snapshot.is_some(),
-        )
-        .with_session_label(source.session_label().as_deref())
+        );
+        ServedCard {
+            card: served
+                .card
+                .with_configured_names(
+                    source.person_name().as_deref(),
+                    source.shared_session().as_deref(),
+                    snapshot.is_some(),
+                )
+                .with_session_label(source.session_label().as_deref()),
+            extra_fields: served.extra_fields,
+        }
     }
 }
 
 #[async_trait]
 impl Handler for StatusHandler {
-    async fn handle(&self, _request: AdmittedRequest) -> Reply {
-        Reply::Value(self.card(SystemTime::now()).to_value())
+    async fn handle(&self, request: AdmittedRequest) -> Reply {
+        let requester = Requester {
+            identity: request.identity,
+            destination: request.destination_hash,
+        };
+        Reply::Value(self.card_for(requester, SystemTime::now()).to_value())
     }
 }
 
@@ -890,8 +1030,12 @@ mod tests {
     }
 
     fn encoded(card: &StatusCard) -> Vec<u8> {
+        packed(&card.to_value())
+    }
+
+    fn packed(value: &Value) -> Vec<u8> {
         let mut bytes = Vec::new();
-        rmpv::encode::write_value(&mut bytes, &card.to_value()).unwrap();
+        rmpv::encode::write_value(&mut bytes, value).unwrap();
         bytes
     }
 
@@ -948,6 +1092,7 @@ mod tests {
                 "s".repeat(100)
             )),
             cwd: PathBuf::from("/home/u/SECRET-DIR/proj/sub"),
+            steering: crate::mesh::snapshot::SteeringView::default(),
             captured_at: now() - Duration::from_secs(7),
         }
     }
@@ -1060,8 +1205,11 @@ mod tests {
             None
         }
 
-        fn caps(&self) -> Vec<String> {
-            Vec::new()
+        fn view(&self, _requester: Option<&Requester>) -> RequesterCard {
+            RequesterCard {
+                caps: Vec::new(),
+                extra_fields: Vec::new(),
+            }
         }
     }
 
@@ -1110,8 +1258,11 @@ mod tests {
             Some("configured-session".into())
         }
 
-        fn caps(&self) -> Vec<String> {
-            vec!["fetch".to_string()]
+        fn view(&self, _requester: Option<&Requester>) -> RequesterCard {
+            RequesterCard {
+                caps: vec!["fetch".to_string()],
+                extra_fields: Vec::new(),
+            }
         }
     }
 
@@ -1289,6 +1440,407 @@ mod tests {
 
         slot.publish(snapshot_fixture());
         assert_eq!(handler.card(now()).caps, ["fetch"]);
+    }
+
+    /// Shows `x` only to the one requester whose identity and destination it names.
+    struct GrantingSource {
+        favoured: Requester,
+    }
+
+    impl CardSource for GrantingSource {
+        fn snapshot(&self) -> Option<Arc<MeshSnapshot>> {
+            Some(Arc::new(snapshot_fixture()))
+        }
+
+        fn objective_override(&self) -> Option<Arc<String>> {
+            None
+        }
+
+        fn digest(&self) -> Option<Arc<Digest>> {
+            None
+        }
+
+        fn display_name(&self) -> Option<String> {
+            None
+        }
+
+        fn about(&self) -> Option<String> {
+            None
+        }
+
+        fn person_name(&self) -> Option<String> {
+            None
+        }
+
+        fn shared_session(&self) -> Option<String> {
+            None
+        }
+
+        fn view(&self, requester: Option<&Requester>) -> RequesterCard {
+            let favoured = requester.is_some_and(|requester| {
+                requester.identity.address_hash == self.favoured.identity.address_hash
+                    && requester.destination == self.favoured.destination
+            });
+            RequesterCard {
+                caps: vec!["fetch".to_string()],
+                extra_fields: if favoured {
+                    vec![("x".to_string(), Value::from(1))]
+                } else {
+                    Vec::new()
+                },
+            }
+        }
+    }
+
+    fn keys(value: &Value) -> Vec<&str> {
+        match value {
+            Value::Map(entries) => entries
+                .iter()
+                .map(|(key, _)| key.as_str().unwrap())
+                .collect(),
+            _ => unreachable!("a card encodes as a map"),
+        }
+    }
+
+    #[tokio::test]
+    async fn extra_fields_reach_only_the_requester_they_are_for_right_after_caps() {
+        use crate::mesh::request::{PathHash, RequestId};
+        use rns_transport::identity::PrivateIdentity;
+        use rns_transport::rand_core::OsRng;
+
+        let favoured = *PrivateIdentity::new_from_rand(OsRng).as_identity();
+        let other = *PrivateIdentity::new_from_rand(OsRng).as_identity();
+        let destination = AddressHash::new([0x22; 16]);
+        let source = Arc::new(GrantingSource {
+            favoured: Requester {
+                identity: favoured,
+                destination,
+            },
+        });
+        let handler = StatusHandler::new(Arc::downgrade(&source) as Weak<dyn CardSource>);
+
+        let reply = handler
+            .handle(AdmittedRequest {
+                link_id: AddressHash::new([0x11; 16]),
+                identity: favoured,
+                destination_hash: destination,
+                request_id: RequestId::from([1u8; 16]),
+                path_hash: PathHash::of(STATUS_PATH),
+                body: Value::Nil,
+                body_bytes: Vec::new(),
+            })
+            .await;
+        let Reply::Value(value) = reply else {
+            panic!("/status answers with a card");
+        };
+        let order = keys(&value);
+        let caps = order.iter().position(|key| *key == "caps").unwrap();
+        assert_eq!(
+            order[caps..caps + 3],
+            ["caps", "x", "snapshot_age_secs"],
+            "{order:?}"
+        );
+
+        let base = encoded(&handler.card(now()));
+        let favoured_card = handler
+            .card_for(
+                Requester {
+                    identity: favoured,
+                    destination,
+                },
+                now(),
+            )
+            .to_value();
+        assert_ne!(packed(&favoured_card), base);
+        let Value::Map(entries) = &favoured_card else {
+            unreachable!("a card encodes as a map");
+        };
+        let without_x: Vec<_> = entries
+            .iter()
+            .filter(|(key, _)| key.as_str() != Some("x"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            packed(&Value::Map(without_x)),
+            base,
+            "the extra field is the only difference"
+        );
+
+        for stranger in [
+            Requester {
+                identity: other,
+                destination,
+            },
+            Requester {
+                identity: favoured,
+                destination: AddressHash::new([0x33; 16]),
+            },
+        ] {
+            assert_eq!(packed(&handler.card_for(stranger, now()).to_value()), base);
+        }
+    }
+
+    /// An extra field never repeats a key: one the base card writes, `display_name`
+    /// included though this card leaves it out, or one an earlier extra field took.
+    #[test]
+    fn an_extra_field_under_a_key_already_written_is_left_out() {
+        let card = build_card(
+            Some(&snapshot_fixture()),
+            None,
+            None,
+            None,
+            None,
+            &["fetch".to_string()],
+            now(),
+        );
+        let extra = |key: &str, value: Value| (key.to_string(), value);
+        let served = ServedCard {
+            card: card.clone(),
+            extra_fields: vec![
+                extra("v", Value::from(9)),
+                extra("caps", Value::Array(vec![Value::from("steer")])),
+                extra("snapshot_age_secs", Value::from(0)),
+                extra("x", Value::from(1)),
+                extra("x", Value::from(2)),
+                extra("served_at_secs", Value::from(0)),
+                extra("display_name", Value::from("spoof")),
+            ],
+        };
+        let value = served.to_value();
+        let mut unique = keys(&value);
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), keys(&value).len(), "{:?}", keys(&value));
+
+        let Value::Map(entries) = &value else {
+            unreachable!("a card encodes as a map");
+        };
+        let x: Vec<&Value> = entries
+            .iter()
+            .filter(|(key, _)| key.as_str() == Some("x"))
+            .map(|(_, value)| value)
+            .collect();
+        assert_eq!(x, [&Value::from(1)]);
+        let without_x: Vec<_> = entries
+            .iter()
+            .filter(|(key, _)| key.as_str() != Some("x"))
+            .cloned()
+            .collect();
+        assert_eq!(packed(&Value::Map(without_x)), encoded(&card));
+    }
+
+    /// Serves the card under a steering policy built from parts, through the same caps
+    /// the slot's view computes under the policy it loads.
+    struct SteeringSource {
+        snapshot: Arc<MeshSnapshot>,
+        policy: Policy,
+    }
+
+    impl CardSource for SteeringSource {
+        fn snapshot(&self) -> Option<Arc<MeshSnapshot>> {
+            Some(self.snapshot.clone())
+        }
+
+        fn objective_override(&self) -> Option<Arc<String>> {
+            None
+        }
+
+        fn digest(&self) -> Option<Arc<Digest>> {
+            None
+        }
+
+        fn display_name(&self) -> Option<String> {
+            None
+        }
+
+        fn about(&self) -> Option<String> {
+            None
+        }
+
+        fn person_name(&self) -> Option<String> {
+            None
+        }
+
+        fn shared_session(&self) -> Option<String> {
+            None
+        }
+
+        fn view(&self, requester: Option<&Requester>) -> RequesterCard {
+            RequesterCard {
+                caps: requester_caps(requester, || self.policy.clone()),
+                extra_fields: Vec::new(),
+            }
+        }
+    }
+
+    /// A granted identity with two trusted destinations and one it is not trusted at,
+    /// and an identity without a grant trusted at one destination of its own.
+    struct SteeringPeers {
+        granted: Identity,
+        plain: Identity,
+        home: AddressHash,
+        other: AddressHash,
+        stray: AddressHash,
+        plain_home: AddressHash,
+        trust: Arc<TrustStore>,
+        _tmp: crate::mesh::test_support::TempDir,
+    }
+
+    impl SteeringPeers {
+        fn new(tag: &str) -> Self {
+            use crate::mesh::test_support::TrustList;
+            use rns_transport::identity::PrivateIdentity;
+            use rns_transport::rand_core::OsRng;
+
+            let granted = *PrivateIdentity::new_from_rand(OsRng).as_identity();
+            let plain = *PrivateIdentity::new_from_rand(OsRng).as_identity();
+            let (home, other, stray, plain_home) = (
+                AddressHash::new([0x22; 16]),
+                AddressHash::new([0x33; 16]),
+                AddressHash::new([0x44; 16]),
+                AddressHash::new([0x55; 16]),
+            );
+            let granted_hex = granted.address_hash.to_hex_string();
+            let (trust, tmp) = TrustList::default()
+                .destination(&home.to_hex_string(), &granted_hex)
+                .destination(&other.to_hex_string(), &granted_hex)
+                .destination(
+                    &plain_home.to_hex_string(),
+                    &plain.address_hash.to_hex_string(),
+                )
+                .open(tag);
+            trust.grant_steering(&granted_hex, None, now()).unwrap();
+            Self {
+                granted,
+                plain,
+                home,
+                other,
+                stray,
+                plain_home,
+                trust,
+                _tmp: tmp,
+            }
+        }
+
+        fn policy(&self, opt_in: bool, switch_on: bool, capable: bool) -> Policy {
+            self.excluding(opt_in, switch_on, capable, &[])
+        }
+
+        fn excluding(
+            &self,
+            opt_in: bool,
+            switch_on: bool,
+            capable: bool,
+            excluded: &[AddressHash],
+        ) -> Policy {
+            let steering = crate::mesh::snapshot::SteeringView {
+                switch_on,
+                capable,
+                autonomous: false,
+                session_exclusions: excluded.iter().map(AddressHash::to_hex_string).collect(),
+            };
+            Policy::from_parts(opt_in, steering, Some(self.trust.clone()))
+        }
+    }
+
+    fn steering_handler(policy: Policy) -> (Arc<SteeringSource>, StatusHandler) {
+        let source = Arc::new(SteeringSource {
+            snapshot: Arc::new(snapshot_fixture()),
+            policy,
+        });
+        let handler = StatusHandler::new(Arc::downgrade(&source) as Weak<dyn CardSource>);
+        (source, handler)
+    }
+
+    fn requester(identity: Identity, destination: AddressHash) -> Requester {
+        Requester {
+            identity,
+            destination,
+        }
+    }
+
+    #[test]
+    fn steer_follows_fetch_for_an_eligible_requester_and_is_the_only_difference() {
+        let peers = SteeringPeers::new("card-steer-eligible");
+        let (_source, handler) = steering_handler(peers.policy(true, true, true));
+        let base = encoded(&handler.card(now()));
+
+        let served = handler.card_for(requester(peers.granted, peers.home), now());
+        assert_eq!(served.card.caps, ["fetch", "steer"]);
+        let mut without_steer = served.card.clone();
+        without_steer.caps = vec!["fetch".to_string()];
+        assert_eq!(encoded(&without_steer), base);
+
+        for (identity, destination) in [
+            (peers.plain, peers.plain_home),
+            (peers.granted, peers.stray),
+            (peers.plain, peers.home),
+        ] {
+            let card = handler.card_for(requester(identity, destination), now());
+            assert_eq!(packed(&card.to_value()), base, "{destination:?}");
+        }
+    }
+
+    #[test]
+    fn steer_needs_the_opt_in_the_switch_and_a_capable_model() {
+        let peers = SteeringPeers::new("card-steer-switches");
+        for policy in [
+            peers.policy(false, true, true),
+            peers.policy(true, false, true),
+            peers.policy(true, true, false),
+        ] {
+            let (_source, handler) = steering_handler(policy);
+            let base = encoded(&handler.card(now()));
+            let card = handler.card_for(requester(peers.granted, peers.home), now());
+            assert_eq!(packed(&card.to_value()), base);
+        }
+    }
+
+    /// A session-scoped exclusion comes from the snapshot and an all-sessions one from
+    /// the trust file; each takes `steer` from the destination it names alone.
+    #[test]
+    fn an_exclusion_takes_steer_from_its_destination_only() {
+        let peers = SteeringPeers::new("card-steer-excluded");
+        let caps = |policy: Policy, destination: AddressHash| {
+            let (_source, handler) = steering_handler(policy);
+            handler
+                .card_for(requester(peers.granted, destination), now())
+                .card
+                .caps
+        };
+        let this_session = || peers.excluding(true, true, true, &[peers.home]);
+        assert_eq!(caps(this_session(), peers.home), ["fetch"]);
+        assert_eq!(caps(this_session(), peers.other), ["fetch", "steer"]);
+
+        assert!(
+            peers
+                .trust
+                .exclude_destination(
+                    &peers.granted.address_hash.to_hex_string(),
+                    &peers.other.to_hex_string()
+                )
+                .unwrap()
+        );
+        assert_eq!(caps(peers.policy(true, true, true), peers.other), ["fetch"]);
+        assert_eq!(
+            caps(peers.policy(true, true, true), peers.home),
+            ["fetch", "steer"]
+        );
+    }
+
+    /// With no node there is no opt-in, so a published snapshot that would take steers
+    /// still shows no requester `steer`.
+    #[test]
+    fn a_slot_without_a_runtime_shows_no_requester_steer() {
+        let peers = SteeringPeers::new("card-steer-no-node");
+        let slot = Arc::new(MeshSlot::default());
+        let mut snapshot = snapshot_fixture();
+        snapshot.steering.switch_on = true;
+        snapshot.steering.capable = true;
+        slot.publish(snapshot);
+        let view = CardSource::view(slot.as_ref(), Some(&requester(peers.granted, peers.home)));
+        assert_eq!(view.caps, ["fetch"]);
+        assert!(view.extra_fields.is_empty());
     }
 
     #[test]
@@ -2390,26 +2942,12 @@ mod tests {
         let Value::Map(entries) = card.to_value() else {
             unreachable!("a card encodes as a map");
         };
-        let known = [
-            "v",
-            "display_name",
-            "session",
-            "person_name",
-            "objective",
-            "state",
-            "repo",
-            "todo",
-            "about",
-            "caps",
-            "snapshot_age_secs",
-            "served_at_secs",
-        ];
         let keys: Vec<&str> = entries
             .iter()
             .map(|(key, _)| key.as_str().unwrap())
             .collect();
         assert_eq!(
-            keys, known,
+            keys, BASE_CARD_KEYS,
             "a maximal card carries every documented key once"
         );
         assert_eq!(StatusCard::from_value(&card.to_value()), Ok(card));

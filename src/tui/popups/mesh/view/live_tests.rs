@@ -101,6 +101,8 @@ impl LiveSlot {
             paths: Vec::new(),
             reason: String::new(),
             session_thread: String::new(),
+            class: crate::mesh::pending::EscalationClass::Unclassified,
+            steer: None,
         };
         let inbound = app.mesh.inbound_store().unwrap();
         inbound.upsert(question, now).unwrap();

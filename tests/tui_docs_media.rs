@@ -29,8 +29,12 @@ const HERO: &str = "images/tui/hero.gif";
 /// downloads, and the others show no REPL.
 const NO_TUI_PAGES: [&str; 3] = ["Themes.md", "Shell-Integrations.md", "Clients.md"];
 /// REPL images with no TUI twin by design: Bash-Prompt-Helpers shows one
-/// prompt-modal gif up top for all of its per-helper REPL stills.
-const NO_TUI_IMAGES: [&str; 1] = ["images/tools/prompt-utils-"];
+/// prompt-modal gif up top for all of its per-helper REPL stills, and Mesh
+/// shows an envoy escalation as the REPL line the page describes.
+const NO_TUI_IMAGES: [&str; 2] = [
+    "images/tools/prompt-utils-",
+    "images/mesh/envoy-question.gif",
+];
 
 fn wiki_dir() -> Option<PathBuf> {
     let value = env::var_os(WIKI_DIR)
@@ -194,6 +198,18 @@ fn record_script_help_lists_every_tape_and_exits_zero() {
         stdout.starts_with("Usage: ") && stdout.contains("--wiki <wiki dir>"),
         "record.sh --help prints no usage line: {stdout}"
     );
+    let intro = &stdout[..stdout.find("\nTapes:\n").expect("no Tapes: heading")];
+    for needle in [
+        "mesh--<name>--repl",
+        "rnsd",
+        "\"peer\"",
+        ".mesh messaging send",
+    ] {
+        assert!(
+            intro.contains(needle),
+            "record.sh --help does not say how to record a mesh tape ({needle:?}): {intro}"
+        );
+    }
     let listed: BTreeSet<String> = stdout
         .lines()
         .skip_while(|line| *line != "Tapes:")
@@ -580,6 +596,107 @@ fn leak_scan_passes_a_clean_dump() {
 
 #[cfg(unix)]
 #[test]
+fn leak_scan_passes_escalated_question_ids_and_nothing_shaped_like_them_elsewhere() {
+    let id = "060b660e7eb44f39bbdead37f4b40f2a";
+    let shown = format!(
+        "answer with `.mesh envoy answer {id} \"<text>\"`\n\
+         `.mesh envoy dismiss {id}`\n\
+         1. you / reviewer (97342d75) asked 4s ago . expires in 6d . id {id}\n"
+    );
+    let found = leak_findings(&shown);
+    assert!(
+        found.is_empty(),
+        "an escalated question id was refused: {found:?}"
+    );
+    for dump in [
+        format!("token {id}\n"),
+        format!(".mesh envoy answer {id}aB3\n"),
+        format!(".mesh envoy answer {}\n", id.to_uppercase()),
+    ] {
+        let found = leak_findings(&dump);
+        assert!(
+            found.lines().any(|line| line == "a long key-like string"),
+            "the leak scan let {dump:?} through as a question id; it found: {found:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn leak_scan_passes_steering_user_ids_and_session_addresses_and_nothing_shaped_like_them_elsewhere()
+{
+    let user = "399800524630e60468463aed6759f348";
+    let address = "7745c4814dc5ed9e5523bdfc5bb442dc";
+    let shown = format!(
+        "This lets you (user ID {user}) steer your working model.\n\
+         Granted you steering, bound 6 per hour (your default). \
+         .mesh steering revoke user {user} takes it back.\n  \
+         you / reviewer  user ID {user}  session address {address}  settled 4s ago\n\
+         {user} this node . {} . trusted 2s ago\n",
+        &user[..8]
+    );
+    let found = leak_findings(&shown);
+    assert!(
+        found.is_empty(),
+        "a steering user ID or session address was refused: {found:?}"
+    );
+    for dump in [
+        format!("token {user}\n"),
+        format!("address {address}\n"),
+        format!("(user ID {user}aB3)\n"),
+        format!("session address {address}_x\n"),
+        format!(".mesh steering revoke user {user}-1\n"),
+        format!("(user ID {})\n", user.to_uppercase()),
+        format!("session address {}\n", address.to_uppercase()),
+        format!("{user} that node . {} . trusted\n", &user[..8]),
+        format!("{user}aB3 this node . {} . trusted\n", &user[..8]),
+        format!(
+            "{} this node . {} . trusted\n",
+            user.to_uppercase(),
+            &user[..8]
+        ),
+    ] {
+        let found = leak_findings(&dump);
+        assert!(
+            found.lines().any(|line| line == "a long key-like string"),
+            "the leak scan let {dump:?} through as a steering hash; it found: {found:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn leak_scan_passes_steer_handles_and_nothing_shaped_like_them_elsewhere() {
+    let user = "399800524630e60468463aed6759f348";
+    let address = "7745c4814dc5ed9e5523bdfc5bb442dc";
+    let id = "NTFhN2NhNjA5ZTY0NDBkZWFiZTcxMDc0NmJlNjg2YTM";
+    let handle = format!("steer:{user}:{address}:{id}");
+    let (head, tail) = handle.split_at(70);
+    let shown = format!(
+        "> mesh__answer_steer({{\"steer\":\"{handle}\",\"answer\":\"Yes\"}})\n\
+         Call mesh__answer_steer {{\"steer\": \"{head}    \n\
+         {tail}\", \"answer\": \"Yes, go ahead.\"}}\n"
+    );
+    let found = leak_findings(&shown);
+    assert!(found.is_empty(), "a steer handle was refused: {found:?}");
+    for dump in [
+        format!("token {user}:{address}:{id}\n"),
+        format!("{handle}aB3\n"),
+        format!("steer:{user}0:{address}:{id}\n"),
+        format!("steer:{}:{address}:{id}\n", user.to_uppercase()),
+        format!("steer:{user}:{}:{id}\n", address.to_uppercase()),
+        format!("{head}\n\n{tail}\n"),
+    ] {
+        let found = leak_findings(&dump);
+        assert!(
+            found.lines().any(|line| line == "a long key-like string"),
+            "the leak scan let {dump:?} through as a steer handle; it found: {found:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn leak_scan_skips_a_user_name_the_fixtures_show_and_says_so() {
     let out = run_leak_scan("model: demo:demo-model\n", "demo");
     let found = String::from_utf8_lossy(&out.stdout);
@@ -642,6 +759,63 @@ fn launcher_passes_only_the_pinned_env_and_demo_dirs() {
     }
 }
 
+/// The body of the shell function `name` in record.sh, from its opening line
+/// to the closing brace at the start of a line.
+fn shell_function(script: &str, name: &str) -> String {
+    let start = script
+        .find(&format!("\n{name}() {{\n"))
+        .unwrap_or_else(|| panic!("record.sh has no {name} function"));
+    let body = &script[start + 1..];
+    body[..body.find("\n}\n").expect("unclosed function") + 2].to_string()
+}
+
+/// A mesh tape starts rnsd and a second Coyote; the peer runs under the env
+/// mesh_peer.py builds, under its own HOME, and on the filmed session's config
+/// and cache dirs only when it is a same-user peer. The rnsd stays off the LAN.
+#[test]
+fn mesh_tape_processes_stay_in_the_demo_home_and_off_the_network() {
+    let script = read(demos().join("record.sh"));
+    let peer = shell_function(&script, "start_peer");
+    for needle in [
+        "same_user_peer \"$here/scenarios/$name.json\"",
+        "--config-dir \"$conf\" --cache-dir \"$demo/.cache/coyote\"",
+        "--dir \"$meta/peer\"",
+    ] {
+        assert!(
+            peer.contains(needle),
+            "the mesh peer is not started with {needle}:\n{peer}"
+        );
+    }
+    let driver = read(demos().join("mesh_peer.py"));
+    let env = &driver[driver.find("def child_env(").expect("no child_env")..];
+    let env = &env[..env.find("\n\n\n").unwrap()];
+    for needle in [
+        "\"HOME\": os.path.join(peer_dir, \"home\")",
+        "\"PATH\": \"/usr/bin:/bin:/usr/sbin:/sbin\"",
+        "config_dir or os.path.join(peer_dir, \"config\")",
+        "cache_dir or os.path.join(peer_dir, \"cache\")",
+    ] {
+        assert!(env.contains(needle), "child_env lacks {needle:?}:\n{env}");
+    }
+    let rnsd = shell_function(&script, "start_rnsd");
+    let config =
+        &rnsd[rnsd.find("[reticulum]").expect("no rnsd config")..rnsd.find("\nEOF\n").unwrap()];
+    for needle in [
+        "enable_transport = No",
+        "share_instance = Yes",
+        "shared_instance_port = $port",
+    ] {
+        assert!(
+            config.contains(needle),
+            "the rnsd config lacks {needle:?}:\n{config}"
+        );
+    }
+    assert!(
+        config.trim_end().ends_with("[interfaces]"),
+        "the rnsd config names an interface:\n{config}"
+    );
+}
+
 #[test]
 fn record_script_and_mock_agree_on_the_log_markers() {
     let mock = read(demos().join("mock_llm.py"));
@@ -665,6 +839,178 @@ fn record_script_and_mock_agree_on_the_log_markers() {
         assert!(
             record.contains(record_side),
             "record.sh no longer checks {record_side:?}"
+        );
+    }
+}
+
+/// Runs the Python `script` with the demo scripts importable and `args` as
+/// `sys.argv[1:]`, and returns what it printed.
+#[cfg(unix)]
+fn run_python(script: &str, args: &[&Path]) -> String {
+    let out = process::Command::new("python3")
+        .arg("-c")
+        .arg(script)
+        .args(args)
+        .env("PYTHONPATH", demos())
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .output()
+        .expect("run python3");
+    assert!(out.status.success(), "python3 failed: {out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// Runs the record.sh function `name` with `prelude` before it and `call` after,
+/// `$1` onwards being `args`.
+#[cfg(unix)]
+fn run_record_function(name: &str, prelude: &str, call: &str, args: &[&Path]) -> process::Output {
+    let body = shell_function(&read(demos().join("record.sh")), name);
+    process::Command::new("/bin/bash")
+        .arg("-c")
+        .arg(format!("set -euo pipefail\n{prelude}\n{body}\n{call}\n"))
+        .arg(name)
+        .args(args)
+        .output()
+        .expect("run bash")
+}
+
+#[cfg(unix)]
+#[test]
+fn screen_text_spaces_a_move_along_the_same_row_and_breaks_a_move_to_another() {
+    let dir = TempDir::new("screen-text");
+    let raw = dir.0.join("raw");
+    fs::write(
+        &raw,
+        "\x1b[3;1H\x1b[1mJoined\x1b[0m\x1b[3;8Hthe\x1b[3;12Hmesh\x1b[4;1Hnext",
+    )
+    .unwrap();
+    let out = process::Command::new("/bin/bash")
+        .args(["-c", r#"source "$1/leak_scan.sh" && screen_text "$2""#])
+        .arg("screen-text")
+        .arg(demos())
+        .arg(&raw)
+        .output()
+        .expect("run screen_text");
+    assert!(out.status.success(), "screen_text failed: {out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "\nJoined the mesh\nnext"
+    );
+}
+
+/// A `capture` reply fits only once its regex is found in some message, not
+/// only the last, and its tool call carries what the regex matched.
+#[cfg(unix)]
+#[test]
+fn mock_capture_fits_once_found_in_any_message_and_fills_the_tool_call() {
+    let dir = TempDir::new("mock-capture");
+    let scenario = dir.0.join("scenario.json");
+    fs::write(
+        &scenario,
+        r#"{"replies": [{"match": "answer it", "capture": "steer:[0-9a-f]+",
+            "tool_calls": [{"name": "mesh__answer_steer", "arguments": {"steer": "{captured}"}}]}]}"#,
+    )
+    .unwrap();
+    let printed = run_python(
+        r#"import json, sys, mock_llm
+scenario = mock_llm.Scenario(sys.argv[1])
+print(json.dumps(scenario.pick([{"role": "user", "content": "answer it"}])))
+reply, captured = scenario.pick([
+    {"role": "assistant", "content": "handed steer:ab12"},
+    {"role": "user", "content": "answer it"},
+])
+print(captured)
+print(scenario.tool_calls(reply, captured)[0]["function"]["arguments"])
+"#,
+        &[&scenario],
+    );
+    assert_eq!(
+        printed,
+        "[null, null]\nsteer:ab12\n{\"steer\": \"steer:ab12\"}\n"
+    );
+}
+
+/// A peer object with `"same_user": true` makes a same-user peer, which runs on
+/// the dirs it is given; any other value, or none, keeps the peer's own dirs.
+/// Every steering tape's peer is a same-user peer.
+#[cfg(unix)]
+#[test]
+fn a_same_user_peer_runs_on_the_filmed_session_s_dirs() {
+    let dir = TempDir::new("peer-same-user");
+    let same_user = |body: &str| {
+        let scenario = dir.0.join("scenario.json");
+        fs::write(&scenario, body).unwrap();
+        run_record_function("same_user_peer", "", r#"same_user_peer "$1""#, &[&scenario])
+            .status
+            .success()
+    };
+    assert!(same_user(r#"{"peer": {"same_user": true}}"#));
+    assert!(!same_user(r#"{"peer": {"same_user": false}}"#));
+    assert!(!same_user(r#"{"peer": {"same_user": "yes"}}"#));
+    assert!(!same_user(r#"{"peer": {"session": "ben"}}"#));
+    for name in [
+        "mesh--steering",
+        "mesh--steering--repl",
+        "mesh--envoy-question--repl",
+    ] {
+        let scenario = demos().join("scenarios").join(format!("{name}.json"));
+        let out = run_record_function("same_user_peer", "", r#"same_user_peer "$1""#, &[&scenario]);
+        assert!(out.status.success(), "{name} has no same-user peer");
+    }
+
+    let peer_dir = dir.0.join("peer");
+    let printed = run_python(
+        r#"import sys, mesh_peer
+own = mesh_peer.child_env(sys.argv[1])
+shared = mesh_peer.child_env(sys.argv[1], "/demo/conf", "/demo/cache")
+print(own["COYOTE_CONFIG_DIR"] == sys.argv[1] + "/config", own["COYOTE_CACHE_DIR"] == sys.argv[1] + "/cache")
+print(shared["COYOTE_CONFIG_DIR"], shared["COYOTE_CACHE_DIR"], shared["HOME"] == sys.argv[1] + "/home")
+"#,
+        &[&peer_dir],
+    );
+    assert_eq!(printed, "True True\n/demo/conf /demo/cache True\n");
+}
+
+/// The scenario's `mesh` string goes into the filmed session's mesh block, each
+/// line under it; one that is not a string, or that sets more than a steering:
+/// block, is refused.
+#[cfg(unix)]
+#[test]
+fn the_scenario_s_mesh_string_joins_the_demo_config_s_mesh_block() {
+    let dir = TempDir::new("mesh-config");
+    let mesh_yaml = dir.0.join("mesh.yaml");
+    let write = |scenario: &Path| {
+        run_record_function(
+            "write_mesh_blocks",
+            "",
+            r#"write_mesh_blocks "$1" "$2/peer.json" "$2/mesh.yaml" 4242"#,
+            &[scenario, &dir.0],
+        )
+    };
+
+    let out = write(&demos().join("scenarios").join("mesh--steering.json"));
+    assert!(out.status.success(), "write_mesh_blocks failed: {out:?}");
+    assert_eq!(
+        fs::read_to_string(&mesh_yaml).unwrap(),
+        "mesh:\n  display_name: \"ada\"\n  rnsd: {port: 4242}\n  steering:\n    enabled: true\n"
+    );
+
+    for (body, refusal) in [
+        (
+            r#"{"peer": {}, "mesh": {"steering": {"enabled": true}}}"#,
+            "\"mesh\" must be a string of YAML lines",
+        ),
+        (
+            r#"{"peer": {}, "mesh": "steering:\n  enabled: true\nrnsd:\n  port: 1\n"}"#,
+            "\"mesh\" may set only a steering: block, not rnsd",
+        ),
+    ] {
+        let scenario = dir.0.join("refused.json");
+        fs::write(&scenario, body).unwrap();
+        let out = write(&scenario);
+        assert!(!out.status.success(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(refusal),
+            "{out:?}"
         );
     }
 }

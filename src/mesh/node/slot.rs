@@ -1,4 +1,7 @@
 use super::*;
+use crate::mesh::message::Filing;
+use crate::mesh::steering::review::{self, note_steer_dismissed, note_steer_settled};
+use crate::mesh::steering::{Eligibility, Policy, SteerRef};
 
 /// Where a slot's human-facing lines go: `current`, which starts as `default`, the
 /// `stderr` sink. `default` is kept so a cleared notifier goes back to the very same
@@ -18,6 +21,21 @@ impl Default for Notifier {
             current: ArcSwap::new(Arc::clone(&default)),
             default,
         }
+    }
+}
+
+/// A steer held out of `open_steers` by `MeshSlot::steer_announcing`, announced when
+/// dropped, so every way the filing ends (an error, a cancelled or panicking task
+/// included) lets the steer open.
+#[must_use = "dropping the guard opens the steer at once"]
+pub(crate) struct SteerAnnouncing<'a> {
+    slot: &'a MeshSlot,
+    id: String,
+}
+
+impl Drop for SteerAnnouncing<'_> {
+    fn drop(&mut self) {
+        self.slot.steer_announced(&self.id);
     }
 }
 
@@ -72,6 +90,13 @@ pub(crate) struct MeshSlot {
     correlations: Correlations,
     model_notes: ModelNotes,
     pub(super) inbound: parking_lot::Mutex<Option<Arc<InboundStore>>>,
+    /// Who in this process closed which filed question, so a close that loses can say
+    /// who won.
+    closes: SharedCloseLog,
+    /// Ids of filed steers whose sender has not yet been sent the `escalated` reply;
+    /// `open_steers` leaves them out, so the sender hears its steer was filed before
+    /// the model can answer it.
+    unannounced_steers: parking_lot::Mutex<HashSet<String>>,
     /// A farewell for this session's own destination was ignored and logged, once per slot.
     own_farewell_told: AtomicBool,
     digest_hook: ArcSwapOption<Arc<dyn MeshDigestHook>>,
@@ -250,12 +275,14 @@ impl MeshSlot {
     /// stays open on disk, which is the price of never writing a stopped node's file. An
     /// envoy run in flight is cut short, since its reply would go out through the node
     /// being stopped. `Ok(false)` when nothing was running. The caller refreshes the
-    /// session's tool catalog afterwards so the `mesh__*` tools go with the node.
+    /// session's tool catalog afterwards so the `mesh__*` tools go with the node. The
+    /// session note goes too, since it was written for the node being stopped.
     pub(crate) async fn stop(&self) -> Result<bool> {
         if let Some(runtime) = self.get() {
             runtime.send_farewell().await;
         }
         let taken = self.inner.write().take();
+        self.set_session_note(None);
         match taken {
             Some(runtime) => {
                 if let Some(envoy) = self.envoy_delivery.envoy() {
@@ -444,6 +471,16 @@ impl MeshSlot {
         self.brief_board.user_brief()
     }
 
+    /// True when the stored note changed.
+    pub(crate) fn set_session_note(&self, text: Option<String>) -> bool {
+        self.brief_board.set_session_note(text, self, &self.hooks)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn session_note(&self) -> Option<Arc<String>> {
+        self.brief_board.session_note()
+    }
+
     pub(crate) fn brief(&self) -> Option<Arc<Brief>> {
         self.brief_board.brief()
     }
@@ -615,6 +652,71 @@ impl MeshSlot {
     /// mesh is off.
     pub(crate) fn inbound_store(&self) -> Option<Arc<InboundStore>> {
         self.inbound.lock().clone()
+    }
+
+    /// Moves whenever the inbound store files, re-files, removes or prunes a record,
+    /// and when a held-back steer is announced; 0 while the mesh is off. The epoch
+    /// belongs to the store, so it starts again at 0 when the node restarts or re-keys
+    /// onto a new store: a reader compares it only for change.
+    pub(crate) fn steer_epoch(&self) -> u64 {
+        self.inbound_store().map_or(0, |store| store.epoch())
+    }
+
+    /// Holds the steer about to be filed under `id` out of `open_steers` until the
+    /// returned guard drops, whether or not the filing and the reply went through.
+    pub(crate) fn steer_announcing(&self, id: &str) -> SteerAnnouncing<'_> {
+        self.unannounced_steers.lock().insert(id.to_string());
+        SteerAnnouncing {
+            slot: self,
+            id: id.to_string(),
+        }
+    }
+
+    /// The `escalated` reply for the steer under `id` has been tried: the steer is open
+    /// from here on. Moves the epoch only when `id` was held back.
+    pub(crate) fn steer_announced(&self, id: &str) {
+        let was_held = self.unannounced_steers.lock().remove(id);
+        if was_held && let Some(store) = self.inbound_store() {
+            store.bump_epoch();
+        }
+    }
+
+    /// The filed steers the model may be shown, newest first: unexpired at `now`,
+    /// announced, and from a sender the steering policy still finds eligible and whose
+    /// origin still holds. Every route reads steers here, so none needs its own origin
+    /// check. Whether the session can take a steer is the caller's to judge. A store
+    /// that cannot be read shows none.
+    pub(crate) fn open_steers(&self, now: SystemTime) -> Vec<SteerRef> {
+        let Some(store) = self.inbound_store() else {
+            return Vec::new();
+        };
+        let records = match store.list(now) {
+            Ok(records) => records,
+            Err(err) => {
+                warn!(
+                    "Mesh inbound store could not be read for open steers: {}",
+                    redact_hashes(&format!("{err:#}"))
+                );
+                return Vec::new();
+            }
+        };
+        // Read after the list: an id is held back before its steer is filed, so a row
+        // the list returned is still held back here until it is announced.
+        let unannounced = self.unannounced_steers.lock().clone();
+        let policy = Policy::load(self);
+        records
+            .into_iter()
+            .filter(|record| !unannounced.contains(&record.id))
+            .filter(|record| {
+                policy.eligibility(&record.peer_identity, &record.peer_destination)
+                    == Eligibility::Eligible
+            })
+            .filter_map(|record| {
+                let handle = record.steer.as_ref()?.handle.clone();
+                Some(SteerRef { handle, record })
+            })
+            .filter(|steer| self.steer_origin_holds(&steer.record, now))
+            .collect()
     }
 
     /// The threads the running instance has sent or received; `None` while the mesh is
@@ -979,12 +1081,18 @@ impl MeshSlot {
 
     /// The envoy refused `original` with a typed reason: it takes the inbox path and the
     /// person at the keyboard gets the folded notice rather than a line per message,
-    /// which is what a flood would flood the terminal with.
-    pub(crate) fn record_envoy_refusal(&self, original: PeerMessage, refusal: &PeerRefusal) {
+    /// which is what a flood would flood the terminal with. `filing` says whether the
+    /// model reads it and gets a note.
+    pub(crate) fn record_envoy_refusal(
+        &self,
+        original: PeerMessage,
+        refusal: &PeerRefusal,
+        filing: Filing,
+    ) {
         let identity = original.source_identity.clone();
         let destination = original.source_destination.clone();
         let via = original.via;
-        self.deliver_to_inbox(original, None);
+        self.deliver_to_inbox(original, None, filing);
         let who = || self.who(&identity, &destination);
         self.surface_refusal(&identity, refusal, who, RefusalPath::Filed(via));
     }
@@ -1002,7 +1110,7 @@ impl MeshSlot {
         let thread = message.thread().to_string();
         let identity = message.source_identity.clone();
         let via = message.via;
-        self.record_envoy_refusal(message, &refusal);
+        self.record_envoy_refusal(message, &refusal, Filing::Model);
         if refusal.reason == RefusalReason::LoopGuard {
             return;
         }
@@ -1132,7 +1240,14 @@ impl MeshSlot {
     /// sanitiser as a message from this node's destination, so it reads back like any
     /// other peer message, and marked as this node's own before it is filed, so
     /// `is_from_self` knows it whatever destination the node has later, or none.
-    pub(crate) fn record_envoy_exchange(&self, original: &PeerMessage, reply_text: &str) {
+    /// Filed `Filing::OwnerOnly`, both are for the person at the keyboard alone and the
+    /// model gets no note.
+    pub(crate) fn record_envoy_exchange(
+        &self,
+        original: &PeerMessage,
+        reply_text: &str,
+        filing: Filing,
+    ) {
         let reply = self.own_reply(
             &original.source_destination,
             reply_text,
@@ -1168,23 +1283,31 @@ impl MeshSlot {
         }
         let local_id = format!("peer:{}", short(&original.source_destination));
         let id8 = short(&original.source_identity).to_string();
-        self.file_own_reply(reply, Some(original.clone()));
-        self.model_notes.push(mesh_notification(
-            MeshNoteEvent::Message.as_str(),
-            &local_id,
-            "mesh",
-            true,
-            CHECK_INBOX_NEXT_ACTION.to_string(),
-        ));
+        self.file_own_reply(reply, Some(original.clone()), filing);
+        if filing == Filing::Model {
+            self.model_notes.push(mesh_notification(
+                MeshNoteEvent::Message.as_str(),
+                &local_id,
+                "mesh",
+                true,
+                CHECK_INBOX_NEXT_ACTION.to_string(),
+            ));
+        }
         self.push_idle(IdleNotify::from_peer(Source::Message, id8, text));
     }
 
     /// The envoy took `original` but did not answer it (timed out, unavailable or
     /// failed): it goes down the inbox path as if no envoy were attached, and the person
     /// at the keyboard gets one line carrying `reason` in place of the plain summary,
-    /// since the summary alone would not tell them the envoy was tried.
-    pub(crate) fn record_envoy_fallback(&self, original: PeerMessage, reason: &str) {
-        self.record_envoy_fallback_with_next(original, reason, "");
+    /// since the summary alone would not tell them the envoy was tried. `filing` says
+    /// whether the model reads it and gets a note.
+    pub(crate) fn record_envoy_fallback(
+        &self,
+        original: PeerMessage,
+        reason: &str,
+        filing: Filing,
+    ) {
+        self.record_envoy_fallback_with_next(original, reason, "", filing);
     }
 
     /// `record_envoy_fallback` with `next` after the summary, for a fallback whose line
@@ -1194,6 +1317,7 @@ impl MeshSlot {
         original: PeerMessage,
         reason: &str,
         next: &str,
+        filing: Filing,
     ) {
         let text = NoticeText::default().frame(format!("{reason}; ")).then(
             original.summary_line_with_tail(
@@ -1202,33 +1326,19 @@ impl MeshSlot {
             ),
         );
         let id8 = short(&original.source_identity).to_string();
-        self.file_in_inbox(original, None);
+        self.file_in_inbox(original, None, filing);
         self.push_idle(IdleNotify::from_peer(Source::Message, id8, text));
     }
 
     /// The envoy asked the human about `original` and the answer will go out through
-    /// `answer_inbound`. The original takes the inbox path so the model can read it,
-    /// but its note tells the model to wait for `.mesh envoy answer {id}` rather than reply to
-    /// a question the human is already being asked; `id` is the peer's message id as
-    /// `PeerMessage::new` cleaned it, the same one the idle line shows. The person at
-    /// the keyboard gets one line saying the envoy escalated.
-    pub(crate) fn record_envoy_escalated(&self, original: PeerMessage, id: &str) {
-        let summary =
-            original.summary_line_with_tail(self.who_of(&original).as_deref(), " is in the inbox");
+    /// `answer_inbound`. The original is filed for the person at the keyboard alone:
+    /// an escalated message may be written to steer whoever reads it, so the model
+    /// neither reads it nor gets a note. The person at the keyboard gets one line
+    /// saying the envoy escalated.
+    pub(crate) fn record_envoy_escalated(&self, original: PeerMessage) {
+        let summary = original.summary_line(self.who_of(&original).as_deref());
         let id8 = short(&original.source_identity).to_string();
-        let local_id = format!("peer:{}", short(&original.source_destination));
-        let event = match original.kind {
-            PeerKind::Ask => MeshNoteEvent::Ask,
-            _ => MeshNoteEvent::Message,
-        };
-        self.peer_inbox.deliver(original);
-        self.model_notes.push(mesh_notification(
-            event.as_str(),
-            &local_id,
-            "mesh",
-            true,
-            format!("the human was asked; wait for `.mesh envoy answer {id}` instead of replying"),
-        ));
+        self.peer_inbox.deliver_owner_only(original);
         // The envoy's own escalation line already asked the human.
         self.push_idle_log_only(IdleNotify::from_peer(
             Source::Message,
@@ -1239,25 +1349,81 @@ impl MeshSlot {
         ));
     }
 
-    /// A human answer to the escalated inbound question `id`. A live envoy run still
-    /// holding the question takes it, and the question stays filed until that run
-    /// delivers; otherwise it goes to the peer as a reply, leaves the store here and is
-    /// recorded for the leader, whose earlier note said to wait for it.
+    /// A human answer to the escalated inbound question `id`. The question is closed
+    /// first, so the peer hears one reply whoever else answers it. A live envoy run still
+    /// holding the question takes the closed question and sends the answer itself;
+    /// otherwise the answer goes to the peer as a reply from here and is recorded for
+    /// the leader.
     /// Never touches `correlations`: this answers a peer's question, not one of ours.
     pub(crate) async fn answer_inbound(&self, id: &str, text: &str) -> Result<()> {
-        let (store, record) = self.open_question(id, SystemTime::now())?;
-        if self
-            .envoy_delivery
-            .envoy()
-            .is_some_and(|sink| sink.answer(id, text))
-        {
-            return Ok(());
-        }
-        let runtime = self.runtime_to_answer(id, &record)?;
-        let reply = OutboundPeer::new(PeerKind::Reply, text, None, Some(id), None)?;
-        self.send_human_reply(&runtime, &store, &record, reply, text, HumanReply::Answered)
-            .await?;
+        self.answer_inbound_as(id, text, Closer::Owner)
+            .await
+            .map_err(|err| err.into_error(id, Closer::Owner))
+    }
+
+    /// `answer_inbound` for whoever `by` is. A question someone closed first comes back
+    /// as `CloseError::AlreadyClosed` naming the closer in this process that won; an
+    /// answer that could not be sent leaves the question filed again.
+    pub(crate) async fn answer_inbound_as(
+        &self,
+        id: &str,
+        text: &str,
+        by: Closer,
+    ) -> Result<(), CloseError> {
+        let closed = self.close_inbound(id, by)?;
+        let closed = match self.envoy_delivery.envoy() {
+            Some(sink) => match sink.answer_closed(closed, text) {
+                Ok(()) => return Ok(()),
+                Err(closed) => closed,
+            },
+            None => closed,
+        };
+        let prepared = self
+            .runtime_to_answer(id, closed.record())
+            .and_then(|runtime| {
+                let reply = OutboundPeer::new(PeerKind::Reply, text, None, Some(id), None)?;
+                Ok((runtime, reply))
+            });
+        let (runtime, reply) = match prepared {
+            Ok(prepared) => prepared,
+            Err(err) => return Err(CloseError::Failed(closed.put_back(self, err))),
+        };
+        self.send_human_reply(&runtime, closed, reply, text, HumanReply::Answered)
+            .await
+            .map_err(CloseError::Failed)?;
         Ok(())
+    }
+
+    /// Closes the open question `id` for `by`. For a caller outside this module that
+    /// sends its own reply under the token, as an envoy run settling the question it
+    /// escalated does.
+    pub(crate) fn close_inbound(&self, id: &str, by: Closer) -> Result<ClosedQuestion, CloseError> {
+        let (store, record) = self.open_to_close(id)?;
+        close_question(&store, record, by, &self.closes)
+    }
+
+    /// Who in this process closed the question `id`, once it is no longer filed. `None`
+    /// while it is still filed, and when another process closed it or the close is no
+    /// longer remembered.
+    pub(crate) fn closed_by(&self, id: &str) -> Option<Closer> {
+        match self.open_to_close(id) {
+            Err(CloseError::AlreadyClosed { by }) => by,
+            _ => None,
+        }
+    }
+
+    /// `open_question`, with a question already gone read as a close lost to whoever in
+    /// this process closed it.
+    fn open_to_close(&self, id: &str) -> Result<(Arc<InboundStore>, InboundRecord), CloseError> {
+        self.open_question(id, SystemTime::now()).map_err(|err| {
+            if err.is::<AlreadyClosed>() {
+                CloseError::AlreadyClosed {
+                    by: self.closes.lock().closer_of(id),
+                }
+            } else {
+                CloseError::Failed(err)
+            }
+        })
     }
 
     /// `answer_inbound` carrying one file part, which goes to the peer from this node
@@ -1270,7 +1436,8 @@ impl MeshSlot {
         text: &str,
         part: RawPart,
     ) -> Result<SendOutcome> {
-        let (store, record) = self.open_question(id, SystemTime::now())?;
+        let lost = |err: CloseError| err.into_error(id, Closer::Owner);
+        let (store, record) = self.open_to_close(id).map_err(lost)?;
         self.refuse_held_by_envoy(id)?;
         let runtime = self.runtime_to_answer(id, &record)?;
         let reply = OutboundPeer::with_parts(
@@ -1282,35 +1449,44 @@ impl MeshSlot {
             vec![part],
             &runtime.part_limits(),
         )?;
-        self.send_human_reply(&runtime, &store, &record, reply, text, HumanReply::Answered)
+        let closed = close_question(&store, record, Closer::Owner, &self.closes).map_err(lost)?;
+        self.send_human_reply(&runtime, closed, reply, text, HumanReply::Answered)
             .await
     }
 
     /// The human's refusal of the escalated inbound question `id`: the record goes, and
-    /// unless `silent` the asker hears a `refused` reply in the question's thread, filed
-    /// for the leader like an answer. A run still holding the question is not bypassed,
-    /// since its own reply would follow this one once the hold lapsed. A send that fails
-    /// leaves the question filed and says so with the retry and the silent form.
-    /// Never touches `correlations`: this closes a peer's question, not one of ours.
+    /// unless `silent` the asker hears a `refused` reply in the question's thread; a steer
+    /// dismissed silently is still kept for review. A run still holding the question is
+    /// not bypassed, since its own reply would follow this one once the hold lapsed. A
+    /// send that fails leaves the question filed and says so with the retry and the
+    /// silent form. Never touches `correlations`: this closes a peer's question, not one
+    /// of ours.
     pub(crate) async fn dismiss_inbound(&self, id: &str, silent: bool) -> Result<()> {
-        let (store, record) = self.open_question(id, SystemTime::now())?;
+        let lost = |err: CloseError| err.into_error(id, Closer::Owner);
+        let (store, record) = self.open_to_close(id).map_err(lost)?;
         self.refuse_dismiss_held_by_envoy(id)?;
         if silent {
-            take_question(&store, &record)?;
+            let closed =
+                close_question(&store, record, Closer::Owner, &self.closes).map_err(lost)?;
+            note_steer_dismissed(self, closed.record());
+            closed.settle();
             return Ok(());
         }
         let runtime = self.runtime_to_answer(id, &record)?;
         let reply = OutboundPeer::new(PeerKind::Reply, HUMAN_DECLINED, None, Some(id), None)?;
-        let sent = self
-            .send_human_reply(
-                &runtime,
-                &store,
-                &record,
-                reply,
-                HUMAN_DECLINED,
-                HumanReply::Declined,
-            )
-            .await;
+        let sent = match close_question(&store, record.clone(), Closer::Owner, &self.closes) {
+            Ok(closed) => {
+                self.send_human_reply(
+                    &runtime,
+                    closed,
+                    reply,
+                    HUMAN_DECLINED,
+                    HumanReply::Declined,
+                )
+                .await
+            }
+            Err(err) => Err(lost(err)),
+        };
         // A failure that left the question filed (the send, or a store that would not
         // give it up) is worded as a retry; one that found it already gone is not.
         match sent {
@@ -1389,22 +1565,22 @@ impl MeshSlot {
     }
 
     /// The tail the human's answers and dismissals share: in the question's thread,
-    /// worded with `reply_kind`, taken out of the store first so two processes closing
-    /// the same question cannot both tell the peer, then sent with any reference lent
-    /// and filed for the leader. A send that fails puts the question back as pending.
+    /// worded with `reply_kind`, sent under the close `closed` won with any reference
+    /// lent, and recorded by `record_human_reply`. A send that fails puts the question
+    /// back as pending.
     pub(super) async fn send_human_reply(
         &self,
         runtime: &MeshRuntime,
-        store: &InboundStore,
-        record: &InboundRecord,
+        closed: ClosedQuestion,
         reply: OutboundPeer,
         text: &str,
         reply_kind: HumanReply,
     ) -> Result<SendOutcome> {
-        let reply = reply
-            .with_thread(Some(record.thread.clone()))?
-            .with_disposition(reply_kind.disposition(), None);
-        take_question(store, record)?;
+        let record = closed.record();
+        let reply = match reply.with_thread(Some(record.thread.clone())) {
+            Ok(reply) => reply.with_disposition(reply_kind.disposition(), None),
+            Err(err) => return Err(closed.put_back(self, err.into())),
+        };
         // The question came from this peer, so the reply is never a first contact.
         let first_contact = false;
         let outcome = match runtime
@@ -1417,10 +1593,16 @@ impl MeshSlot {
             .await
         {
             Ok(outcome) => outcome,
-            Err(err) => return Err(put_back(self, store, record, err)),
+            Err(err) => return Err(closed.put_back(self, err)),
         };
-        self.record_human_reply(record, text, reply_kind);
-        self.remember_human_answer(record, &reply.content);
+        let settled = match reply_kind {
+            HumanReply::Answered => review::Disposition::Answered,
+            HumanReply::Declined => review::Disposition::Declined,
+        };
+        note_steer_settled(self, record, closed.by(), text, settled);
+        self.record_human_reply(record, text, reply_kind, closed.by());
+        self.remember_human_answer(record, &reply.content, closed.by());
+        closed.settle();
         Ok(outcome)
     }
 
@@ -1436,8 +1618,9 @@ impl MeshSlot {
     /// there is it the wire thread; choosing afresh could pick a thread that became held
     /// after the run. No standing is re-checked here: the send that just succeeded was
     /// authorized, and an append that never creates a thread cannot undo a sweep. A record
-    /// that cannot be read or saved is left as it is.
-    pub(super) fn remember_human_answer(&self, record: &InboundRecord, spoken: &str) {
+    /// that cannot be read or saved is left as it is. The turn keeps `by`, so a later run
+    /// is shown whose answer it was.
+    pub(super) fn remember_human_answer(&self, record: &InboundRecord, spoken: &str, by: Closer) {
         let Some(store) = self.envoy_memory() else {
             return;
         };
@@ -1445,26 +1628,8 @@ impl MeshSlot {
             return;
         }
         let now = SystemTime::now();
-        let thread = if !record.session_thread.is_empty() {
-            record.session_thread.as_str()
-        } else {
-            // A record under the id that cannot be read is still the session: the
-            // append below refuses it and says so, rather than landing in the wire
-            // thread.
-            match store.load(
-                &record.peer_identity,
-                &record.peer_destination,
-                &record.id,
-                now,
-            ) {
-                Ok(None) => record.thread.as_str(),
-                Ok(Some(_)) | Err(_) => record.id.as_str(),
-            }
-        };
-        let answer = EnvoyTurn {
-            role: EnvoyRole::Assistant,
-            text: spoken.to_string(),
-        };
+        let thread = store.filed_thread(record, now);
+        let answer = EnvoyTurn::settled_by(spoken.to_string(), by).with_correlation(&record.id);
         if let Err(err) = store.append_once(
             &record.peer_identity,
             &record.peer_destination,
@@ -1479,17 +1644,19 @@ impl MeshSlot {
         }
     }
 
-    /// The human's `.mesh envoy answer` or `.mesh envoy dismiss` of `record` went to the peer with
-    /// no live run. The reply lands in the inbox, minted like the envoy's and carrying
-    /// the disposition of `reply_kind`, so the model reads what the peer heard, and
-    /// marked as this node's own like the envoy's; one note supersedes the "wait for
-    /// `.mesh envoy answer`" one and the person at the keyboard gets one line saying what they
-    /// did.
+    /// The human's `.mesh envoy answer` or `.mesh envoy dismiss` of `record`, or the model's
+    /// answer to a steer, went to the peer with no live run. The reply lands in the inbox,
+    /// minted like the envoy's, carrying the disposition of `reply_kind` and marked as this
+    /// node's own, and the person at the keyboard gets one line saying what was done. Only
+    /// an answer `by` the model is filed for the model, so it reads what the peer heard; a
+    /// reply by the owner or an envoy is filed owner-only, so the model neither reads it
+    /// nor gets a note about it.
     pub(super) fn record_human_reply(
         &self,
         record: &InboundRecord,
         text: &str,
         reply_kind: HumanReply,
+        by: Closer,
     ) {
         let reply = self.own_reply(
             &record.peer_destination,
@@ -1500,18 +1667,23 @@ impl MeshSlot {
         );
         let who = self.who(&record.peer_identity, &record.peer_destination);
         let hash = hash_after(&who, &record.peer_destination);
-        let (text, note) = match reply_kind {
-            HumanReply::Declined => (
-                NoticeText::default()
-                    .frame("you declined the question from ")
-                    .peer(who.as_str())
-                    .frame(hash),
-                "the human declined via `.mesh envoy dismiss`; nothing to do",
-            ),
+        let filing = match by {
+            Closer::Model => Filing::Model,
+            Closer::Owner | Closer::Envoy => Filing::OwnerOnly,
+        };
+        let text = match reply_kind {
+            HumanReply::Declined => NoticeText::default()
+                .frame("you declined the question from ")
+                .peer(who.as_str())
+                .frame(hash),
             HumanReply::Answered => {
+                let lead = match by {
+                    Closer::Model => "your model answered ",
+                    Closer::Owner | Closer::Envoy => "you answered ",
+                };
                 let line = |words: String| {
                     NoticeText::default()
-                        .frame("you answered ")
+                        .frame(lead)
                         .peer(who.as_str())
                         .frame(format!("{hash}: "))
                         .peer(words)
@@ -1523,20 +1695,10 @@ impl MeshSlot {
                         .frame(format!(" {INBOX_FULL_TEXT_POINTER}"))
                         .with_full(line(reply.capped_words(usize::MAX).text));
                 }
-                (
-                    text,
-                    "the human answered via `.mesh envoy answer`; nothing to do",
-                )
+                text
             }
         };
-        self.file_own_reply(reply, None);
-        self.model_notes.push(mesh_notification(
-            MeshNoteEvent::Message.as_str(),
-            &format!("peer:{}", short(&record.peer_destination)),
-            "mesh",
-            true,
-            note.to_string(),
-        ));
+        self.file_own_reply(reply, None, filing);
         self.push_idle(IdleNotify::from_peer(
             Source::Message,
             short(&record.peer_identity).to_string(),
@@ -1585,12 +1747,16 @@ impl MeshSlot {
     /// Files `reply` from `own_reply`, with the message it `answered` ahead of it. The
     /// reply is marked as this node's own before either is delivered, so `is_from_self`
     /// never sees it filed unmarked.
-    fn file_own_reply(&self, reply: PeerMessage, answered: Option<PeerMessage>) {
+    fn file_own_reply(&self, reply: PeerMessage, answered: Option<PeerMessage>, filing: Filing) {
         self.envoy_delivery.mark_own(&reply);
+        let deliver = |message| match filing {
+            Filing::Model => self.peer_inbox.deliver(message),
+            Filing::OwnerOnly => self.peer_inbox.deliver_owner_only(message),
+        };
         if let Some(answered) = answered {
-            self.peer_inbox.deliver(answered);
+            deliver(answered);
         }
-        self.peer_inbox.deliver(reply);
+        deliver(reply);
     }
 
     /// Matches a reply to the question or message of ours it answers; the reply takes the
@@ -1785,9 +1951,9 @@ impl MeshSlot {
     /// The inbox path: the message lands in the inbox, the model is told what arrived
     /// and what to call, and the person at the keyboard gets one line. The id in the
     /// model's note is as `file_in_inbox` mints it.
-    fn deliver_to_inbox(&self, message: PeerMessage, answered: Option<Answered>) {
+    fn deliver_to_inbox(&self, message: PeerMessage, answered: Option<Answered>, filing: Filing) {
         let id8 = short(&message.source_identity).to_string();
-        let text = self.file_in_inbox(message, answered);
+        let text = self.file_in_inbox(message, answered, filing);
         let source = if answered.is_some() {
             Source::Reply
         } else {
@@ -1805,9 +1971,19 @@ impl MeshSlot {
     /// event) by `peer:<instance>`, so no peer-chosen text reaches the note. An
     /// escalated reply has no answer to collect yet, so its note points at the inbox
     /// rather than at a `mesh__collect` that would block for its whole timeout, and so
-    /// does a reply to one of our messages, which nothing collects.
-    fn file_in_inbox(&self, message: PeerMessage, answered: Option<Answered>) -> NoticeText {
+    /// does a reply to one of our messages, which nothing collects. Filed
+    /// `Filing::OwnerOnly`, the model neither reads the message nor gets a note.
+    fn file_in_inbox(
+        &self,
+        message: PeerMessage,
+        answered: Option<Answered>,
+        filing: Filing,
+    ) -> NoticeText {
         let text = message.summary_line(self.who_of(&message).as_deref());
+        if filing == Filing::OwnerOnly {
+            self.peer_inbox.deliver_owner_only(message);
+            return text;
+        }
         let local_id = format!("peer:{}", short(&message.source_destination));
         let (event, id, next_action) = match (answered, message.kind) {
             (Some(Answered::Escalated), _) => (
@@ -1904,7 +2080,7 @@ pub(super) fn reopen_pending(store: &PendingStore) -> Vec<PendingRecord> {
 
 impl EnvoyHost for MeshSlot {
     fn deliver_to_inbox(&self, message: PeerMessage, answered: Option<Answered>) {
-        MeshSlot::deliver_to_inbox(self, message, answered);
+        MeshSlot::deliver_to_inbox(self, message, answered, Filing::Model);
     }
 
     fn refuse_for_envoy(&self, message: PeerMessage, refusal: PeerRefusal) {
@@ -1912,7 +2088,7 @@ impl EnvoyHost for MeshSlot {
     }
 
     fn record_envoy_fallback(&self, original: PeerMessage, reason: &str) {
-        MeshSlot::record_envoy_fallback(self, original, reason);
+        MeshSlot::record_envoy_fallback(self, original, reason, Filing::Model);
     }
 
     fn concurrency_room(&self, identity: &str) -> Option<bool> {
@@ -2045,7 +2221,7 @@ impl PeerSurface for MeshSlot {
         let answered = self.answer_correlation(&mut message);
         self.remember_references(&message);
         self.remember_received_thread(message.thread());
-        self.deliver_to_inbox(message, answered);
+        self.deliver_to_inbox(message, answered, Filing::Model);
     }
 
     /// Marks the sending instance `left` in the peer table and fires
@@ -2204,13 +2380,17 @@ impl MeshSlot {
 
 /// An envoy that keeps every job it is offered, or refuses them all with one reason
 /// (a full queue unless told otherwise); answers are consumed or not as configured, and
-/// it reports a hold on whichever question `held` names.
+/// it reports a hold on whichever question `held` names. A consumed answer's close is
+/// dropped, filing the question again as a run cut off before its reply would, unless
+/// `keep_closes` is set: then it stays in `taken` as a live run keeps it.
 #[cfg(test)]
 pub(crate) struct RecordingEnvoy {
     refusal: Option<PeerRefusal>,
     consume_answers: bool,
     pub(crate) jobs: parking_lot::Mutex<Vec<PeerMessage>>,
     pub(crate) answers: parking_lot::Mutex<Vec<(String, String)>>,
+    pub(crate) keep_closes: AtomicBool,
+    pub(crate) taken: parking_lot::Mutex<Vec<ClosedQuestion>>,
     pub(crate) interrupts: std::sync::atomic::AtomicUsize,
     pub(crate) held: parking_lot::Mutex<Option<String>>,
 }
@@ -2232,6 +2412,8 @@ impl RecordingEnvoy {
             consume_answers,
             jobs: parking_lot::Mutex::new(Vec::new()),
             answers: parking_lot::Mutex::new(Vec::new()),
+            keep_closes: AtomicBool::new(false),
+            taken: parking_lot::Mutex::new(Vec::new()),
             interrupts: std::sync::atomic::AtomicUsize::new(0),
             held: parking_lot::Mutex::new(None),
         })
@@ -2256,9 +2438,17 @@ impl EnvoySink for RecordingEnvoy {
         Ok(())
     }
 
-    fn answer(&self, id: &str, text: &str) -> bool {
-        self.answers.lock().push((id.to_string(), text.to_string()));
-        self.consume_answers
+    fn answer_closed(&self, closed: ClosedQuestion, text: &str) -> Result<(), ClosedQuestion> {
+        self.answers
+            .lock()
+            .push((closed.record().id.clone(), text.to_string()));
+        if !self.consume_answers {
+            return Err(closed);
+        }
+        if self.keep_closes.load(Ordering::SeqCst) {
+            self.taken.lock().push(closed);
+        }
+        Ok(())
     }
 
     fn holds(&self, id: &str) -> bool {
@@ -2285,8 +2475,8 @@ impl EnvoySink for FullEnvoy {
         false
     }
 
-    fn answer(&self, _id: &str, _text: &str) -> bool {
-        false
+    fn answer_closed(&self, closed: ClosedQuestion, _text: &str) -> Result<(), ClosedQuestion> {
+        Err(closed)
     }
 
     fn holds(&self, _id: &str) -> bool {

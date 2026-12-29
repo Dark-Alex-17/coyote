@@ -2,6 +2,7 @@ use super::Model;
 
 use crate::{
     function::ToolResult,
+    mesh::steering::handoff::is_stored_handoff,
     multiline_text,
     supervisor::notification::FORCED_REPLY_RESUME_TEXT,
     utils::{dimmed_text, image_marker},
@@ -120,6 +121,8 @@ pub enum MessageContent {
 }
 
 impl MessageContent {
+    /// What the user put in a message: a stored steer handoff is shown neither in the
+    /// transcript nor by `.info session`.
     pub fn render_input(
         &self,
         resolve_url_fn: impl Fn(&str) -> String,
@@ -128,6 +131,13 @@ impl MessageContent {
         match self {
             MessageContent::Text(text) => multiline_text(text),
             MessageContent::Array(list) => {
+                let list: Vec<&MessageContentPart> = list
+                    .iter()
+                    .filter(|item| !item.is_steer_handoff())
+                    .collect();
+                if let [MessageContentPart::Text { text }] = list[..] {
+                    return multiline_text(text);
+                }
                 // An image with text after it is shown by its marker where
                 // it sits, as `render_image_slots` shows a slot. One after
                 // all the text cannot be told from a `.file` attachment, so
@@ -185,9 +195,18 @@ impl MessageContent {
         }
     }
 
+    /// The text of a text-only message. A user message stored with a steer handoff
+    /// counts as the text the user typed.
     pub fn as_text(&self) -> Option<&str> {
         match self {
             MessageContent::Text(text) => Some(text),
+            MessageContent::Array(list) => {
+                let mut typed = list.iter().filter(|item| !item.is_steer_handoff());
+                match (typed.next(), typed.next()) {
+                    (Some(MessageContentPart::Text { text }), None) if list.len() > 1 => Some(text),
+                    _ => None,
+                }
+            }
             _ => None,
         }
     }
@@ -275,6 +294,13 @@ pub const IMAGE_PART_TEXT: &str = "[image]";
 pub enum MessageContentPart {
     Text { text: String },
     ImageUrl { image_url: ImageUrl },
+}
+
+impl MessageContentPart {
+    /// Whether this is the part a turn's steer handoff is stored in.
+    pub(crate) fn is_steer_handoff(&self) -> bool {
+        matches!(self, MessageContentPart::Text { text } if is_stored_handoff(text))
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

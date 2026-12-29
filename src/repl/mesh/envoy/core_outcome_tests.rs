@@ -75,6 +75,9 @@ async fn the_forget_core_reports_the_forgotten_conversation_and_leaves_the_store
             vec![EnvoyTurn {
                 role: EnvoyRole::User,
                 text: "where were we?".into(),
+                answered_by: None,
+                correlation: None,
+                interim: false,
             }],
             SystemTime::now(),
         )

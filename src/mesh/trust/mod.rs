@@ -76,6 +76,7 @@ mod file;
 mod key_change;
 mod names;
 mod reload;
+mod steering;
 
 use events::TrustMutation;
 pub(crate) use events::{RevokeReason, Tier, TrustGranted, TrustObserver, TrustRevoked};
@@ -95,6 +96,8 @@ pub(crate) use key_change::{
 use names::{apply_label, namer_of};
 use reload::{DiskStamp, Reloaded};
 pub(crate) use reload::{SiblingTrustSink, TrustChanges};
+use steering::drop_delegations_of;
+pub(crate) use steering::{DroppedDelegations, SteeringAct, SteeringGrant};
 
 use crate::mesh::announce::is_control_or_invisible;
 use crate::mesh::bounded_fifo::BoundedFifo;
@@ -268,6 +271,8 @@ pub(crate) struct RevokedUser {
     pub was_granting: bool,
     /// Every destination record bound to the identity, on disk and for the session.
     pub removed: Vec<String>,
+    /// The steering grant and exclusions the revoke took, or for a dry run would.
+    pub delegations: DroppedDelegations,
 }
 
 /// What `rotate_self_trust` did, or for `self_trust_rotation` would do.
@@ -323,6 +328,8 @@ pub(crate) struct Forgotten {
     /// The people section held names of the identity or of its sessions, which revoke
     /// and block leave in place.
     pub names: bool,
+    /// The steering grant and exclusions the sweep took, or with `dry_run` would.
+    pub delegations: DroppedDelegations,
 }
 
 impl Forgotten {
@@ -332,7 +339,15 @@ impl Forgotten {
             && self.denies.is_empty()
             && !self.blocked
             && !self.names
+            && self.delegations.is_empty()
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BlockedIdentity {
+    /// The destination records on disk that were bound to the identity.
+    pub removed: Vec<String>,
+    pub delegations: DroppedDelegations,
 }
 
 /// A trusted destination record whose name hash `binding_conflicts` was asked about
@@ -1692,9 +1707,12 @@ impl TrustStore {
     /// twin), so the identity is known but not trusted: each of its destinations is
     /// refused by default, while its requests to be trusted are still filed. Denies on its
     /// destinations, its names in the people section and the envoy memory of it all stay;
-    /// `forget_identity` is the sweep. Refused when the list holds no identity record and
-    /// no destination bound to it, and when the record grants nothing and nothing is bound:
-    /// there is nothing to take back. `dry_run` reports what would go and writes nothing.
+    /// `forget_identity` is the sweep. Every delegation it holds and its steering
+    /// exclusions go in the same write, even when the list holds no identity record of it.
+    /// Refused when it holds no steering record and the list holds no identity record and
+    /// no destination bound to it, and when the record grants nothing, nothing is bound
+    /// and it holds no steering record: there is nothing to take back. `dry_run` reports
+    /// what would go and writes nothing.
     pub(crate) fn untrust_identity(
         &self,
         mesh: &dyn LiveMesh,
@@ -1734,16 +1752,18 @@ impl TrustStore {
             .collect();
         let mut removed = removed_on_disk.clone();
         removed.extend(in_session_bound.iter().cloned());
+        let delegations = drop_delegations_of(&mut file, &identity);
+        let steering = !delegations.is_empty();
         // The file names the identity of every destination it binds, and a session
         // record has its session twin, so no record means nothing is bound either.
-        if !on_disk && !in_session {
+        if !on_disk && !in_session && !steering {
             return Err(nothing_to_untrust_identity(
                 &namer_of(&file, state.own_identity.as_deref()),
                 &identity,
                 file.blocked_identities.contains_key(&identity),
             ));
         }
-        if !was_granting && removed.is_empty() {
+        if !was_granting && removed.is_empty() && !steering {
             bail!(
                 "{} is known but not trusted already: no grant and no trusted session is recorded for them, so there is nothing to revoke. .mesh access trust user {identity} trusts them, .mesh access forget user {identity} erases them.",
                 namer_of(&file, state.own_identity.as_deref()).user(Some(&identity))
@@ -1752,6 +1772,7 @@ impl TrustStore {
         let outcome = RevokedUser {
             was_granting,
             removed,
+            delegations,
         };
         if dry_run {
             return Ok(outcome);
@@ -1762,7 +1783,7 @@ impl TrustStore {
         if let Some(twin) = state.session_identities.get_mut(&identity) {
             twin.all_destinations = false;
         }
-        if on_disk {
+        if on_disk || steering {
             self.commit(
                 &mut state,
                 file,
@@ -1780,23 +1801,25 @@ impl TrustStore {
     }
 
     /// Suppresses an identity's knocks and drops its trust records, on disk and for the
-    /// session; returns the removed destination hashes. Blocking is the one mutation that
-    /// works on an identity the trust list has never seen. The block silences the identity;
-    /// a key-change mark naming it as the one seen stands until the new destination is
-    /// trusted. Every presence memo naming it, as holder or as a refused presenter, is
-    /// cleared: the human has answered the collision it stood for. Whatever the envoy
-    /// remembered of the identity's conversations goes too.
+    /// session; returns the removed destination hashes and steering records. Blocking is
+    /// the one mutation that works on an identity the trust list has never seen. The
+    /// block silences the identity; a key-change mark naming it as the one seen stands
+    /// until the new destination is trusted. Every presence memo naming it, as holder or
+    /// as a refused presenter, is cleared: the human has answered the collision it stood
+    /// for. Whatever the envoy remembered of the identity's conversations goes too, and
+    /// every delegation it holds and its steering exclusions go in the same write as the
+    /// block.
     pub(crate) fn block_identity(
         &self,
         mesh: &dyn LiveMesh,
         identity_hash: &str,
         note: Option<String>,
         now: SystemTime,
-    ) -> Result<Vec<String>> {
+    ) -> Result<BlockedIdentity> {
         live(mesh)?;
         let identity = valid_hash("user ID", identity_hash)?;
         check_text("note", note.as_deref())?;
-        let removed = {
+        let blocked = {
             let mut state = self.writing()?;
             let mut file = state.file.clone();
             let was_granting = file
@@ -1804,6 +1827,7 @@ impl TrustStore {
                 .remove(&identity)
                 .is_some_and(|entry| entry.all_destinations);
             let removed = remove_destinations_of(&mut file, &identity);
+            let delegations = drop_delegations_of(&mut file, &identity);
             upsert_overlay(&mut file.blocked_identities, identity.clone(), note, now);
             self.commit(
                 &mut state,
@@ -1816,10 +1840,13 @@ impl TrustStore {
             )?;
             state.forget_identity(&identity, &removed);
             state.forget_presence_memos_naming(&identity);
-            removed
+            BlockedIdentity {
+                removed,
+                delegations,
+            }
         };
         self.forget_envoy_memory(&identity);
-        Ok(removed)
+        Ok(blocked)
     }
 
     /// Removes the block only; trust has to be granted again explicitly. `dry_run` checks
@@ -1992,10 +2019,11 @@ impl TrustStore {
     /// Erases everything the trust list holds of an identity, so it is a stranger again:
     /// its record, every destination record bound to it, every deny on a destination of
     /// its (bound by record, by session twin, or by a verified peer table row), its block,
-    /// its names in the people section (which revoke and block leave in place) and the
-    /// presence memos naming it. Whatever the envoy remembered of its conversations
-    /// goes too. Never refuses for want of something to erase: the caller holds the knocks,
-    /// which the list knows nothing of. `dry_run` reports what would go and writes nothing.
+    /// its names in the people section (which revoke and block leave in place), its
+    /// delegations of every kind and steering exclusions, and the presence memos naming
+    /// it. Whatever the envoy remembered of its conversations goes too. Never refuses for
+    /// want of something to erase: the caller holds the knocks, which the list knows
+    /// nothing of. `dry_run` reports what would go and writes nothing.
     pub(crate) fn forget_identity(
         &self,
         mesh: &dyn LiveMesh,
@@ -2034,12 +2062,14 @@ impl TrustStore {
             }
             let blocked = file.blocked_identities.remove(&identity).is_some();
             let names = file.people.remove(&identity).is_some();
+            let delegations = drop_delegations_of(&mut file, &identity);
             let forgotten = Forgotten {
                 identity_record,
                 instances,
                 denies,
                 blocked,
                 names,
+                delegations,
             };
             if dry_run {
                 return Ok(forgotten);
@@ -2049,6 +2079,7 @@ impl TrustStore {
                 || !forgotten.denies.is_empty()
                 || blocked
                 || names
+                || !forgotten.delegations.is_empty()
             {
                 self.commit(
                     &mut state,
@@ -2680,7 +2711,7 @@ mod tests {
     use crate::mesh::peers::{PEER_TTL, PeerSighting};
     use crate::mesh::{parse_rfc3339, rfc3339_utc, session_destination_name};
     use crate::source_scan;
-    use crate::testing::{install_log_collector, warn_snapshot};
+    use crate::testing::{debug_snapshot, install_log_collector, warn_snapshot};
     use crate::utils::fs::EXCLUSIVE_LOCK_RETRY;
 
     use rns_transport::identity::PrivateIdentity;
@@ -2904,6 +2935,7 @@ mod tests {
             "trust/events.rs",
             "trust/key_change.rs",
             "trust/names.rs",
+            "trust/steering.rs",
         ] {
             assert!(
                 files.iter().any(|path| path.ends_with(split)),
@@ -4697,7 +4729,7 @@ mod tests {
                 "trust-full-unknown-field",
                 format!("version: 2\n{entry}later: true\n"),
                 not_parsed(
-                    "unknown field `later`, expected one of `version`, `identities`, `destinations`, `denied_destinations`, `blocked_identities`, `people`, `self_trust_seeded` at line 9 column 1",
+                    "unknown field `later`, expected one of `version`, `identities`, `destinations`, `denied_destinations`, `blocked_identities`, `people`, `delegations`, `steering_exclusions`, `self_trust_seeded` at line 9 column 1",
                 ),
             ),
             (
@@ -5471,7 +5503,7 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(removed, vec![peer.destination_hash.clone()]);
+        assert_eq!(removed.removed, vec![peer.destination_hash.clone()]);
         assert!(fx.store.is_blocked_identity(&peer.identity_hash));
         assert!(!fx.store.is_trusted_identity(&peer.identity_hash));
         assert_eq!(
@@ -5651,6 +5683,7 @@ mod tests {
             RevokedUser {
                 was_granting: false,
                 removed: vec![first.destination_hash.clone()],
+                delegations: DroppedDelegations::default(),
             },
             "a record that grants nothing still has its bound session taken back"
         );
@@ -5666,6 +5699,7 @@ mod tests {
             RevokedUser {
                 was_granting: true,
                 removed: vec![first.destination_hash.clone()],
+                delegations: DroppedDelegations::default(),
             },
             "the grant and the bound record both go"
         );
@@ -5773,6 +5807,7 @@ mod tests {
             RevokedUser {
                 was_granting: true,
                 removed: Vec::new(),
+                delegations: DroppedDelegations::default(),
             }
         );
         assert!(memory.forgotten().is_empty(), "a dry run sweeps nothing");
@@ -5909,6 +5944,7 @@ mod tests {
             ]),
             blocked: false,
             names: false,
+            delegations: DroppedDelegations::default(),
         };
         let before = fx.file_bytes();
 
@@ -5986,6 +6022,525 @@ mod tests {
         }));
         assert_eq!(fx.reopen().records(), fx.store.records());
         assert_eq!(fx.reopen().denied(), fx.store.denied());
+    }
+
+    fn saved_yaml(fx: &Fixture) -> String {
+        let text = String::from_utf8(fx.file_bytes().unwrap()).unwrap();
+        text.strip_prefix(TRUST_FILE_HEADER).unwrap().to_string()
+    }
+
+    /// How many writes the store logged naming `identity`: `commit` logs one per write.
+    fn writes_naming(identity: &str) -> usize {
+        debug_snapshot()
+            .iter()
+            .filter(|line| {
+                line.starts_with("Mesh trust list updated: ") && line.contains(short(identity))
+            })
+            .count()
+    }
+
+    /// A trusted instance whose identity holds a steering grant and one exclusion; the
+    /// identity record only binds the instance, granting nothing more.
+    fn steered(fx: &Fixture, excluded: &str) -> Announced {
+        let peer = announced("alpha");
+        fx.announce(&peer, t_epoch(2_000));
+        fx.trust_destination(&peer, t_epoch(2_000));
+        fx.store
+            .grant_steering(&peer.identity_hash, Some(6), t_epoch(3_000))
+            .unwrap();
+        assert!(
+            fx.store
+                .exclude_destination(&peer.identity_hash, excluded)
+                .unwrap()
+        );
+        peer
+    }
+
+    #[test]
+    fn a_trust_list_without_steering_records_saves_without_their_sections() {
+        let fx = Fixture::new("trust-steering-absent");
+        let identity = fake_hash(0x11);
+        fx.trust_identity(&identity, t_epoch(2_000));
+        let yaml = saved_yaml(&fx);
+
+        for key in ["delegations", "steering_exclusions"] {
+            assert!(!yaml.contains(key), "{key} was written: {yaml}");
+        }
+        let reopened = fx.reopen();
+        assert_eq!(reopened.records(), fx.store.records());
+        assert_eq!(reopened.steering_grant(&identity), None);
+        assert!(!reopened.is_excluded(&identity, &fake_hash(0x22)));
+    }
+
+    #[test]
+    fn a_steering_grant_survives_a_reload_and_a_regrant_replaces_it() {
+        let fx = Fixture::new("trust-steering-reload");
+        let identity = fake_hash(0x11);
+        fx.trust_identity(&identity, t_epoch(2_000));
+
+        fx.store
+            .grant_steering(
+                &identity.to_uppercase(),
+                Some(7),
+                t_epoch(3_000) + Duration::from_millis(900),
+            )
+            .unwrap();
+
+        let granted = SteeringGrant {
+            granted_at: t_epoch(3_000),
+            max_per_hour: Some(7),
+        };
+        assert_eq!(fx.store.steering_grant(&identity), Some(granted));
+        assert_eq!(fx.reopen().steering_grant(&identity), Some(granted));
+
+        fx.store
+            .grant_steering(&identity, None, t_epoch(4_000))
+            .unwrap();
+
+        assert_eq!(
+            fx.reopen().steering_grant(&identity),
+            Some(SteeringGrant {
+                granted_at: t_epoch(4_000),
+                max_per_hour: None,
+            })
+        );
+        assert_eq!(saved_yaml(&fx).matches("kind: steering").count(), 1);
+    }
+
+    #[test]
+    fn forget_block_and_revoke_of_an_identity_take_its_steering_records_in_their_one_write() {
+        install_log_collector();
+        type Sweep = fn(&Fixture, &str);
+        let sweeps: [(&str, Sweep); 3] = [
+            ("forget", |fx, identity| {
+                fx.store.forget_identity(&fx.mesh, identity, false).unwrap();
+            }),
+            ("block", |fx, identity| {
+                fx.store
+                    .block_identity(&fx.mesh, identity, None, t_epoch(4_000))
+                    .unwrap();
+            }),
+            ("revoke", |fx, identity| {
+                fx.store
+                    .untrust_identity(&fx.mesh, identity, false)
+                    .unwrap();
+            }),
+        ];
+        for (verb, sweep) in sweeps {
+            let fx = Fixture::new(&format!("trust-steering-{verb}"));
+            let excluded = fake_hash(0x77);
+            let peer = steered(&fx, &excluded);
+            let identity = &peer.identity_hash;
+            let before = writes_naming(identity);
+
+            sweep(&fx, identity);
+
+            assert_eq!(writes_naming(identity), before + 1, "{verb}");
+            let reopened = fx.reopen();
+            assert_eq!(reopened.steering_grant(identity), None, "{verb}");
+            assert!(!reopened.is_excluded(identity, &excluded), "{verb}");
+            let yaml = saved_yaml(&fx);
+            for key in ["delegations", "steering_exclusions"] {
+                assert!(!yaml.contains(key), "{verb} left {key}: {yaml}");
+            }
+            let standing = reopened.identity_standing(identity);
+            let expected = match verb {
+                "forget" => IdentityStanding::Unknown,
+                "block" => IdentityStanding::Blocked,
+                _ => IdentityStanding::Trusted {
+                    all_destinations: false,
+                },
+            };
+            assert_eq!(standing, expected, "{verb}");
+            assert!(
+                !reopened
+                    .records()
+                    .iter()
+                    .any(|record| record.hash == peer.destination_hash),
+                "{verb}"
+            );
+        }
+    }
+
+    #[test]
+    fn revoking_an_untrusted_identity_takes_its_steering_records() {
+        let fx = Fixture::new("trust-steering-untrusted");
+        let identity = fake_hash(0x11);
+        fx.trust_identity(&identity, t_epoch(2_000));
+        fx.store
+            .untrust_identity(&fx.mesh, &identity, false)
+            .unwrap();
+        fx.store
+            .grant_steering(&identity, None, t_epoch(3_000))
+            .unwrap();
+
+        let revoked = fx
+            .store
+            .untrust_identity(&fx.mesh, &identity, false)
+            .unwrap();
+
+        assert!(!revoked.was_granting && revoked.removed.is_empty());
+        assert_eq!(
+            revoked.delegations,
+            DroppedDelegations {
+                steering_grant: true,
+                exclusions: 0,
+            }
+        );
+        assert_eq!(fx.reopen().steering_grant(&identity), None);
+        assert!(
+            fx.store
+                .untrust_identity(&fx.mesh, &identity, false)
+                .is_err(),
+            "nothing is left to revoke"
+        );
+    }
+
+    /// Steering records left for an identity the list holds no record of, as a hand edit
+    /// can leave them, are still the revoke's to take; the list's refusal for an identity
+    /// it does not hold comes only once they are gone.
+    #[test]
+    fn revoking_an_identity_the_list_holds_no_record_of_still_takes_its_steering_records() {
+        let fx = Fixture::new("trust-steering-orphaned");
+        let identity = fake_hash(0x11);
+        let excluded = fake_hash(0x77);
+        fx.trust_identity(&identity, t_epoch(2_000));
+        fx.store
+            .grant_steering(&identity, None, t_epoch(3_000))
+            .unwrap();
+        assert!(fx.store.exclude_destination(&identity, &excluded).unwrap());
+        let mut yaml: serde_yaml::Value = serde_yaml::from_str(&saved_yaml(&fx)).unwrap();
+        yaml["identities"]
+            .as_mapping_mut()
+            .unwrap()
+            .remove(identity.as_str());
+        let edited = format!(
+            "{TRUST_FILE_HEADER}{}",
+            serde_yaml::to_string(&yaml).unwrap()
+        );
+        fs::write(fx.store.path(), edited).unwrap();
+        age_file(fx.store.path());
+        assert_eq!(
+            fx.store.identity_standing(&identity),
+            IdentityStanding::Unknown
+        );
+
+        let revoked = fx
+            .store
+            .untrust_identity(&fx.mesh, &identity, false)
+            .unwrap();
+
+        assert_eq!(
+            revoked.delegations,
+            DroppedDelegations {
+                steering_grant: true,
+                exclusions: 1,
+            }
+        );
+        let reopened = fx.reopen();
+        assert_eq!(reopened.steering_grant(&identity), None);
+        assert!(!reopened.is_excluded(&identity, &excluded));
+        let err = fx
+            .store
+            .untrust_identity(&fx.mesh, &identity, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("is not trusted, so there is nothing to revoke"),
+            "{err}"
+        );
+    }
+
+    /// An identity known only through the destination record bound to it has its steering
+    /// records taken by the revoke, in the same write as the destination. The file parser
+    /// refuses that state, so the test builds it in memory.
+    #[test]
+    fn revoking_an_identity_trusted_only_through_its_destination_takes_its_steering_records() {
+        let fx = Fixture::new("trust-steering-destination-only");
+        let excluded = fake_hash(0x77);
+        let peer = steered(&fx, &excluded);
+        let identity = peer.identity_hash.clone();
+        assert!(
+            fx.store
+                .inner
+                .lock()
+                .file
+                .identities
+                .remove(&identity)
+                .is_some()
+        );
+        assert!(
+            fx.store
+                .is_trusted_destination(&identity, &peer.destination_hash)
+        );
+        let all = DroppedDelegations {
+            steering_grant: true,
+            exclusions: 1,
+        };
+
+        let dry = fx
+            .store
+            .untrust_identity(&fx.mesh, &identity, true)
+            .unwrap();
+        assert_eq!(dry.removed, vec![peer.destination_hash.clone()]);
+        assert_eq!(dry.delegations, all);
+        assert!(fx.store.steering_grant(&identity).is_some());
+
+        let revoked = fx
+            .store
+            .untrust_identity(&fx.mesh, &identity, false)
+            .unwrap();
+
+        assert!(!revoked.was_granting);
+        assert_eq!(revoked.removed, vec![peer.destination_hash.clone()]);
+        assert_eq!(revoked.delegations, all);
+        let reopened = fx.reopen();
+        assert!(!reopened.is_trusted_destination(&identity, &peer.destination_hash));
+        assert_eq!(reopened.steering_grant(&identity), None);
+        assert!(!reopened.is_excluded(&identity, &excluded));
+    }
+
+    #[test]
+    fn every_sweep_of_an_identity_reports_the_steering_records_it_takes() {
+        let excluded = fake_hash(0x77);
+        let all = DroppedDelegations {
+            steering_grant: true,
+            exclusions: 1,
+        };
+
+        let fx = Fixture::new("trust-steering-report-revoke");
+        let peer = steered(&fx, &excluded);
+        assert_eq!(fx.store.delegations_of(&peer.identity_hash), all);
+        let dry = fx
+            .store
+            .untrust_identity(&fx.mesh, &peer.identity_hash, true)
+            .unwrap();
+        assert_eq!(dry.delegations, all);
+        assert!(fx.store.steering_grant(&peer.identity_hash).is_some());
+        let revoked = fx
+            .store
+            .untrust_identity(&fx.mesh, &peer.identity_hash, false)
+            .unwrap();
+        assert_eq!(revoked.delegations, all);
+        assert_eq!(
+            fx.store.delegations_of(&peer.identity_hash),
+            DroppedDelegations::default()
+        );
+
+        let fx = Fixture::new("trust-steering-report-block");
+        let peer = steered(&fx, &excluded);
+        let blocked = fx
+            .store
+            .block_identity(&fx.mesh, &peer.identity_hash, None, t_epoch(4_000))
+            .unwrap();
+        assert_eq!(blocked.delegations, all);
+        assert_eq!(blocked.removed, vec![peer.destination_hash.clone()]);
+
+        let fx = Fixture::new("trust-steering-report-forget");
+        let peer = steered(&fx, &excluded);
+        let dry = fx
+            .store
+            .forget_identity(&fx.mesh, &peer.identity_hash, true)
+            .unwrap();
+        assert_eq!(dry.delegations, all);
+        let forgotten = fx
+            .store
+            .forget_identity(&fx.mesh, &peer.identity_hash, false)
+            .unwrap();
+        assert_eq!(forgotten.delegations, all);
+    }
+
+    #[test]
+    fn a_steering_grant_resolves_its_hourly_bound_against_the_setting() {
+        let at = t_epoch(3_000);
+        let own = |max_per_hour| SteeringGrant {
+            granted_at: at,
+            max_per_hour,
+        };
+        assert_eq!(own(Some(3)).max_per_hour_or(6), 3);
+        assert_eq!(own(Some(0)).max_per_hour_or(6), 0);
+        assert_eq!(own(None).max_per_hour_or(6), 6);
+        assert_eq!(own(None).max_per_hour_or(0), 0);
+    }
+
+    /// Exclusions are stored lower-case, so an address typed in capitals is the same
+    /// exclusion and lifts the same way.
+    #[test]
+    fn an_exclusion_is_stored_in_its_canonical_form() {
+        let fx = Fixture::new("trust-steering-canonical");
+        let identity = fake_hash(0x11);
+        let excluded = fake_hash(0x7a);
+        fx.trust_identity(&identity, t_epoch(2_000));
+
+        assert!(
+            fx.store
+                .exclude_destination(&identity.to_uppercase(), &excluded.to_uppercase())
+                .unwrap()
+        );
+
+        assert_eq!(
+            fx.reopen().steering_records().exclusions,
+            BTreeMap::from([(identity.clone(), BTreeSet::from([excluded.clone()]))])
+        );
+        assert!(saved_yaml(&fx).contains(&excluded));
+        assert!(!fx.store.exclude_destination(&identity, &excluded).unwrap());
+    }
+
+    #[test]
+    fn excluding_refuses_an_identity_the_list_does_not_know_or_blocks() {
+        let fx = Fixture::new("trust-steering-exclude-refused");
+        let stranger = fake_hash(0x5a);
+        let blocked = fake_hash(0x5b);
+        fx.store
+            .block_identity(&fx.mesh, &blocked, None, t_epoch(2_000))
+            .unwrap();
+        let before = fx.file_bytes();
+
+        for (identity, says) in [
+            (&stranger, "not on your trust list"),
+            (&blocked, "is blocked"),
+        ] {
+            let err = fx
+                .store
+                .exclude_destination(identity, &fake_hash(0x77))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(identity.as_str()), "{err}");
+            assert!(err.contains(says), "{err}");
+            assert!(err.contains("kept out of steering"), "{err}");
+            let checked = fx
+                .store
+                .check_steerable(identity, SteeringAct::Exclude)
+                .unwrap_err()
+                .to_string();
+            assert_eq!(checked, err);
+        }
+        assert_eq!(fx.file_bytes(), before);
+        assert!(fx.store.steering_records().exclusions.is_empty());
+    }
+
+    #[test]
+    fn steering_records_list_every_grant_and_exclusion() {
+        let fx = Fixture::new("trust-steering-records");
+        let excluded = fake_hash(0x77);
+        let peer = steered(&fx, &excluded);
+        let other = fake_hash(0x12);
+        fx.trust_identity(&other, t_epoch(2_000));
+        assert!(fx.store.exclude_destination(&other, &excluded).unwrap());
+
+        let records = fx.reopen().steering_records();
+
+        assert_eq!(
+            records.grants,
+            BTreeMap::from([(
+                peer.identity_hash.clone(),
+                SteeringGrant {
+                    granted_at: t_epoch(3_000),
+                    max_per_hour: Some(6),
+                }
+            )])
+        );
+        assert_eq!(
+            records.exclusions,
+            BTreeMap::from([
+                (
+                    peer.identity_hash.clone(),
+                    BTreeSet::from([excluded.clone()])
+                ),
+                (other, BTreeSet::from([excluded])),
+            ])
+        );
+    }
+
+    #[test]
+    fn untrusting_a_destination_leaves_its_identitys_steering_records() {
+        let fx = Fixture::new("trust-steering-untrust-destination");
+        let excluded = fake_hash(0x77);
+        let peer = steered(&fx, &excluded);
+
+        fx.store
+            .untrust_destination(&fx.mesh, &peer.destination_hash, false)
+            .unwrap();
+
+        let reopened = fx.reopen();
+        assert_eq!(
+            reopened.steering_grant(&peer.identity_hash),
+            Some(SteeringGrant {
+                granted_at: t_epoch(3_000),
+                max_per_hour: Some(6),
+            })
+        );
+        assert!(reopened.is_excluded(&peer.identity_hash, &excluded));
+    }
+
+    #[test]
+    fn revoking_steering_keeps_the_exclusions_for_a_later_grant() {
+        let fx = Fixture::new("trust-steering-revoke");
+        let identity = fake_hash(0x11);
+        let (excluded, lifted) = (fake_hash(0x77), fake_hash(0x78));
+        fx.trust_identity(&identity, t_epoch(2_000));
+        fx.store
+            .grant_steering(&identity, Some(3), t_epoch(3_000))
+            .unwrap();
+        for destination in [&excluded, &lifted] {
+            assert!(
+                fx.store
+                    .exclude_destination(&identity, destination)
+                    .unwrap()
+            );
+        }
+        assert!(!fx.store.exclude_destination(&identity, &excluded).unwrap());
+        assert!(fx.store.include_destination(&identity, &lifted).unwrap());
+        assert!(!fx.store.include_destination(&identity, &lifted).unwrap());
+
+        fx.store.revoke_steering(&identity).unwrap();
+
+        assert_eq!(fx.store.steering_grant(&identity), None);
+        assert!(fx.store.is_excluded(&identity, &excluded));
+        assert!(!saved_yaml(&fx).contains("delegations"));
+        let err = fx.store.revoke_steering(&identity).unwrap_err().to_string();
+        assert!(err.contains(&identity), "{err}");
+
+        fx.store
+            .grant_steering(&identity, None, t_epoch(4_000))
+            .unwrap();
+
+        let reopened = fx.reopen();
+        assert!(reopened.steering_grant(&identity).is_some());
+        assert!(reopened.is_excluded(&identity, &excluded));
+        assert!(!reopened.is_excluded(&identity, &lifted));
+    }
+
+    #[test]
+    fn granting_steering_refuses_an_identity_the_list_does_not_know_or_blocks() {
+        let fx = Fixture::new("trust-steering-refused");
+        let stranger = fake_hash(0x5a);
+        let blocked = fake_hash(0x5b);
+        let session_only = announced("alpha");
+        fx.announce(&session_only, t_epoch(2_000));
+        fx.store
+            .trust_destination_for_session(&fx.mesh, &session_only.destination_hash, t_epoch(2_000))
+            .unwrap();
+        fx.store
+            .block_identity(&fx.mesh, &blocked, None, t_epoch(2_000))
+            .unwrap();
+        let before = fx.file_bytes();
+
+        for (identity, says) in [
+            (&stranger, "not on your trust list"),
+            (&session_only.identity_hash, "not on your trust list"),
+            (&blocked, "is blocked"),
+        ] {
+            let err = fx
+                .store
+                .grant_steering(identity, None, t_epoch(3_000))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(identity.as_str()), "{err}");
+            assert!(err.contains(says), "{err}");
+            assert_eq!(fx.store.steering_grant(identity), None);
+        }
+        assert_eq!(fx.file_bytes(), before);
     }
 
     /// A blocked identity the list never trusted is forgotten too: the block goes, so does
@@ -7413,6 +7968,7 @@ mod tests {
             RevokedUser {
                 was_granting: false,
                 removed: vec![peer.destination_hash.clone()],
+                delegations: DroppedDelegations::default(),
             }
         );
         let envs = one_fire(&sink, HookEvent::MeshTrustRevoked);
@@ -8119,6 +8675,7 @@ mod tests {
                 denies: vec![heard.destination_hash.clone()],
                 blocked: false,
                 names: false,
+                delegations: DroppedDelegations::default(),
             }
         );
         assert!(fx.store.denied().is_empty());
@@ -8990,6 +9547,7 @@ mod tests {
             RevokedUser {
                 was_granting: true,
                 removed: Vec::new(),
+                delegations: DroppedDelegations::default(),
             },
             "the deny took the twin, so no record is bound"
         );
@@ -9336,7 +9894,10 @@ mod tests {
             .block_identity(&fx.mesh, &new.identity_hash, None, t_epoch(6_000))
             .unwrap();
 
-        assert!(removed.is_empty(), "the new identity held no records");
+        assert!(
+            removed.removed.is_empty(),
+            "the new identity held no records"
+        );
         assert_eq!(record(&fx.store, &old.destination_hash).key_changed, mark);
         assert_eq!(
             record(&fx.reopen(), &old.destination_hash).key_changed,
@@ -11439,6 +12000,7 @@ mod tests {
             RevokedUser {
                 was_granting: true,
                 removed: vec![new.destination_hash.clone()],
+                delegations: DroppedDelegations::default(),
             }
         );
         fx.trust_identity(&new.identity_hash, t_epoch(6_100));

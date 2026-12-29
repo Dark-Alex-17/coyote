@@ -157,20 +157,25 @@ fn run_parent(dir: &Path, cli_vars: &[&str]) -> Output {
 }
 
 fn run_coyote(dir: &Path, args: &[&str]) -> Output {
-    coyote_command(&Dirs {
+    let mut command = coyote_command(&Dirs {
         config: dir.to_path_buf(),
         cache: dir.join("cache"),
         home: dir.to_path_buf(),
         temp: env::temp_dir(),
-    })
-    .args(args)
-    .current_dir(dir)
-    .env("NO_COLOR", "1")
-    .env_remove("IS_SANDBOX")
-    .env_remove("LLM_AGENT_VAR_BUILD_LOCK")
-    .stdin(Stdio::null())
-    .output()
-    .unwrap()
+    });
+    for (key, _) in env::vars_os() {
+        if key.to_string_lossy().starts_with("LLM_AGENT_VAR_") {
+            command.env_remove(key);
+        }
+    }
+    command
+        .args(args)
+        .current_dir(dir)
+        .env("NO_COLOR", "1")
+        .env_remove("IS_SANDBOX")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
 }
 
 fn child_line(label: &str, inputs: Option<&str>, via_mid: bool, cli_vars: &[&str]) -> String {

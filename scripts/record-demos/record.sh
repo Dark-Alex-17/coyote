@@ -77,7 +77,11 @@ set -euo pipefail
 # peer object has replies. Both sessions use demo names only. The tape fails
 # when the peer's log lacks its closing done line, and that log is scanned
 # for leaks like screen.log. The recorder writes both sessions' mesh blocks,
-# so a mesh tape's scenario may not set mesh: in its config.
+# so a mesh tape's scenario may not set mesh: in its config. A peer object
+# with "same_user": true runs the peer on the filmed session's config and
+# cache dirs instead, as another session of the same user, with no replies of
+# its own. A scenario's "mesh" string adds YAML lines under the filmed
+# session's mesh block; only a steering: block may be set there.
 
 # Only builtins run before the tool check below, so --help and argument
 # errors work with nothing on PATH.
@@ -93,6 +97,13 @@ max_gif_bytes=$((3 * 1024 * 1024))
 
 usage() {
   echo "Usage: $0 [--wiki <wiki dir>] [tape names...]"
+  echo
+  echo "Mesh tapes: a tape named mesh--<name> films the TUI and mesh--<name>--repl"
+  echo "the REPL. A scenario with a \"peer\" object runs an rnsd of its own (rnsd must"
+  echo "be on PATH) and a hidden peer session that plays the object's \"steps\", such"
+  echo "as {\"send\": \".mesh messaging send {ada} --yes \\\"<text>\\\"\"}. With"
+  echo "\"same_user\": true the peer is another session of the filmed user. A"
+  echo "\"mesh\" string in the scenario adds a steering: block to the mesh config."
   echo
   echo "Tapes:"
   for tape in "$here"/tapes/*.tape; do
@@ -125,6 +136,16 @@ for key in sys.argv[2:]:
 EOF
   [[ $rc -ne 2 ]] || die "$1 is not valid JSON; python3 -m json.tool $1 shows where"
   return "$rc"
+}
+
+# True when the peer object of scenario file $1 has "same_user": true.
+same_user_peer() {
+  python3 - "$1" << 'EOF'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    peer = json.load(f).get("peer")
+sys.exit(0 if isinstance(peer, dict) and peer.get("same_user") is True else 1)
+EOF
 }
 
 # True when the config lines of scenario file $1 set top-level key $2, which
@@ -185,6 +206,10 @@ for name in "${names[@]}"; do
       || die "rnsd is not on PATH for $name; bash scripts/mesh-relay.sh --no-service installs it"
     if config_sets "$here/scenarios/$name.json" mesh; then
       die "the scenario of mesh tape $name sets mesh: in its config, which would take its sessions off the demo rnsd; drop it"
+    fi
+    if same_user_peer "$here/scenarios/$name.json" \
+      && has_key "$here/scenarios/$name.json" peer replies; then
+      die "the same-user peer of mesh tape $name has replies, but it runs on the filmed session's config and model; drop them"
     fi
   fi
 done
@@ -433,10 +458,23 @@ setup_mesh() {
   read -r rnsd_port control_port <<< "$ports"
   start_rnsd "$meta/rnsd" "$rnsd_port" "$control_port"
   mkdir -p "$peer/config" "$peer/cache"
-  # The peer's display name and replies go into a scenario of its own,
-  # whose config lines set the peer's mesh block the way a tape's scenario
-  # sets the filmed config.
-  python3 - "$scenario" "$peer/scenario.json" "$meta/mesh.yaml" "$rnsd_port" << 'EOF'
+  write_mesh_blocks "$scenario" "$peer/scenario.json" "$meta/mesh.yaml" "$rnsd_port"
+  # A same-user peer runs on the filmed session's config, so it has none here.
+  same_user_peer "$scenario" && return 0
+  if has_key "$scenario" peer replies; then
+    start_mock "$peer" "$peer/scenario.json" peer_mock_pid "the peer's mock model for $name"
+    model_port="$(cat "$peer/port")"
+  fi
+  write_config "$peer/config" "$model_port" "$peer/scenario.json"
+}
+
+# Writes the peer's own scenario $2 from tape scenario $1, with the peer's
+# display name and replies and config lines that set the peer's mesh block the
+# way a tape's scenario sets the filmed config, and mesh.yaml $3, the filmed
+# session's mesh block on rnsd port $4 with the scenario's "mesh" lines under
+# it.
+write_mesh_blocks() {
+  python3 - "$@" << 'EOF'
 import json, sys
 scenario, peer_scenario, mesh_yaml, port = sys.argv[1:]
 with open(scenario, encoding="utf-8") as f:
@@ -452,27 +490,33 @@ config = (
 )
 with open(peer_scenario, "w", encoding="utf-8") as f:
     json.dump({"replies": peer.get("replies", []), "config": config}, f)
+extra = data.get("mesh", "")
+if not isinstance(extra, str):
+    sys.exit(f"{scenario}: \"mesh\" must be a string of YAML lines")
+keys = {line.split(":", 1)[0] for line in extra.splitlines() if line and not line[0].isspace()}
+if keys - {"steering"}:
+    sys.exit(f"{scenario}: \"mesh\" may set only a steering: block, not {', '.join(sorted(keys - {'steering'}))}")
 with open(mesh_yaml, "w", encoding="utf-8") as f:
     f.write(
         "mesh:\n"
         '  display_name: "ada"\n'
         f"  rnsd: {{port: {port}}}\n"
+        + "".join(f"  {line}\n" for line in extra.splitlines())
     )
 EOF
-  if has_key "$scenario" peer replies; then
-    start_mock "$peer" "$peer/scenario.json" peer_mock_pid "the peer's mock model for $name"
-    model_port="$(cat "$peer/port")"
-  fi
-  write_config "$peer/config" "$model_port" "$peer/scenario.json"
 }
 
 start_peer() {
-  local name="$1" meta="$2"
+  local name="$1" meta="$2" dirs=()
+  if same_user_peer "$here/scenarios/$name.json"; then
+    dirs=(--config-dir "$conf" --cache-dir "$demo/.cache/coyote")
+  fi
   python3 "$here/mesh_peer.py" \
     --binary "$binary" \
     --dir "$meta/peer" \
     --scenario "$here/scenarios/$name.json" \
-    --log "$meta/peer.log" &
+    --log "$meta/peer.log" \
+    ${dirs[@]+"${dirs[@]}"} &
   peer_pid=$!
 }
 

@@ -22,13 +22,13 @@ use crate::config::memory::{
 use crate::config::mesh_config::{
     DEFAULT_ENVOY_MEMORY_MAX_BYTES, DEFAULT_ENVOY_MEMORY_MAX_PER_IDENTITY,
     DEFAULT_ENVOY_MEMORY_MAX_SESSIONS, DEFAULT_ENVOY_MEMORY_MAX_TURNS,
-    DEFAULT_ENVOY_MEMORY_TTL_HOURS, EnvoyMemoryConfig, LOCAL_EMPTY_INSTANCE, MAX_TIMEOUT_SECS,
-    MeshBrief, MeshConfig, RNSD_PORT_ZERO,
+    DEFAULT_ENVOY_MEMORY_TTL_HOURS, DEFAULT_STEERING_MAX_PER_HOUR, EnvoyMemoryConfig,
+    LOCAL_EMPTY_INSTANCE, MAX_TIMEOUT_SECS, MeshBrief, MeshConfig, RNSD_PORT_ZERO, SteeringConfig,
 };
 use crate::config::mesh_digest::{MESH_DIGEST_MIN_INTERVAL, MESH_DIGEST_MIN_NEW_MESSAGES};
 use crate::config::mesh_envoy::{
     DECLINED_FALLBACK_TEXT, PROVIDER_REFUSAL_TEXT, SHUTTING_DOWN_REPLY_TEXT, TIMED_OUT_REPLY_TEXT,
-    UNAVAILABLE_REPLY_TEXT,
+    UNAVAILABLE_REPLY_TEXT, steer_escalation_line,
 };
 use crate::config::paths::log_config;
 use crate::config::todo::TodoList;
@@ -36,7 +36,7 @@ use crate::function::FunctionDeclaration;
 use crate::function::mesh::{
     ALREADY_STAGED_AT_KEY, ALREADY_STAGED_PRESENT_KEY, ANSWERED_FROM_LOCAL_CLAIMS, EXPIRED_AT_KEY,
     LIST_PEER_CALL_LEAD, MESH_FUNCTION_PREFIX, MESSAGE_ID_KEY, NOT_SHARED_ALREADY_FETCHED,
-    NOT_SHARED_GRANT_EXPIRED, NOT_SHARED_UNKNOWN, mesh_function_declarations,
+    NOT_SHARED_GRANT_EXPIRED, NOT_SHARED_UNKNOWN, envoy_note, mesh_function_declarations,
 };
 use crate::hooks::HookEvent;
 use crate::mesh::brief::{Digest, assemble_brief};
@@ -69,6 +69,7 @@ use crate::mesh::request::{
     DEFAULT_LINK_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, RequestError, left_mesh_hint_when,
     request_remedy, short,
 };
+use crate::mesh::steering::answer;
 use crate::mesh::test_support::Compatibility;
 use crate::mesh::trust::{
     PRESENCE_BLOCK_HINT, PRESENCE_HEARD_UNDER, PRESENCE_NOTHING_MARKED, PRESENCE_NOW_PRESENTED,
@@ -93,13 +94,15 @@ use crate::repl::mesh::{
     BRIEF_DIGEST_NONE_YET_LABEL, BRIEF_DIGEST_UNUSED_LEAD, BRIEF_DIGEST_UNUSED_TAIL,
     BRIEF_MANUAL_PREVIEW_ROW, BRIEF_MODE_AUTO_LINE, BRIEF_MODE_MANUAL_LINE, BRIEF_MODE_OFF_LINE,
     BRIEF_NOT_YET, BRIEF_NOTE_LABEL, BRIEF_NOTE_NONE_LABEL, BRIEF_OFF_BARE, BRIEF_OFF_PREVIEW_ROW,
-    BRIEF_SECTION_SEPARATOR, BRIEF_TODO_EMPTY_LABEL, BRIEF_TODO_LABEL, COLLECT_FROM_THAT_SESSION,
-    COMMANDS, CONNECTING_WARNING_TAIL, DECLINING_LEAD, DECLINING_TAIL, DID_YOU_MEAN_LEAD,
-    DID_YOU_MEAN_TAIL, DISCONNECTED_WARNING_TAIL, DISMISS_ALL_LEAD, DISMISS_ALL_SILENT_TAIL,
-    DISMISS_ALL_TOLD_TAIL, DISMISSED_SILENT_TEMPLATE, DISMISSED_TOLD_TEMPLATE,
-    DROPPED_WARNING_TAIL, EARLIER_USER_HASHES_KEY, EFFECTIVE_SHARES_TABLE_HEADER, ENVOY_ASKS_LABEL,
-    ENVOY_MEMORY_KEY, FETCH_ANSWERED_LOCALLY_TEMPLATE, FETCH_PROGRESS_FROM, FETCH_PROGRESS_LEAD,
-    FETCH_PROGRESS_TAIL, FETCH_PROGRESS_WAIT, FETCH_UNREACHABLE_TAIL, FOLLOW_UP_FROM_THAT_SESSION,
+    BRIEF_SECTION_SEPARATOR, BRIEF_SESSION_NOTE_LABEL, BRIEF_SESSION_NOTE_MANUAL_LABEL,
+    BRIEF_SESSION_NOTE_NONE_LABEL, BRIEF_TODO_EMPTY_LABEL, BRIEF_TODO_LABEL,
+    COLLECT_FROM_THAT_SESSION, COMMANDS, CONNECTING_WARNING_TAIL, DECLINING_LEAD, DECLINING_TAIL,
+    DID_YOU_MEAN_LEAD, DID_YOU_MEAN_TAIL, DISCONNECTED_WARNING_TAIL, DISMISS_ALL_LEAD,
+    DISMISS_ALL_SILENT_TAIL, DISMISS_ALL_TOLD_TAIL, DISMISSED_SILENT_TEMPLATE,
+    DISMISSED_TOLD_TEMPLATE, DROPPED_WARNING_TAIL, EARLIER_USER_HASHES_KEY,
+    EFFECTIVE_SHARES_TABLE_HEADER, ENVOY_ASKS_LABEL, ENVOY_MEMORY_KEY,
+    FETCH_ANSWERED_LOCALLY_TEMPLATE, FETCH_PROGRESS_FROM, FETCH_PROGRESS_LEAD, FETCH_PROGRESS_TAIL,
+    FETCH_PROGRESS_WAIT, FETCH_UNREACHABLE_TAIL, FOLLOW_UP_FROM_THAT_SESSION,
     FOLLOW_UP_PROGRESS_TEMPLATE, FORGET_CLAIMS_MANY, FORGET_CLAIMS_ONE, FORGET_CLAIMS_TAIL,
     FORGOT_LEAD, FORGOT_MEMORY_LEAD, FORGOT_MEMORY_TAIL, FORGOT_TAIL, GROUPS, HOURLY_CADENCE,
     INBOUND_AWAITING, INBOX_ANSWERING, INBOX_CLEAR_LEAD, INBOX_CLEAR_TAIL, INBOX_CLEAR_UNDONE,
@@ -121,14 +124,15 @@ use crate::repl::mesh::{
     PENDING_ACCESS_TITLE, PENDING_ASKED_COMMANDS, PENDING_ASKED_TITLE, PENDING_ESCALATED_COMMANDS,
     PENDING_ESCALATED_TITLE, PENDING_EXPIRES_IN_LEAD, PENDING_ID_LEAD, PENDING_NONE_TAIL,
     PENDING_OWN_MARK, PENDING_SENT_COMMANDS, PENDING_SENT_TITLE, PENDING_SESSION_LEFT_LEAD,
-    PENDING_UNKNOWN_AGE, PEOPLE_HELP_POINTER, PROPAGATION_NODES_KEY, QUIET_SYNC_ALL_PROCESSED,
-    QUIET_SYNC_LEAD, QUIET_SYNC_LISTED, QUIET_SYNC_PROCESSED, RATE_LIMITED_FROM,
-    RATE_LIMITED_IN_THE_LAST, RATE_LIMITED_LISTED_LEAD, RATE_LIMITED_LISTED_TAIL,
-    RATE_LIMITED_NEXT_LEAD, RATE_LIMITED_NONE_ON_FILE, RATE_LIMITED_NOTE, REDIALING_WARNING_TAIL,
-    REPLY_LANDS_NOTE, REQUEST_NOT_A_WIRE_PATH, REQUEST_PROGRESS_FOR, REQUEST_PROGRESS_TAIL,
-    REQUEST_UNREACHABLE_TAIL, REVOKES_LEAD, REVOKES_MIDDLE, REVOKES_TAIL, RNSD_KEY, RNSD_ROW_GAP,
-    ROUTE_LINE_LEAD, ROUTE_LINE_TAIL, ROUTE_LINE_WAIT, SENDING_PROGRESS_TEMPLATE, SENT_LABEL,
-    SESSION_HASH_KEY, SESSION_ID_KEY, SESSION_WORD, SESSIONS_WORD, SHARE_RULES_TABLE_HEADER,
+    PENDING_STEER_HANDED, PENDING_STEER_NO_TURN_YET, PENDING_STEER_TURN_BEGUN, PENDING_UNKNOWN_AGE,
+    PEOPLE_HELP_POINTER, PROPAGATION_NODES_KEY, QUIET_SYNC_ALL_PROCESSED, QUIET_SYNC_LEAD,
+    QUIET_SYNC_LISTED, QUIET_SYNC_PROCESSED, RATE_LIMITED_FROM, RATE_LIMITED_IN_THE_LAST,
+    RATE_LIMITED_LISTED_LEAD, RATE_LIMITED_LISTED_TAIL, RATE_LIMITED_NEXT_LEAD,
+    RATE_LIMITED_NONE_ON_FILE, RATE_LIMITED_NOTE, REDIALING_WARNING_TAIL, REPLY_LANDS_NOTE,
+    REQUEST_NOT_A_WIRE_PATH, REQUEST_PROGRESS_FOR, REQUEST_PROGRESS_TAIL, REQUEST_UNREACHABLE_TAIL,
+    REVOKES_LEAD, REVOKES_MIDDLE, REVOKES_TAIL, RNSD_KEY, RNSD_ROW_GAP, ROUTE_LINE_LEAD,
+    ROUTE_LINE_TAIL, ROUTE_LINE_WAIT, SENDING_PROGRESS_TEMPLATE, SENT_LABEL, SESSION_HASH_KEY,
+    SESSION_ID_KEY, SESSION_WORD, SESSIONS_WORD, SHARE_RULES_TABLE_HEADER,
     SHARE_VERDICT_BUILTIN_DENY, SHARE_VERDICT_DENIED, SHARE_VERDICT_NOT_ALLOWED,
     SHARE_VERDICT_PROTECTED, SHARE_VERDICT_SHARED, STALE_LEGEND_DROPPED, STALE_LEGEND_LEAD,
     STALE_STATE_FORGOTTEN, STALE_STATE_LEAD, STALE_STATE_TAIL, START_RNSD_WARNING_TAIL,
@@ -2439,22 +2443,22 @@ fn text_samples(section: &str) -> Vec<&str> {
         .collect()
 }
 
-/// `label: ...` unless the `last announce` sentence of `section` names the start
+/// `label: ...` unless the `last seen` sentence of `section` names the start
 /// announce, a reconnect and the heartbeat and no `.mesh` path the REPL refuses, and the
 /// section quotes the row a node with announce off shows.
-fn last_announce_hits(label: &str, section: &str) -> Vec<String> {
+fn last_seen_hits(label: &str, section: &str) -> Vec<String> {
     let flattened = flat(section);
     let Some(sentence) = flattened
         .split(". ")
-        .find(|sentence| sentence.contains("`last announce` is how long ago"))
+        .find(|sentence| sentence.contains("`last seen` is how long ago"))
     else {
-        return vec![format!("{label}: does not explain `last announce`")];
+        return vec![format!("{label}: does not explain `last seen`")];
     };
     let mut hits = Vec::new();
     for cause in ["start announce", "reconnect", "heartbeat"] {
         if !sentence.contains(cause) {
             hits.push(format!(
-                "{label}: the `last announce` sentence does not name the {cause}"
+                "{label}: the `last seen` sentence does not name the {cause}"
             ));
         }
     }
@@ -2463,7 +2467,7 @@ fn last_announce_hits(label: &str, section: &str) -> Vec<String> {
             && !mesh_dispatches(&path)
         {
             hits.push(format!(
-                "{label}: the `last announce` sentence names `{code}`, a command the REPL refuses"
+                "{label}: the `last seen` sentence names `{code}`, a command the REPL refuses"
             ));
         }
     }
@@ -2711,6 +2715,70 @@ fn the_commands_page_tables_list_the_repl_command_table_row_for_row() {
     report(
         "command table rows that differ from COMMANDS",
         &command_table_hits(label, &wiki_page(&wiki, label)),
+    );
+}
+
+/// The Commands page's `steering` section quotes the group's line, each steering command's
+/// help note, the grant's warning and question as `steering_grant` formats them, the
+/// refusal a grant gets with no prompt to answer, and the hint naming a model that cannot
+/// steer.
+#[test]
+fn the_steering_section_quotes_the_help_notes_and_the_grant_warning() {
+    let path = "src/repl/mesh/steering.rs";
+    let grant = source_reads::string_literals(&source_reads::fn_body(path, "steering_grant"));
+    let grant_line = |lead: &str| {
+        let line = grant
+            .iter()
+            .find(|literal| literal.starts_with(lead))
+            .unwrap_or_else(|| panic!("{path}'s steering_grant formats no line starting {lead:?}"));
+        format!(
+            "`{}`",
+            line.replace("{user}", "<user>")
+                .replace("{identity}", "<identity>")
+                .replace("{bound}", "<bound>")
+        )
+    };
+    let group = GROUPS
+        .iter()
+        .find(|group| group.name == "steering")
+        .expect("GROUPS has a steering group");
+    let mut needles = vec![
+        format!("`{}: {}`", group.name, group.summary),
+        grant_line("This lets {user}"),
+        grant_line("Let every session of {user}"),
+        format!(
+            "`{}`",
+            source_reads::const_str(path, "GRANT_NEEDS_A_PROMPT")
+        ),
+        source_reads::string_literals(&source_reads::fn_body(path, "model_steering_hint"))
+            .iter()
+            .find(|literal| literal.starts_with("model: "))
+            .map(|hint| format!("`{}`", hint.replace("{}", "<model>")))
+            .unwrap_or_else(|| panic!("{path}'s model_steering_hint formats no hint")),
+    ];
+    needles.extend(
+        COMMANDS
+            .iter()
+            .filter(|spec| spec.group == "steering")
+            .map(|spec| {
+                spec.note
+                    .unwrap_or_else(|| panic!("`steering {}` has no note", spec.verb))
+                    .to_string()
+            }),
+    );
+    assert_phrase_fixture(&needles);
+
+    let Some(wiki) = wiki_dir() else { return };
+    let label = "Mesh-Commands.md";
+    let steering = section(&wiki_page(&wiki, label), "## steering")
+        .expect("Mesh-Commands.md has a `steering` section");
+    report(
+        "steering lines the `steering` section does not quote",
+        &phrase_hits(
+            &format!("{label}'s `## steering` section"),
+            &steering,
+            &needles,
+        ),
     );
 }
 
@@ -3049,6 +3117,151 @@ fn every_envoy_memory_key_carries_the_code_default_on_every_surface() {
         }
     }
     report("wiki envoy_memory rows that differ from the code", &hits);
+}
+
+/// The Configuration page's key table gives each `steering.*` key the default
+/// `SteeringConfig` takes, steering off and autonomous turns off among them, and names no
+/// key the code does not read.
+#[test]
+fn the_configuration_page_gives_every_steering_key_the_code_default() {
+    let config = SteeringConfig::default();
+    assert_eq!(
+        (config.enabled, config.max_per_hour, config.autonomous_turns),
+        (false, DEFAULT_STEERING_MAX_PER_HOUR, false),
+        "SteeringConfig::default no longer leaves steering and autonomous turns off with the default bound"
+    );
+    let serde_json::Value::Object(fields) =
+        serde_json::to_value(&config).expect("SteeringConfig serializes")
+    else {
+        panic!("SteeringConfig does not serialize to a map");
+    };
+    let expected: Vec<(String, String)> = fields
+        .iter()
+        .map(|(key, value)| (key.clone(), format!("`{value}`")))
+        .collect();
+    let hits = |label: &str, page: &str| {
+        let mut hits = Vec::new();
+        default_hits(
+            &mut hits,
+            label,
+            &keyed_defaults(page, "steering."),
+            &expected,
+        );
+        hits
+    };
+    let render = |rows: &[(String, String)]| {
+        let mut page = "| Key | Type | Default | Meaning |\n|---|---|---|---|\n".to_string();
+        for (key, cell) in rows {
+            page.push_str(&format!("| `steering.{key}` | x | {cell} | x |\n"));
+        }
+        page
+    };
+    assert_eq!(hits("fixture", &render(&expected)), Vec::<String>::new());
+    let bound = expected
+        .iter()
+        .position(|(key, _)| key == "max_per_hour")
+        .expect("SteeringConfig serializes max_per_hour");
+    let mut mutated = expected.clone();
+    mutated[bound].1 = format!("`{}`", DEFAULT_STEERING_MAX_PER_HOUR + 1);
+    assert_eq!(
+        hits("fixture", &render(&mutated)),
+        [format!(
+            "fixture:{}: `max_per_hour` defaults to {}, the code to {}",
+            bound + 3,
+            mutated[bound].1,
+            expected[bound].1
+        )]
+    );
+
+    let Some(wiki) = wiki_dir() else { return };
+    let label = "Mesh-Configuration.md";
+    report(
+        "wiki steering rows that differ from the code",
+        &hits(label, &wiki_page(&wiki, label)),
+    );
+}
+
+/// Mesh.md's and Mesh-Trust-Model.md's steering sections say steering is off until the
+/// user turns it on, and Mesh.md and Mesh-Commands.md quote the line a filed steer prints
+/// and say a cleared draft lets a steer turn start.
+#[test]
+fn the_mesh_and_trust_pages_describe_steering_as_the_code_runs_it() {
+    let declarations = mesh_function_declarations();
+    for per_request in [answer::name(), envoy_note::name()] {
+        assert!(
+            declarations
+                .iter()
+                .all(|declaration| declaration.name != per_request),
+            "mesh_function_declarations now declares {per_request}"
+        );
+    }
+    let records = "Revoking, blocking or forgetting a user takes their steering records with them.";
+    assert!(
+        source_reads::fn_body("src/repl/mesh/help.rs", "group_under_the_hood").contains(records),
+        "the steering help no longer says {records:?}"
+    );
+    let off = "Steering is off unless you turn it on".to_string();
+    let autonomous_answer = "an autonomous turn of your model may answer it";
+    assert!(
+        steer_escalation_line("<who>", "<text>", "<id>", true)
+            .plain()
+            .contains(autonomous_answer),
+        "the autonomous steer line no longer says {autonomous_answer:?}"
+    );
+    let filed_line = steer_escalation_line("<who>", "<text>", "<id>", false).plain();
+    let mesh_needles = [
+        off.clone(),
+        format!(
+            "`{}` is not one of the {} `{MESH_FUNCTION_PREFIX}*` tools above",
+            answer::name(),
+            number_word(declarations.len())
+        ),
+        "an escalated proposal reaches the model only as a steer".to_string(),
+        "`mesh.steering.autonomous_turns: true`".to_string(),
+        "In the REPL such a turn starts only while the prompt is empty".to_string(),
+        "Clearing the line without pressing Enter starts the turn within about a second"
+            .to_string(),
+        format!("`` {filed_line} ``"),
+        format!("`{autonomous_answer}`"),
+        "is refused by naming who answered it".to_string(),
+    ];
+    let trust_needles = [
+        off,
+        "An exclusion is one of the granted user's sending session addresses".to_string(),
+        records.to_string(),
+    ];
+    let commands_needles = [
+        "clearing that line without pressing Enter lets the turn start".to_string(),
+        format!("`{autonomous_answer}` with them on"),
+    ];
+    assert_phrase_fixture(&mesh_needles);
+    assert_phrase_fixture(&trust_needles);
+    assert_phrase_fixture(&commands_needles);
+
+    let Some(wiki) = wiki_dir() else { return };
+    let mut hits = Vec::new();
+    for (label, needles) in [
+        ("Mesh.md", &mesh_needles[..]),
+        ("Mesh-Trust-Model.md", &trust_needles[..]),
+    ] {
+        let steering = section(&wiki_page(&wiki, label), "## Steering")
+            .unwrap_or_else(|| panic!("{label} has a `## Steering` section"));
+        hits.extend(phrase_hits(
+            &format!("{label}'s `## Steering` section"),
+            &steering,
+            needles,
+        ));
+    }
+    let label = "Mesh-Commands.md";
+    let heading = "### `.mesh steering autonomous`";
+    let autonomous = section(&wiki_page(&wiki, label), heading)
+        .unwrap_or_else(|| panic!("{label} has a {heading} section"));
+    hits.extend(phrase_hits(
+        &format!("{label}'s {heading} section"),
+        &autonomous,
+        &commands_needles,
+    ));
+    report("steering statements the pages do not make", &hits);
 }
 
 #[test]
@@ -3902,27 +4115,24 @@ fn the_configuration_page_quotes_the_rnsd_refusals_as_the_code_bails() {
     );
 }
 
-/// The `.mesh config show` section explains `last announce` by the announces the node
+/// The `.mesh config show` section explains `last seen` by the announces the node
 /// sends, names no `.mesh` path the REPL refuses there, and quotes the announce-off row.
 #[test]
-fn the_config_show_section_explains_last_announce_by_the_announces_the_node_sends() {
+fn the_config_show_section_explains_last_seen_by_the_announces_the_node_sends() {
     let dot = ".mesh";
     let fixture = format!(
-        "`last announce` is how long ago this node announced: the start announce, a reconnect or the heartbeat, `{dot} off` then `{dot} on` sends a new one. A node with announce off shows {ANNOUNCE_OFF_ROW}.\n"
+        "`last seen` is how long ago this node announced: the start announce, a reconnect or the heartbeat, `{dot} off` then `{dot} on` sends a new one. A node with announce off shows {ANNOUNCE_OFF_ROW}.\n"
     );
+    assert_eq!(last_seen_hits("fixture", &fixture), Vec::<String>::new());
     assert_eq!(
-        last_announce_hits("fixture", &fixture),
-        Vec::<String>::new()
-    );
-    assert_eq!(
-        last_announce_hits(
+        last_seen_hits(
             "fixture",
             &fixture.replace("a reconnect", &format!("`{dot} announce`"))
         ),
         [
-            "fixture: the `last announce` sentence does not name the reconnect".to_string(),
+            "fixture: the `last seen` sentence does not name the reconnect".to_string(),
             format!(
-                "fixture: the `last announce` sentence names `{dot} announce`, a command the REPL refuses"
+                "fixture: the `last seen` sentence names `{dot} announce`, a command the REPL refuses"
             ),
         ]
     );
@@ -3932,8 +4142,8 @@ fn the_config_show_section_explains_last_announce_by_the_announces_the_node_send
     let show = section(&wiki_page(&wiki, label), "### `.mesh config show`")
         .expect("Mesh-Commands.md has a `.mesh config show` section");
     report(
-        "`last announce` statements that differ from the code",
-        &last_announce_hits(label, &show),
+        "`last seen` statements that differ from the code",
+        &last_seen_hits(label, &show),
     );
 }
 
@@ -4335,15 +4545,26 @@ fn the_config_show_sample_is_the_key_value_table_and_the_pages_quote_the_loopbac
         ],
         "the sample is the node facts of a fresh node, in the order the code draws them: {rows:?}"
     );
-    let shown = rows
-        .iter()
-        .find(|row| row[0] == RNSD_KEY)
-        .map(|row| row[1].as_str());
+    let value_of = |key: &str| {
+        rows.iter()
+            .find(|row| row[0] == key)
+            .map(|row| row[1].as_str())
+    };
     assert_eq!(
-        shown,
+        value_of(RNSD_KEY),
         Some(rnsd.as_str()),
         "the {RNSD_KEY} row is not the default rnsd's endpoint and state: {rows:?}"
     );
+    for (key, placeholder) in [
+        (USER_HASH_KEY, "<user ID>"),
+        (SESSION_HASH_KEY, "<session address>"),
+    ] {
+        assert_eq!(
+            value_of(key),
+            Some(placeholder),
+            "the {key} row's sample value is not named for its key: {rows:?}"
+        );
+    }
     let deployment = "Mesh-Deployment.md";
     let host = section(
         &wiki_page(&wiki, deployment),
@@ -4944,15 +5165,8 @@ fn the_mesh_pages_tell_the_restart_story_as_a_path_request_with_the_timeout_the_
     report("restart-story quotes the pages do not carry", &hits);
 }
 
-/// Mesh.md's `## The brief` section sets the status card and the brief side by side: the
-/// card is served to trusted peers, the brief is what the envoy answers them from, never
-/// the transcript and never sent as such. The same section explains the digest with the
-/// two thresholds the code applies, the heading `assemble_brief` gives it, the two config
-/// keys that shape it, the note's role beside it, and the four section labels bare
-/// `.mesh envoy brief` prints in the order the code joins them. The card-vs-brief box is
-/// read with its `> ` markers stripped, so a phrase it wraps across lines is pinned as the
-/// sentence it is. The mode table's `off` row says no brief is assembled and the card
-/// still goes to peers that ask.
+/// The card-vs-brief box is read with its `> ` markers stripped, so a phrase it wraps
+/// across lines is pinned as the sentence it is.
 #[test]
 fn the_mesh_page_sets_the_card_beside_the_brief_and_explains_the_digest() {
     let generated_at = UNIX_EPOCH;
@@ -4965,6 +5179,7 @@ fn the_mesh_page_sets_the_card_beside_the_brief_and_explains_the_digest() {
         MeshBrief::Auto,
         None,
         Some(&digest),
+        None,
         None,
         &TodoList::default(),
     )
@@ -4983,6 +5198,7 @@ fn the_mesh_page_sets_the_card_beside_the_brief_and_explains_the_digest() {
     let present_labels = [
         BRIEF_CARD_LABEL.to_string(),
         format!("{BRIEF_DIGEST_AS_OF_LEAD}<time>{BRIEF_DIGEST_AS_OF_TAIL}"),
+        BRIEF_SESSION_NOTE_LABEL.to_string(),
         BRIEF_NOTE_LABEL.to_string(),
         BRIEF_TODO_LABEL.to_string(),
     ]
@@ -5161,6 +5377,9 @@ fn the_inbox_and_pending_block_fragments_are_ascii() {
         PENDING_ID_LEAD,
         PENDING_EXPIRES_IN_LEAD,
         PENDING_SESSION_LEFT_LEAD,
+        PENDING_STEER_TURN_BEGUN,
+        PENDING_STEER_HANDED,
+        PENDING_STEER_NO_TURN_YET,
         PENDING_OWN_MARK,
         PENDING_NONE_TAIL,
         PENDING_ESCALATED_TITLE,
@@ -5334,14 +5553,7 @@ fn the_inbox_section_shows_the_block_shape_and_quotes_the_clear_lines() {
     report("inbox shapes and lines the pages do not quote", &hits);
 }
 
-/// The Commands page's pending-lists sample shows the sections `render_pending` prints in
-/// its order, each header carrying its title, its count and the commands it names, then
-/// numbered entries ending in `id <id8>` (a peer's with `expires in <span>`, this node's
-/// own led by `->`), the quoted question and `envoy asks:` indented under them, each
-/// section ending on its help pointer. The prose names the entry shapes, the titles and the
-/// outbound state words, and the `.mesh envoy answer` section quotes the answer footer, the
-/// nothing-sent line and the refusal a non-terminal gets. The answered state word is the private
-/// `AWAITING_THE_MODEL`, so it is spelt here;
+/// The answered state word is the private `AWAITING_THE_MODEL`, so it is spelt here;
 /// `the_commands_page_shows_the_pending_block_shape_and_the_answer_prompt` holds that const to it.
 #[test]
 fn the_pending_lists_section_shows_the_block_shape_render_pending_prints() {
@@ -5362,6 +5574,12 @@ fn the_pending_lists_section_shows_the_block_shape_render_pending_prints() {
         format!(
             "`{PENDING_OWN_MARK}<user> / <session> (<dest8>) <age> . <state>{PENDING_ID_LEAD}<id8>`"
         ),
+        format!(
+            "`<user> / <session> (<dest8>) {ASKED_LABEL} <age>{PENDING_EXPIRES_IN_LEAD}<span>{PENDING_STEER_NO_TURN_YET}{PENDING_ID_LEAD}<id8>`"
+        ),
+        format!("`{}`", PENDING_STEER_TURN_BEGUN.trim_start()),
+        format!("`{}`", PENDING_STEER_HANDED.trim_start()),
+        format!("`{}`", PENDING_STEER_NO_TURN_YET.trim_start()),
         format!("`{}<age>`", PENDING_SESSION_LEFT_LEAD.trim_start()),
         format!("`{ENVOY_ASKS_LABEL}<what the envoy wanted decided>`"),
         "any 8 or more of an id's first characters".to_string(),
@@ -5517,6 +5735,14 @@ fn the_pending_lists_section_shows_the_block_shape_render_pending_prints() {
             .iter()
             .any(|line| line.starts_with("     \"") && line.ends_with('"')),
         "the pending-lists sample quotes no question:\n{sample}"
+    );
+    assert!(
+        lines.iter().any(|line| {
+            line.contains(&format!("{PENDING_STEER_TURN_BEGUN}{PENDING_ID_LEAD}"))
+                || line.contains(&format!("{PENDING_STEER_HANDED}{PENDING_ID_LEAD}"))
+                || line.contains(&format!("{PENDING_STEER_NO_TURN_YET}{PENDING_ID_LEAD}"))
+        }),
+        "the pending-lists sample shows no steer mark before an id:\n{sample}"
     );
 
     let answer = section(
@@ -6012,6 +6238,9 @@ fn the_brief_section_labels_are_ascii_and_the_pages_quote_them() {
         format!("{BRIEF_DIGEST_AS_OF_LEAD}<time>{BRIEF_DIGEST_AS_OF_TAIL}"),
         BRIEF_DIGEST_NONE_YET_LABEL.to_string(),
         format!("{BRIEF_DIGEST_UNUSED_LEAD}<mode>{BRIEF_DIGEST_UNUSED_TAIL}"),
+        BRIEF_SESSION_NOTE_LABEL.to_string(),
+        BRIEF_SESSION_NOTE_NONE_LABEL.to_string(),
+        BRIEF_SESSION_NOTE_MANUAL_LABEL.to_string(),
         BRIEF_NOTE_LABEL.to_string(),
         BRIEF_NOTE_NONE_LABEL.to_string(),
         BRIEF_TODO_LABEL.to_string(),
@@ -6740,7 +6969,7 @@ fn the_deployment_page_rung_one_and_the_two_laptop_walk_run_through_the_local_rn
     let reach = format!("{LOOPBACK_REACH_LEAD}127.0.0.1:37428{LOOPBACK_REACH_TAIL}");
     let rung_needles = [
         "Coyote joins the mesh as a shared-instance client of the host's own `rnsd`".to_string(),
-        "the shipped `local rnsd at 127.0.0.1:37428` (on Linux and Android the abstract socket, `local rnsd at @rns/default`) is that daemon.".to_string(),
+        "the shipped `mesh service at 127.0.0.1:37428` (on Linux and Android the abstract socket, `mesh service at @rns/default`) is that daemon.".to_string(),
         format!("the `reach` row of `.mesh config show` reads `{reach}`"),
         format!("reads `{reach}` (`@rns/default` in place of the address on Linux and Android)."),
         "The daemon keeps its 4242 listener on loopback; sessions on this host do not need it.".to_string(),
@@ -6750,7 +6979,7 @@ fn the_deployment_page_rung_one_and_the_two_laptop_walk_run_through_the_local_rn
         "This walkthrough is stage 1 of the mesh test plan; re-run it after changing `mesh.rnsd`.",
         "Both sessions attach to their host's rnsd over its shared instance, so neither dials the daemon's 4242 listener.",
         "With `enabled: true` the REPL joins by itself and prints one line:",
-        "`.mesh config show` lists your whole user hash, session hash and session id and the local rnsd's `rnsd` row (`127.0.0.1:37428 connected`; on Linux and Android `@rns/default`, the abstract socket, in place of the address).",
+        "`.mesh config show` lists your whole user ID, session address and session id and the local rnsd's `rnsd` row (`127.0.0.1:37428 connected`; on Linux and Android `@rns/default`, the abstract socket, in place of the address).",
         "`The mesh service at 127.0.0.1:37428 is not reachable`",
     ]
     .map(String::from);
@@ -7389,6 +7618,9 @@ fn the_messages_the_pages_quote_keep_their_wording() {
             BRIEF_DIGEST_NONE_YET_LABEL,
             BRIEF_DIGEST_UNUSED_LEAD,
             BRIEF_DIGEST_UNUSED_TAIL,
+            BRIEF_SESSION_NOTE_LABEL,
+            BRIEF_SESSION_NOTE_NONE_LABEL,
+            BRIEF_SESSION_NOTE_MANUAL_LABEL,
             BRIEF_NOTE_LABEL,
             BRIEF_NOTE_NONE_LABEL,
             BRIEF_TODO_LABEL,
@@ -7403,6 +7635,9 @@ fn the_messages_the_pages_quote_keep_their_wording() {
             "digest (none yet)",
             "digest (not used in ",
             " mode)",
+            "session notes",
+            "session notes (none; the model writes them with mesh__envoy_note)",
+            "session notes (not served in manual mode, which keeps model-written text out)",
             "your note",
             "your note (none; .mesh envoy brief note \"text\" sets it)",
             "todo",
@@ -9558,7 +9793,7 @@ mod mesh_docs {
             "the Mesh Deployment bullet does not name rnsd: {deployment_row}"
         );
         let how = section("Mesh.md", &page, "## How it works");
-        let join = "Coyote joins the mesh only as a shared-instance client of the host's rnsd: `local rnsd at 127.0.0.1:37428` by default (the abstract socket `@rns/default` on Linux and Android).";
+        let join = "Coyote joins the mesh only as a shared-instance client of the host's rnsd: `mesh service at 127.0.0.1:37428` by default (the abstract socket `@rns/default` on Linux and Android).";
         assert!(
             flat(&how).contains(join),
             "Mesh.md's How it works does not say {join:?}:\n{how}"
@@ -9777,7 +10012,7 @@ mod mesh_docs {
             (
                 "brief_sections",
                 "the_mesh_page_sets_the_card_beside_the_brief_and_explains_the_digest",
-                "[card, &digest, note, todo].join(BRIEF_SECTION_SEPARATOR)",
+                "[card, &digest, session_note, note, todo].join(BRIEF_SECTION_SEPARATOR)",
             ),
             (
                 "render_sync",
@@ -9917,7 +10152,7 @@ mod mesh_docs {
             (
                 "pending_entry",
                 "the_pending_lists_section_shows_the_block_shape_render_pending_prints",
-                "\" {} {age}{expires}{PENDING_ID_LEAD}\", row.when_label",
+                "\" {} {age}{expires}{steer}{PENDING_ID_LEAD}\", row.when_label",
             ),
             (
                 "asked_by",
@@ -10194,7 +10429,7 @@ mod mesh_docs {
 
         let intro = flat(&lead(&page));
         for needle in [
-            "local rnsd at 127.0.0.1:37428",
+            "mesh service at 127.0.0.1:37428",
             "rnsd",
             "scripts/mesh-relay.sh | bash",
         ] {
@@ -11200,7 +11435,7 @@ mod mesh_docs {
                 "help_pointer(\"messaging\", \"the states of a question\")",
             ],
         );
-        let entry = fn_body("src/repl/mesh.rs", "pending_entry");
+        let entry = fn_body("src/repl/mesh/messaging.rs", "pending_entry");
         assert_in_squeezed_source_order(
             "pending_entry",
             &entry,
@@ -13178,7 +13413,7 @@ mod mesh_docs {
 
         let configuration = read(wiki.join("Mesh-Configuration.md"));
         for needle in [
-            "\n  propagation_nodes: []          # Destination hashes (32 hex characters each)",
+            "\n  propagation_nodes: []          # Addresses (32 hex characters each) of mailbox servers",
             "| `propagation_nodes` ",
             "## `propagation_nodes`",
             "`(configured, 2 hop(s), 3m ago)`",
@@ -13323,7 +13558,7 @@ mod mesh_docs {
         let Some(wiki) = wiki_dir() else { return };
         let page = flat(&read(wiki.join("Mesh.md")));
         for needle in [
-            "a `to` or `peer` that is a name or a short prefix is refused with `kind: not_a_session_hash`, asking for the full session hash, and nothing is sent, listed, fetched or requested",
+            "a `to` or `peer` that is a name or a short prefix is refused with `kind: not_a_session_hash`, asking for the full session address, and nothing is sent, listed, fetched or requested",
             "a full hash the trust list rules out is `not_trusted`, whichever rule ruled it out",
             "one of these kinds: `not_a_session_hash`, `unknown_thread`, `not_trusted`",
             "one this session sent returns `status: message` with the `thread` its reply lands in",
@@ -13443,7 +13678,7 @@ mod mesh_docs {
     /// quotes the LAN line in the words `.mesh status` prints.
     #[test]
     fn the_silent_lan_section_and_the_status_page_describe_the_lan_host_count() {
-        let repl = production_source("src/repl/mesh.rs");
+        let repl = production_source("src/repl/mesh/config.rs");
         let lan_count = production_source("src/mesh/lan_count.rs");
         for literal in [
             "\"sessions on this network: 1\"",
@@ -13451,7 +13686,7 @@ mod mesh_docs {
         ] {
             assert!(
                 repl.contains(literal),
-                "src/repl/mesh.rs no longer prints {literal}"
+                "src/repl/mesh/config.rs no longer prints {literal}"
             );
         }
         for literal in [
@@ -13485,7 +13720,7 @@ mod mesh_docs {
         for needle in [
             "`/etc/reticulum`, then `~/.config/reticulum`, then `~/.reticulum`",
             "its `rpc_key` or the key rnsd derives from its transport identity",
-            "`.mesh status` shows it as `LAN: N hosts reachable`",
+            "`.mesh status` shows it as `sessions on this network: N`",
             "Coyote never raises this on its own: a session doing its own work alone sees nothing.",
             "`.mesh people list` with nobody in it or a name that resolves to nobody",
             "when it knows peers, that is any row in its peer table heard within the last three hourly announces",
@@ -13502,7 +13737,7 @@ mod mesh_docs {
             );
         }
         let status = folded_section(&read(wiki.join("Mesh-Commands.md")), "### `.mesh status`");
-        let needle = "`LAN: N hosts reachable` (`LAN: 1 host reachable`)";
+        let needle = "`sessions on this network: N`";
         assert!(
             status.contains(needle),
             "Mesh-Commands.md's `.mesh status` section does not say {needle:?}"

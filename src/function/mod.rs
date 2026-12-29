@@ -13,7 +13,7 @@ use crate::{
     client::ThinkingBlock,
     config::{
         Agent, RequestContext, UiKind, flatten_prompt_messages, resolve_prompt_args,
-        sanitize_display_text,
+        sanitize_display_text, withholds_user_tools,
     },
     graph,
     utils::*,
@@ -32,11 +32,13 @@ use crate::mcp::{
     MCP_READ_META_FUNCTION_NAME_PREFIX, MCP_SEARCH_META_FUNCTION_NAME_PREFIX, McpServerFeatures,
     McpServersConfig, is_mcp_meta_function, render,
 };
+use crate::mesh::steering::answer;
 use crate::parsers::{bash, python, typescript};
 use crate::prompt::{PromptMemory, Prompter};
 use crate::supervisor::notification::{
-    Channel, SystemNotification, TASK_NOTIFICATION_INSTRUCTION, UNANSWERED_USER_TURN_HEADER,
-    USER_MESSAGE_EVENT, USER_MESSAGE_IMAGES_MAY_BE_DROPPED_INSTRUCTION, USER_MESSAGE_INSTRUCTION,
+    Channel, STEER_INSTRUCTION, SystemNotification, TASK_NOTIFICATION_INSTRUCTION,
+    UNANSWERED_USER_TURN_HEADER, USER_MESSAGE_EVENT,
+    USER_MESSAGE_IMAGES_MAY_BE_DROPPED_INSTRUCTION, USER_MESSAGE_INSTRUCTION,
     USER_MESSAGE_WITH_IMAGES_INSTRUCTION, USER_TURN_HEADER, USER_TURN_RECORD_HEADER,
     unanswered_user_turn_header_plural, user_turn_header_plural, user_turn_record_header_plural,
 };
@@ -51,7 +53,7 @@ use indexmap::IndexMap;
 use indoc::formatdoc;
 use jobs::JOB_FUNCTION_PREFIX;
 use memory::MEMORY_FUNCTION_PREFIX;
-use mesh::{MeshTool, is_mesh_tool};
+use mesh::{MeshTool, envoy_note, is_mesh_tool};
 use rag_query::RAG_FUNCTION_PREFIX;
 use rust_embed::Embed;
 use serde::{Deserialize, Serialize};
@@ -69,7 +71,7 @@ use std::{
     env, fs, io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use strum_macros::AsRefStr;
 use todo::TODO_FUNCTION_PREFIX;
@@ -665,6 +667,7 @@ pub async fn eval_tool_calls(
         };
         let mut notifications = Vec::new();
         mesh::mesh_notification_pass(ctx, &mut notifications);
+        notifications.extend(steer_notifications(ctx));
         let live = drain_live_notifications(ctx);
         let room = MAX_ATTACHMENTS_PER_TOOL_RESULT.saturating_sub(last.attachments.len());
         let (others, user_images) = load_user_images(ctx, &live, room).await;
@@ -755,6 +758,47 @@ pub(crate) fn drain_live_notification_values(ctx: &RequestContext) -> Vec<Value>
         .iter()
         .map(SystemNotification::to_value)
         .collect()
+}
+
+const STEER_EVENT: &str = "steer";
+
+/// The steers this context's model has not been handed yet, as notification entries;
+/// each is attached for the turn driver to carry onto the request that sends them.
+fn steer_notifications(ctx: &RequestContext) -> Vec<Value> {
+    ctx.hand_over_steers(SystemTime::now())
+        .iter()
+        .map(|handoff| steer_notification(handoff.as_notification()))
+        .collect()
+}
+
+fn steer_notification(text: String) -> Value {
+    json!({"event": STEER_EVENT, "text": text})
+}
+
+/// Merges a steer entry carrying `text` into `last`, as a tool round hands one over.
+#[cfg(test)]
+pub(crate) fn hand_over_steer_on(last: &mut ToolResult, text: &str) {
+    merge_system_channel(
+        last,
+        vec![],
+        vec![steer_notification(text.to_string())],
+        true,
+    );
+}
+
+type ToolGate = fn(&RequestContext) -> bool;
+
+/// The tools declared per request rather than listed in a catalogue, each beside the
+/// gate its declaration uses, so a call is admitted exactly while the declaration holds.
+const PER_REQUEST_TOOLS: [(fn() -> String, ToolGate); 2] = [
+    (answer::name, |ctx| ctx.steer_answer_open(SystemTime::now())),
+    (envoy_note::name, RequestContext::envoy_note_open),
+];
+
+fn per_request_tool_open(ctx: &RequestContext, name: &str) -> bool {
+    PER_REQUEST_TOOLS
+        .iter()
+        .any(|(tool, open)| tool() == name && open(ctx))
 }
 
 /// Drains this context's own notification queue: mesh events first and
@@ -886,8 +930,8 @@ fn reason_without_path(err: &anyhow::Error, path: &str) -> String {
 
 /// Single-pass merge of both system channels onto the last tool result of a
 /// batch: pending escalations (children are blocked; listed first) and
-/// system notifications (background-task completions and user messages typed
-/// mid-turn), whose instruction is derived from the kinds of entries present.
+/// system notifications (background-task completions, steers and user messages
+/// typed mid-turn), whose instruction is derived from the kinds of entries present.
 /// A single pass is mandatory: two independent mergers would each apply the
 /// non-object wrap and nest the output twice. With both channels empty this
 /// is a no-op, and with only escalations it produces exactly the
@@ -907,39 +951,8 @@ fn merge_system_channel(
 
     let escalation_instruction = "Child agents are BLOCKED waiting for your reply. \
         Call agent__reply_escalation for each pending escalation to unblock them.";
-    let task_instruction = TASK_NOTIFICATION_INSTRUCTION;
-    let has_tasks = notifications
-        .iter()
-        .any(|n| n.get("event").and_then(Value::as_str) != Some(USER_MESSAGE_EVENT));
-    let has_user_message = notifications
-        .iter()
-        .any(|n| n.get("event").and_then(Value::as_str) == Some(USER_MESSAGE_EVENT));
-    let has_user_images = notifications.iter().any(|n| {
-        n.get("event").and_then(Value::as_str) == Some(USER_MESSAGE_EVENT)
-            && n.get("images").is_some()
-    });
-    let user_message_instruction = match (has_user_images, accepts_user_after_tool) {
-        (false, _) => USER_MESSAGE_INSTRUCTION,
-        (true, true) => USER_MESSAGE_WITH_IMAGES_INSTRUCTION,
-        (true, false) => USER_MESSAGE_IMAGES_MAY_BE_DROPPED_INSTRUCTION,
-    };
-    let mut task_instruction = task_instruction.to_string();
-    if notifications
-        .iter()
-        .any(|note| note["channel"] == Channel::Mesh.as_str())
-    {
-        task_instruction.push_str(
-            " Mesh entries: mesh__collect --id <id> for a peer's reply to your question, \
-             mesh__check_inbox for new peer messages, asks or bulletins. An entry with \
-             `count` stands for that many identical notifications (same event, id, reporting \
-             tool and next_action).",
-        );
-    }
-    let notification_instruction = match (has_tasks, has_user_message) {
-        (false, true) => user_message_instruction.to_string(),
-        (true, true) => format!("{task_instruction} {user_message_instruction}"),
-        (true, false) | (false, false) => task_instruction,
-    };
+    let notification_instruction =
+        notification_instruction(&notifications, accepts_user_after_tool);
 
     let map = output_object(&mut last.output);
 
@@ -963,6 +976,82 @@ fn merge_system_channel(
             "notification_instruction".into(),
             json!(notification_instruction),
         );
+    }
+}
+
+fn notification_instruction(notifications: &[Value], accepts_user_after_tool: bool) -> String {
+    let task_instruction = TASK_NOTIFICATION_INSTRUCTION;
+    let has_event = |event: &str| {
+        notifications
+            .iter()
+            .any(|n| n.get("event").and_then(Value::as_str) == Some(event))
+    };
+    let has_tasks = notifications.iter().any(|n| {
+        !matches!(
+            n.get("event").and_then(Value::as_str),
+            Some(USER_MESSAGE_EVENT | STEER_EVENT)
+        )
+    });
+    let has_steer = has_event(STEER_EVENT);
+    let has_user_message = has_event(USER_MESSAGE_EVENT);
+    let has_user_images = notifications.iter().any(|n| {
+        n.get("event").and_then(Value::as_str) == Some(USER_MESSAGE_EVENT)
+            && n.get("images").is_some()
+    });
+    let user_message_instruction = match (has_user_images, accepts_user_after_tool) {
+        (false, _) => USER_MESSAGE_INSTRUCTION,
+        (true, true) => USER_MESSAGE_WITH_IMAGES_INSTRUCTION,
+        (true, false) => USER_MESSAGE_IMAGES_MAY_BE_DROPPED_INSTRUCTION,
+    };
+    let mut task_instruction = task_instruction.to_string();
+    if notifications
+        .iter()
+        .any(|note| note["channel"] == Channel::Mesh.as_str())
+    {
+        task_instruction.push_str(
+            " Mesh entries: mesh__collect --id <id> for a peer's reply to your question, \
+             mesh__check_inbox for new peer messages, asks or bulletins. An entry with \
+             `count` stands for that many identical notifications (same event, id, reporting \
+             tool and next_action).",
+        );
+    }
+    let present: Vec<&str> = [
+        (has_tasks, task_instruction.as_str()),
+        (has_steer, STEER_INSTRUCTION),
+        (has_user_message, user_message_instruction),
+    ]
+    .into_iter()
+    .filter_map(|(present, instruction)| present.then_some(instruction))
+    .collect();
+    if present.is_empty() {
+        task_instruction
+    } else {
+        present.join(" ")
+    }
+}
+
+/// Takes the steer entries back out of `last`'s notifications, for a result stored
+/// after the request that would have sent it failed: its steers are offered again,
+/// so the stored copy must not hand them over a second time. A result with no steer
+/// entry is left untouched.
+pub(crate) fn withdraw_steer_notifications(last: &mut ToolResult, accepts_user_after_tool: bool) {
+    let Some(map) = last.output.as_object_mut() else {
+        return;
+    };
+    let Some(Value::Array(notifications)) = map.get_mut("system_notifications") else {
+        return;
+    };
+    let before = notifications.len();
+    notifications.retain(|n| n.get("event").and_then(Value::as_str) != Some(STEER_EVENT));
+    if notifications.len() == before {
+        return;
+    }
+    if notifications.is_empty() {
+        map.remove("system_notifications");
+        map.remove("notification_instruction");
+    } else {
+        let instruction = notification_instruction(notifications, accepts_user_after_tool);
+        map.insert("notification_instruction".into(), json!(instruction));
     }
 }
 
@@ -2679,7 +2768,21 @@ impl ToolCall {
         result
     }
 
+    /// A call answering a steer shown to this context's model reaches the handler after
+    /// the steer closes and the tool is withdrawn, so the model is told who closed it.
+    fn answers_a_shown_steer(&self, ctx: &RequestContext) -> bool {
+        self.name == answer::name()
+            && answer::named_steer(&self.arguments)
+                .is_some_and(|handle| ctx.steer_shown_here(&handle))
+    }
+
     async fn eval_inner(&self, ctx: &mut RequestContext) -> Result<ToolOutput> {
+        // `apply_steering` withdraws these declarations, but they stay in the catalogue.
+        if self.name.starts_with(USER_FUNCTION_PREFIX)
+            && withholds_user_tools(ctx.steer_answer_open(SystemTime::now()))
+        {
+            bail!("Unexpected call: {} {}", self.name, self.arguments);
+        }
         let agent = ctx.agent.clone();
         let functions = ctx.tool_scope.functions.clone();
         let current_depth = ctx.current_depth;
@@ -2693,10 +2796,20 @@ impl ToolCall {
                 .find(&self.name)
                 .is_some_and(|function| function.agent),
         });
-        let (call_name, cmd_name, mut cmd_args, mut envs) = match agent.as_ref() {
-            Some(agent) => self.extract_call_config_from_agent(&functions, agent)?,
-            None => self.extract_call_config_from_ctx(&functions)?,
-        };
+        let (call_name, cmd_name, mut cmd_args, mut envs) =
+            if per_request_tool_open(ctx, &self.name) || self.answers_a_shown_steer(ctx) {
+                (
+                    self.name.clone(),
+                    self.name.clone(),
+                    vec![],
+                    Default::default(),
+                )
+            } else {
+                match agent.as_ref() {
+                    Some(agent) => self.extract_call_config_from_agent(&functions, agent)?,
+                    None => self.extract_call_config_from_ctx(&functions)?,
+                }
+            };
 
         envs.entry("COYOTE_CURRENT_MODEL".to_string())
             .or_insert_with(|| ctx.current_model().id());
@@ -4842,6 +4955,53 @@ mod tests {
             serde_json::to_string(&result.output).unwrap(),
             serde_json::to_string(&expected).unwrap()
         );
+    }
+
+    #[test]
+    fn a_steer_entry_gets_its_own_instruction_and_is_not_counted_as_a_task() {
+        let steer = json!({"event": STEER_EVENT, "text": "fenced steer"});
+        let mut alone = ToolResult::new(call("t", Some("id-1")), json!("DONE"));
+        merge_system_channel(&mut alone, vec![], vec![steer.clone()], true);
+
+        assert_eq!(alone.output["notification_instruction"], STEER_INSTRUCTION);
+        assert_eq!(alone.output["system_notifications"], json!([steer]));
+        assert!(alone.user_messages.is_empty());
+
+        let task = job_notification("job_1", "execute_command", true).to_value();
+        let user = json!({"event": USER_MESSAGE_EVENT, "text": "hello"});
+        let mut mixed = ToolResult::new(call("t", Some("id-1")), json!("DONE"));
+        merge_system_channel(&mut mixed, vec![], vec![task, steer, user], true);
+
+        assert_eq!(
+            mixed.output["notification_instruction"],
+            format!(
+                "{TASK_NOTIFICATION_INSTRUCTION} {STEER_INSTRUCTION} {USER_MESSAGE_INSTRUCTION}"
+            )
+        );
+        assert_eq!(mixed.user_messages, ["hello"]);
+    }
+
+    #[test]
+    fn withdrawing_the_steer_entries_leaves_the_rest_and_their_instruction() {
+        let steer = json!({"event": STEER_EVENT, "text": "fenced steer"});
+        let user = json!({"event": USER_MESSAGE_EVENT, "text": "hello"});
+        let mut mixed = ToolResult::new(call("t", Some("id-1")), json!("DONE"));
+        merge_system_channel(&mut mixed, vec![], vec![steer.clone(), user.clone()], true);
+
+        withdraw_steer_notifications(&mut mixed, true);
+
+        assert_eq!(mixed.output["system_notifications"], json!([user]));
+        assert_eq!(
+            mixed.output["notification_instruction"],
+            USER_MESSAGE_INSTRUCTION
+        );
+
+        let mut alone = ToolResult::new(call("t", Some("id-1")), json!("DONE"));
+        merge_system_channel(&mut alone, vec![], vec![steer], true);
+
+        withdraw_steer_notifications(&mut alone, true);
+
+        assert_eq!(alone.output, json!({"output": "DONE"}));
     }
 
     #[test]

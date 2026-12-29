@@ -8,3 +8,5 @@ mod fetch;
 mod message;
 #[cfg(all(test, unix))]
 mod status;
+#[cfg(all(test, unix))]
+mod steering;
