@@ -385,7 +385,8 @@ fn user_tag(view: &MeshView, person: &Person, standing: Standing, sessions: usiz
 
 /// Whether a session waits on the user's trust and since when, else when it
 /// left or was last heard, after whether it is kept out of steering; nothing
-/// for the user's own.
+/// for the user's own. A session asking for trust shows that in place of the
+/// steering tag.
 fn session_tag(view: &MeshView, session: &Session, now: SystemTime) -> Vec<Segment> {
     if session.standing == Standing::Me {
         return Vec::new();

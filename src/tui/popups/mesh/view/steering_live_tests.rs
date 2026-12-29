@@ -143,7 +143,13 @@ async fn a_live_load_reads_who_may_steer_and_at_what_bound() {
         .unwrap();
     let grant = view.grant(person).unwrap();
     assert_eq!(grant.bound_text, "4 per hour (your default)");
-    assert!(grant.granted_at <= SystemTime::now());
+    let recorded = mesh
+        .node
+        .runtime
+        .trust()
+        .steering_grant(&mesh.sender.identity_hash)
+        .unwrap();
+    assert_eq!(grant.granted_at, recorded.granted_at);
     mesh.stop().await;
 }
 

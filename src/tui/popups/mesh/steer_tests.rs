@@ -55,3 +55,95 @@ fn the_contacts_tree_tags_who_may_steer_and_who_is_kept_out() {
         token_screen(&mut harness)
     );
 }
+
+/// The tree pane only: the columns left of the divider between the panes.
+fn tree_pane(screen: &str) -> String {
+    screen
+        .lines()
+        .map(|row| row.chars().take(58).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn on_tab(view: MeshView, tabs: usize) -> Harness {
+    let mut harness = open_on(WIDTH, HEIGHT, view);
+    for _ in 0..tabs {
+        press(&mut harness, KeyCode::Tab);
+    }
+    harness.draw();
+    harness
+}
+
+#[test]
+fn only_the_contacts_tree_carries_the_steering_tags() {
+    for (tabs, tab) in [(1, Tab::Requests), (3, Tab::Files), (4, Tab::Me)] {
+        let mut harness = on_tab(fixtures::steer_view(), tabs);
+        assert_eq!(state_of(&mut harness).tab, tab);
+        let tree = tree_pane(&harness.draw());
+        if tab == Tab::Requests {
+            assert!(
+                tree.contains("Maki "),
+                "the grantee is in this tree\n{tree}"
+            );
+        }
+        assert!(!tree.contains("steers"), "{tab:?}\n{tree}");
+        assert!(!tree.contains("no steering"), "{tab:?}\n{tree}");
+    }
+}
+
+#[test]
+fn the_files_views_carry_no_steering_tags() {
+    let mut harness = on_tab(fixtures::steer_view(), 3);
+    for _ in 0..3 {
+        press(&mut harness, KeyCode::Char('v'));
+        let tree = tree_pane(&harness.draw());
+        let tab = state_of(&mut harness).tab;
+        assert!(!tree.contains("steers"), "{tab:?}\n{tree}");
+        assert!(!tree.contains("no steering"), "{tab:?}\n{tree}");
+    }
+}
+
+#[test]
+fn without_a_grant_or_an_exclusion_the_contacts_tree_keeps_its_trust_tags() {
+    let mut harness = on_contacts(fixtures::view());
+    let tree = tree_pane(&harness.draw());
+    assert!(!tree.contains("steers"), "{tree}");
+    assert!(!tree.contains("no steering"), "{tree}");
+    let maki = tree.lines().find(|row| row.contains("Maki ")).unwrap();
+    assert!(maki.contains("every session"), "{tree}");
+}
+
+#[test]
+fn the_steers_tag_replaces_the_trust_scope_tag_on_the_grantee_only() {
+    let mut harness = on_contacts(fixtures::steer_view());
+    let tree = tree_pane(&harness.draw());
+    let maki = tree.lines().find(|row| row.contains("Maki ")).unwrap();
+    assert!(
+        maki.trim_end_matches([' ', '│']).ends_with("steers"),
+        "{tree}"
+    );
+    assert!(!maki.contains("every session"), "{tree}");
+    let bea = tree.lines().find(|row| row.contains("Bea ")).unwrap();
+    assert!(!bea.contains("steers"), "{tree}");
+    let review = tree.lines().find(|row| row.contains("review ")).unwrap();
+    assert!(review.contains("no steering 3h"), "{tree}");
+    let ephemeris = tree.lines().find(|row| row.contains("ephemeris ")).unwrap();
+    assert!(!ephemeris.contains("no steering"), "{tree}");
+    assert_eq!(tree.matches("no steering").count(), 1, "{tree}");
+}
+
+#[test]
+fn no_key_reaches_the_steers_placeholder() {
+    let mut harness = open_on(WIDTH, HEIGHT, fixtures::steer_view());
+    for code in [KeyCode::Tab, KeyCode::BackTab] {
+        for _ in 0..12 {
+            press(&mut harness, code);
+            assert!(!matches!(state_of(&mut harness).tab, Tab::Steers));
+            for _ in 0..4 {
+                press(&mut harness, KeyCode::Char('v'));
+                assert!(!matches!(state_of(&mut harness).tab, Tab::Steers));
+            }
+        }
+    }
+    harness.draw();
+}

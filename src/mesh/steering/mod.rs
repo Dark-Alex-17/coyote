@@ -217,6 +217,19 @@ mod tests {
     }
 
     #[test]
+    fn each_progress_text_is_its_pending_segment_after_the_lead() {
+        let cases = [
+            (SteerProgress::TurnBegun, PENDING_STEER_TURN_BEGUN),
+            (SteerProgress::Handed, PENDING_STEER_HANDED),
+            (SteerProgress::NoTurnYet, PENDING_STEER_NO_TURN_YET),
+        ];
+        for (progress, pending) in cases {
+            assert!(pending.starts_with(PENDING_STEER_LEAD), "{pending:?}");
+            assert_eq!(format!("{PENDING_STEER_LEAD}{}", progress.text()), pending);
+        }
+    }
+
+    #[test]
     fn two_message_ids_give_two_handles() {
         assert_ne!(handle("m-1"), handle("m-2"));
         assert_ne!(handle("m-1").to_string(), handle("m-2").to_string());
