@@ -240,12 +240,10 @@ fn check_startup(
             );
         }
     };
-    if worker.profiles.iter().any(|profile| profile.sandbox) {
-        sbx().context(
-            "A profile in mesh.worker.profiles runs sandboxed, which needs a current sbx; \
-             install or upgrade it, or set sandbox: false on every profile",
-        )?;
-    }
+    sbx().context(
+        "Every work run uses an sbx box, so the worker needs a current sbx; \
+         install or upgrade sbx and sign in to it",
+    )?;
     let dir = mesh_cache_dir(cache_dir).join("work");
     create_private_dir_all(&dir)
         .with_context(|| format!("Failed to create '{}'", dir.display()))?;
@@ -396,15 +394,15 @@ mod tests {
         }
     }
 
-    fn profile(name: &str, line: &str, sandbox: bool) -> ProfileConfig {
+    fn profile(name: &str, line: &str) -> ProfileConfig {
         ProfileConfig {
             name: name.to_string(),
             macro_lines: vec![line.to_string()],
             params: IndexMap::new(),
             run_timeout_secs: None,
             outputs: Vec::new(),
-            sandbox,
             restartable: false,
+            has_sandbox_key: false,
         }
     }
 
@@ -512,7 +510,7 @@ mod tests {
     #[test]
     fn a_disabled_worker_refuses_naming_the_setting_before_any_other_check() {
         let tmp = TempDir::new("worker-disabled");
-        let mut worker = enabled(vec![profile("bad", "!ls", true)]);
+        let mut worker = enabled(vec![profile("bad", "!ls")]);
         worker.enabled = false;
 
         let error = check_startup(&worker, &tmp.path, never_runs, never_runs).unwrap_err();
@@ -529,7 +527,7 @@ mod tests {
     #[test]
     fn a_nested_worker_refuses_before_its_profiles_are_compiled() {
         let tmp = TempDir::new("worker-nested");
-        let worker = enabled(vec![profile("bad", "!ls", true)]);
+        let worker = enabled(vec![profile("bad", "!ls")]);
 
         let error = check_startup(
             &worker,
@@ -547,8 +545,8 @@ mod tests {
     fn bad_profiles_refuse_with_every_error_named_by_profile_and_key() {
         let tmp = TempDir::new("worker-bad-profile");
         let worker = enabled(vec![
-            profile("first", "!ls", true),
-            profile("second", "!pwd", true),
+            profile("first", "!ls"),
+            profile("second", "!pwd"),
         ]);
 
         let error = check_startup(&worker, &tmp.path, passes, never_runs).unwrap_err();
@@ -565,12 +563,9 @@ mod tests {
     }
 
     #[test]
-    fn a_sandboxed_profile_refuses_when_the_sbx_check_fails() {
+    fn a_worker_refuses_naming_the_fix_when_the_sbx_check_fails() {
         let tmp = TempDir::new("worker-no-sbx");
-        let worker = enabled(vec![
-            profile("open", "hi", false),
-            profile("boxed", "hi", true),
-        ]);
+        let worker = enabled(vec![profile("boxed", "hi")]);
 
         let error = check_startup(&worker, &tmp.path, passes, || -> Result<()> {
             bail!("`sbx` binary not found in PATH.")
@@ -579,9 +574,10 @@ mod tests {
 
         let rendered = format!("{error:#}");
         assert!(
-            rendered.contains("set sandbox: false on every profile"),
+            rendered.contains("install or upgrade sbx and sign in to it"),
             "{rendered}"
         );
+        assert!(!rendered.contains("sandbox: false"), "{rendered}");
         assert!(
             rendered.contains("`sbx` binary not found in PATH."),
             "{rendered}"
@@ -590,17 +586,27 @@ mod tests {
     }
 
     #[test]
-    fn no_sbx_check_runs_when_no_profile_is_sandboxed() {
-        for profiles in [
-            vec![],
-            vec![profile("open", "hi", false), profile("also", "hi", false)],
-        ] {
-            let tmp = TempDir::new("worker-unsandboxed");
+    fn the_sbx_check_runs_for_every_config_before_the_lock() {
+        for profiles in [vec![], vec![profile("one", "hi"), profile("two", "hi")]] {
+            let tmp = TempDir::new("worker-sbx-always");
+            let checked = std::cell::Cell::new(false);
 
-            let lock = check_startup(&enabled(profiles), &tmp.path, passes, never_runs).unwrap();
+            let lock = check_startup(&enabled(profiles.clone()), &tmp.path, passes, || {
+                assert!(!lock_path(&tmp).exists());
+                checked.set(true);
+                Ok(())
+            })
+            .unwrap();
 
+            assert!(checked.get(), "{profiles:?}");
             assert!(lock_path(&tmp).exists());
             drop(lock);
+
+            let error = check_startup(&enabled(profiles), &tmp.path, passes, || -> Result<()> {
+                bail!("sbx is not signed in")
+            })
+            .unwrap_err();
+            assert!(format!("{error:#}").contains("sbx is not signed in"));
         }
     }
 
@@ -608,9 +614,9 @@ mod tests {
     fn a_second_worker_on_the_cache_dir_refuses_naming_the_lock_until_the_first_drops_it() {
         let tmp = TempDir::new("worker-lock");
         let worker = enabled(Vec::new());
-        let first = check_startup(&worker, &tmp.path, passes, never_runs).unwrap();
+        let first = check_startup(&worker, &tmp.path, passes, passes).unwrap();
 
-        let error = check_startup(&worker, &tmp.path, passes, never_runs).unwrap_err();
+        let error = check_startup(&worker, &tmp.path, passes, passes).unwrap_err();
 
         let rendered = format!("{error:#}");
         assert!(
@@ -622,7 +628,7 @@ mod tests {
             "{rendered}"
         );
         drop(first);
-        check_startup(&worker, &tmp.path, passes, never_runs).unwrap();
+        check_startup(&worker, &tmp.path, passes, passes).unwrap();
     }
 
     #[test]
@@ -652,7 +658,7 @@ mod tests {
     #[tokio::test]
     async fn a_shutdown_during_a_stalled_sbx_check_ends_the_startup_and_frees_the_late_lock() {
         let tmp = TempDir::new("worker-stalled-sbx");
-        let worker = enabled(vec![profile("boxed", "hi", true)]);
+        let worker = enabled(vec![profile("boxed", "hi")]);
         let (release, stalled) = std::sync::mpsc::channel::<()>();
         let (stop, stopped) = oneshot::channel::<()>();
         let checks = {
@@ -704,7 +710,7 @@ mod tests {
             {
                 let worker = worker.clone();
                 let cache_dir = tmp.path.clone();
-                move || check_startup(&worker, &cache_dir, passes, never_runs)
+                move || check_startup(&worker, &cache_dir, passes, passes)
             },
             pending(),
         )

@@ -232,7 +232,7 @@ mod tests {
     #[cfg(unix)]
     use crate::mesh::work::area::INPUTS_DIR;
     use crate::mesh::work::area::{RUN_STATE_DIR, WorkArea};
-    use crate::mesh::work::isolation::{IsolationKind, WorkSessionKey};
+    use crate::mesh::work::isolation::WorkSessionKey;
     use crate::worker_run::protocol::WorkerTaskId;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -257,7 +257,6 @@ mod tests {
             &identity,
             &parse_hash(DESTINATION).unwrap(),
             "thread-one",
-            IsolationKind::Box,
         );
         let area = WorkArea::new(&tmp.path.join("work"), &identity, &session);
         let task = WorkerTaskId::parse("t1").unwrap();

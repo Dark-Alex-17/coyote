@@ -483,8 +483,8 @@ mesh:
     prune_unused_after_days: null # Days an instance's whole store may go unused (its envoy neither loading nor saving a thread) before any session that
                                   # joins the mesh deletes it, swept at join and daily even with enabled: false; null keeps only each session's own pruning
                                   # (default: null; must be 1 or more)
-  worker:                        # Worker mode: tasks this node runs for peers granted work, each naming one of the profiles below; read from the global
-                                 # config only
+  worker:                        # Worker mode: tasks this node runs for peers granted work, each naming one of the profiles below and run in an
+                                 # sbx box; read from the global config only
     enabled: false               # Whether `--worker` may start; it refuses to while this is false (default: false)
     work_root: null              # Absolute directory where task sessions and artifacts live (default: null = <cache dir>/mesh/work)
     default_profile: null        # The profile a task that names none runs (default: null = a task naming no profile is refused)
@@ -517,8 +517,6 @@ mesh:
       #     depth: {type: uint}
       #   outputs: [review.md]   # Globs relative to the session dir naming the files returned as artifacts (default: [])
       #   run_timeout_secs: 1800 # Optional; takes the place of mesh.worker.run_timeout_secs for this profile
-      #   sandbox: true          # Run the task in the sandbox (default: true). WARNING: sandbox: false runs it on the owner's host, as the
-      #                          # owner's user, with no sandbox
       #   restartable: false     # Run again, rather than fail, a task a worker restart interrupted (default: false)
 
 # ---- Clients ----

@@ -11,7 +11,7 @@ use crate::mesh::trust::{TrustStore, parse_hash, same_hash};
 use crate::mesh::work::card::{WorkOffer, card_preview};
 use crate::mesh::work::fields::ParamDescriptor;
 use crate::mesh::work::grant::{
-    Acceptance, GrantWarning, WorkGrant, Why, acceptance, grant_warning, work_acceptance,
+    Acceptance, WorkGrant, Why, acceptance, work_acceptance,
 };
 use crate::mesh::work::profile_edit::{self, EditError};
 use crate::mesh::work::queue::{CancelBy, WorkQueue};
@@ -26,19 +26,8 @@ use std::path::Path;
 
 #[derive(Debug)]
 pub(crate) struct GrantApplied {
-    pub(crate) warning: GrantWarning,
     /// Whether the grant's `concurrency` was handed to a run group that already existed.
     pub(crate) group_limit_changed: bool,
-}
-
-/// The warning `grant` is shown with, given the profiles `worker` declares now.
-pub(crate) fn preview_warning(worker: &WorkerConfig, grant: &WorkGrant) -> GrantWarning {
-    let profiles: Vec<(&str, bool)> = worker
-        .profiles
-        .iter()
-        .map(|profile| (profile.name.as_str(), profile.sandbox))
-        .collect();
-    grant_warning(grant, &profiles)
 }
 
 /// Stores `grant` for `identity`, replacing the whole grant it held. A grant that names
@@ -46,12 +35,10 @@ pub(crate) fn preview_warning(worker: &WorkerConfig, grant: &WorkGrant) -> Grant
 /// one without it leaves the runs queue alone.
 pub(crate) async fn apply_grant(
     store: &TrustStore,
-    worker: &WorkerConfig,
     runs: &RunsPaths,
     identity: &str,
     grant: WorkGrant,
 ) -> Result<GrantApplied> {
-    let warning = preview_warning(worker, &grant);
     let concurrency = grant.overrides.concurrency;
     store.set_work_grant(identity, grant)?;
     let group_limit_changed = match concurrency {
@@ -61,7 +48,6 @@ pub(crate) async fn apply_grant(
         None => false,
     };
     Ok(GrantApplied {
-        warning,
         group_limit_changed,
     })
 }
@@ -182,7 +168,6 @@ pub(crate) enum CardListing {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProfileRow {
     pub(crate) name: String,
-    pub(crate) sandboxed: bool,
     pub(crate) default: bool,
     /// `None` when the params cannot be described.
     pub(crate) params: Option<Vec<ParamDescriptor>>,
@@ -220,11 +205,6 @@ pub(crate) fn profile_rows(worker: &WorkerConfig) -> Result<Vec<ProfileRow>> {
                 None => CardListing::Absent,
             };
             ProfileRow {
-                sandboxed: worker
-                    .profiles
-                    .iter()
-                    .find(|profile| profile.name == descriptor.name)
-                    .is_some_and(|profile| profile.sandbox),
                 name: descriptor.name,
                 default: descriptor.default,
                 params: descriptor.params,
@@ -337,9 +317,7 @@ mod tests {
     use crate::mesh::test_support::{TempDir, fake_hash};
     use crate::mesh::trust::TRUST_FILE_VERSION;
     use crate::mesh::work::fields::SessionFlag;
-    use crate::mesh::work::grant::{
-        BudgetOverrides, ProfileScope, UNSANDBOXED_PROFILE_WARNING, WORK_GRANT_WARNING,
-    };
+    use crate::mesh::work::grant::{BudgetOverrides, ProfileScope};
     use crate::mesh::work::task::{TaskEvent, TaskRecord};
     use crate::testing::TestConfigDirGuard;
     use serial_test::serial;
@@ -374,9 +352,9 @@ mod tests {
             .worker
     }
 
-    fn boxed_and_open() -> WorkerConfig {
+    fn two_profiles() -> WorkerConfig {
         worker(
-            "    profiles:\n    - name: coding\n      macro: [\"Code {{r}}\"]\n      params:\n        r: {type: str}\n    - name: shell\n      sandbox: false\n      macro: [\"Run {{r}}\"]\n      params:\n        r: {type: str}\n",
+            "    profiles:\n    - name: coding\n      macro: [\"Code {{r}}\"]\n      params:\n        r: {type: str}\n    - name: shell\n      macro: [\"Run {{r}}\"]\n      params:\n        r: {type: str}\n",
         )
     }
 
@@ -402,75 +380,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn apply_grant_creates_then_updates_the_grant_and_returns_its_warning() {
+    async fn apply_grant_creates_then_updates_the_grant() {
         let tmp = TempDir::new("owner-apply-grant");
         let alice = fake_hash(0x11);
         let store = store_knowing(&tmp, &[&alice]);
-        let worker = boxed_and_open();
 
         let first = grant(named(&["coding"]), None);
-        let applied = apply_grant(&store, &worker, &no_runs(&tmp), &alice, first.clone())
+        let applied = apply_grant(&store, &no_runs(&tmp), &alice, first.clone())
             .await
             .unwrap();
-        assert_eq!(applied.warning.lines(), [WORK_GRANT_WARNING]);
         assert!(!applied.group_limit_changed);
         assert_eq!(store.work_grant(&alice), Some(first));
 
         let second = grant(ProfileScope::All, None);
-        let applied = apply_grant(&store, &worker, &no_runs(&tmp), &alice, second.clone())
+        apply_grant(&store, &no_runs(&tmp), &alice, second.clone())
             .await
             .unwrap();
-        assert_eq!(
-            applied.warning.lines(),
-            [WORK_GRANT_WARNING, UNSANDBOXED_PROFILE_WARNING]
-        );
         assert_eq!(store.work_grant(&alice), Some(second));
         assert_eq!(store.work_grants().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn a_grant_covering_an_unsandboxed_profile_names_it_in_the_warning() {
-        let tmp = TempDir::new("owner-unsandboxed");
-        let alice = fake_hash(0x11);
-        let store = store_knowing(&tmp, &[&alice]);
-
-        let applied = apply_grant(
-            &store,
-            &boxed_and_open(),
-            &no_runs(&tmp),
-            &alice,
-            grant(named(&["shell"]), None),
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(applied.warning.unsandboxed, ["shell"]);
-        assert_eq!(
-            applied.warning.lines(),
-            [WORK_GRANT_WARNING, UNSANDBOXED_PROFILE_WARNING]
-        );
-    }
-
-    #[tokio::test]
-    async fn a_self_grant_warns_like_any_other() {
-        let tmp = TempDir::new("owner-self-grant");
-        let own = fake_hash(0x22);
-        let store = store_knowing(&tmp, &[&own]);
-        let worker = boxed_and_open();
-        let all = grant(ProfileScope::All, None);
-        assert_eq!(
-            preview_warning(&worker, &all).lines(),
-            [WORK_GRANT_WARNING, UNSANDBOXED_PROFILE_WARNING]
-        );
-
-        let applied = apply_grant(&store, &worker, &no_runs(&tmp), &own, all)
-            .await
-            .unwrap();
-
-        assert_eq!(
-            applied.warning.lines(),
-            [WORK_GRANT_WARNING, UNSANDBOXED_PROFILE_WARNING]
-        );
     }
 
     #[tokio::test]
@@ -483,11 +410,9 @@ mod tests {
         let alice = fake_hash(0x11);
         let hash = parse_hash(&alice).unwrap();
         let store = store_knowing(&tmp, &[&alice]);
-        let worker = boxed_and_open();
 
         let applied = apply_grant(
             &store,
-            &worker,
             runs,
             &alice,
             grant(ProfileScope::All, Some(3)),
@@ -507,7 +432,6 @@ mod tests {
 
         let applied = apply_grant(
             &store,
-            &worker,
             runs,
             &alice,
             grant(ProfileScope::All, Some(2)),
@@ -519,7 +443,6 @@ mod tests {
         runs_bridge::ensure_group(runs, &hash, 2).await.unwrap();
         let applied = apply_grant(
             &store,
-            &worker,
             runs,
             &alice,
             grant(ProfileScope::All, Some(5)),
@@ -536,7 +459,6 @@ mod tests {
 
         let applied = apply_grant(
             &store,
-            &worker,
             runs,
             &alice,
             grant(ProfileScope::All, None),
@@ -553,7 +475,6 @@ mod tests {
 
         apply_grant(
             &store,
-            &worker,
             runs,
             &alice,
             grant(ProfileScope::All, Some(0)),
@@ -578,12 +499,10 @@ mod tests {
         let alice = fake_hash(0x11);
         let hash = parse_hash(&alice).unwrap();
         let store = store_knowing(&tmp, &[&alice]);
-        let worker = boxed_and_open();
         runs_bridge::ensure_group(runs, &hash, 2).await.unwrap();
 
         let applied = apply_grant(
             &store,
-            &worker,
             runs,
             &alice,
             grant(ProfileScope::All, None),
@@ -601,7 +520,6 @@ mod tests {
         revoke(&store, &alice).unwrap();
         let applied = apply_grant(
             &store,
-            &worker,
             runs,
             &alice,
             grant(ProfileScope::All, Some(4)),
@@ -624,7 +542,6 @@ mod tests {
         let store = store_knowing(&tmp, &[&alice]);
         apply_grant(
             &store,
-            &boxed_and_open(),
             &no_runs(&tmp),
             &alice,
             grant(ProfileScope::All, None),
@@ -648,7 +565,6 @@ mod tests {
         for name in ["cod\u{7}ing", "cod\u{200b}ing", "cod\u{202e}ing"] {
             let err = apply_grant(
                 &store,
-                &boxed_and_open(),
                 &no_runs(&tmp),
                 &alice,
                 grant(named(&[name]), None),
@@ -670,7 +586,7 @@ mod tests {
         let hooks = MeshHooks::default();
         let sink = RecordingHookSink::attach(&hooks);
         store.set_observer(Arc::new(TrustHookObserver(hooks)));
-        let worker = boxed_and_open();
+        let worker = two_profiles();
         let (label, note) = ("private-label-text", "private-note-text");
         let held = WorkGrant::new(
             ProfileScope::All,
@@ -680,7 +596,7 @@ mod tests {
             at(NOW),
         );
 
-        let applied = apply_grant(&store, &worker, &no_runs(&tmp), &alice, held)
+        let applied = apply_grant(&store, &no_runs(&tmp), &alice, held)
             .await
             .unwrap();
         revoke(&store, &alice).unwrap();
@@ -691,7 +607,6 @@ mod tests {
             format!("{applied:?}"),
             format!("{:?}", profile_rows(&worker).unwrap()),
         ];
-        shown.extend(applied.warning.lines().iter().map(|line| line.to_string()));
         for (event, extras) in sink.drain() {
             shown.push(format!("{event:?} {extras:?}"));
         }
@@ -731,19 +646,18 @@ mod tests {
     }
 
     #[test]
-    fn profile_rows_say_sandboxing_params_default_and_what_the_card_shows() {
+    fn profile_rows_say_params_default_and_what_the_card_shows() {
         let worker = worker(
-            "    default_profile: coding\n    profiles:\n    - name: coding\n      macro: [\"Code {{r}}\"]\n      params:\n        r: {type: str}\n    - name: shell\n      sandbox: false\n      macro: [\"Run {{mode}}\"]\n      params:\n        mode: {type: str, values: [\"a\\u001bb\"]}\n",
+            "    default_profile: coding\n    profiles:\n    - name: coding\n      macro: [\"Code {{r}}\"]\n      params:\n        r: {type: str}\n    - name: shell\n      macro: [\"Run {{mode}}\"]\n      params:\n        mode: {type: str, values: [\"a\\u001bb\"]}\n",
         );
 
         let rows = profile_rows(&worker).unwrap();
 
-        let summary: Vec<(&str, bool, bool, bool, CardListing)> = rows
+        let summary: Vec<(&str, bool, bool, CardListing)> = rows
             .iter()
             .map(|row| {
                 (
                     row.name.as_str(),
-                    row.sandboxed,
                     row.default,
                     row.params.is_some(),
                     row.card,
@@ -753,8 +667,8 @@ mod tests {
         assert_eq!(
             summary,
             [
-                ("coding", true, true, true, CardListing::WithParams),
-                ("shell", false, false, true, CardListing::WithParams),
+                ("coding", true, true, CardListing::WithParams),
+                ("shell", false, true, CardListing::WithParams),
             ]
         );
         let shell = rows[1].params.as_deref().unwrap();

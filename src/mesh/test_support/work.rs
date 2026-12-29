@@ -26,10 +26,10 @@ use std::time::{Duration, SystemTime};
 /// The clock every fixture task arrives by, in Unix seconds.
 pub(crate) const WORK_NOW: u64 = 1_700_000_000;
 
-/// Sandboxed, declaring one optional str param, `repo`, of at most 32 characters, and
-/// collecting what its run leaves under `out/`.
+/// Declaring one optional str param, `repo`, of at most 32 characters, and collecting
+/// what its run leaves under `out/`.
 pub(crate) const BOXED_PROFILE: &str = "coding";
-/// `sandbox: false`, declaring no params.
+/// Declaring no params and collecting nothing.
 pub(crate) const HOST_PROFILE: &str = "host";
 /// Declared by the worker but covered by no fixture grant.
 pub(crate) const UNGRANTED_PROFILE: &str = "research";
@@ -45,7 +45,6 @@ const WORKER_YAML: &str = "mesh:
       outputs: [\"out/**\"]
     - name: host
       macro: [\"Check the build\"]
-      sandbox: false
     - name: research
       macro: [\"Research {{topic}}\"]
       params:

@@ -496,7 +496,6 @@ fn at_profile_default(key: &str, value: &Value) -> bool {
     match key {
         "params" => value.as_object().is_some_and(serde_json::Map::is_empty),
         "outputs" => value.as_array().is_some_and(Vec::is_empty),
-        "sandbox" => *value == Value::Bool(true),
         "restartable" => *value == Value::Bool(false),
         _ => value.is_null(),
     }
@@ -513,7 +512,7 @@ fn at_param_default(key: &str, value: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::mesh_config::{ParamConfig, ParamType};
+    use crate::config::mesh_config::{ParamConfig, ParamType, WorkerConfigError};
     use crate::mesh::work::constants::WORK_CARD_MAX_BYTES;
     use crate::utils::temp_file;
 
@@ -578,8 +577,8 @@ clients:
             params: IndexMap::from([("r".to_string(), str_param())]),
             run_timeout_secs: None,
             outputs: Vec::new(),
-            sandbox: true,
             restartable: false,
+            has_sandbox_key: false,
         }
     }
 
@@ -901,7 +900,6 @@ clients:
             )]),
             run_timeout_secs: Some(5),
             outputs: vec!["*.md".to_string()],
-            sandbox: false,
             restartable: true,
             ..profile("full", &["Review {{r}}"])
         };
@@ -913,6 +911,25 @@ clients:
         assert_eq!(loaded(&edited), plan.after);
         assert!(edited.starts_with("mesh:\n  worker:\n    enabled: false\n"), "{edited}");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_config_with_a_sandbox_key_refuses_every_edit_naming_the_profile() {
+        let current = loaded(
+            "mesh:\n  worker:\n    profiles:\n    - name: review\n      sandbox: false\n      macro: [\"Review {{r}}\"]\n      params:\n        r: {type: str}\n",
+        );
+        let refused = EditError::Invalid(vec![ProfileError::Config(
+            WorkerConfigError::SandboxKey {
+                profile: "review".to_string(),
+            },
+        )]);
+
+        assert_eq!(list(&current).unwrap_err(), refused);
+        assert_eq!(add(&current, profile("fix", &["Fix {{r}}"])).unwrap_err(), refused);
+        assert_eq!(
+            set_worker_key(&current, WorkerKey::QueueMax, Some("3")).unwrap_err(),
+            refused
+        );
     }
 
     #[test]

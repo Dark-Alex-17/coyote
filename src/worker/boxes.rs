@@ -1,10 +1,8 @@
 //! The sandbox lifecycle of each work session: `ensure` creates the box and probes it
-//! once, `stop` ends a run and stops the box, `remove` deletes it. A `Local` session has
-//! no box, so none of them runs `sbx` for it; its `ensure` stages the owner's config into
-//! the session's state dir instead.
+//! once, `stop` ends a run and stops the box, `remove` deletes it.
 
 use crate::mesh::work::area::WorkArea;
-use crate::mesh::work::isolation::{Isolation, WorkerBoxName};
+use crate::mesh::work::isolation::WorkerBoxName;
 use crate::sandbox::worker_box::{self, KillOutcome, Prepared, ProbeOutcome};
 use crate::worker_run::protocol::WorkerTaskId;
 
@@ -46,7 +44,6 @@ pub(crate) trait BoxRuntime {
     fn kill_in_box(&self, name: &WorkerBoxName, pidfile: &Path) -> Result<KillOutcome>;
     fn stop(&self, name: &WorkerBoxName) -> Result<()>;
     fn remove(&self, name: &WorkerBoxName) -> Result<()>;
-    fn stage_local(&self, state_dir: &Path) -> Result<()>;
 }
 
 pub(crate) struct SbxRuntime;
@@ -70,10 +67,6 @@ impl BoxRuntime for SbxRuntime {
 
     fn remove(&self, name: &WorkerBoxName) -> Result<()> {
         worker_box::remove(name)
-    }
-
-    fn stage_local(&self, state_dir: &Path) -> Result<()> {
-        worker_box::stage_local(state_dir)
     }
 }
 
@@ -100,19 +93,11 @@ impl<R: BoxRuntime> Boxes<R> {
     }
 
     /// Returns the workspace every run in the session must use: the canonical session
-    /// dir a box mounts, or the session dir itself for a `Local` session, whose config is
-    /// staged afresh on every call. A box is prepared on every call, which recreates one
-    /// that never finished setup, and probed until a probe finds the run protocol; a box
+    /// dir the box mounts. A box is prepared on every call, which recreates one that
+    /// never finished setup, and probed until a probe finds the run protocol; a box
     /// created afresh is probed again. A failed probe is a [`BoxNotReady`] naming the
     /// image or kit it needs.
-    pub(crate) fn ensure(&self, isolation: &Isolation, area: &WorkArea) -> Result<PathBuf> {
-        let name = match isolation {
-            Isolation::Local(state_dir) => {
-                self.runtime.stage_local(state_dir)?;
-                return Ok(area.session_dir().to_path_buf());
-            }
-            Isolation::Box(name) => name,
-        };
+    pub(crate) fn ensure(&self, name: &WorkerBoxName, area: &WorkArea) -> Result<PathBuf> {
         let Prepared { workspace, created } = self.runtime.prepare(name, area.session_dir())?;
         if created {
             self.probed().remove(name);
@@ -140,13 +125,10 @@ impl<R: BoxRuntime> Boxes<R> {
     /// first. The box is stopped even when that signal fails.
     pub(crate) fn stop(
         &self,
-        isolation: &Isolation,
+        name: &WorkerBoxName,
         area: &WorkArea,
         running_task: Option<&WorkerTaskId>,
     ) -> Result<()> {
-        let Isolation::Box(name) = isolation else {
-            return Ok(());
-        };
         if let Some(task) = running_task {
             match pidfile(area, task).and_then(|pidfile| self.runtime.kill_in_box(name, &pidfile)) {
                 Ok(KillOutcome::Signalled) => {}
@@ -163,10 +145,7 @@ impl<R: BoxRuntime> Boxes<R> {
     }
 
     /// The memo is cleared first, so a box whose removal fails is probed again.
-    pub(crate) fn remove(&self, isolation: &Isolation) -> Result<()> {
-        let Isolation::Box(name) = isolation else {
-            return Ok(());
-        };
+    pub(crate) fn remove(&self, name: &WorkerBoxName) -> Result<()> {
         self.probed().remove(name);
         self.runtime.remove(name)
     }
@@ -231,9 +210,6 @@ pub(crate) mod fake {
         /// it was free.
         pub(crate) lock_probed_on_remove: Mutex<Option<Arc<Mutex<()>>>>,
         pub(crate) lock_free_on_remove: Mutex<Vec<bool>>,
-        /// The state dirs of local sessions staged so far; no `sbx` call, so not in `calls`.
-        pub(crate) staged: Mutex<Vec<PathBuf>>,
-        pub(crate) fail_stage: Mutex<bool>,
     }
 
     impl Fake {
@@ -307,14 +283,6 @@ pub(crate) mod fake {
             }
             Ok(())
         }
-
-        fn stage_local(&self, state_dir: &Path) -> Result<()> {
-            self.staged.lock().unwrap().push(state_dir.into());
-            if std::mem::take(&mut *self.fail_stage.lock().unwrap()) {
-                anyhow::bail!("staging failed");
-            }
-            Ok(())
-        }
     }
 }
 
@@ -325,7 +293,7 @@ mod tests {
     use crate::mesh::test_support::TempDir;
     use crate::mesh::trust::parse_hash;
     use crate::mesh::work::area::RUN_STATE_DIR;
-    use crate::mesh::work::isolation::{IsolationKind, WorkSessionKey};
+    use crate::mesh::work::isolation::WorkSessionKey;
     use crate::worker_run::protocol::PROTOCOL_VERSION;
 
     const IDENTITY: &str = "0123456789abcdef0123456789abcdef";
@@ -336,7 +304,7 @@ mod tests {
         _tmp: TempDir,
         area: WorkArea,
         workspace: PathBuf,
-        isolation: Isolation,
+        box_name: WorkerBoxName,
         boxes: Boxes<Fake>,
     }
 
@@ -347,7 +315,6 @@ mod tests {
                 &parse_hash(IDENTITY).unwrap(),
                 &parse_hash(DESTINATION).unwrap(),
                 "thread-one",
-                IsolationKind::Box,
             );
             let area = WorkArea::new(&tmp.path, &parse_hash(IDENTITY).unwrap(), &key);
             fs::create_dir_all(area.session_dir()).unwrap();
@@ -356,20 +323,17 @@ mod tests {
                 _tmp: tmp,
                 area,
                 workspace,
-                isolation: Isolation::Box(key.box_name()),
+                box_name: key.box_name(),
                 boxes: Boxes::with_runtime(Fake::default()),
             }
         }
 
         fn name(&self) -> String {
-            match &self.isolation {
-                Isolation::Box(name) => name.as_str().to_string(),
-                Isolation::Local(_) => unreachable!(),
-            }
+            self.box_name.as_str().to_string()
         }
 
         fn ensure(&self) -> Result<PathBuf> {
-            self.boxes.ensure(&self.isolation, &self.area)
+            self.boxes.ensure(&self.box_name, &self.area)
         }
 
         fn calls(&self) -> Vec<Call> {
@@ -460,7 +424,7 @@ mod tests {
         session.ensure().unwrap();
         session.calls();
 
-        session.boxes.remove(&session.isolation).unwrap();
+        session.boxes.remove(&session.box_name).unwrap();
         assert_eq!(session.calls(), [Call::Remove(session.name())]);
 
         session.ensure().unwrap();
@@ -474,7 +438,7 @@ mod tests {
         session.calls();
         *session.boxes.runtime.fail_remove.lock().unwrap() = true;
 
-        session.boxes.remove(&session.isolation).unwrap_err();
+        session.boxes.remove(&session.box_name).unwrap_err();
         assert_eq!(session.calls(), [Call::Remove(session.name())]);
 
         session.ensure().unwrap();
@@ -487,7 +451,7 @@ mod tests {
 
         session
             .boxes
-            .stop(&session.isolation, &session.area, Some(&task()))
+            .stop(&session.box_name, &session.area, Some(&task()))
             .unwrap();
 
         let pidfile = session.workspace.join(RUN_STATE_DIR).join(TASK).join("pid");
@@ -513,7 +477,7 @@ mod tests {
 
             session
                 .boxes
-                .stop(&session.isolation, &session.area, Some(&task()))
+                .stop(&session.box_name, &session.area, Some(&task()))
                 .unwrap();
 
             let calls = session.calls();
@@ -528,42 +492,9 @@ mod tests {
 
         session
             .boxes
-            .stop(&session.isolation, &session.area, None)
+            .stop(&session.box_name, &session.area, None)
             .unwrap();
 
         assert_eq!(session.calls(), [Call::Stop(session.name())]);
-    }
-
-    #[test]
-    fn a_local_session_runs_in_its_session_dir_with_its_config_staged_and_no_sbx_call() {
-        let mut session = Session::new("boxes-local");
-        let state = session.area.session_dir().join("state");
-        session.isolation = Isolation::Local(state.clone());
-
-        assert_eq!(session.ensure().unwrap(), session.area.session_dir());
-        assert_eq!(session.ensure().unwrap(), session.area.session_dir());
-        session
-            .boxes
-            .stop(&session.isolation, &session.area, Some(&task()))
-            .unwrap();
-        session.boxes.remove(&session.isolation).unwrap();
-
-        assert!(session.calls().is_empty());
-        assert_eq!(
-            *session.boxes.runtime.staged.lock().unwrap(),
-            [state.clone(), state]
-        );
-    }
-
-    #[test]
-    fn a_local_session_whose_staging_fails_gets_no_workspace() {
-        let mut session = Session::new("boxes-local-stage-fails");
-        session.isolation = Isolation::Local(session.area.session_dir().join("state"));
-        *session.boxes.runtime.fail_stage.lock().unwrap() = true;
-
-        let err = session.ensure().unwrap_err();
-
-        assert!(format!("{err:#}").contains("staging failed"), "{err:#}");
-        assert!(session.calls().is_empty());
     }
 }

@@ -3,7 +3,6 @@
 
 use super::area::WorkArea;
 use super::fields::{FieldsRefusal, ParamDescriptor, ParamType, ParamViolation, ProfileDescriptor};
-use super::isolation::IsolationKind;
 use super::task::TerminalOutcome;
 use crate::config::CommandPrefix;
 use crate::config::mesh_config::{
@@ -227,7 +226,6 @@ fn value_text(value: &Value) -> String {
 pub(crate) struct CompiledProfile {
     name: String,
     default: bool,
-    sandbox: bool,
     steps: Vec<Step>,
     params: Vec<ParamSchema>,
     run_timeout_secs: Option<u64>,
@@ -309,15 +307,6 @@ impl CompiledProfile {
             }
         }
         Ok(ValidatedParams(accepted))
-    }
-
-    /// A sandboxed profile runs in a box; one with `sandbox: false` runs on the host.
-    pub(crate) fn isolation_kind(&self) -> IsolationKind {
-        if self.sandbox {
-            IsolationKind::Box
-        } else {
-            IsolationKind::Local
-        }
     }
 
     /// Always carries `params`: the shapes a descriptor cannot express (too many params, a
@@ -477,7 +466,6 @@ impl CompiledProfile {
         Ok(Self {
             name: name.clone(),
             default,
-            sandbox: profile.sandbox,
             steps,
             params,
             run_timeout_secs: profile.run_timeout_secs,
@@ -1002,7 +990,7 @@ mod tests {
     use crate::mesh::work::card::WorkOffer;
     use crate::mesh::work::constants::WORK_PROFILES_MAX;
     use crate::mesh::work::grant::{Acceptance, BudgetOverrides, ProfileScope, WorkGrant};
-    use crate::mesh::work::isolation::{IsolationKind, WorkSessionKey};
+    use crate::mesh::work::isolation::WorkSessionKey;
     use indexmap::IndexMap;
     use serde_json::json;
     use std::fs;
@@ -1035,8 +1023,8 @@ mod tests {
                 .collect::<IndexMap<_, _>>(),
             run_timeout_secs: None,
             outputs: Vec::new(),
-            sandbox: true,
             restartable: false,
+            has_sandbox_key: false,
         }
     }
 
@@ -1090,6 +1078,9 @@ mod tests {
             }
             E::Config(C::EmptyMacro { profile }) => {
                 vec![format!("mesh.worker.profiles[{profile}].macro")]
+            }
+            E::Config(C::SandboxKey { profile }) => {
+                vec![format!("mesh.worker.profiles[{profile}].sandbox")]
             }
             E::Config(C::TooManyParams { profile, .. }) => {
                 vec![format!("mesh.worker.profiles[{profile}].params is")]
@@ -1240,6 +1231,13 @@ mod tests {
             (
                 worker(vec![profile_with("p", &[], Vec::new())]),
                 WorkerConfigError::EmptyMacro { profile: p() },
+            ),
+            (
+                worker(vec![ProfileConfig {
+                    has_sandbox_key: true,
+                    ..profile(&["hi"])
+                }]),
+                WorkerConfigError::SandboxKey { profile: p() },
             ),
             (
                 worker(vec![profile_with(
@@ -2015,7 +2013,7 @@ mod tests {
     fn area(tmp: &TempDir) -> WorkArea {
         let identity = parse_hash("0123456789abcdef0123456789abcdef").unwrap();
         let destination = parse_hash("00112233445566778899aabbccddeeff").unwrap();
-        let session = WorkSessionKey::new(&identity, &destination, "thread", IsolationKind::Box);
+        let session = WorkSessionKey::new(&identity, &destination, "thread");
         let area = WorkArea::new(&tmp.path.join("work"), &identity, &session);
         fs::create_dir_all(area.session_dir()).unwrap();
         area

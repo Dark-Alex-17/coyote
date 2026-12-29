@@ -1,6 +1,6 @@
-//! How a work session is isolated and the names derived from it: one key per (sender
-//! identity, sending destination, thread, isolation kind) names the session, its worker
-//! box and its state directory, so none of them can drift from the others.
+//! The names derived from a work session: one key per (sender identity, sending
+//! destination, thread) names the session, its worker box and its state directory, so
+//! none of them can drift from the others.
 
 use crate::mesh::envoy_sessions::key_of;
 use crate::mesh::mesh_cache_dir;
@@ -46,32 +46,14 @@ impl TryFrom<&str> for WorkerBoxName {
     }
 }
 
-/// What a session key is derived for: the box name comes from the key, so the kind is
-/// an input to the key rather than read back from the box.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum IsolationKind {
-    Box,
-    Local,
-}
-
 /// The 24 lowercase hex characters that name one work session.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct WorkSessionKey(String);
 
 impl WorkSessionKey {
-    /// A `Box` session keys exactly as the envoy session for the same thread does; a
-    /// `Local` one appends a zero byte and `local` to the thread, so the two kinds of
-    /// session for one thread never share a name.
-    pub(crate) fn new(
-        identity: &AddressHash,
-        destination: &AddressHash,
-        thread: &str,
-        kind: IsolationKind,
-    ) -> Self {
-        let mut key = match kind {
-            IsolationKind::Box => key_of(identity, destination, thread),
-            IsolationKind::Local => key_of(identity, destination, &format!("{thread}\0local")),
-        };
+    /// Keys exactly as the envoy session for the same thread does.
+    pub(crate) fn new(identity: &AddressHash, destination: &AddressHash, thread: &str) -> Self {
+        let mut key = key_of(identity, destination, thread);
         key.truncate(WORK_KEY_HEX_LEN);
         Self(key)
     }
@@ -92,42 +74,6 @@ impl WorkSessionKey {
     pub(crate) fn state_dir(&self, cache_dir: &Path) -> PathBuf {
         mesh_cache_dir(cache_dir).join("work-state").join(&self.0)
     }
-
-    /// How a run of this session is isolated: in its box, or on the host with its state
-    /// dir as the run's cache dir and `staged_config_dir` under it as its config dir.
-    pub(crate) fn isolation(&self, kind: IsolationKind, cache_dir: &Path) -> Isolation {
-        match kind {
-            IsolationKind::Box => Isolation::Box(self.box_name()),
-            IsolationKind::Local => Isolation::Local(self.state_dir(cache_dir)),
-        }
-    }
-}
-
-/// The config dir of a run on the host whose state dir is `state_dir`. It is named after
-/// the crate, which matches the executable stem gman uses for its app dir only while the
-/// binary is not renamed; then a run with `XDG_CONFIG_HOME` set to `state_dir` finds its
-/// vault data file there.
-pub(crate) fn staged_config_dir(state_dir: &Path) -> PathBuf {
-    state_dir.join(env!("CARGO_CRATE_NAME"))
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Isolation {
-    Box(WorkerBoxName),
-    Local(PathBuf),
-}
-
-impl Isolation {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no caller until the worker keys sessions by isolation")
-    )]
-    pub(crate) fn kind(&self) -> IsolationKind {
-        match self {
-            Self::Box(_) => IsolationKind::Box,
-            Self::Local(_) => IsolationKind::Local,
-        }
-    }
 }
 
 #[cfg(test)]
@@ -139,50 +85,34 @@ mod tests {
     const IDENTITY: &str = "0123456789abcdef0123456789abcdef";
     const DESTINATION: &str = "00112233445566778899aabbccddeeff";
 
-    fn key(thread: &str, kind: IsolationKind) -> WorkSessionKey {
+    fn key(thread: &str) -> WorkSessionKey {
         WorkSessionKey::new(
             &parse_hash(IDENTITY).unwrap(),
             &parse_hash(DESTINATION).unwrap(),
             thread,
-            kind,
         )
     }
 
     #[test]
     fn the_same_inputs_give_the_same_pinned_key() {
-        let box_key = key("thread-one", IsolationKind::Box);
-        assert_eq!(box_key, key("thread-one", IsolationKind::Box));
+        let box_key = key("thread-one");
+        assert_eq!(box_key, key("thread-one"));
         assert_eq!(box_key.as_str(), "c30ed34cc8dcab685b1f6ed5");
         assert_eq!(
             box_key.as_str(),
             &session_key(IDENTITY, DESTINATION, "thread-one").unwrap()[..WORK_KEY_HEX_LEN],
-            "a box session keys as the envoy session for the same thread"
+            "a work session keys as the envoy session for the same thread"
         );
-        assert_eq!(
-            key("thread-one", IsolationKind::Local).as_str(),
-            "4ebc6837f78a5cd0cf003a23"
-        );
-    }
-
-    #[test]
-    fn box_and_local_sessions_for_one_thread_differ() {
-        let boxed = key("thread-one", IsolationKind::Box);
-        let local = key("thread-one", IsolationKind::Local);
-        assert_ne!(boxed, local);
-        assert_ne!(boxed.box_name(), local.box_name());
-        assert_ne!(boxed.session_name(), local.session_name());
     }
 
     #[test]
     fn different_threads_give_different_keys() {
-        for kind in [IsolationKind::Box, IsolationKind::Local] {
-            assert_ne!(key("thread-one", kind), key("thread-two", kind));
-        }
+        assert_ne!(key("thread-one"), key("thread-two"));
     }
 
     #[test]
     fn session_and_box_names_share_the_key() {
-        let key = key("thread-one", IsolationKind::Box);
+        let key = key("thread-one");
         assert_eq!(key.as_str().len(), WORK_KEY_HEX_LEN);
         assert_eq!(key.session_name(), format!("w-{}", key.as_str()));
         let name = key.box_name();
@@ -221,35 +151,10 @@ mod tests {
     #[test]
     fn the_state_dir_sits_beside_the_work_root() {
         let cache = Path::new("/cache");
-        let key = key("thread-one", IsolationKind::Box);
+        let key = key("thread-one");
         let dir = key.state_dir(cache);
         assert_eq!(dir, cache.join("mesh/work-state").join(key.as_str()));
         assert!(dir.starts_with(cache.join("mesh/work-state")));
         assert!(!dir.starts_with(cache.join("mesh/work")));
-    }
-
-    #[test]
-    fn isolation_kind_maps_both_variants() {
-        let name = key("thread-one", IsolationKind::Box).box_name();
-        assert_eq!(Isolation::Box(name).kind(), IsolationKind::Box);
-        assert_eq!(
-            Isolation::Local(PathBuf::from("/work/w-1")).kind(),
-            IsolationKind::Local
-        );
-    }
-
-    #[test]
-    fn a_session_is_isolated_in_its_box_or_its_state_dir() {
-        let cache = Path::new("/cache");
-        let boxed = key("thread-one", IsolationKind::Box);
-        assert_eq!(
-            boxed.isolation(IsolationKind::Box, cache),
-            Isolation::Box(boxed.box_name())
-        );
-        let local = key("thread-one", IsolationKind::Local);
-        assert_eq!(
-            local.isolation(IsolationKind::Local, cache),
-            Isolation::Local(local.state_dir(cache))
-        );
     }
 }

@@ -550,7 +550,6 @@ mod tests {
     use super::*;
     use crate::config::mesh_config::WorkerConfig;
     use crate::mesh::test_support::TempDir;
-    use crate::mesh::work::isolation::IsolationKind;
     use crate::source_scan;
 
     const IDENTITY: &str = "0123456789abcdef0123456789abcdef";
@@ -562,7 +561,6 @@ mod tests {
             &parse_hash(IDENTITY).unwrap(),
             &parse_hash(DESTINATION).unwrap(),
             "thread-one",
-            IsolationKind::Box,
         )
     }
 

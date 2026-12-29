@@ -331,36 +331,6 @@ pub(crate) fn granted_profile_names(store: &TrustStore) -> Vec<(String, Vec<Stri
 /// What a work grant is, shown to the owner at the moment of granting.
 pub(crate) const WORK_GRANT_WARNING: &str = "Their sessions, whatever model drives them and however it was prompted, will have their instructions run on this machine under the profiles this grant covers, inside whatever isolation those profiles give.";
 
-pub(crate) const UNSANDBOXED_PROFILE_WARNING: &str = "At least one profile this grant covers has sandbox: false: its tasks run directly on this machine, with your user's access to files, network and credentials, and no sandbox at all.";
-
-/// The warning for one grant, the same words in every interface.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct GrantWarning {
-    /// The covered profiles with `sandbox: false`, in the order given.
-    pub unsandboxed: Vec<String>,
-}
-
-impl GrantWarning {
-    pub(crate) fn lines(&self) -> Vec<&'static str> {
-        let mut lines = vec![WORK_GRANT_WARNING];
-        if !self.unsandboxed.is_empty() {
-            lines.push(UNSANDBOXED_PROFILE_WARNING);
-        }
-        lines
-    }
-}
-
-/// `profiles` pairs each profile name with whether it is sandboxed.
-pub(crate) fn grant_warning(grant: &WorkGrant, profiles: &[(&str, bool)]) -> GrantWarning {
-    GrantWarning {
-        unsandboxed: profiles
-            .iter()
-            .filter(|(name, sandboxed)| !sandboxed && grant.covers(name))
-            .map(|(name, _)| name.to_string())
-            .collect(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -467,56 +437,6 @@ mod tests {
     }
 
     #[test]
-    fn a_grant_over_sandboxed_profiles_warns_with_the_grant_text_alone() {
-        let warning = grant_warning(
-            &grant(ProfileScope::All),
-            &[("coding", true), ("review", true)],
-        );
-        assert!(warning.unsandboxed.is_empty());
-        assert_eq!(warning.lines(), [WORK_GRANT_WARNING]);
-        assert_eq!(
-            grant_warning(&grant(ProfileScope::All), &[]).lines(),
-            [WORK_GRANT_WARNING]
-        );
-    }
-
-    #[test]
-    fn one_unsandboxed_covered_profile_adds_the_unsandboxed_text() {
-        let warning = grant_warning(
-            &grant(ProfileScope::All),
-            &[("coding", true), ("shell", false)],
-        );
-        assert_eq!(warning.unsandboxed, ["shell"]);
-        assert_eq!(
-            warning.lines(),
-            [WORK_GRANT_WARNING, UNSANDBOXED_PROFILE_WARNING]
-        );
-    }
-
-    #[test]
-    fn several_unsandboxed_covered_profiles_add_the_unsandboxed_text_once() {
-        let warning = grant_warning(
-            &grant(named(&["shell", "coding", "host"])),
-            &[("shell", false), ("coding", true), ("host", false)],
-        );
-        assert_eq!(warning.unsandboxed, ["shell", "host"]);
-        assert_eq!(
-            warning.lines(),
-            [WORK_GRANT_WARNING, UNSANDBOXED_PROFILE_WARNING]
-        );
-    }
-
-    #[test]
-    fn an_unsandboxed_profile_the_grant_does_not_cover_adds_nothing() {
-        let warning = grant_warning(
-            &grant(named(&["coding"])),
-            &[("coding", true), ("shell", false)],
-        );
-        assert!(warning.unsandboxed.is_empty());
-        assert_eq!(warning.lines(), [WORK_GRANT_WARNING]);
-    }
-
-    #[test]
     fn label_and_note_never_reach_a_why_or_the_warning() {
         let label = "owner-only-label-text";
         let note = "owner-only-note-text";
@@ -527,12 +447,11 @@ mod tests {
             Some(note.to_string()),
             at(1_700_000_000),
         );
-        let warning = grant_warning(&held, &[("shell", false)]);
+        assert!(held.covers("shell"));
         let mut shown: Vec<String> = [Why::WorkOff, Why::DestinationNotTrusted, Why::NoGrant]
             .map(|why| why.text().to_string())
             .to_vec();
-        shown.extend(warning.lines().iter().map(|line| line.to_string()));
-        shown.push(format!("{warning:?}"));
+        shown.push(WORK_GRANT_WARNING.to_string());
         for text in shown {
             assert!(!text.contains(label) && !text.contains(note), "{text}");
         }

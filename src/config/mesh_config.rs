@@ -336,12 +336,18 @@ pub struct ProfileConfig {
     /// Globs, relative to the session dir, naming the files returned as artifacts.
     #[serde(default)]
     pub outputs: Vec<String>,
-    /// Whether the run is sandboxed; on unless the owner turns it off.
-    #[serde(default = "default_true")]
-    pub sandbox: bool,
     /// Whether a run interrupted by a worker restart is run again rather than failed.
     #[serde(default)]
     pub restartable: bool,
+    /// Whether the profile carries a `sandbox` key, whatever its value. Every work run
+    /// uses a sandbox, so `validate` refuses the key rather than let it pass unread.
+    #[serde(
+        default,
+        rename = "sandbox",
+        deserialize_with = "key_present",
+        skip_serializing
+    )]
+    pub(crate) has_sandbox_key: bool,
 }
 
 /// A value a requester passes to a profile.
@@ -382,8 +388,8 @@ impl fmt::Display for ParamType {
     }
 }
 
-fn default_true() -> bool {
-    true
+fn key_present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    serde::de::IgnoredAny::deserialize(deserializer).map(|_| true)
 }
 
 /// A `mesh.worker` setting out of bounds, naming the profile and param it sits in.
@@ -400,6 +406,9 @@ pub enum WorkerConfigError {
         chars: usize,
     },
     EmptyMacro {
+        profile: String,
+    },
+    SandboxKey {
         profile: String,
     },
     TooManyParams {
@@ -462,6 +471,10 @@ impl fmt::Display for WorkerConfigError {
             Self::EmptyMacro { profile } => write!(
                 f,
                 "mesh.worker.profiles[{profile}].macro is empty; use at least one line"
+            ),
+            Self::SandboxKey { profile } => write!(
+                f,
+                "mesh.worker.profiles[{profile}].sandbox is set, but every work run uses a sandbox; remove the sandbox key"
             ),
             Self::TooManyParams { profile, count } => write!(
                 f,
@@ -558,6 +571,11 @@ impl WorkerConfig {
             }
             if !seen.insert(name.as_str()) {
                 return Err(WorkerConfigError::DuplicateProfileName { name: name.clone() });
+            }
+            if profile.has_sandbox_key {
+                return Err(WorkerConfigError::SandboxKey {
+                    profile: name.clone(),
+                });
             }
             if profile.macro_lines.is_empty() {
                 return Err(WorkerConfigError::EmptyMacro {
@@ -1221,23 +1239,45 @@ mod tests {
                 panic!("{label}: expected one example profile, got {worker:?}");
             };
             assert_eq!(profile.name, "review", "{label}");
-            assert!(profile.sandbox, "{label}");
+            assert!(!profile.has_sandbox_key, "{label}");
             assert!(!profile.params.is_empty(), "{label}");
         }
     }
 
     #[test]
-    fn a_profile_is_sandboxed_and_not_restartable_by_default() {
+    fn a_profile_is_not_restartable_by_default() {
         let cfg: Config = serde_yaml::from_str(
             "mesh:\n  worker:\n    profiles:\n      - {name: echo, macro: [say hi]}\n",
         )
         .unwrap();
         let profile = &cfg.mesh.worker.profiles[0];
-        assert!(profile.sandbox);
+        assert!(!profile.has_sandbox_key);
         assert!(!profile.restartable);
         assert!(profile.params.is_empty());
         assert!(profile.outputs.is_empty());
         assert_eq!(profile.run_timeout_secs, None);
+    }
+
+    #[test]
+    fn a_profile_with_a_sandbox_key_of_any_value_is_refused_naming_the_profile() {
+        for value in ["false", "true", "~", "box"] {
+            let cfg: Config = serde_yaml::from_str(&format!(
+                "mesh:\n  worker:\n    profiles:\n      - {{name: echo, macro: [say hi]}}\n      - {{name: review, macro: [say hi], sandbox: {value}}}\n"
+            ))
+            .unwrap_or_else(|err| panic!("{value}: {err}"));
+            let err = cfg.mesh.worker.validate().unwrap_err();
+            assert_eq!(
+                err,
+                WorkerConfigError::SandboxKey {
+                    profile: "review".to_string()
+                },
+                "{value}"
+            );
+            assert_eq!(
+                err.to_string(),
+                "mesh.worker.profiles[review].sandbox is set, but every work run uses a sandbox; remove the sandbox key"
+            );
+        }
     }
 
     #[test]
@@ -1266,8 +1306,8 @@ mod tests {
             params: IndexMap::new(),
             run_timeout_secs: None,
             outputs: Vec::new(),
-            sandbox: true,
             restartable: false,
+            has_sandbox_key: false,
         }
     }
 

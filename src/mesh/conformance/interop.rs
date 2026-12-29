@@ -2393,11 +2393,30 @@ fn built_coyote() -> PathBuf {
         .and_then(|stem| stem.rsplit_once('-'))
         .map(|(name, _hash)| format!("{name}{}", env::consts::EXE_SUFFIX))
         .unwrap_or_else(|| panic!("{} is not named <binary>-<hash>", exe.display()));
-    let binary = exe
+    // The classic layout keeps test exes in `<target>/<profile>/deps/`. A separate
+    // cargo build dir puts them elsewhere, while the binary stays under the target dir.
+    let beside_deps = exe
         .parent()
         .and_then(Path::parent)
-        .map(|profile_dir| profile_dir.join(name))
-        .unwrap_or_else(|| panic!("{} has no profile dir", exe.display()));
+        .map(|profile_dir| profile_dir.join(&name))
+        .filter(|binary| binary.is_file());
+    let binary = beside_deps.unwrap_or_else(|| {
+        let target_dir = env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("target"));
+        exe.ancestors()
+            .filter_map(|dir| dir.file_name())
+            .map(|profile| target_dir.join(profile).join(&name))
+            .find(|binary| binary.is_file())
+            .unwrap_or_else(|| {
+                let profile = if cfg!(debug_assertions) {
+                    "debug"
+                } else {
+                    "release"
+                };
+                target_dir.join(profile).join(&name)
+            })
+    });
     assert!(
         binary.is_file(),
         "{} is missing; build it with `cargo build --bin coyote`",

@@ -177,7 +177,7 @@ To check that the box speaks the host's run protocol, ask its coyote for the pro
 does not answer the probe, which means the box lacks the run protocol:
 
 ```shell
-sbx exec coyote-dev coyote --worker-run=probe --worker-task probe --worker-local /tmp
+sbx exec coyote-dev coyote --worker-run=probe
 ```
 
 Tests and sandboxed worker profiles that need the in-box `--worker-run` run against this dev kit until the release CI

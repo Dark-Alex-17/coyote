@@ -254,7 +254,7 @@ fn a_bad_profile_refuses_naming_the_profile_and_its_key() {
     let sandbox = Sandbox::new("bad-profile");
     sandbox.write_config(
         UNUSED_RNSD_PORT,
-        "{enabled: true, profiles: [{name: broken, macro: ['!ls'], sandbox: false}]}",
+        "{enabled: true, profiles: [{name: broken, macro: ['!ls']}]}",
     );
 
     let (output, stderr) = refused(&mut sandbox.worker(&[]));
@@ -272,9 +272,9 @@ fn every_bad_profile_is_named_in_one_refusal() {
     sandbox.write_config(
         UNUSED_RNSD_PORT,
         "{enabled: true, profiles: [\
-         {name: first, macro: ['!ls'], sandbox: false}, \
-         {name: fine, macro: [hi], sandbox: false}, \
-         {name: second, macro: ['!pwd'], sandbox: false}]}",
+         {name: first, macro: ['!ls']}, \
+         {name: fine, macro: [hi]}, \
+         {name: second, macro: ['!pwd']}]}",
     );
 
     let (output, stderr) = refused(&mut sandbox.worker(&[]));
@@ -289,6 +289,30 @@ fn every_bad_profile_is_named_in_one_refusal() {
         "{stderr}"
     );
     assert!(!stderr.contains("profiles[fine]"), "{stderr}");
+}
+
+#[test]
+fn a_profile_with_a_sandbox_key_refuses_naming_the_profile() {
+    for value in ["false", "true"] {
+        let sandbox = Sandbox::new("sandbox-key");
+        sandbox.write_config(
+            UNUSED_RNSD_PORT,
+            &format!(
+                "{{enabled: true, profiles: [{{name: fine, macro: [hi]}}, {{name: open, macro: [hi], sandbox: {value}}}]}}"
+            ),
+        );
+
+        let (output, stderr) = refused(&mut sandbox.worker(&[]));
+
+        assert_refused_before_the_node(&sandbox, &output, &stderr);
+        assert!(
+            stderr.contains(
+                "mesh.worker.profiles[open].sandbox is set, but every work run uses a sandbox; remove the sandbox key"
+            ),
+            "{value}: {stderr}"
+        );
+        assert!(!stderr.contains("profiles[fine]"), "{value}: {stderr}");
+    }
 }
 
 #[test]
@@ -341,6 +365,24 @@ mod sbx {
             "{stderr}"
         );
         assert!(stderr.contains("Install Docker Sandboxes"), "{stderr}");
+    }
+
+    #[test]
+    fn a_worker_with_no_profiles_still_refuses_with_no_sbx_on_path() {
+        let sandbox = Sandbox::new("no-sbx-no-profiles");
+        sandbox.write_config(UNUSED_RNSD_PORT, ENABLED);
+
+        let (output, stderr) = refused(sandbox.worker(&[]).env("PATH", path_with(&sandbox, None)));
+
+        assert_refused_before_the_node(&sandbox, &output, &stderr);
+        assert!(
+            stderr.contains("`sbx` binary not found in PATH"),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("install or upgrade sbx and sign in to it"),
+            "{stderr}"
+        );
     }
 
     #[test]
@@ -477,6 +519,24 @@ mod signals {
         port
     }
 
+    /// The worker with a stub `sbx` at the minimum version first on its PATH, so it gets
+    /// past the startup sbx check that every worker runs.
+    fn stub_sbx_worker(sandbox: &Sandbox) -> Command {
+        use std::os::unix::fs::PermissionsExt;
+
+        let bin = sandbox.root.join("stub-sbx");
+        fs::create_dir_all(&bin).unwrap();
+        let stub = bin.join("sbx");
+        fs::write(&stub, "#!/bin/sh\necho 'sbx version v0.45.0 abc1234'\n").unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        let inherited = env::var_os("PATH").unwrap_or_default();
+        let path =
+            env::join_paths(std::iter::once(bin).chain(env::split_paths(&inherited))).unwrap();
+        let mut command = sandbox.worker(&[]);
+        command.env("PATH", path);
+        command
+    }
+
     /// A worker that has printed its up line, so it got past every startup check.
     struct Running {
         child: Child,
@@ -563,7 +623,7 @@ mod signals {
     fn signal_stops_the_worker_cleanly(label: &str, signal: libc::c_int) {
         let sandbox = Sandbox::new(label);
         sandbox.write_config(silent_relay(), ENABLED);
-        let running = Running::spawn(&mut sandbox.worker(&[]));
+        let running = Running::spawn(&mut stub_sbx_worker(&sandbox));
 
         let (status, seen, stdout) = running.stop(signal);
         let stderr = seen.join("\n");
@@ -598,20 +658,13 @@ mod signals {
 
     #[test]
     fn a_sandboxed_profile_with_sbx_at_the_minimum_version_starts() {
-        use std::os::unix::fs::PermissionsExt;
-
         let sandbox = Sandbox::new("min-sbx");
         sandbox.write_config(
             silent_relay(),
             "{enabled: true, profiles: [{name: boxed, macro: [hi]}]}",
         );
-        let bin = sandbox.root.join("min-bin");
-        fs::create_dir_all(&bin).unwrap();
-        let stub = bin.join("sbx");
-        fs::write(&stub, "#!/bin/sh\necho 'sbx version v0.45.0 abc1234'\n").unwrap();
-        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let running = Running::spawn(sandbox.worker(&[]).env("PATH", &bin));
+        let running = Running::spawn(&mut stub_sbx_worker(&sandbox));
 
         let (status, seen, _) = running.stop(libc::SIGTERM);
         assert_eq!(status.code(), Some(0), "{seen:#?}");
@@ -621,9 +674,9 @@ mod signals {
     fn a_second_worker_on_the_cache_dir_refuses_until_the_first_exits() {
         let sandbox = Sandbox::new("lock");
         sandbox.write_config(silent_relay(), ENABLED);
-        let first = Running::spawn(&mut sandbox.worker(&[]));
+        let first = Running::spawn(&mut stub_sbx_worker(&sandbox));
 
-        let (output, stderr) = refused(&mut sandbox.worker(&[]));
+        let (output, stderr) = refused(&mut stub_sbx_worker(&sandbox));
 
         let lock = sandbox
             .dirs()
@@ -641,7 +694,7 @@ mod signals {
         let (status, seen, _) = first.stop(libc::SIGTERM);
         assert_eq!(status.code(), Some(0), "{seen:#?}");
 
-        let again = Running::spawn(&mut sandbox.worker(&[]));
+        let again = Running::spawn(&mut stub_sbx_worker(&sandbox));
         let (status, seen, _) = again.stop(libc::SIGTERM);
         assert_eq!(status.code(), Some(0), "{seen:#?}");
     }
@@ -650,12 +703,12 @@ mod signals {
     fn a_killed_worker_leaves_the_lock_free_for_the_next() {
         let sandbox = Sandbox::new("lock-kill");
         sandbox.write_config(silent_relay(), ENABLED);
-        let mut first = Running::spawn(&mut sandbox.worker(&[]));
+        let mut first = Running::spawn(&mut stub_sbx_worker(&sandbox));
 
         first.child.kill().unwrap();
         first.child.wait().unwrap();
 
-        let again = Running::spawn(&mut sandbox.worker(&[]));
+        let again = Running::spawn(&mut stub_sbx_worker(&sandbox));
         let (status, seen, _) = again.stop(libc::SIGTERM);
         assert_eq!(status.code(), Some(0), "{seen:#?}");
     }
@@ -681,7 +734,7 @@ mod signals {
     fn the_running_worker_works_in_its_work_root() {
         let sandbox = Sandbox::new("cwd");
         sandbox.write_config(silent_relay(), ENABLED);
-        let running = Running::spawn(&mut sandbox.worker(&[]));
+        let running = Running::spawn(&mut stub_sbx_worker(&sandbox));
 
         let cwd = cwd_of(running.child.id());
 
@@ -705,7 +758,7 @@ mod signals {
             silent_relay(),
             &format!("{{enabled: true, work_root: '{}'}}", work_root.display()),
         );
-        let running = Running::spawn(&mut sandbox.worker(&[]));
+        let running = Running::spawn(&mut stub_sbx_worker(&sandbox));
 
         let cwd = cwd_of(running.child.id());
 
@@ -724,8 +777,7 @@ mod signals {
         let sandbox = Sandbox::new("cwd-relative");
         sandbox.write_config(silent_relay(), ENABLED);
         let running = Running::spawn(
-            sandbox
-                .worker(&[])
+            stub_sbx_worker(&sandbox)
                 .env("COYOTE_CONFIG_DIR", "../config")
                 .env("COYOTE_CACHE_DIR", "../tmp/coyote"),
         );
@@ -750,11 +802,11 @@ mod signals {
     fn sigint_leaves_the_lock_free_for_the_next_worker() {
         let sandbox = Sandbox::new("lock-sigint");
         sandbox.write_config(silent_relay(), ENABLED);
-        let first = Running::spawn(&mut sandbox.worker(&[]));
+        let first = Running::spawn(&mut stub_sbx_worker(&sandbox));
         let (status, seen, _) = first.stop(libc::SIGINT);
         assert_eq!(status.code(), Some(0), "{seen:#?}");
 
-        let again = Running::spawn(&mut sandbox.worker(&[]));
+        let again = Running::spawn(&mut stub_sbx_worker(&sandbox));
         let (status, seen, _) = again.stop(libc::SIGTERM);
         assert_eq!(status.code(), Some(0), "{seen:#?}");
     }
@@ -769,7 +821,7 @@ mod signals {
                 let label = label.as_str();
                 let sandbox = Sandbox::new(label);
                 sandbox.write_config(silent_relay(), ENABLED);
-                let mut command = sandbox.worker(&[]);
+                let mut command = stub_sbx_worker(&sandbox);
                 // A launcher that runs the tests as a background job ignores SIGINT, and the
                 // child inherits that until the worker installs its own handler, so a signal
                 // landing before then would be lost rather than end the process.

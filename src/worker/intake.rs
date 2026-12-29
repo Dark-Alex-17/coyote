@@ -18,17 +18,14 @@ use crate::mesh::work::fields::{
 };
 use crate::mesh::work::grant::{Acceptance, WorkGrant, work_acceptance};
 use crate::mesh::work::input::TaskInput;
-use crate::mesh::work::isolation::{Isolation, IsolationKind, WorkSessionKey};
 use crate::mesh::work::profile::{CompiledProfile, ProfileSet, ValidatedParams};
 use crate::mesh::work::queue::{CancelBy, QueueError, WorkQueue};
 use crate::mesh::work::sessions::{OpenedSession, WorkSessions};
 use crate::mesh::work::task::{
     TaskEvent, TaskRecord, TaskState, TerminalOutcome, TerminalReply, terminal_reply_id,
 };
-use crate::utils::fs::create_private_dir_all;
 use crate::worker_run::protocol::WorkerTaskId;
 
-use anyhow::Context;
 use log::{debug, warn};
 use rns_transport::hash::AddressHash;
 use serde_json::{Map, Value};
@@ -76,8 +73,6 @@ impl Envelope {
             .thread
             .clone()
             .unwrap_or_else(|| message.message_id.clone());
-        // The id alphabet has no zero byte, so a box session's key can never be the key a
-        // host session derives from `<thread>\0local`.
         if !is_wire_id(&message.message_id) || !is_wire_id(&thread) {
             return Err(CoreRefusal::IdInvalid);
         }
@@ -261,20 +256,14 @@ impl WorkIntake {
         received_at: SystemTime,
         now: u64,
     ) -> Option<Answer> {
-        let kind = profile.isolation_kind();
-        let placed = self
-            .open_session(envelope, kind, received_at)
-            .and_then(|opened| {
-                let isolation = self.place(&opened.key, kind)?;
-                Ok((opened, isolation))
-            });
-        let confined = placed.as_ref().is_ok_and(|(opened, _)| {
+        let opened = self.open_session(envelope, received_at);
+        let confined = opened.as_ref().is_ok_and(|opened| {
             let area = WorkArea::new(&self.work_root, &envelope.identity, &opened.key);
             profile.confined_paths(params, &area).is_ok()
         });
         let mut queue = self.queue();
-        let (opened, isolation) = match placed {
-            Ok(placed) => placed,
+        let opened = match opened {
+            Ok(opened) => opened,
             Err(err) => {
                 warn!("Work task {task} could not open its session: {err:#}");
                 return finish_failed(&mut queue, task, now);
@@ -296,9 +285,10 @@ impl WorkIntake {
             }
         }
         debug!(
-            "Work task {task} accepted into {} session {} ({isolation:?})",
+            "Work task {task} accepted into {} session {} (box {})",
             opened.flag.as_str(),
-            opened.key.session_name()
+            opened.key.session_name(),
+            opened.key.box_name().as_str()
         );
         Some(Answer::Accepted(AcceptedFields {
             session: opened.flag,
@@ -311,7 +301,6 @@ impl WorkIntake {
     fn open_session(
         &self,
         envelope: &Envelope,
-        kind: IsolationKind,
         now: SystemTime,
     ) -> anyhow::Result<OpenedSession> {
         // The index is read afresh under the lock and written by rename, so a poisoned
@@ -323,26 +312,10 @@ impl WorkIntake {
             &envelope.identity,
             &envelope.destination,
             &envelope.thread,
-            kind,
             now,
         );
         sessions.save()?;
         Ok(opened)
-    }
-
-    /// A host session's local state dir is made here, before the task is accepted, so a
-    /// run never starts without it.
-    fn place(&self, key: &WorkSessionKey, kind: IsolationKind) -> anyhow::Result<Isolation> {
-        match kind {
-            IsolationKind::Box => Ok(Isolation::Box(key.box_name())),
-            IsolationKind::Local => {
-                let dir = key.state_dir(&self.cache_dir);
-                create_private_dir_all(&dir).with_context(|| {
-                    format!("session {} has no local state dir", key.session_name())
-                })?;
-                Ok(Isolation::Local(dir))
-            }
-        }
     }
 
     /// No work grant is asked for: a requester whose grant was taken back may still stop
@@ -549,6 +522,7 @@ mod tests {
     use crate::mesh::work::fields::SessionFlag;
     use crate::mesh::work::grant::{BudgetOverrides, UsdAmount};
     use crate::mesh::work::input::work_inputs_dir;
+    use crate::mesh::work::isolation::WorkSessionKey;
     use crate::mesh::work::queue::work_queue_dir;
     use crate::mesh::work::sessions::work_sessions_path;
     use crate::mesh::work::task::{accepted_reply_id, terminal_reply_id};
@@ -690,7 +664,6 @@ mod tests {
                         &parse_hash(&fixture.requester.identity).unwrap(),
                         &parse_hash(&fixture.requester.destination).unwrap(),
                         thread,
-                        IsolationKind::Box,
                         t_epoch(*at),
                     )
                     .key
@@ -704,12 +677,11 @@ mod tests {
         names
     }
 
-    fn session_key(fixture: &WorkerFixture, thread: &str, kind: IsolationKind) -> WorkSessionKey {
+    fn session_key(fixture: &WorkerFixture, thread: &str) -> WorkSessionKey {
         WorkSessionKey::new(
             &parse_hash(&fixture.requester.identity).unwrap(),
             &parse_hash(&fixture.requester.destination).unwrap(),
             thread,
-            kind,
         )
     }
 
@@ -1221,7 +1193,7 @@ mod tests {
     #[test]
     fn a_path_param_through_a_symlink_in_the_session_is_answered_invalid_params() {
         let fixture = with_path_param();
-        let key = session_key(&fixture, TASK, IsolationKind::Box);
+        let key = session_key(&fixture, TASK);
         let work_root = fixture.config().work_root_in(&fixture.cache_dir());
         let area = WorkArea::new(
             &work_root,
@@ -1387,25 +1359,26 @@ mod tests {
     }
 
     #[test]
-    fn a_thread_switching_isolation_gets_a_fresh_session() {
+    fn a_thread_resumes_its_session_whichever_profile_the_next_task_names() {
         let fixture = fixture().worker(|worker| worker.max_queued_per_identity = 0);
         let intake = intake(&fixture);
         let decision = route(&fixture, &intake, coding(&fixture, TASK));
         assert_accepted(&fixture, decision, TASK, TASK, SessionFlag::Fresh);
 
-        let mut host = fixture.task(
+        let mut other = fixture.task(
             &fixture.requester,
             "t0002abc",
             json!({"profile": HOST_PROFILE}),
         );
-        host.thread = Some(TASK.to_string());
-        let decision = route(&fixture, &intake, host);
-        assert_accepted(&fixture, decision, "t0002abc", TASK, SessionFlag::Fresh);
+        other.thread = Some(TASK.to_string());
+        let decision = route(&fixture, &intake, other);
+        assert_accepted(&fixture, decision, "t0002abc", TASK, SessionFlag::Resumed);
 
-        let mut boxed = coding(&fixture, "t0003abc");
-        boxed.thread = Some(TASK.to_string());
-        let decision = route(&fixture, &intake, boxed);
+        let mut again = coding(&fixture, "t0003abc");
+        again.thread = Some(TASK.to_string());
+        let decision = route(&fixture, &intake, again);
         assert_accepted(&fixture, decision, "t0003abc", TASK, SessionFlag::Resumed);
+        assert_eq!(indexed_sessions(&fixture), 1);
     }
 
     #[test]
@@ -1471,43 +1444,13 @@ mod tests {
     }
 
     #[test]
-    fn a_host_task_is_accepted_with_its_local_state_dir_made() {
-        let fixture = fixture();
-        let task = fixture.task(&fixture.requester, TASK, json!({"profile": HOST_PROFILE}));
-        let decision = route(&fixture, &intake(&fixture), task);
-        assert_accepted(&fixture, decision, TASK, TASK, SessionFlag::Fresh);
-
-        let key = session_key(&fixture, TASK, IsolationKind::Local);
-        let dir = key.state_dir(&fixture.cache_dir());
-        assert!(dir.is_dir(), "{}", dir.display());
-        let leaf = dir.file_name().unwrap().to_str().unwrap();
-        assert_eq!(key.session_name(), format!("w-{leaf}"));
-    }
-
-    #[test]
-    fn a_boxed_task_makes_no_local_state_dir() {
+    fn an_accepted_task_makes_no_state_dir() {
         let fixture = fixture();
         let decision = route(&fixture, &intake(&fixture), coding(&fixture, TASK));
         assert_accepted(&fixture, decision, TASK, TASK, SessionFlag::Fresh);
 
-        let state =
-            session_key(&fixture, TASK, IsolationKind::Local).state_dir(&fixture.cache_dir());
+        let state = session_key(&fixture, TASK).state_dir(&fixture.cache_dir());
         assert!(!state.parent().unwrap().exists());
-    }
-
-    #[test]
-    fn a_local_state_dir_that_cannot_be_made_fails_the_task_before_it_is_accepted() {
-        let fixture = fixture();
-        let state =
-            session_key(&fixture, TASK, IsolationKind::Local).state_dir(&fixture.cache_dir());
-        let blocker = state.parent().unwrap();
-        fs::create_dir_all(blocker.parent().unwrap()).unwrap();
-        fs::write(blocker, "").unwrap();
-
-        let task = fixture.task(&fixture.requester, TASK, json!({"profile": HOST_PROFILE}));
-        let decision = route(&fixture, &intake(&fixture), task);
-        assert_finished(&fixture, decision, TASK, FailureReason::Error.into());
-        assert!(!state.exists());
     }
 
     #[test]

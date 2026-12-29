@@ -202,7 +202,7 @@ fn group_concepts(group: &str) -> Vec<(String, String)> {
             ),
             (
                 "profile",
-                "A kind of task your worker runs, set in mesh.worker.profiles in config.yaml; a sandboxed one runs inside a sandbox.",
+                "A kind of task your worker runs, set in mesh.worker.profiles in config.yaml; every task runs inside a sandbox.",
             ),
             (
                 "inert",

@@ -486,9 +486,13 @@ fn recorded_argv(path: &Path) -> Vec<String> {
 /// The id in the first column of the one row of a `.mesh task list` table whose state
 /// is `accepted`.
 fn accepted_task_id(listed: &str) -> String {
+    // The async `[mesh:work] ... accepted task ...` notice can land in the same
+    // output as the task table, so only table rows count.
     let row = listed
         .lines()
-        .find(|line| line.contains(" accepted "))
+        .find(|line| {
+            line.contains(" accepted ") && !line.trim_start().starts_with("[mesh:work]")
+        })
         .unwrap_or_else(|| panic!("no accepted task: {listed}"));
     let id = row
         .split(|c: char| !(c.is_ascii_alphanumeric() || "_.-".contains(c)))

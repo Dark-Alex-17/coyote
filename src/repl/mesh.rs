@@ -712,7 +712,7 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         usage: ".mesh work profiles",
         flags: &[],
         refused_flags: &[],
-        summary: "List the worker profiles: sandboxed or not, their params, the default and what the card shows",
+        summary: "List the worker profiles: their params, the default and what the card shows",
         note: Some(
             "The card column is what a session you granted work sees of each profile. Profiles change in mesh.worker.profiles in config.yaml.",
         ),
@@ -7800,19 +7800,19 @@ mod tests {
             ),
             (
                 "work",
-                "3460a88b1ec85fef54cd4a25c26bd9503f24a8e9f221c220d6ee872eca28bc0d",
+                "b83fcfe36cd06e0824a59dea86296b9982ef7003c7ef8686d4416024e4803aaa",
             ),
             (
                 "work help",
-                "3460a88b1ec85fef54cd4a25c26bd9503f24a8e9f221c220d6ee872eca28bc0d",
+                "b83fcfe36cd06e0824a59dea86296b9982ef7003c7ef8686d4416024e4803aaa",
             ),
             (
                 "work --help",
-                "3460a88b1ec85fef54cd4a25c26bd9503f24a8e9f221c220d6ee872eca28bc0d",
+                "b83fcfe36cd06e0824a59dea86296b9982ef7003c7ef8686d4416024e4803aaa",
             ),
             (
                 "help work",
-                "3460a88b1ec85fef54cd4a25c26bd9503f24a8e9f221c220d6ee872eca28bc0d",
+                "b83fcfe36cd06e0824a59dea86296b9982ef7003c7ef8686d4416024e4803aaa",
             ),
             (
                 "task",
@@ -8004,7 +8004,7 @@ mod tests {
             ),
             (
                 "work profiles --help",
-                "b204c9886bbb539b9831e576dd265cc818d4208a102d3956f6cb7c6063ddc422",
+                "8d84f8d6cebd056afd7f2e0cc75a791023728b3532946e45811a9fb4f4004381",
             ),
             (
                 "work queue --help",
@@ -9598,16 +9598,14 @@ mod tests {
 
             mod work_verbs {
                 use super::*;
-                use crate::mesh::work::grant::{
-                    ProfileScope, UNSANDBOXED_PROFILE_WARNING, WORK_GRANT_WARNING,
-                };
+                use crate::mesh::work::grant::{ProfileScope, WORK_GRANT_WARNING};
                 use crate::mesh::work::queue::WorkQueue;
                 use crate::mesh::work::task::{TaskRecord, TaskState};
 
-                /// A worker that takes work under a sandboxed and an unsandboxed profile.
+                /// A worker that takes work under two profiles.
                 fn working_mesh() -> MeshConfig {
                     crate::config::Config::load_from_str(
-                        "mesh:\n  worker:\n    enabled: true\n    profiles:\n    - name: coding\n      macro: [\"Code {{r}}\"]\n      params:\n        r: {type: str}\n    - name: shell\n      sandbox: false\n      macro: [\"Run {{r}}\"]\n      params:\n        r: {type: str}\n",
+                        "mesh:\n  worker:\n    enabled: true\n    profiles:\n    - name: coding\n      macro: [\"Code {{r}}\"]\n      params:\n        r: {type: str}\n    - name: shell\n      macro: [\"Run {{r}}\"]\n      params:\n        r: {type: str}\n",
                     )
                     .unwrap()
                     .mesh
@@ -9684,7 +9682,7 @@ mod tests {
 
                 #[test]
                 #[serial]
-                fn a_self_grant_discloses_the_work_warning_and_the_unsandboxed_profile() {
+                fn a_self_grant_discloses_the_work_warning() {
                     let _guard = TestConfigDirGuard::new("repl-mesh-work-self-grant");
                     let _capture = capture::install();
                     let _script = prompt_script::install(&[true]);
@@ -9698,13 +9696,7 @@ mod tests {
                             .await
                             .unwrap();
 
-                        for line in [
-                            WORK_GRANT_WARNING,
-                            UNSANDBOXED_PROFILE_WARNING,
-                            "Covered profiles with sandbox: false: shell.",
-                        ] {
-                            assert!(out.contains(line), "{line}: {out}");
-                        }
+                        assert!(out.contains(WORK_GRANT_WARNING), "{out}");
                         assert_eq!(prompt_script::prompts_asked(), 1);
                         assert_eq!(
                             started.runtime.trust().work_grant(&own).unwrap().profiles,
