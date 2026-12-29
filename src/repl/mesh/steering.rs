@@ -5,6 +5,7 @@ use crate::mesh::capped_peer_text;
 use crate::mesh::message::PEER_LINE_MAX_CHARS;
 use crate::mesh::steering::review::{self, AnsweredBy, ReviewRecord, ReviewStore};
 use crate::mesh::trust::{SteeringAct, SteeringGrant};
+use crate::utils::create_abort_signal;
 
 const MAX_PER_HOUR: &str = "--max-per-hour";
 const THIS_SESSION: &str = "--this-session";
@@ -15,6 +16,13 @@ pub(super) const NO_SESSION_FOR_SETTING: &str = "This REPL runs no session to sa
 /// The `.mesh config show` row of `session_steering_text`, named apart from the
 /// `steering.*` setting rows it sits under.
 pub(super) const SESSION_STEERING_ROW: &str = "steering in this session";
+
+fn said(text: impl Into<NoticeText>) -> CoreOutcome {
+    CoreOutcome {
+        text: text.into(),
+        warnings: Vec::new(),
+    }
+}
 
 /// A steering verb's target, after the `user` or `session` word its usage puts first, and
 /// the flags it read.
@@ -98,32 +106,23 @@ pub(super) fn steering_grant(ctx: &RequestContext, rest: Option<&str>) -> Result
     };
     let store = trust_store(&ctx.app)?;
     let (identity, via) = user_target(ctx, &args.target)?;
-    store.check_steerable(&identity, SteeringAct::Grant)?;
-    let namer = trust_namer(&ctx.app, &store);
-    let user = namer.user(Some(&identity));
-    let default = ctx.app.config.mesh.steering.max_per_hour;
-    let now = SystemTime::now();
-    let bound = bound_text(
-        &SteeringGrant {
-            granted_at: now,
-            max_per_hour: args.max_per_hour,
-        },
-        default,
-    );
-    let replaced = store.steering_grant(&identity);
-    let mut preview = via_session_clause(&namer, &identity, via.as_deref());
-    preview.push_str(&format!(
-        "This lets {user} (user ID {identity}) steer your working model. A proposal from any session of {user}, whatever model drives it and however it was prompted, is put to the model working for you here, which answers it and acts on it without asking you first. Your own instructions to that model are the only limit on what it may agree to. The grant's bound is {bound}."
-    ));
-    if let Some(old) = &replaced {
-        preview.push_str(&format!(
-            " It replaces the grant {user} holds now, made {}, bound {}.",
-            age_text(now, old.granted_at),
-            bound_text(old, default)
-        ));
-    }
-    let preview = out_text_shown(&preview);
-    let question = format!("Let every session of {user} steer your working model?");
+    let ask = steering_grant_confirm(
+        &ctx.app,
+        &store,
+        &identity,
+        via.as_deref(),
+        args.max_per_hour,
+    )?;
+    let Ask { confirm, question } = match ask {
+        Confirmation::Needed(ask) => ask,
+        Confirmation::Settled(lines) => {
+            for line in lines {
+                MeshOutput.say(line);
+            }
+            return Ok(());
+        }
+    };
+    let preview = out_text_shown(&confirm.text().plain());
     let confirmed = match confirm_preview_or_flag(
         ctx.prompter.as_ref(),
         &preview,
@@ -141,31 +140,108 @@ pub(super) fn steering_grant(ctx: &RequestContext, rest: Option<&str>) -> Result
         out_text(NOTHING_CHANGED);
         return Ok(());
     }
-    store.grant_steering(&identity, args.max_per_hour, now)?;
-    let replaces = if replaced.is_some() {
+    let abort = create_abort_signal();
+    let cx = CoreCx {
+        app: &ctx.app,
+        abort: &abort,
+        prompter: ctx.prompter.as_ref(),
+    };
+    say_outcome_always(steering_grant_core(
+        &cx,
+        &identity,
+        args.max_per_hour,
+        model_steering_hint(ctx),
+        Consent::Yes,
+    )?);
+    Ok(())
+}
+
+/// The warning a steering grant to `identity` is put under and the question it asks, or
+/// the refusal when `identity` cannot be granted steering. `via` is the session the user
+/// was named by, which the warning names first.
+pub(crate) fn steering_grant_confirm(
+    app: &AppState,
+    store: &TrustStore,
+    identity: &str,
+    via: Option<&str>,
+    max_per_hour: Option<u32>,
+) -> Result<Confirmation<Ask>> {
+    store.check_steerable(identity, SteeringAct::Grant)?;
+    let namer = trust_namer(app, store);
+    let user = namer.user(Some(identity));
+    let default = app.config.mesh.steering.max_per_hour;
+    let now = SystemTime::now();
+    let bound = bound_text(
+        &SteeringGrant {
+            granted_at: now,
+            max_per_hour,
+        },
+        default,
+    );
+    let mut preview = via_session_clause(&namer, identity, via);
+    preview.push_str(&format!(
+        "This lets {user} (user ID {identity}) steer your working model. A proposal from any session of {user}, whatever model drives it and however it was prompted, is put to the model working for you here, which answers it and acts on it without asking you first. Your own instructions to that model are the only limit on what it may agree to. The grant's bound is {bound}."
+    ));
+    if let Some(old) = store.steering_grant(identity) {
+        preview.push_str(&format!(
+            " It replaces the grant {user} holds now, made {}, bound {}.",
+            age_text(now, old.granted_at),
+            bound_text(&old, default)
+        ));
+    }
+    Ok(Confirmation::Needed(Ask {
+        confirm: Confirm::YesNo(preview.into()),
+        question: format!("Let every session of {user} steer your working model?"),
+    }))
+}
+
+/// Writes the steering grant, replacing one `identity` holds. `model_hint` is the
+/// `model_steering_hint_text` of the model the caller runs, added to the line it reports.
+pub(crate) fn steering_grant_core(
+    cx: &CoreCx<'_>,
+    identity: &str,
+    max_per_hour: Option<u32>,
+    model_hint: Option<String>,
+    _consent: Consent,
+) -> Result<CoreOutcome> {
+    let store = trust_store(cx.app)?;
+    let user = trust_namer(cx.app, &store).user(Some(identity));
+    let now = SystemTime::now();
+    let bound = bound_text(
+        &SteeringGrant {
+            granted_at: now,
+            max_per_hour,
+        },
+        cx.app.config.mesh.steering.max_per_hour,
+    );
+    let replaces = if store.steering_grant(identity).is_some() {
         "; it replaces the grant they held"
     } else {
         ""
     };
+    store.grant_steering(identity, max_per_hour, now)?;
     let mut line = format!(
         "Granted {user} steering, bound {bound}{replaces}. .mesh steering revoke user {identity} takes it back."
     );
-    if !ctx.app.config.mesh.steering.enabled {
+    if !cx.app.config.mesh.steering.enabled {
         line.push_str(
             " (steering is off on this Coyote: set mesh.steering.enabled: true in config.yaml)",
         );
     }
-    if let Some(hint) = model_steering_hint(ctx) {
+    if let Some(hint) = model_hint {
         line.push_str(&format!(" ({hint})"));
     }
-    out_text(&line);
-    Ok(())
+    Ok(said(line))
 }
 
 /// `model: not steering-capable (<model>)` when the current model could not take a steer.
 fn model_steering_hint(ctx: &RequestContext) -> Option<String> {
-    (!ctx.model_can_steer())
-        .then(|| format!("model: not steering-capable ({})", ctx.current_model().id()))
+    model_steering_hint_text(ctx.model_can_steer(), &ctx.current_model().id())
+}
+
+/// `model: not steering-capable (<model_id>)` unless the model can take a steer.
+pub(crate) fn model_steering_hint_text(model_can_steer: bool, model_id: &str) -> Option<String> {
+    (!model_can_steer).then(|| format!("model: not steering-capable ({})", model_id))
 }
 
 /// Takes back the grant alone and says so; the user's exclusions stay for a later grant.
@@ -174,16 +250,31 @@ pub(super) fn steering_revoke(ctx: &RequestContext, rest: Option<&str>) -> Resul
         MeshOutput.usage(GROUP, REVOKE);
         return Ok(());
     };
-    let store = trust_store(&ctx.app)?;
+    // An off mesh is refused before the target is resolved, not after.
+    trust_store(&ctx.app)?;
     let (identity, _) = user_target(ctx, &args.target)?;
-    let held = store.steering_grant(&identity);
-    store.revoke_steering(&identity)?;
-    let user = trust_namer(&ctx.app, &store).user(Some(&identity));
+    let abort = create_abort_signal();
+    let cx = CoreCx {
+        app: &ctx.app,
+        abort: &abort,
+        prompter: ctx.prompter.as_ref(),
+    };
+    say_outcome_always(steering_revoke_core(&cx, &identity)?);
+    Ok(())
+}
+
+/// Takes back the steering grant of `identity`, saying what it was and how many of the
+/// user's exclusions stay.
+pub(crate) fn steering_revoke_core(cx: &CoreCx<'_>, identity: &str) -> Result<CoreOutcome> {
+    let store = trust_store(cx.app)?;
+    let held = store.steering_grant(identity);
+    store.revoke_steering(identity)?;
+    let user = trust_namer(cx.app, &store).user(Some(identity));
     let made = held.map_or_else(String::new, |grant| {
         format!(
             ", made {}, bound {}",
             age_text(SystemTime::now(), grant.granted_at),
-            bound_text(&grant, ctx.app.config.mesh.steering.max_per_hour)
+            bound_text(&grant, cx.app.config.mesh.steering.max_per_hour)
         )
     });
     let mut line = format!(
@@ -192,7 +283,7 @@ pub(super) fn steering_revoke(ctx: &RequestContext, rest: Option<&str>) -> Resul
     let kept = store
         .steering_records()
         .exclusions
-        .get(&identity)
+        .get(identity)
         .map_or(0, |excluded| excluded.len());
     if kept > 0 {
         line.push_str(&format!(
@@ -205,19 +296,27 @@ pub(super) fn steering_revoke(ctx: &RequestContext, rest: Option<&str>) -> Resul
             if kept == 1 { "stays" } else { "stay" }
         ));
     }
-    out_text(&line);
-    Ok(())
+    Ok(said(line))
 }
 
 /// The user a session address belongs to: the proven one, else the one a trust record
 /// binds it to.
-fn user_of_session(ctx: &RequestContext, store: &TrustStore, destination: &str) -> Option<String> {
-    proven_identity_of_session(&ctx.app, destination).or_else(|| {
+fn user_of_session(app: &AppState, store: &TrustStore, destination: &str) -> Option<String> {
+    proven_identity_of_session(app, destination).or_else(|| {
         store
             .records()
             .into_iter()
             .find(|record| record.tier == Tier::Destination && record.hash == destination)
             .and_then(|record| record.identity)
+    })
+}
+
+/// `user_of_session`, or the refusal an exclusion gets for a session of no user you know.
+fn excludable_user(app: &AppState, store: &TrustStore, destination: &str) -> Result<String> {
+    user_of_session(app, store, destination).ok_or_else(|| {
+        anyhow!(
+            "No user you know has the session address {destination}, so it cannot be kept out of steering; .mesh people list shows the users and sessions you know."
+        )
     })
 }
 
@@ -228,49 +327,72 @@ pub(super) fn steering_exclude(ctx: &mut RequestContext, rest: Option<&str>) -> 
         MeshOutput.usage(GROUP, EXCLUDE);
         return Ok(());
     };
-    let store = trust_store(&ctx.app)?;
+    // An off mesh is refused before the target is resolved, not after.
+    trust_store(&ctx.app)?;
     let destination = destination_hash(ctx, &args.target)?;
-    let Some(identity) = user_of_session(ctx, &store, &destination) else {
-        bail!(
-            "No user you know has the session address {destination}, so it cannot be kept out of steering; .mesh people list shows the users and sessions you know."
-        );
+    let outcome = if args.this_session {
+        steering_exclude_this_session(ctx, &destination)?
+    } else {
+        let abort = create_abort_signal();
+        let cx = CoreCx {
+            app: &ctx.app,
+            abort: &abort,
+            prompter: ctx.prompter.as_ref(),
+        };
+        steering_exclude_core(&cx, &destination)?
     };
-    let who = trust_namer(&ctx.app, &store).who(Some(&identity), &destination);
-    let lift = format!(".mesh steering include session {destination} lifts it.");
-    if args.this_session {
-        store.check_steerable(&identity, SteeringAct::Exclude)?;
-        if store.is_excluded(&identity, &destination) {
-            out_text(&format!(
-                "{who} is kept out of steering in every session of yours already, this one included. {NOTHING_CHANGED}"
-            ));
-            return Ok(());
-        }
-        let mut added = false;
-        let saved = ctx.update_session_steering(|steering| {
-            added = steering.excluded.insert(destination.clone());
-        })?;
-        if !saved {
-            bail!(NO_SESSION_TO_SAVE);
-        }
-        out_text(&if added {
+    say_outcome_always(outcome);
+    Ok(())
+}
+
+/// Refuses steering from the session at `destination` in every session of yours, through
+/// the trust list.
+pub(crate) fn steering_exclude_core(cx: &CoreCx<'_>, destination: &str) -> Result<CoreOutcome> {
+    let store = trust_store(cx.app)?;
+    let identity = excludable_user(cx.app, &store, destination)?;
+    let who = trust_namer(cx.app, &store).who(Some(&identity), destination);
+    Ok(said(
+        if store.exclude_destination(&identity, destination)? {
             format!(
-                "Steering from {who} is refused in this session only; the exclusion is saved with the session. {lift}"
+                "Steering from {who} is refused in every session of yours, now and after a restart. .mesh steering include session {destination} lifts it."
             )
         } else {
-            format!("{who} is kept out of steering in this session already. {NOTHING_CHANGED}")
-        });
-        return Ok(());
+            format!(
+                "{who} is kept out of steering in every session of yours already. {NOTHING_CHANGED}"
+            )
+        },
+    ))
+}
+
+/// Refuses steering from the session at `destination` in this session only; the
+/// exclusion lives in the session, which only the context can rewrite.
+pub(crate) fn steering_exclude_this_session(
+    ctx: &mut RequestContext,
+    destination: &str,
+) -> Result<CoreOutcome> {
+    let store = trust_store(&ctx.app)?;
+    let identity = excludable_user(&ctx.app, &store, destination)?;
+    let who = trust_namer(&ctx.app, &store).who(Some(&identity), destination);
+    store.check_steerable(&identity, SteeringAct::Exclude)?;
+    if store.is_excluded(&identity, destination) {
+        return Ok(said(format!(
+            "{who} is kept out of steering in every session of yours already, this one included. {NOTHING_CHANGED}"
+        )));
     }
-    out_text(&if store.exclude_destination(&identity, &destination)? {
+    let mut added = false;
+    let saved = ctx.update_session_steering(|steering| {
+        added = steering.excluded.insert(destination.to_string());
+    })?;
+    if !saved {
+        bail!(NO_SESSION_TO_SAVE);
+    }
+    Ok(said(if added {
         format!(
-            "Steering from {who} is refused in every session of yours, now and after a restart. {lift}"
+            "Steering from {who} is refused in this session only; the exclusion is saved with the session. .mesh steering include session {destination} lifts it."
         )
     } else {
-        format!(
-            "{who} is kept out of steering in every session of yours already. {NOTHING_CHANGED}"
-        )
-    });
-    Ok(())
+        format!("{who} is kept out of steering in this session already. {NOTHING_CHANGED}")
+    }))
 }
 
 /// Lifts the exclusion of a session address from both scopes, whichever user's list
@@ -280,13 +402,26 @@ pub(super) fn steering_include(ctx: &mut RequestContext, rest: Option<&str>) -> 
         MeshOutput.usage(GROUP, INCLUDE);
         return Ok(());
     };
-    let store = trust_store(&ctx.app)?;
+    // An off mesh is refused before the target is resolved, not after.
+    trust_store(&ctx.app)?;
     let destination = destination_hash(ctx, &args.target)?;
-    let is_destination = |excluded: &String| excluded.eq_ignore_ascii_case(&destination);
+    say_outcome_always(steering_include_apply(ctx, &destination)?);
+    Ok(())
+}
+
+/// Lifts the exclusion of `destination` in every session of yours and in this one, and
+/// says which it lifted; the session's half lives in the session, which only the context
+/// can rewrite.
+pub(crate) fn steering_include_apply(
+    ctx: &mut RequestContext,
+    destination: &str,
+) -> Result<CoreOutcome> {
+    let store = trust_store(&ctx.app)?;
+    let is_destination = |excluded: &String| excluded.eq_ignore_ascii_case(destination);
     let mut everywhere = false;
     for (identity, excluded) in store.steering_records().exclusions {
         if excluded.iter().any(is_destination) {
-            everywhere |= store.include_destination(&identity, &destination)?;
+            everywhere |= store.include_destination(&identity, destination)?;
         }
     }
     let here = ctx.session_exclusions().iter().any(is_destination)
@@ -295,13 +430,12 @@ pub(super) fn steering_include(ctx: &mut RequestContext, rest: Option<&str>) -> 
                 .excluded
                 .retain(|excluded| !is_destination(excluded));
         })?;
-    let who = session_who(&ctx.app, &store, &destination);
+    let who = session_who(&ctx.app, &store, destination);
     let lifted = match (everywhere, here) {
         (false, false) => {
-            out_text(&format!(
+            return Ok(said(format!(
                 "{who} is not kept out of steering, in every session of yours or in this one. {NOTHING_CHANGED}"
-            ));
-            return Ok(());
+            )));
         }
         (true, true) => {
             "the exclusion for every session of yours and the one for this session are lifted"
@@ -309,10 +443,9 @@ pub(super) fn steering_include(ctx: &mut RequestContext, rest: Option<&str>) -> 
         (true, false) => "the exclusion for every session of yours is lifted",
         (false, true) => "the exclusion for this session is lifted",
     };
-    out_text(&format!(
+    Ok(said(format!(
         "Steering from {who} is no longer refused: {lifted}."
-    ));
-    Ok(())
+    )))
 }
 
 /// The grants, then the session addresses kept out in every session of yours, then the

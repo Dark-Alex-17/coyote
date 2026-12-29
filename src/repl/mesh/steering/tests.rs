@@ -1,9 +1,16 @@
 use super::*;
+use crate::config::{Session, WorkingMode};
 use crate::function::FunctionDeclaration;
 use crate::mesh::steering::SteerHandle;
 use crate::mesh::steering::review::STEER_REVIEW_RECORD_VERSION;
-use crate::mesh::test_support::{TempDir, fake_hash, t_epoch};
+use crate::mesh::test_support::{
+    StartedRuntime, TempDir, derived_sighting, fake_hash, started_runtime, t_epoch,
+};
+use crate::mesh::trust::TrustOptions;
 use crate::source_scan;
+use crate::testing::TestConfigDirGuard;
+use serial_test::serial;
+use std::collections::BTreeSet;
 use std::path::Path;
 
 fn parsed(rest: &str, verb: &str, reach: &str, flags: &[&str]) -> Result<Option<SteeringArgs>> {
@@ -340,4 +347,232 @@ fn only_the_steering_verbs_write_a_sessions_steering() {
         path.starts_with("src/config/") || path == "src/repl/mesh/steering.rs"
     });
     assert!(callers.is_empty(), "{}", callers.join("\n"));
+}
+
+/// A running node installed in a REPL context, with one heard session of a user the
+/// trust list knows.
+struct SteeringNode {
+    started: StartedRuntime,
+    ctx: RequestContext,
+    abort: AbortSignal,
+    prompter: crate::prompt::ScriptedPrompter,
+    destination: String,
+    identity: String,
+}
+
+impl SteeringNode {
+    async fn start(tag: &str) -> Self {
+        let started = started_runtime(tag).await;
+        let app = AppState::test_with(|config| config.mesh.steering.enabled = true);
+        let ctx = RequestContext::new(app, WorkingMode::Repl);
+        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+        let sighting = derived_sighting(&format!("{tag}-tia"), Some("Tia"));
+        let destination = sighting.destination_hash.clone();
+        let identity = sighting.identity_hash.clone();
+        let now = SystemTime::now();
+        started.runtime.peers().observe(sighting, now);
+        started
+            .runtime
+            .trust()
+            .trust_destination(
+                ctx.app.mesh.as_ref(),
+                &destination,
+                TrustOptions::default(),
+                now,
+            )
+            .unwrap();
+        Self {
+            started,
+            ctx,
+            abort: create_abort_signal(),
+            prompter: crate::prompt::ScriptedPrompter::refusing(),
+            destination,
+            identity,
+        }
+    }
+
+    fn cx(&self) -> CoreCx<'_> {
+        CoreCx {
+            app: &self.ctx.app,
+            abort: &self.abort,
+            prompter: &self.prompter,
+        }
+    }
+
+    fn store(&self) -> Arc<TrustStore> {
+        self.started.runtime.trust()
+    }
+
+    async fn stop(self) {
+        assert!(self.ctx.app.mesh.stop().await.unwrap());
+        self.started.relay_handle.abort();
+    }
+}
+
+fn asked(confirmation: Confirmation<Ask>) -> (String, String) {
+    match confirmation {
+        Confirmation::Needed(Ask { confirm, question }) => (confirm.text().plain(), question),
+        Confirmation::Settled(_) => panic!("a steering grant always asks first"),
+    }
+}
+
+/// The grant asks before it writes and names the grant it would replace; with consent the
+/// core writes the grant and reports it with the model hint it was given.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn grant_core_writes_the_grant_the_confirmation_warned_of() {
+    let _guard = TestConfigDirGuard::new("steering-core-grant");
+    let node = SteeringNode::start("steering-core-grant").await;
+    let store = node.store();
+    let id = node.identity.clone();
+    let cx = node.cx();
+
+    let (preview, question) =
+        asked(steering_grant_confirm(&node.ctx.app, &store, &id, None, Some(3)).unwrap());
+    assert!(preview.contains(&format!("(user ID {id}) steer your working model.")));
+    assert!(!preview.contains("It replaces the grant"), "{preview}");
+    assert!(question.starts_with("Let every session of "), "{question}");
+    assert_eq!(store.steering_grant(&id), None);
+
+    let hint = model_steering_hint_text(false, "openai:chat-model");
+    let outcome = steering_grant_core(&cx, &id, Some(3), hint, Consent::Yes).unwrap();
+    let line = outcome.text.plain();
+    assert!(line.starts_with("Granted "), "{line}");
+    assert!(
+        line.ends_with(&format!(
+            ".mesh steering revoke user {id} takes it back. (model: not steering-capable (openai:chat-model))"
+        )),
+        "{line}"
+    );
+    assert_eq!(
+        store
+            .steering_grant(&id)
+            .and_then(|grant| grant.max_per_hour),
+        Some(3)
+    );
+
+    let (preview, _) =
+        asked(steering_grant_confirm(&node.ctx.app, &store, &id, None, None).unwrap());
+    assert!(preview.contains("It replaces the grant"), "{preview}");
+    let line = steering_grant_core(&cx, &id, None, None, Consent::Yes)
+        .unwrap()
+        .text
+        .plain();
+    assert!(
+        line.contains("; it replaces the grant they held."),
+        "{line}"
+    );
+
+    node.stop().await;
+}
+
+/// A blocked user is refused before anything is asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn grant_confirm_refuses_a_blocked_user() {
+    let _guard = TestConfigDirGuard::new("steering-core-blocked");
+    let node = SteeringNode::start("steering-core-blocked").await;
+    let store = node.store();
+    store
+        .block_identity(
+            node.ctx.app.mesh.as_ref(),
+            &node.identity,
+            None,
+            SystemTime::now(),
+        )
+        .unwrap();
+
+    let Err(err) = steering_grant_confirm(&node.ctx.app, &store, &node.identity, None, None) else {
+        panic!("a blocked user was asked about a grant");
+    };
+    assert!(err.to_string().contains("is blocked"), "{err}");
+    assert_eq!(store.steering_grant(&node.identity), None);
+
+    node.stop().await;
+}
+
+/// Revoking takes the grant back and says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn revoke_core_removes_the_grant() {
+    let _guard = TestConfigDirGuard::new("steering-core-revoke");
+    let node = SteeringNode::start("steering-core-revoke").await;
+    let store = node.store();
+    let cx = node.cx();
+    steering_grant_core(&cx, &node.identity, None, None, Consent::Yes).unwrap();
+
+    let line = steering_revoke_core(&cx, &node.identity)
+        .unwrap()
+        .text
+        .plain();
+    assert!(
+        line.starts_with("Took back the steering grant of "),
+        "{line}"
+    );
+    assert_eq!(store.steering_grant(&node.identity), None);
+
+    node.stop().await;
+}
+
+/// An exclusion for every session of yours lands in the trust list, one for this session
+/// in the session alone, and including lifts both and says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn exclusions_land_in_their_scope_and_include_lifts_both() {
+    let _guard = TestConfigDirGuard::new("steering-core-exclude");
+    let mut node = SteeringNode::start("steering-core-exclude").await;
+    let store = node.store();
+    let (destination, identity) = (node.destination.clone(), node.identity.clone());
+    node.ctx.session = Some(Session::default());
+
+    let line = steering_exclude_this_session(&mut node.ctx, &destination)
+        .unwrap()
+        .text
+        .plain();
+    assert!(line.contains("is refused in this session only;"), "{line}");
+    assert_eq!(
+        node.ctx.session_exclusions(),
+        BTreeSet::from([destination.clone()])
+    );
+    assert!(!store.is_excluded(&identity, &destination));
+
+    let cx = node.cx();
+    let line = steering_exclude_core(&cx, &destination)
+        .unwrap()
+        .text
+        .plain();
+    assert!(
+        line.contains("is refused in every session of yours,"),
+        "{line}"
+    );
+    assert!(store.is_excluded(&identity, &destination));
+    let again = steering_exclude_core(&cx, &destination)
+        .unwrap()
+        .text
+        .plain();
+    assert!(again.ends_with(NOTHING_CHANGED), "{again}");
+
+    let line = steering_include_apply(&mut node.ctx, &destination)
+        .unwrap()
+        .text
+        .plain();
+    assert!(
+        line.ends_with(
+            "the exclusion for every session of yours and the one for this session are lifted."
+        ),
+        "{line}"
+    );
+    assert!(!store.is_excluded(&identity, &destination));
+    assert!(node.ctx.session_exclusions().is_empty());
+
+    node.stop().await;
+}
+
+#[test]
+fn the_model_hint_names_only_a_model_that_cannot_steer() {
+    assert_eq!(
+        model_steering_hint_text(false, "openai:chat-model").as_deref(),
+        Some("model: not steering-capable (openai:chat-model)")
+    );
+    assert_eq!(model_steering_hint_text(true, "openai:chat-model"), None);
 }
