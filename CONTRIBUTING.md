@@ -255,6 +255,14 @@ mesh tape, on free loopback ports and with no interfaces, so nothing from the re
 demo names only, such as `ada`, `ben` or `chloe`. The tape fails if the peer did not finish its steps, and the peer's
 log is leak-scanned like the log of the filmed session.
 
+A tape whose scenario's `peer` object has `"mode": "worker"`, such as `mesh--work-task`, starts a hidden
+`coyote --worker` instead, and that worker runs each task in an sbx box. It needs `sbx` on your `PATH` and signed in
+(`sbx ls` must work), and `COYOTE_SANDBOX_KIT` set to the absolute path of a dev kit built from your tree, as described
+above, so the box runs the same code as the release binary. The worker reaches sbx through a wrapper in
+`/tmp/demo/bin` that puts back your `HOME` and `TMPDIR`. The demo model listens on `0.0.0.0` for such a tape, because a
+box reaches the host only as `host.docker.internal`. Afterwards the script removes the `coyote-work-*` boxes the tape
+created and leaves every other box alone; the tape fails if `sbx ls` still lists one of them.
+
 A tape's name picks where its images go. A tape named `<area>--<name>`, such as `agents--sql`, shows a feature of another
 wiki page, so its files land next to that page's REPL images as `images/<area>/tui-<file>`. `<area>` is the image
 folder, not the page name: `agents--todo-system` is shown on the TODO System page, and `sessions--sessions` on both the

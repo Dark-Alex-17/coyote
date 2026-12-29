@@ -1,5 +1,5 @@
 {
-  "note": "The filmed session grants its own user work, while hidden, and the hidden worker starts once it shows Granted. The session sends the worker a task; the worker's run uses the demo model, which writes notes.md with a tool after a pause, so the task shows accepted before it is answered with that file. The macro is a fixed prompt because the config loader reads a {{prompt}} placeholder as a vault secret.",
+  "note": "The filmed session grants its own user work, while hidden, and the hidden worker starts once it shows Granted. The session sends the worker a task; the worker creates an sbx box for it, and the run in that box uses the demo model, which writes notes.md with a tool, so the task shows accepted before it is answered with that file. The box takes long enough to start that the reply needs only a short delay. The macro is a fixed prompt because the config loader reads a {{prompt}} placeholder as a vault secret.",
   "config": "save_session: false\nenabled_tools:\n  - write_notes\n",
   "mesh": {
     "worker": {
@@ -17,7 +17,7 @@
   "replies": [
     {
       "match": "release notes for the next version",
-      "delay_ms": 8000,
+      "delay_ms": 1000,
       "tool_calls": [
         {
           "name": "write_notes",

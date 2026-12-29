@@ -48,7 +48,10 @@ Type ".mesh task list"
 Sleep 500ms
 Enter
 Wait+Screen /you \/ worker \S \S+\s+\S accepted/
-Sleep 9s
+# The worker creates a box for the task's session before its run starts, so
+# this waits for the toast of the answer rather than a fixed time.
+Wait+Screen@4m /Answered task/
+Sleep 1s
 Type ".mesh task list"
 Sleep 500ms
 Enter
