@@ -455,7 +455,6 @@ fn a_failed_fetch_with_a_reply_code_waiting_warns_and_without_one_does_not() {
     let rows = fs::read_to_string(mesh_dir(&pending).join("connects.jsonl")).unwrap_or_default();
     exit_clean(&mut session);
 
-    eprintln!("--- without\n{without}\n--- with\n{with}\n--- rows\n{rows}");
     assert!(!with.contains("Fetched"), "{with}");
     assert!(!without.contains("reply code"), "{without}");
     let warning = with

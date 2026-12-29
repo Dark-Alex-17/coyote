@@ -9605,6 +9605,76 @@ mod with_a_node {
             stop(live).await;
         }
 
+        /// Answers `not_shared` to every `/fetch`: a refusal the session answered.
+        struct NotSharedFetch;
+
+        #[async_trait]
+        impl Handler for NotSharedFetch {
+            async fn handle(&self, _request: AdmittedRequest) -> Reply {
+                Reply::Value(rmpv::Value::Map(vec![
+                    (rmpv::Value::from("v"), rmpv::Value::from(1u64)),
+                    (rmpv::Value::from("status"), rmpv::Value::from("not_shared")),
+                ]))
+            }
+        }
+
+        /// An answered "not shared" proves the session heard this one: the answer clears
+        /// the row, and no warning comes with the refusal.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn an_answered_not_shared_fetch_does_not_warn_and_clears_the_row() {
+            let mut live = trusted_stub("mesh-tool-reply-code-fetch-not-shared").await;
+            live.stub.serve(FETCH_PATH, Arc::new(NotSharedFetch));
+            hold_reply_code(&live);
+            let args = json!({"peer": live.to, "path": SHARED_PATH});
+            let result = call(&mut live, "fetch", &args).await;
+            assert_eq!(result["status"], "not_shared", "{result}");
+            assert!(result.get("warning").is_none(), "{result}");
+            let rows = ConnectStore::new(live.started.runtime.cache_dir())
+                .list()
+                .unwrap();
+            assert!(
+                rows.iter().all(|row| row.destination != live.to),
+                "the answer left the row: {rows:?}"
+            );
+            stop(live).await;
+        }
+
+        /// A spent one-time attachment is refused from this node's own records without
+        /// asking the session, so it says nothing of a reply code still waiting.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn a_spent_attachment_refusal_does_not_warn_though_the_reply_code_waits() {
+            let mut live = trusted_stub("mesh-tool-reply-code-fetch-spent").await;
+            live.stub.serve(FETCH_PATH, Arc::new(NotSharedFetch));
+            let runtime = live.started.runtime.clone();
+            let to = live.to.clone();
+            runtime.memory().remember_reference(
+                &to,
+                &live.stub.identity_hex(),
+                "0123456789abcdef0123456789abcdef",
+                SHARED_PATH,
+            );
+            runtime.memory().mark_fetched(
+                &to,
+                SHARED_PATH,
+                &PathBuf::from("/nonexistent/coyote-inbox/plan.md"),
+            );
+            hold_reply_code(&live);
+            let args = json!({"peer": to, "path": SHARED_PATH});
+            let result = call(&mut live, "fetch", &args).await;
+            assert_eq!(result["reason"], "already_fetched", "{result}");
+            assert_eq!(result["answered_from"], "local_claims", "{result}");
+            assert!(result.get("warning").is_none(), "{result}");
+            let rows = ConnectStore::new(runtime.cache_dir()).list().unwrap();
+            assert_eq!(
+                rows.iter().filter(|row| row.destination == to).count(),
+                1,
+                "a local refusal spent the row: {rows:?}"
+            );
+            stop(live).await;
+        }
+
         /// No route answers for this session, so the fetch fails before any request goes out.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         #[serial]
@@ -9631,7 +9701,8 @@ mod with_a_node {
             let args = json!({"peer": to, "path": SHARED_PATH});
 
             let without = handle_mesh_tool(&mut ctx, &fetch, &args).await.unwrap();
-            ConnectStore::new(started.runtime.cache_dir())
+            let store = ConnectStore::new(started.runtime.cache_dir());
+            store
                 .record(ConnectRecord {
                     version: CONNECT_RECORD_VERSION,
                     destination: to.clone(),
@@ -9650,6 +9721,12 @@ mod with_a_node {
                 with["warning"],
                 warning_for(&started.runtime, &to).as_str(),
                 "{with}"
+            );
+            let rows = store.list().unwrap();
+            assert_eq!(
+                rows.iter().filter(|row| row.destination == to).count(),
+                1,
+                "a failed fetch spent the row: {rows:?}"
             );
 
             assert!(ctx.app.mesh.stop().await.unwrap());

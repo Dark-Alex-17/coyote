@@ -16261,6 +16261,76 @@ mod tests {
                         started.relay_handle.abort();
                     });
                 }
+
+                /// A spent one-time attachment is refused from this node's own records
+                /// before any route is asked for, so it says nothing of a reply code still
+                /// waiting and leaves that row in place.
+                #[test]
+                #[serial]
+                fn a_spent_attachment_refusal_never_warns_about_the_reply_code() {
+                    use crate::mesh::connects::{
+                        CONNECT_RECORD_VERSION, ConnectRecord, ConnectStore,
+                    };
+
+                    let _guard = TestConfigDirGuard::new("repl-mesh-fetch-spent-pending");
+                    let _capture = capture::install();
+                    run_async(async {
+                        let started = started_runtime("repl-mesh-fetch-spent-pending").await;
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                        let runtime = started.runtime.clone();
+                        let now = SystemTime::now();
+                        let (destination, identity) = heard_peer(&runtime, "Tia", now);
+                        runtime
+                            .trust()
+                            .trust_destination(
+                                ctx.app.mesh.as_ref(),
+                                &destination,
+                                TrustOptions::default(),
+                                now,
+                            )
+                            .unwrap();
+                        let memory = runtime.memory();
+                        memory.remember_reference(&destination, &identity, "m-1", "docs/a.md");
+                        memory.mark_fetched(
+                            &destination,
+                            "docs/a.md",
+                            &PathBuf::from("/nonexistent/coyote-inbox/docs/a.md"),
+                        );
+                        let store = ConnectStore::new(runtime.cache_dir());
+                        store
+                            .record(ConnectRecord {
+                                version: CONNECT_RECORD_VERSION,
+                                destination: destination.clone(),
+                                identity: Some(identity),
+                                scope: InviteScope::Session,
+                                created: Rfc3339::at(SystemTime::now()),
+                            })
+                            .unwrap();
+
+                        let line = format!(".mesh files fetch {destination} docs/a.md");
+                        let err = refusal(&mut ctx, &line).await;
+                        assert!(err.contains("was a one-time attachment from"), "{err}");
+                        assert!(
+                            !stderr_lines()
+                                .iter()
+                                .any(|shown| shown.contains("has not accepted your reply code yet")),
+                            "{:?}",
+                            stderr_lines()
+                        );
+                        let rows = store.list().unwrap();
+                        assert_eq!(
+                            rows.iter()
+                                .filter(|row| row.destination == destination)
+                                .count(),
+                            1,
+                            "a local refusal spent the row: {rows:?}"
+                        );
+
+                        assert!(ctx.app.mesh.stop().await.unwrap());
+                        started.relay_handle.abort();
+                    });
+                }
             }
 
             /// `.mesh files request` to a trusted peer nothing on the network can route to
@@ -16550,12 +16620,14 @@ mod tests {
             /// wait at once with the verb's own interrupted line, the same way it ends the
             /// request that would have followed: no refusal, no error, and the user never
             /// sits out the full path-request bound. All four verbs that link to one peer
-            /// behave alike.
+            /// behave alike, and none warns of a reply code still waiting, which stays on
+            /// record.
             #[test]
             #[serial]
             fn ctrl_c_during_the_route_wait_ends_status_knock_fetch_and_request_without_a_refusal()
             {
                 use crate::mesh::PATH_REQUEST_TIMEOUT;
+                use crate::mesh::connects::{CONNECT_RECORD_VERSION, ConnectRecord, ConnectStore};
                 use crate::mesh::hex_lower;
                 use crate::mesh::session_destination_name;
                 use crate::mesh::test_support::PeerSighting;
@@ -16593,6 +16665,16 @@ mod tests {
                         .runtime
                         .trust()
                         .trust_destination(slot, &trusted, TrustOptions::default(), now)
+                        .unwrap();
+                    let store = ConnectStore::new(started.runtime.cache_dir());
+                    store
+                        .record(ConnectRecord {
+                            version: CONNECT_RECORD_VERSION,
+                            destination: trusted.clone(),
+                            identity: Some(announced.desc.identity.address_hash.to_hex_string()),
+                            scope: InviteScope::Session,
+                            created: Rfc3339::at(now),
+                        })
                         .unwrap();
 
                     let press_after = Duration::from_millis(600);
@@ -16661,7 +16743,17 @@ mod tests {
                                 .any(|shown| shown.contains("could not be reached")),
                             "{line}: an interrupted wait is not reported as a refusal: {err:?}"
                         );
+                        assert!(
+                            !err.iter()
+                                .any(|shown| shown.contains("has not accepted your reply code yet")),
+                            "{line}: an interrupt is not a failure to warn on: {err:?}"
+                        );
                     }
+                    let rows = store.list().unwrap();
+                    assert!(
+                        rows.iter().any(|row| row.destination == trusted),
+                        "an interrupt spent the row: {rows:?}"
+                    );
                     assert!(
                         ctx.app.mesh.correlations().list().is_empty(),
                         "a request interrupted before its route opens no correlation: {:?}",
@@ -45306,6 +45398,116 @@ mod tests {
                         fx.queue("ok", ok_reply(b"# a\n"));
                         out_of(&mut fx.ctx, &line).await.unwrap();
                         assert!(stderr_lines().is_empty(), "{:?}", stderr_lines());
+                        fx.stop().await;
+                    });
+                }
+
+                /// An answered "not shared" is a refusal the session heard, so a reply
+                /// code on record is cleared by it and never warned of.
+                #[test]
+                #[serial]
+                fn an_answered_not_shared_fetch_never_warns_about_the_reply_code() {
+                    use crate::mesh::connects::{
+                        CONNECT_RECORD_VERSION, ConnectRecord, ConnectStore,
+                    };
+
+                    let _guard = TestConfigDirGuard::new("repl-mesh-fetch-not-shared-pending");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install(&[]);
+                    run_async(async {
+                        let mut fx =
+                            FetchFixture::new("repl-mesh-fetch-not-shared-pending", true).await;
+                        let to = fx.stub.destination_hex();
+                        let line = format!(".mesh files fetch {to} docs/a.md");
+                        let store = ConnectStore::new(fx.started.runtime.cache_dir());
+                        store
+                            .record(ConnectRecord {
+                                version: CONNECT_RECORD_VERSION,
+                                destination: to.clone(),
+                                identity: Some(fx.stub.identity_hex()),
+                                scope: InviteScope::Session,
+                                created: Rfc3339::at(SystemTime::now()),
+                            })
+                            .unwrap();
+                        fx.queue("not_shared", vec![]);
+                        let err = refusal(&mut fx.ctx, &line).await;
+                        assert!(err.contains("did not serve `docs/a.md`"), "{err}");
+                        assert!(stderr_lines().is_empty(), "{:?}", stderr_lines());
+                        let rows = store.list().unwrap();
+                        assert!(
+                            rows.iter().all(|row| row.destination != to),
+                            "the answer left the row: {rows:?}"
+                        );
+                        fx.stop().await;
+                    });
+                }
+
+                /// Holds every `/fetch` unanswered, so only an interrupt ends the wait.
+                struct SilentFetch;
+
+                #[async_trait::async_trait]
+                impl crate::mesh::test_support::Handler for SilentFetch {
+                    async fn handle(
+                        &self,
+                        _request: crate::mesh::test_support::AdmittedRequest,
+                    ) -> crate::mesh::test_support::Reply {
+                        std::future::pending().await
+                    }
+                }
+
+                /// Ctrl-C pressed while the open link waits for the fetch's answer ends it
+                /// with the interrupted line; that is not a failure, so a reply code still
+                /// waiting is neither warned of nor spent.
+                #[test]
+                #[serial]
+                fn ctrl_c_during_the_fetch_never_warns_about_the_reply_code() {
+                    use crate::mesh::connects::{
+                        CONNECT_RECORD_VERSION, ConnectRecord, ConnectStore,
+                    };
+                    use crate::utils::create_abort_signal;
+
+                    let _guard = TestConfigDirGuard::new("repl-mesh-fetch-ctrl-c-pending");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install(&[]);
+                    run_async(async {
+                        let mut fx =
+                            FetchFixture::new("repl-mesh-fetch-ctrl-c-pending", false).await;
+                        fx.stub.serve(FETCH_PATH, Arc::new(SilentFetch));
+                        let to = fx.stub.destination_hex();
+                        let store = ConnectStore::new(fx.started.runtime.cache_dir());
+                        store
+                            .record(ConnectRecord {
+                                version: CONNECT_RECORD_VERSION,
+                                destination: to.clone(),
+                                identity: Some(fx.stub.identity_hex()),
+                                scope: InviteScope::Session,
+                                created: Rfc3339::at(SystemTime::now()),
+                            })
+                            .unwrap();
+                        let fetching = fx.fetching("docs/a.md");
+                        let signal = create_abort_signal();
+                        let pressed = signal.clone();
+                        tokio::spawn(async move {
+                            while !stdout_lines().contains(&fetching) {
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                            }
+                            pressed.set_ctrlc();
+                        });
+                        let line = format!(".mesh files fetch {to} docs/a.md");
+                        let outcome = Box::pin(run_repl_command(&mut fx.ctx, signal, &line)).await;
+                        assert!(outcome.is_ok(), "{outcome:?}");
+                        assert!(
+                            stdout_lines().iter().any(|shown| shown
+                                == "Fetch of `docs/a.md` interrupted; nothing was staged."),
+                            "{:?}",
+                            stdout_lines()
+                        );
+                        assert!(stderr_lines().is_empty(), "{:?}", stderr_lines());
+                        let rows = store.list().unwrap();
+                        assert!(
+                            rows.iter().any(|row| row.destination == to),
+                            "an interrupt spent the row: {rows:?}"
+                        );
                         fx.stop().await;
                     });
                 }
