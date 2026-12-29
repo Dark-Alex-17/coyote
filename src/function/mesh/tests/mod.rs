@@ -9494,9 +9494,13 @@ mod with_a_node {
         }
 
         fn waiting_warning(live: &TrustedStub) -> String {
+            warning_for(&live.started.runtime, &live.to)
+        }
+
+        fn warning_for(runtime: &MeshRuntime, to: &str) -> String {
             format!(
                 "{} has not accepted your reply code yet, so they cannot hear you and this will not reach them. Send them the reply code again: `.mesh connect <code>` with their invite code shows it again.",
-                live.started.runtime.who_at(&live.to)
+                runtime.who_at(to)
             )
         }
 
@@ -9599,6 +9603,57 @@ mod with_a_node {
             assert_eq!(result["status"], "error", "{result}");
             assert!(result.get("warning").is_none(), "{result}");
             stop(live).await;
+        }
+
+        /// No route answers for this session, so the fetch fails before any request goes out.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn an_unrouted_fetch_warns_only_while_the_reply_code_waits() {
+            let _guard = TestConfigDirGuard::new("mesh-tool-reply-code-fetch-unrouted");
+            let started = started_runtime("mesh-tool-reply-code-fetch-unrouted").await;
+            let mut ctx = plain_ctx();
+            ctx.app.mesh.install(started.runtime.clone()).unwrap();
+            let silent = derived_sighting("fetch-unrouted", None);
+            let to = silent.destination_hash.clone();
+            let identity = silent.identity_hash.clone();
+            started.runtime.peers().observe(silent, SystemTime::now());
+            started
+                .runtime
+                .trust()
+                .trust_destination(
+                    ctx.app.mesh.as_ref(),
+                    &to,
+                    TrustOptions::default(),
+                    SystemTime::now(),
+                )
+                .unwrap();
+            let fetch = format!("{MESH_FUNCTION_PREFIX}fetch");
+            let args = json!({"peer": to, "path": SHARED_PATH});
+
+            let without = handle_mesh_tool(&mut ctx, &fetch, &args).await.unwrap();
+            ConnectStore::new(started.runtime.cache_dir())
+                .record(ConnectRecord {
+                    version: CONNECT_RECORD_VERSION,
+                    destination: to.clone(),
+                    identity: Some(identity),
+                    scope: InviteScope::Session,
+                    created: Rfc3339::at(SystemTime::now()),
+                })
+                .unwrap();
+            let with = handle_mesh_tool(&mut ctx, &fetch, &args).await.unwrap();
+
+            for result in [&without, &with] {
+                assert_eq!(result["kind"], "unknown_destination", "{result}");
+            }
+            assert!(without.get("warning").is_none(), "{without}");
+            assert_eq!(
+                with["warning"],
+                warning_for(&started.runtime, &to).as_str(),
+                "{with}"
+            );
+
+            assert!(ctx.app.mesh.stop().await.unwrap());
+            started.relay_handle.abort();
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

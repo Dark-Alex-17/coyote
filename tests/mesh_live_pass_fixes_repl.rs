@@ -13,6 +13,8 @@
 //!   minute"; with no row there is no such check.
 //! - `.mesh setup` refuses a `mesh: {...}` flow mapping before its first question.
 //! - The overview's connection line names the mesh service's address once.
+//! - A fetch that gets no answer while a reply code waits for that session warns once
+//!   that the session has not accepted it, and leaves the row on file.
 //!
 //! No live mesh service is needed: the node joins through a loopback listener this test
 //! owns, held silent. Seen sessions and pending connections are planted in the cache
@@ -111,26 +113,6 @@ fn exit_clean(session: &mut Target) {
     let _ = session.get_process().wait();
 }
 
-fn strip_escapes(text: &str) -> String {
-    let mut out = String::new();
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            if chars.peek() == Some(&'[') {
-                chars.next();
-                for n in chars.by_ref() {
-                    if n.is_ascii_alphabetic() {
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-        out.push(c);
-    }
-    out
-}
-
 /// Sends `line` and returns the plain text printed up to the next prompt, without the
 /// echo and without the prompt.
 fn run(session: &mut Target, line: &str) -> String {
@@ -146,7 +128,7 @@ fn run(session: &mut Target, line: &str) -> String {
         let prompt_seen = captures.get(0).unwrap_or_default() != CURSOR_POSITION_QUERY_BYTES;
         seen.extend_from_slice(&involved);
         if prompt_seen && asked {
-            let text = strip_escapes(&utf8_text(&seen).replace('\r', ""));
+            let text = utf8_text(&seen).replace('\r', "");
             let mut lines: Vec<&str> = text.lines().collect();
             if !lines.is_empty() {
                 lines.remove(0);
@@ -196,13 +178,7 @@ const PROTOCOL: u16 = 1;
 
 /// Plants a pending connection to `PEER`, as `.mesh connect` files one.
 fn plant_pending_connection(probe: &Probe) {
-    let created = {
-        let out = std::process::Command::new("date")
-            .args(["-u", "+%Y-%m-%dT%H:%M:%SZ"])
-            .output()
-            .unwrap();
-        String::from_utf8(out.stdout).unwrap().trim().to_string()
-    };
+    let created = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ");
     let path = mesh_dir(probe).join("connects.jsonl");
     fs::write(
         &path,
@@ -218,10 +194,7 @@ fn plant_pending_connection(probe: &Probe) {
 /// Turns the mesh off at the prompt and returns what it printed.
 fn mesh_off(session: &mut Target) -> String {
     session.send(".mesh off --yes\r").unwrap();
-    let text = strip_escapes(&wait_for_text(
-        session,
-        r"it stays off for the rest of this run",
-    ));
+    let text = wait_for_text(session, r"it stays off for the rest of this run");
     wait_for(session, SESSION_PROMPT);
     text
 }
@@ -253,7 +226,7 @@ fn a_two_hour_invite_lists_in_2h_and_the_fresh_preview_counts_open_invites() {
     let off = mesh_off(&mut session);
 
     session.send(".mesh on --fresh\r").unwrap();
-    let preview = strip_escapes(&utf8_text(&wait_for(&mut session, r"\(y/N\)")));
+    let preview = utf8_text(&wait_for(&mut session, r"\(y/N\)"));
     session.send("n\r").unwrap();
     wait_for(&mut session, SESSION_PROMPT);
 
@@ -262,7 +235,7 @@ fn a_two_hour_invite_lists_in_2h_and_the_fresh_preview_counts_open_invites() {
     let cancel_a = run(&mut session, &format!(".mesh invite cancel {code_two}"));
     let cancel_b = run(&mut session, &format!(".mesh invite cancel {code_other}"));
     session.send(".mesh on --fresh\r").unwrap();
-    let preview_none = strip_escapes(&utf8_text(&wait_for(&mut session, r"\(y/N\)")));
+    let preview_none = utf8_text(&wait_for(&mut session, r"\(y/N\)"));
     session.send("n\r").unwrap();
     wait_for(&mut session, SESSION_PROMPT);
     exit_clean(&mut session);
@@ -399,4 +372,101 @@ fn the_overview_connection_line_names_the_address_once() {
     let address = format!("127.0.0.1:{port}");
     assert_eq!(line.matches(&address).count(), 1, "{line}");
     assert!(!overview.contains("sessions on this network"), "{overview}");
+}
+
+/// The sentence a contact verb adds while a reply code waits for the session.
+const REPLY_CODE_WARNING_TAIL: &str = " has not accepted your reply code yet, so they cannot hear you and this will not reach them. Send them the reply code again: `.mesh connect <code>` with their invite code shows it again.";
+
+/// This Coyote's mesh name hash, as the seen-session table records it.
+const NAME_HASH: &str = "ea4f596696414cef9e38";
+
+/// A seen session whose address derives from its user ID, so it can be trusted offline.
+/// Returns its session address.
+fn plant_verifiable_peer(probe: &Probe) -> String {
+    use sha2::{Digest, Sha256};
+    let user = "5c0ffee0123456789abcdef012345678";
+    let bytes = |text: &str| -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+            .collect()
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(bytes(NAME_HASH));
+    hasher.update(bytes(user));
+    let session: String = hasher.finalize()[..16]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let at = now_secs() - 60;
+    let row = format!(
+        r#"{{"destination_hash":"{session}","identity_hash":"{user}","name_hash":"{NAME_HASH}","public_key":null,"display_name":null,"protocol_version":1,"compatibility":"compatible","first_seen":{{"secs_since_epoch":{at},"nanos_since_epoch":0}},"last_seen":{{"secs_since_epoch":{at},"nanos_since_epoch":0}}}}"#
+    );
+    let path = mesh_dir(probe).join("peers.json");
+    fs::write(&path, format!(r#"{{"version":2,"peers":[{row}]}}"#)).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    session
+}
+
+/// Files a pending connection to `session`, as `.mesh connect` does.
+fn plant_pending_connection_to(probe: &Probe, session: &str) {
+    let created = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ");
+    let path = mesh_dir(probe).join("connects.jsonl");
+    fs::write(
+        &path,
+        format!(
+            "{{\"version\":1,\"destination\":\"{session}\",\"identity\":null,\"scope\":\"session\",\"created\":\"{created}\"}}\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+/// Trusts a planted seen session at the prompt.
+fn trust_peer(session: &mut Target, peer: &str) {
+    let out = run(session, &format!(".mesh access trust session {peer} --yes"));
+    assert!(out.contains("Trusted"), "{out}");
+}
+
+/// A fetch that gets no answer while a reply code waits for that session says the
+/// session has not accepted the reply code; with no row on file it says nothing of it.
+#[test]
+fn a_failed_fetch_with_a_reply_code_waiting_warns_and_without_one_does_not() {
+    let (plain, _) = probe_with("fetch-no-row", &block_style(true));
+    let peer = plant_verifiable_peer(&plain);
+    let mut session = start(&plain, true);
+    trust_peer(&mut session, &peer);
+    let without = run(
+        &mut session,
+        &format!(".mesh files fetch {} src/a.rs", &peer[..8]),
+    );
+    exit_clean(&mut session);
+
+    let (pending, _) = probe_with("fetch-row", &block_style(true));
+    plant_verifiable_peer(&pending);
+    let mut session = start(&pending, true);
+    trust_peer(&mut session, &peer);
+    // Filed after the trust, as `.mesh connect` trusts first and then files the row.
+    plant_pending_connection_to(&pending, &peer);
+    let with = run(
+        &mut session,
+        &format!(".mesh files fetch {} src/a.rs", &peer[..8]),
+    );
+    let rows = fs::read_to_string(mesh_dir(&pending).join("connects.jsonl")).unwrap_or_default();
+    exit_clean(&mut session);
+
+    eprintln!("--- without\n{without}\n--- with\n{with}\n--- rows\n{rows}");
+    assert!(!with.contains("Fetched"), "{with}");
+    assert!(!without.contains("reply code"), "{without}");
+    let warning = with
+        .lines()
+        .find(|l| l.ends_with(REPLY_CODE_WARNING_TAIL))
+        .unwrap_or_else(|| panic!("no reply-code warning:\n{with}"));
+    assert!(warning.contains(&peer[..8]), "{warning}");
+    assert_eq!(
+        with.matches(REPLY_CODE_WARNING_TAIL).count(),
+        1,
+        "the warning repeats:\n{with}"
+    );
+    assert!(rows.contains(&peer), "a failed fetch spent the row: {rows}");
 }

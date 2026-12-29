@@ -1268,33 +1268,37 @@ pub(super) async fn handle_fetch(runtime: &MeshRuntime, args: &Value) -> Result<
         naming.name(&mut result, identity.as_deref(), &destination);
         return Ok(result);
     }
-    let route = match resolved_destination(runtime, &destination, first_contact).await {
-        Ok(route) => route,
-        Err(refusal) => return Ok(refusal),
-    };
-    let outcome = runtime.fetch_file(route, path, if_sha256).await;
-    let failed = outcome.is_err();
-    let peer = &record.destination_hash;
-    if let Err(err) = &outcome {
-        debug!(
-            "Mesh tool fetch from {} failed: {}",
-            short(peer),
-            redact_hashes(&err.log_text())
-        );
-    }
-    let reason = match outcome {
-        Ok(Fetched::NotShared) => not_shared_reason(
-            runtime.memory(),
-            peer,
-            &record.identity_hash,
-            path,
-            SystemTime::now(),
-        ),
-        _ => NotSharedReason::Unknown,
-    };
-    let mut result = fetch_result(peer, &who, path, outcome, &reason).await;
-    naming.name(&mut result, identity.as_deref(), peer);
-    // Only a fetch that failed warns; one that came back has already cleared the row.
+    let (mut result, failed) =
+        match resolved_destination(runtime, &destination, first_contact).await {
+            Err(refusal) => (refusal, true),
+            Ok(route) => {
+                let outcome = runtime.fetch_file(route, path, if_sha256).await;
+                let failed = outcome.is_err();
+                let peer = &record.destination_hash;
+                if let Err(err) = &outcome {
+                    debug!(
+                        "Mesh tool fetch from {} failed: {}",
+                        short(peer),
+                        redact_hashes(&err.log_text())
+                    );
+                }
+                let reason = match outcome {
+                    Ok(Fetched::NotShared) => not_shared_reason(
+                        runtime.memory(),
+                        peer,
+                        &record.identity_hash,
+                        path,
+                        SystemTime::now(),
+                    ),
+                    _ => NotSharedReason::Unknown,
+                };
+                let mut result = fetch_result(peer, &who, path, outcome, &reason).await;
+                naming.name(&mut result, identity.as_deref(), peer);
+                (result, failed)
+            }
+        };
+    // Only a fetch that found no route or failed warns; one that came back has already
+    // cleared the row.
     if failed
         && let Some(warning) =
             reply_code_warning(runtime, &naming, identity.as_deref(), &destination)

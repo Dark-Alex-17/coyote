@@ -16201,6 +16201,66 @@ mod tests {
                         started.relay_handle.abort();
                     });
                 }
+
+                /// A `.mesh files fetch` that gets no route never reaches the session, so
+                /// a reply code still waiting for it is warned of beside the refusal; with
+                /// none waiting the refusal comes alone.
+                #[test]
+                #[serial]
+                fn fetch_no_answer_warns_only_while_the_reply_code_waits() {
+                    use crate::mesh::connects::{
+                        CONNECT_RECORD_VERSION, ConnectRecord, ConnectStore,
+                    };
+
+                    let _guard = TestConfigDirGuard::new("repl-mesh-fetch-no-route-pending");
+                    let _capture = capture::install();
+                    run_async(async {
+                        let started = started_runtime("repl-mesh-fetch-no-route-pending").await;
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                        let runtime = started.runtime.clone();
+                        let now = SystemTime::now();
+                        let (destination, identity) = heard_peer(&runtime, "Tia", now);
+                        runtime
+                            .trust()
+                            .trust_destination(
+                                ctx.app.mesh.as_ref(),
+                                &destination,
+                                TrustOptions::default(),
+                                now,
+                            )
+                            .unwrap();
+                        let line = format!(".mesh files fetch {destination} docs/a.md");
+                        let warning = format!(
+                            "{} has not accepted your reply code yet, so they cannot hear you and this will not reach them. Send them the reply code again: `.mesh connect <code>` with their invite code shows it again.",
+                            with_hash(&runtime.who_at(&destination).to_string(), &destination)
+                        );
+
+                        let err = refusal(&mut ctx, &line).await;
+                        assert!(err.contains("could not be reached"), "{err}");
+                        assert!(!stderr_lines().contains(&warning), "{:?}", stderr_lines());
+
+                        ConnectStore::new(runtime.cache_dir())
+                            .record(ConnectRecord {
+                                version: CONNECT_RECORD_VERSION,
+                                destination: destination.clone(),
+                                identity: Some(identity),
+                                scope: InviteScope::Session,
+                                created: Rfc3339::at(SystemTime::now()),
+                            })
+                            .unwrap();
+                        let err = refusal(&mut ctx, &line).await;
+                        assert!(err.contains("could not be reached"), "{err}");
+                        let warned = stderr_lines()
+                            .into_iter()
+                            .filter(|shown| *shown == warning)
+                            .count();
+                        assert_eq!(warned, 1, "{:?}", stderr_lines());
+
+                        assert!(ctx.app.mesh.stop().await.unwrap());
+                        started.relay_handle.abort();
+                    });
+                }
             }
 
             /// `.mesh files request` to a trusted peer nothing on the network can route to
@@ -44993,8 +45053,10 @@ mod tests {
                             ],
                             "{out}"
                         );
+                        let heard = fx.heard();
+                        assert_eq!(heard.len(), 1, "{heard:?}");
                         assert_eq!(
-                            field(&fx.heard()[0], "prefix").and_then(Value::as_str),
+                            field(&heard[0], "prefix").and_then(Value::as_str),
                             Some("docs/")
                         );
 
