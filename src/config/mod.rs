@@ -14,6 +14,16 @@ pub(crate) mod envoy;
 mod envoy_note;
 #[cfg(test)]
 mod envoy_tools_tests;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the one-shot, runs-child and ACP hosts are its callers"
+    )
+)]
+pub(crate) mod headless_mesh;
+#[cfg(test)]
+mod headless_mesh_tests;
 mod input;
 mod install_remote;
 pub(crate) mod instructions;
