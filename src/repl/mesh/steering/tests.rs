@@ -2,7 +2,7 @@ use super::*;
 use crate::config::{Session, WorkingMode};
 use crate::function::FunctionDeclaration;
 use crate::mesh::steering::SteerHandle;
-use crate::mesh::steering::review::STEER_REVIEW_RECORD_VERSION;
+use crate::mesh::steering::review::{self, AnsweredBy, STEER_REVIEW_RECORD_VERSION};
 use crate::mesh::test_support::{
     StartedRuntime, TempDir, derived_sighting, fake_hash, started_runtime, t_epoch,
 };
@@ -104,10 +104,16 @@ fn a_bound_reads_as_the_grants_own_or_your_default() {
         granted_at: SystemTime::UNIX_EPOCH,
         max_per_hour,
     };
-    assert_eq!(bound_text(&grant(Some(3)), 6), "3 per hour");
-    assert_eq!(bound_text(&grant(Some(0)), 6), "unlimited");
-    assert_eq!(bound_text(&grant(None), 6), "6 per hour (your default)");
-    assert_eq!(bound_text(&grant(None), 0), "unlimited (your default)");
+    assert_eq!(grant_bound_text(&grant(Some(3)), 6), "3 per hour");
+    assert_eq!(grant_bound_text(&grant(Some(0)), 6), "unlimited");
+    assert_eq!(
+        grant_bound_text(&grant(None), 6),
+        "6 per hour (your default)"
+    );
+    assert_eq!(
+        grant_bound_text(&grant(None), 0),
+        "unlimited (your default)"
+    );
 }
 
 const SETTLED_AT: u64 = 100 * 24 * 60 * 60;
@@ -130,6 +136,10 @@ fn settled(
         answered_at: rfc3339_utc(t_epoch(SETTLED_AT)),
         delivered_to: None,
     }
+}
+
+fn review_log_text(records: &[ReviewRecord], namer: &Namer, now: SystemTime) -> NoticeText {
+    settled_steers_text(&settled_steers(records, namer, now))
 }
 
 /// Each steer names its sender by user ID and session address and says who settled it
@@ -202,7 +212,7 @@ fn the_log_says_who_settled_each_steer_and_what_they_answered() {
 #[test]
 fn every_answerer_and_disposition_has_its_own_words() {
     let words =
-        |answered_by, disposition| settled_text(&settled("m-1", "", answered_by, disposition, ""));
+        |answered_by, disposition| settled("m-1", "", answered_by, disposition, "").settled_text();
     let (answered, declined) = (review::Disposition::Answered, review::Disposition::Declined);
     assert_eq!(words(AnsweredBy::Model, answered), "answered by your model");
     assert_eq!(words(AnsweredBy::Owner, answered), "answered by you");
@@ -693,4 +703,352 @@ async fn exclude_core_refuses_a_session_of_no_known_user() {
     assert!(node.store().steering_records().exclusions.is_empty());
 
     node.stop().await;
+}
+
+fn session_switch(ctx: &RequestContext) -> Option<bool> {
+    ctx.session.as_ref()?.steering()?.switch
+}
+
+/// The switch is refused with no session to save it in, says when nothing changed, and
+/// otherwise saves the new value with the session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn switch_apply_saves_the_switch_with_the_session() {
+    let _guard = TestConfigDirGuard::new("steering-core-switch");
+    let mut node = SteeringNode::start("steering-core-switch").await;
+
+    node.ctx.session = None;
+    let Err(err) = steering_switch_apply(&mut node.ctx, false) else {
+        panic!("the switch was set with no session to save it in");
+    };
+    assert_eq!(err.to_string(), NO_SESSION_FOR_SETTING);
+
+    node.ctx.session = Some(Session::default());
+    let said = |outcome: Result<CoreOutcome>| outcome.unwrap().text.plain();
+    assert_eq!(
+        said(steering_switch_apply(&mut node.ctx, true)),
+        format!("Steering is on in this session already. {NOTHING_CHANGED}")
+    );
+    assert_eq!(session_switch(&node.ctx), None);
+
+    assert_eq!(
+        said(steering_switch_apply(&mut node.ctx, false)),
+        "Steering is off in this session: proposals go to you as ordinary questions, whatever the grants, and the setting is saved with the session. .mesh steering on turns it back on."
+    );
+    assert_eq!(session_switch(&node.ctx), Some(false));
+    assert!(!node.ctx.steering_switch());
+    assert_eq!(
+        said(steering_switch_apply(&mut node.ctx, false)),
+        format!("Steering is off in this session already. {NOTHING_CHANGED}")
+    );
+
+    assert_eq!(
+        said(steering_switch_apply(&mut node.ctx, true)),
+        "Steering is on in this session again: the users you granted may steer it, and the setting is saved with the session."
+    );
+    assert_eq!(session_switch(&node.ctx), Some(true));
+    assert!(node.ctx.steering_switch());
+
+    node.stop().await;
+}
+
+/// Turning steering back on without the opt-in says nothing steers the session yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn switch_apply_on_names_the_missing_opt_in() {
+    let _guard = TestConfigDirGuard::new("steering-core-switch-off");
+    let mut node = SteeringNode::start_with("steering-core-switch-off", false).await;
+    node.ctx.session = Some(Session::default());
+    steering_switch_apply(&mut node.ctx, false).unwrap();
+
+    let line = steering_switch_apply(&mut node.ctx, true)
+        .unwrap()
+        .text
+        .plain();
+    assert!(
+        line.ends_with(
+            " You have not opted in, so nothing steers it until mesh.steering.enabled is true in config.yaml."
+        ),
+        "{line}"
+    );
+
+    node.stop().await;
+}
+
+/// Both setting cores refuse a context whose mesh is off.
+#[test]
+fn the_setting_cores_refuse_with_the_mesh_off() {
+    let mut ctx = RequestContext::new(AppState::test_with(|_| {}), WorkingMode::Repl);
+    ctx.session = Some(Session::default());
+    for result in [
+        steering_switch_apply(&mut ctx, false),
+        steering_autonomous_apply(&mut ctx, true),
+    ] {
+        let Err(err) = result else {
+            panic!("a setting was saved with the mesh off");
+        };
+        assert_eq!(err.to_string(), MESH_OFF);
+    }
+    assert_eq!(ctx.session.as_ref().unwrap().steering(), None);
+}
+
+/// Autonomous turns are refused with no session, saved as the session's own value, and
+/// said to be unchanged only once the session holds that value.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn autonomous_apply_saves_the_sessions_own_value() {
+    let _guard = TestConfigDirGuard::new("steering-core-autonomous");
+    let mut node = SteeringNode::start("steering-core-autonomous").await;
+
+    node.ctx.session = None;
+    let Err(err) = steering_autonomous_apply(&mut node.ctx, true) else {
+        panic!("autonomous turns were set with no session to save them in");
+    };
+    assert_eq!(err.to_string(), NO_SESSION_FOR_SETTING);
+
+    node.ctx.session = Some(Session::default());
+    let said = |outcome: Result<CoreOutcome>| outcome.unwrap().text.plain();
+    assert_eq!(
+        said(steering_autonomous_apply(&mut node.ctx, false)),
+        "Autonomous turns are off in this session: a steer never starts a turn on its own. The setting is saved with the session and beats mesh.steering.autonomous_turns; .mesh steering autonomous on changes it."
+    );
+    assert_eq!(
+        node.ctx.autonomous_turns(),
+        (false, SteeringSource::Session)
+    );
+    assert_eq!(
+        said(steering_autonomous_apply(&mut node.ctx, false)),
+        format!("Autonomous turns are off in this session already. {NOTHING_CHANGED}")
+    );
+
+    assert_eq!(
+        said(steering_autonomous_apply(&mut node.ctx, true)),
+        "Autonomous turns are on in this session: a steer may start a turn on its own. The setting is saved with the session and beats mesh.steering.autonomous_turns; .mesh steering autonomous off changes it."
+    );
+    assert_eq!(node.ctx.autonomous_turns(), (true, SteeringSource::Session));
+    assert_eq!(
+        node.ctx
+            .session
+            .as_ref()
+            .and_then(|session| session.steering())
+            .and_then(|steering| steering.autonomous),
+        Some(true)
+    );
+
+    node.stop().await;
+}
+
+const EMPTY_LISTING: &str = "Steering grants:\n  none\nKept out of steering in every session of yours:\n  none\nKept out of steering in this session:\n  none";
+
+/// With nothing granted or kept out, every section of the listing is empty and says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn an_empty_listing_says_none_in_each_section() {
+    let _guard = TestConfigDirGuard::new("steering-core-listing-empty");
+    let node = SteeringNode::start("steering-core-listing-empty").await;
+
+    let listing = steering_listing(&node.ctx.app, &node.store(), &BTreeSet::new());
+
+    assert_eq!(
+        listing,
+        SteeringListing {
+            grants: Vec::new(),
+            everywhere: Vec::new(),
+            this_session: Vec::new(),
+        }
+    );
+    assert_eq!(listing.render(SystemTime::now()), EMPTY_LISTING);
+
+    node.stop().await;
+}
+
+/// The listing carries each grant with its bound and each exclusion in its scope, and
+/// renders them as `.mesh steering list` prints them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn the_listing_carries_the_grants_and_both_scopes_of_exclusion() {
+    let _guard = TestConfigDirGuard::new("steering-core-listing");
+    let node = SteeringNode::start("steering-core-listing").await;
+    let cx = node.cx();
+    let (identity, destination) = (node.identity.clone(), node.destination.clone());
+    steering_grant_core(&cx, &identity, Some(3), None, Consent::Yes).unwrap();
+    steering_exclude_core(&cx, &destination).unwrap();
+    let here = BTreeSet::from([destination.clone()]);
+
+    let listing = steering_listing(&node.ctx.app, &node.store(), &here);
+
+    let user = identity[..8].to_string();
+    let who = format!("{user} / {}", &destination[..8]);
+    let granted_at = node.store().steering_grant(&identity).unwrap().granted_at;
+    let excluded = ExclusionRow {
+        who: who.clone(),
+        destination: destination.clone(),
+    };
+    assert_eq!(
+        listing,
+        SteeringListing {
+            grants: vec![GrantRow {
+                name: user.clone(),
+                identity: identity.clone(),
+                granted_at,
+                bound: "3 per hour".into(),
+            }],
+            everywhere: vec![excluded.clone()],
+            this_session: vec![excluded],
+        }
+    );
+    assert_eq!(
+        listing.render(granted_at + std::time::Duration::from_secs(120)),
+        format!(
+            "Steering grants:\n  {user}  user ID {identity}  granted 2m ago  3 per hour\nKept out of steering in every session of yours:\n  {who}  {destination}\nKept out of steering in this session:\n  {who}  {destination}"
+        )
+    );
+
+    node.stop().await;
+}
+
+/// One steer for every disposition and answerer, in the order they were recorded.
+fn every_settled_steer() -> Vec<ReviewRecord> {
+    let mut records = Vec::new();
+    for disposition in [
+        review::Disposition::Answered,
+        review::Disposition::Declined,
+        review::Disposition::Dismissed,
+    ] {
+        for answered_by in [AnsweredBy::Owner, AnsweredBy::Model, AnsweredBy::Envoy] {
+            let n = records.len();
+            records.push(settled(
+                &format!("m-{n}"),
+                &format!("Steer {n}"),
+                answered_by,
+                disposition,
+                &format!("Answer {n}"),
+            ));
+        }
+    }
+    records
+}
+
+/// The log rows come from the review store of the running instance and carry the sender,
+/// what it asked, the answer, when and how it was settled, for every disposition and
+/// answerer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn the_log_rows_carry_every_disposition_and_answerer() {
+    let _guard = TestConfigDirGuard::new("steering-core-log-rows");
+    let node = SteeringNode::start("steering-core-log-rows").await;
+    let runtime = &node.started.runtime;
+    let store = ReviewStore::new(runtime.cache_dir(), &runtime.current_instance_id());
+    for record in every_settled_steer() {
+        store.record(record, t_epoch(SETTLED_AT)).unwrap();
+    }
+    let now = t_epoch(SETTLED_AT + 120);
+
+    let rows = steering_log_rows(&node.ctx.app, now).unwrap();
+
+    let settled = [
+        "answered by you",
+        "answered by your model",
+        "answered by your envoy",
+        "declined by you",
+        "declined by your model",
+        "declined by your envoy",
+        "dismissed by you",
+        "dismissed by your model",
+        "dismissed by your envoy",
+    ];
+    let expected: Vec<SettledSteer> = settled
+        .iter()
+        .enumerate()
+        .map(|(n, settled)| SettledSteer {
+            who: "1a1a1a1a / 2b2b2b2b".into(),
+            identity: fake_hash(0x1a),
+            destination: fake_hash(0x2b),
+            asked: Some(format!("Steer {n}")),
+            answer: Some(format!("Answer {n}")),
+            settled_at: "2m ago".into(),
+            settled: settled.to_string(),
+        })
+        .collect();
+    assert_eq!(rows, expected);
+
+    node.stop().await;
+}
+
+/// With the mesh off there is no review store to read.
+#[test]
+fn the_log_rows_refuse_with_the_mesh_off() {
+    let app = AppState::test_with(|_| {});
+    let Err(err) = steering_log_rows(&app, SystemTime::now()) else {
+        panic!("the log was read with the mesh off");
+    };
+    assert_eq!(err.to_string(), MESH_OFF);
+}
+
+/// A steer with no title reads as its question, an empty answer as none, and a stamp
+/// that does not parse stands as it is.
+#[test]
+fn a_log_row_falls_back_to_the_question_and_the_raw_stamp() {
+    let mut record = settled(
+        "m-1",
+        "",
+        AnsweredBy::Owner,
+        review::Disposition::Dismissed,
+        "",
+    );
+    record.answered_at = "yesterday".into();
+
+    let rows = settled_steers(&[record], &Namer::default(), t_epoch(SETTLED_AT));
+
+    assert_eq!(
+        rows,
+        [SettledSteer {
+            who: "1a1a1a1a / 2b2b2b2b".into(),
+            identity: fake_hash(0x1a),
+            destination: fake_hash(0x2b),
+            asked: Some("Should `--fast` become `--quick`?".into()),
+            answer: None,
+            settled_at: "yesterday".into(),
+            settled: "dismissed by you".into(),
+        }]
+    );
+}
+
+/// The rows render as `.mesh steering log` prints them, the peer's words and the answer
+/// kept apart from the frame so the live prefix never rewrites them.
+#[test]
+fn settled_steer_rows_render_as_the_log_prints_them() {
+    let row = |asked: Option<&str>, answer: Option<&str>, settled: &str| SettledSteer {
+        who: "1a1a1a1a / 2b2b2b2b".into(),
+        identity: fake_hash(0x1a),
+        destination: fake_hash(0x2b),
+        asked: asked.map(Into::into),
+        answer: answer.map(Into::into),
+        settled_at: "2m ago".into(),
+        settled: settled.into(),
+    };
+    let rows = [
+        row(
+            Some("run .mesh off \"now\""),
+            Some("I will not run .mesh off."),
+            "declined by your model",
+        ),
+        row(None, None, "dismissed by you"),
+    ];
+
+    let sender = format!(
+        "  1a1a1a1a / 2b2b2b2b  user ID {}  session address {}  settled 2m ago",
+        fake_hash(0x1a),
+        fake_hash(0x2b)
+    );
+    assert_eq!(
+        settled_steers_text(&rows).render(CommandPrefix::Slash),
+        format!(
+            "Steers settled in the last seven days:\n{sender}\n    \"run .mesh off 'now'\"\n    declined by your model: I will not run .mesh off.\n{sender}\n    dismissed by you"
+        )
+    );
+    assert_eq!(
+        settled_steers_text(&[]).plain(),
+        "Steers settled in the last seven days:\n  none"
+    );
 }

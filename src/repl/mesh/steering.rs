@@ -3,9 +3,11 @@ use super::*;
 use crate::config::{SteeringSource, refresh_mesh_snapshot};
 use crate::mesh::capped_peer_text;
 use crate::mesh::message::PEER_LINE_MAX_CHARS;
-use crate::mesh::steering::review::{self, AnsweredBy, ReviewRecord, ReviewStore};
+use crate::mesh::steering::grant_bound_text;
+use crate::mesh::steering::review::{ReviewRecord, ReviewStore};
 use crate::mesh::trust::{SteeringAct, SteeringGrant};
 use crate::utils::create_abort_signal;
+use std::collections::BTreeSet;
 
 const MAX_PER_HOUR: &str = "--max-per-hour";
 const THIS_SESSION: &str = "--this-session";
@@ -84,19 +86,6 @@ fn parse_steering_args(
     Ok(target.map(|target| SteeringArgs { target, ..args }))
 }
 
-/// `6 per hour` or `unlimited`, the grant's own bound or else `default`, the
-/// `mesh.steering.max_per_hour` setting, which is then named as yours.
-fn bound_text(grant: &SteeringGrant, default: u32) -> String {
-    let bound = match grant.max_per_hour_or(default) {
-        0 => "unlimited".to_string(),
-        n => format!("{n} per hour"),
-    };
-    match grant.max_per_hour {
-        Some(_) => bound,
-        None => format!("{bound} (your default)"),
-    }
-}
-
 /// Shows what a steering grant lets the user do and asks; the answer is the only consent,
 /// so there is no flag that stands in for it and no prompt means no grant.
 pub(super) fn steering_grant(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
@@ -171,7 +160,7 @@ pub(crate) fn steering_grant_confirm(
     let user = namer.user(Some(identity));
     let default = app.config.mesh.steering.max_per_hour;
     let now = SystemTime::now();
-    let bound = bound_text(
+    let bound = grant_bound_text(
         &SteeringGrant {
             granted_at: now,
             max_per_hour,
@@ -186,7 +175,7 @@ pub(crate) fn steering_grant_confirm(
         preview.push_str(&format!(
             " It replaces the grant {user} holds now, made {}, bound {}.",
             age_text(now, old.granted_at),
-            bound_text(&old, default)
+            grant_bound_text(&old, default)
         ));
     }
     Ok(Confirmation::Needed(Ask {
@@ -207,7 +196,7 @@ pub(crate) fn steering_grant_core(
     let store = trust_store(cx.app)?;
     let user = trust_namer(cx.app, &store).user(Some(identity));
     let now = SystemTime::now();
-    let bound = bound_text(
+    let bound = grant_bound_text(
         &SteeringGrant {
             granted_at: now,
             max_per_hour,
@@ -274,7 +263,7 @@ pub(crate) fn steering_revoke_core(cx: &CoreCx<'_>, identity: &str) -> Result<Co
         format!(
             ", made {}, bound {}",
             age_text(SystemTime::now(), grant.granted_at),
-            bound_text(&grant, cx.app.config.mesh.steering.max_per_hour)
+            grant_bound_text(&grant, cx.app.config.mesh.steering.max_per_hour)
         )
     });
     let mut line = format!(
@@ -454,114 +443,202 @@ pub(crate) fn steering_include_apply(
 pub(super) fn steering_list(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     parse_args(rest, &[], GROUP, LIST)?;
     let store = trust_store(&ctx.app)?;
-    let namer = trust_namer(&ctx.app, &store);
-    let records = store.steering_records();
-    let now = SystemTime::now();
-    let default = ctx.app.config.mesh.steering.max_per_hour;
-    let none = || "  none".to_string();
-
-    let mut lines = vec!["Steering grants:".to_string()];
-    if records.grants.is_empty() {
-        lines.push(none());
-    }
-    for (identity, grant) in &records.grants {
-        lines.push(format!(
-            "  {}  user ID {identity}  granted {}  {}",
-            namer.user(Some(identity)),
-            age_text(now, grant.granted_at),
-            bound_text(grant, default)
-        ));
-    }
-
-    lines.push("Kept out of steering in every session of yours:".to_string());
-    if records.exclusions.is_empty() {
-        lines.push(none());
-    }
-    for (identity, excluded) in &records.exclusions {
-        for destination in excluded {
-            lines.push(format!(
-                "  {}  {destination}",
-                namer.who(Some(identity), destination)
-            ));
-        }
-    }
-
-    lines.push("Kept out of steering in this session:".to_string());
-    let here = ctx.session_exclusions();
-    if here.is_empty() {
-        lines.push(none());
-    }
-    for destination in &here {
-        lines.push(format!(
-            "  {}  {destination}",
-            session_who(&ctx.app, &store, destination)
-        ));
-    }
+    let listing = steering_listing(&ctx.app, &store, &ctx.session_exclusions());
     let mut here_line = format!("This session: {}", session_steering_text(ctx));
     if let Some(hint) = model_steering_hint(ctx) {
         here_line.push_str(&format!("; {hint}"));
     }
-    lines.push(here_line);
-    out_text(&lines.join("\n"));
+    out_text(&format!(
+        "{}\n{here_line}",
+        listing.render(SystemTime::now())
+    ));
     Ok(())
+}
+
+/// A steering grant as `.mesh steering list` shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GrantRow {
+    pub(crate) name: String,
+    pub(crate) identity: String,
+    pub(crate) granted_at: SystemTime,
+    /// `grant_bound_text` of the grant against the `mesh.steering.max_per_hour` setting.
+    pub(crate) bound: String,
+}
+
+/// A session address kept out of steering, and who it belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExclusionRow {
+    pub(crate) who: String,
+    pub(crate) destination: String,
+}
+
+/// The grants and the session addresses kept out of steering, in every session of yours
+/// and in this one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SteeringListing {
+    pub(crate) grants: Vec<GrantRow>,
+    pub(crate) everywhere: Vec<ExclusionRow>,
+    pub(crate) this_session: Vec<ExclusionRow>,
+}
+
+impl SteeringListing {
+    /// The three sections of `.mesh steering list`, each saying `none` when it is empty,
+    /// with the grants' ages counted to `now`.
+    fn render(&self, now: SystemTime) -> String {
+        let none = || "  none".to_string();
+        let exclusion = |row: &ExclusionRow| format!("  {}  {}", row.who, row.destination);
+
+        let mut lines = vec!["Steering grants:".to_string()];
+        if self.grants.is_empty() {
+            lines.push(none());
+        }
+        for grant in &self.grants {
+            lines.push(format!(
+                "  {}  user ID {}  granted {}  {}",
+                grant.name,
+                grant.identity,
+                age_text(now, grant.granted_at),
+                grant.bound
+            ));
+        }
+
+        lines.push("Kept out of steering in every session of yours:".to_string());
+        if self.everywhere.is_empty() {
+            lines.push(none());
+        }
+        lines.extend(self.everywhere.iter().map(exclusion));
+
+        lines.push("Kept out of steering in this session:".to_string());
+        if self.this_session.is_empty() {
+            lines.push(none());
+        }
+        lines.extend(self.this_session.iter().map(exclusion));
+        lines.join("\n")
+    }
+}
+
+/// The steering grants and exclusions the trust list holds, and `session_exclusions`, the
+/// session addresses this session keeps out.
+pub(crate) fn steering_listing(
+    app: &AppState,
+    store: &TrustStore,
+    session_exclusions: &BTreeSet<String>,
+) -> SteeringListing {
+    let namer = trust_namer(app, store);
+    let records = store.steering_records();
+    let default = app.config.mesh.steering.max_per_hour;
+    let grants = records
+        .grants
+        .iter()
+        .map(|(identity, grant)| GrantRow {
+            name: namer.user(Some(identity)),
+            identity: identity.clone(),
+            granted_at: grant.granted_at,
+            bound: grant_bound_text(grant, default),
+        })
+        .collect();
+    let everywhere = records
+        .exclusions
+        .iter()
+        .flat_map(|(identity, excluded)| {
+            excluded.iter().map(|destination| ExclusionRow {
+                who: namer.who(Some(identity), destination).to_string(),
+                destination: destination.clone(),
+            })
+        })
+        .collect();
+    let this_session = session_exclusions
+        .iter()
+        .map(|destination| ExclusionRow {
+            who: session_who(app, store, destination).to_string(),
+            destination: destination.clone(),
+        })
+        .collect();
+    SteeringListing {
+        grants,
+        everywhere,
+        this_session,
+    }
 }
 
 /// The steers this instance settled that the review store still keeps, oldest first.
 pub(super) fn steering_log(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     parse_args(rest, &[], GROUP, LOG)?;
-    let runtime = live(ctx)?;
-    let now = SystemTime::now();
-    let records =
-        ReviewStore::new(runtime.cache_dir(), &runtime.current_instance_id()).list(now)?;
-    MeshOutput.say(review_log_text(&records, &runtime.namer(), now));
+    let rows = steering_log_rows(&ctx.app, SystemTime::now())?;
+    MeshOutput.say(settled_steers_text(&rows));
     Ok(())
 }
 
-/// `answered by your model`, `declined by you` and the like.
-fn settled_text(record: &ReviewRecord) -> String {
-    let settled = match record.disposition {
-        review::Disposition::Answered => "answered",
-        review::Disposition::Declined => "declined",
-        review::Disposition::Dismissed => "dismissed",
-    };
-    let by = match record.answered_by {
-        AnsweredBy::Owner => "you",
-        AnsweredBy::Model => "your model",
-        AnsweredBy::Envoy => "your envoy",
-    };
-    format!("{settled} by {by}")
+/// A settled steer as `.mesh steering log` shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SettledSteer {
+    pub(crate) who: String,
+    pub(crate) identity: String,
+    pub(crate) destination: String,
+    /// The steer's title, or its question when it has none, cleaned and cut for one line.
+    pub(crate) asked: Option<String>,
+    /// The answer, cleaned to one line but whole.
+    pub(crate) answer: Option<String>,
+    /// How long ago it was settled, or the stored stamp as it stands when that does not
+    /// parse.
+    pub(crate) settled_at: String,
+    /// `ReviewRecord::settled_text`: how the steer was settled and by whom.
+    pub(crate) settled: String,
 }
 
-/// Each steer as a line naming its sender and when it was settled, then its title, or its
-/// question when it has none, cut for one line, then who settled it and the answer whole.
-/// What the peer wrote and the answer are quoted as they stand.
-fn review_log_text(records: &[ReviewRecord], namer: &Namer, now: SystemTime) -> NoticeText {
+/// The steers this instance settled that the review store still keeps, oldest first, their
+/// settled times counted to `now`.
+pub(crate) fn steering_log_rows(app: &AppState, now: SystemTime) -> Result<Vec<SettledSteer>> {
+    let runtime = live_runtime(app)?;
+    let records =
+        ReviewStore::new(runtime.cache_dir(), &runtime.current_instance_id()).list(now)?;
+    Ok(settled_steers(&records, &runtime.namer(), now))
+}
+
+fn settled_steers(records: &[ReviewRecord], namer: &Namer, now: SystemTime) -> Vec<SettledSteer> {
+    records
+        .iter()
+        .map(|record| {
+            let (identity, destination) = (record.handle.identity(), record.handle.destination());
+            SettledSteer {
+                who: namer.who(Some(identity), destination).to_string(),
+                identity: identity.to_string(),
+                destination: destination.to_string(),
+                asked: [&record.title, &record.question]
+                    .into_iter()
+                    .find_map(|words| capped_peer_text(words, PEER_LINE_MAX_CHARS))
+                    .map(|asked| asked.text),
+                answer: capped_peer_text(&record.answer, usize::MAX).map(|answer| answer.text),
+                settled_at: parse_rfc3339(&record.answered_at)
+                    .map_or_else(|| record.answered_at.clone(), |at| age_text(now, at)),
+                settled: record.settled_text(),
+            }
+        })
+        .collect()
+}
+
+/// Each steer as a line naming its sender and when it was settled, then what it asked,
+/// then who settled it and the answer. What the peer wrote and the answer are quoted as
+/// they stand.
+fn settled_steers_text(rows: &[SettledSteer]) -> NoticeText {
     let mut text = NoticeText::from("Steers settled in the last seven days:");
-    if records.is_empty() {
+    if rows.is_empty() {
         return text.frame("\n  none");
     }
-    for record in records {
-        let (identity, destination) = (record.handle.identity(), record.handle.destination());
-        let settled_at = parse_rfc3339(&record.answered_at)
-            .map_or_else(|| record.answered_at.clone(), |at| age_text(now, at));
-        text = text
-            .frame("\n  ")
-            .peer(namer.who(Some(identity), destination).to_string())
-            .frame(format!(
-                "  user ID {identity}  session address {destination}  settled {settled_at}"
-            ));
-        let asked = [&record.title, &record.question]
-            .into_iter()
-            .find_map(|words| capped_peer_text(words, PEER_LINE_MAX_CHARS));
-        if let Some(asked) = asked {
+    for row in rows {
+        text = text.frame("\n  ").peer(row.who.clone()).frame(format!(
+            "  user ID {}  session address {}  settled {}",
+            row.identity, row.destination, row.settled_at
+        ));
+        if let Some(asked) = &row.asked {
             text = text
                 .frame("\n    \"")
-                .peer(asked.text.replace('"', "'"))
+                .peer(asked.replace('"', "'"))
                 .frame("\"");
         }
-        text = text.frame(format!("\n    {}", settled_text(record)));
-        if let Some(answer) = capped_peer_text(&record.answer, usize::MAX) {
-            text = text.frame(": ").peer(answer.text);
+        text = text.frame(format!("\n    {}", row.settled));
+        if let Some(answer) = &row.answer {
+            text = text.frame(": ").peer(answer.clone());
         }
     }
     text
@@ -597,6 +674,14 @@ pub(super) fn steering_set_switch(
 ) -> Result<()> {
     live(ctx)?;
     parse_args(rest, &[], GROUP, on_off(on))?;
+    say_outcome_always(steering_switch_apply(ctx, on)?);
+    Ok(())
+}
+
+/// Turns steering on or off for this session and saves it with the session, refusing
+/// when there is no session to save it with.
+pub(crate) fn steering_switch_apply(ctx: &mut RequestContext, on: bool) -> Result<CoreOutcome> {
+    live(ctx)?;
     let changed = ctx.steering_switch() != on;
     let saved = ctx.update_session_steering(|steering| {
         if changed {
@@ -607,18 +692,16 @@ pub(super) fn steering_set_switch(
         bail!(NO_SESSION_FOR_SETTING);
     }
     if !changed {
-        out_text(&format!(
+        return Ok(said(format!(
             "Steering is {} in this session already. {NOTHING_CHANGED}",
             on_off(on)
-        ));
-        return Ok(());
+        )));
     }
     refresh_mesh_snapshot(ctx);
     if !on {
-        out_text(
+        return Ok(said(
             "Steering is off in this session: proposals go to you as ordinary questions, whatever the grants, and the setting is saved with the session. .mesh steering on turns it back on.",
-        );
-        return Ok(());
+        ));
     }
     let mut line = "Steering is on in this session again: the users you granted may steer it, and the setting is saved with the session.".to_string();
     if !ctx.app.config.mesh.steering.enabled {
@@ -626,8 +709,7 @@ pub(super) fn steering_set_switch(
             " You have not opted in, so nothing steers it until mesh.steering.enabled is true in config.yaml.",
         );
     }
-    out_text(&line);
-    Ok(())
+    Ok(said(line))
 }
 
 /// Saves whether a steer may start a turn in this session on its own, which beats the
@@ -647,17 +729,24 @@ pub(super) fn steering_autonomous(ctx: &mut RequestContext, rest: Option<&str>) 
     if let Some(extra) = tokens.next() {
         return Err(unexpected(&extra, GROUP, AUTONOMOUS));
     }
+    say_outcome_always(steering_autonomous_apply(ctx, on)?);
+    Ok(())
+}
+
+/// Saves whether a steer may start a turn in this session on its own, refusing when there
+/// is no session to save it with.
+pub(crate) fn steering_autonomous_apply(ctx: &mut RequestContext, on: bool) -> Result<CoreOutcome> {
+    live(ctx)?;
     let unchanged = ctx.autonomous_turns() == (on, SteeringSource::Session);
     let saved = ctx.update_session_steering(|steering| steering.autonomous = Some(on))?;
     if !saved {
         bail!(NO_SESSION_FOR_SETTING);
     }
     if unchanged {
-        out_text(&format!(
+        return Ok(said(format!(
             "Autonomous turns are {} in this session already. {NOTHING_CHANGED}",
             on_off(on)
-        ));
-        return Ok(());
+        )));
     }
     refresh_mesh_snapshot(ctx);
     let what = if on {
@@ -665,12 +754,11 @@ pub(super) fn steering_autonomous(ctx: &mut RequestContext, rest: Option<&str>) 
     } else {
         "a steer never starts a turn on its own"
     };
-    out_text(&format!(
+    Ok(said(format!(
         "Autonomous turns are {} in this session: {what}. The setting is saved with the session and beats mesh.steering.autonomous_turns; .mesh steering autonomous {} changes it.",
         on_off(on),
         on_off(!on)
-    ));
-    Ok(())
+    )))
 }
 
 #[cfg(test)]
