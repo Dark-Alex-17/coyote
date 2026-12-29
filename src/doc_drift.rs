@@ -2719,18 +2719,21 @@ fn the_commands_page_tables_list_the_repl_command_table_row_for_row() {
 }
 
 /// The Commands page's `steering` section quotes the group's line, each steering command's
-/// help note, the grant's warning and question as `steering_grant` formats them, the
-/// refusal a grant gets with no prompt to answer, and the hint naming a model that cannot
-/// steer.
+/// help note, the grant's warning and question as `steering_grant_confirm` formats them,
+/// the refusal a grant gets with no prompt to answer, and the hint naming a model that
+/// cannot steer as `model_steering_hint_text` formats it.
 #[test]
 fn the_steering_section_quotes_the_help_notes_and_the_grant_warning() {
     let path = "src/repl/mesh/steering.rs";
-    let grant = source_reads::string_literals(&source_reads::fn_body(path, "steering_grant"));
+    let grant =
+        source_reads::string_literals(&source_reads::fn_body(path, "steering_grant_confirm"));
     let grant_line = |lead: &str| {
         let line = grant
             .iter()
             .find(|literal| literal.starts_with(lead))
-            .unwrap_or_else(|| panic!("{path}'s steering_grant formats no line starting {lead:?}"));
+            .unwrap_or_else(|| {
+                panic!("{path}'s steering_grant_confirm formats no line starting {lead:?}")
+            });
         format!(
             "`{}`",
             line.replace("{user}", "<user>")
@@ -2750,11 +2753,11 @@ fn the_steering_section_quotes_the_help_notes_and_the_grant_warning() {
             "`{}`",
             source_reads::const_str(path, "GRANT_NEEDS_A_PROMPT")
         ),
-        source_reads::string_literals(&source_reads::fn_body(path, "model_steering_hint"))
+        source_reads::string_literals(&source_reads::fn_body(path, "model_steering_hint_text"))
             .iter()
             .find(|literal| literal.starts_with("model: "))
-            .map(|hint| format!("`{}`", hint.replace("{}", "<model>")))
-            .unwrap_or_else(|| panic!("{path}'s model_steering_hint formats no hint")),
+            .map(|hint| format!("`{}`", hint.replace("{model_id}", "<model>")))
+            .unwrap_or_else(|| panic!("{path}'s model_steering_hint_text formats no hint")),
     ];
     needles.extend(
         COMMANDS
