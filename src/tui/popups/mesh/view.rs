@@ -16,9 +16,14 @@ use crate::mesh::pending::{
 use crate::mesh::people::Namer;
 pub(crate) use crate::mesh::shares::WriteScope;
 use crate::mesh::shares::{Layer, RawEntry, RawKind, ShareSet, builtin_deny_list};
+pub(crate) use crate::mesh::snapshot::SteeringView;
+pub(crate) use crate::mesh::steering::SteerProgress;
+use crate::mesh::steering::grant_bound_text;
+pub(crate) use crate::mesh::steering::review::AnsweredBy;
+use crate::mesh::steering::review::{ReviewRecord, ReviewStore};
 pub(crate) use crate::mesh::trust::TrustStore;
 use crate::mesh::trust::{IdentityStanding, TRUST_LABELS, Tier, trust_label};
-use crate::mesh::{MeshRuntime, MeshSlot, PeerRecord, listed_destination, short};
+use crate::mesh::{MeshRuntime, MeshSlot, PeerRecord, listed_destination, parse_rfc3339, short};
 use crate::repl::mesh::ShareMatches;
 use crate::supervisor::mailbox::EnvelopePayload;
 
@@ -31,7 +36,7 @@ pub(crate) use crate::mesh::say_progress;
 #[cfg(all(test, unix))]
 pub(crate) use crate::mesh::test_support::{TempDir, snapshot_fixture, started_runtime};
 use rns_transport::hash::AddressHash;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -135,6 +140,8 @@ pub(crate) struct MeshView {
     /// pattern. A walk of the share root, so the load never fills it; each
     /// rule's pane asks for its own.
     pub(crate) share_matches: HashMap<String, Result<ShareMatches, String>>,
+    /// Who may steer this session and what came of their steers.
+    pub(crate) steering: Steering,
 }
 
 impl MeshView {
@@ -154,6 +161,10 @@ impl MeshView {
         self.requests.iter().find(|request| request.key == *key)
     }
 
+    pub(crate) fn grant(&self, person: &Person) -> Option<&GrantFacts> {
+        self.steering.grants.get(&person.id)
+    }
+
     #[cfg(test)]
     pub(crate) fn received(&self, id: &MessageId) -> Option<&Received> {
         self.received.iter().find(|received| received.id == *id)
@@ -164,6 +175,57 @@ impl MeshView {
             .iter()
             .flat_map(|person| person.sessions.iter().map(move |session| (person, session)))
     }
+}
+
+/// Who may steer this session and what came of their steers, as `.mesh steering list`
+/// and `.mesh steering log` give it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Steering {
+    /// `mesh.steering.enabled`, the node's opt-in, which only the config file changes.
+    pub(crate) enabled: bool,
+    /// As the session last published it; the default while nothing is published.
+    pub(crate) session: SteeringView,
+    /// The steers open with your model now.
+    pub(crate) open: usize,
+    /// The users holding a steering grant.
+    pub(crate) grants: HashMap<UserId, GrantFacts>,
+    /// The steers settled inside the review window, oldest first.
+    pub(crate) settled: Vec<SteerReview>,
+    /// Why the review store could not be read, when it could not: nothing is
+    /// listed as settled.
+    pub(crate) settled_refusal: Option<String>,
+}
+
+/// A user's steering grant, as the trust store records it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GrantFacts {
+    /// `6 per hour (your default)` and the like, in `.mesh steering list`'s words.
+    pub(crate) bound_text: String,
+    /// When the grant was written; the view works out its age as it draws.
+    pub(crate) granted_at: SystemTime,
+}
+
+/// Where a session is kept out of steering this one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeptOut {
+    /// By the trust list, so in every session of yours.
+    EverySession,
+    /// By this session's own setting.
+    ThisSession,
+}
+
+/// A settled steer, as the review store keeps it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SteerReview {
+    pub(crate) from: SessionId,
+    pub(crate) user: UserId,
+    /// The steer's title, or its question when it has none.
+    pub(crate) text: String,
+    pub(crate) answer: String,
+    pub(crate) settled_at: SystemTime,
+    pub(crate) answered_by: AnsweredBy,
+    /// `answered by your model` and the like.
+    pub(crate) settled: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -266,6 +328,8 @@ pub(crate) struct Session {
     pub(crate) hops: Option<u8>,
     /// The last card the session answered with.
     pub(crate) card: Option<Card>,
+    /// `None` while the session may steer this one.
+    pub(crate) kept_out: Option<KeptOut>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -330,6 +394,8 @@ pub(crate) struct Request {
     pub(crate) from: SessionId,
     pub(crate) at: SystemTime,
     pub(crate) kind: RequestKind,
+    /// Set on a question filed as a steer: how far it got.
+    pub(crate) steer: Option<SteerProgress>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -480,6 +546,7 @@ fn off_view(config: &AppConfig) -> MeshView {
     let mut view = MeshView::default();
     view.me.envoy.brief_mode = config.mesh.brief;
     view.me.settings = settings_of(&config.mesh);
+    view.steering.enabled = config.mesh.steering.enabled;
     view
 }
 
@@ -512,6 +579,8 @@ struct Lookup<'a> {
     trust: Arc<TrustStore>,
     own_identity: &'a str,
     own_destination: String,
+    /// The sessions this session's own setting keeps out of steering it.
+    excluded_here: BTreeSet<String>,
 }
 
 impl Lookup<'_> {
@@ -539,6 +608,21 @@ impl Lookup<'_> {
             .unwrap_or(Standing::Untrusted)
     }
 
+    /// The trust list's exclusion holds in every session, so it names the place
+    /// when this session's own setting excludes the session too.
+    fn kept_out(&self, identity: &str, destination: &str) -> Option<KeptOut> {
+        if self.trust.is_excluded(identity, destination) {
+            Some(KeptOut::EverySession)
+        } else if self
+            .excluded_here
+            .contains(&destination.to_ascii_lowercase())
+        {
+            Some(KeptOut::ThisSession)
+        } else {
+            None
+        }
+    }
+
     fn unheard(&self, identity: &str, destination: &str) -> Session {
         Session {
             id: SessionId::new(destination),
@@ -549,6 +633,7 @@ impl Lookup<'_> {
             left_at: None,
             hops: None,
             card: None,
+            kept_out: self.kept_out(identity, destination),
         }
     }
 
@@ -578,11 +663,16 @@ fn on_view(
     routed: &HashMap<AddressHash, u8>,
     now: SystemTime,
 ) -> anyhow::Result<MeshView> {
+    let published = slot
+        .snapshot()
+        .map(|snapshot| snapshot.steering.clone())
+        .unwrap_or_default();
     let lookup = Lookup {
         namer: runtime.namer(),
         trust: runtime.trust(),
         own_identity: runtime.fingerprint(),
         own_destination: runtime.current_destination_hash(),
+        excluded_here: published.session_exclusions.clone(),
     };
     let me = read_me(slot, runtime, config, &lookup, now);
     let mut people = Vec::new();
@@ -627,6 +717,7 @@ fn on_view(
     let shares = read_shares(slot, config, &people);
     let (pinned, pins_refusal) = pins_of(MeshPinStore::load(), &people);
     let (downloaded, downloads) = downloaded_from(runtime.inbox_staging().staged_files(), now);
+    let steering = read_steering(slot, runtime, config, &lookup, published, now);
     Ok(MeshView {
         on: true,
         me,
@@ -640,7 +731,71 @@ fn on_view(
         downloaded,
         downloads,
         share_matches: HashMap::new(),
+        steering,
     })
+}
+
+fn read_steering(
+    slot: &MeshSlot,
+    runtime: &MeshRuntime,
+    config: &AppConfig,
+    lookup: &Lookup<'_>,
+    session: SteeringView,
+    now: SystemTime,
+) -> Steering {
+    let default = config.mesh.steering.max_per_hour;
+    let grants = lookup
+        .trust
+        .steering_records()
+        .grants
+        .iter()
+        .map(|(identity, grant)| {
+            let facts = GrantFacts {
+                bound_text: grant_bound_text(grant, default),
+                granted_at: grant.granted_at,
+            };
+            (UserId::new(identity), facts)
+        })
+        .collect();
+    let reviewed = ReviewStore::new(runtime.cache_dir(), &runtime.current_instance_id()).list(now);
+    let (settled, settled_refusal) = settled_from(reviewed);
+    Steering {
+        enabled: config.mesh.steering.enabled,
+        session,
+        open: slot.open_steers(now).len(),
+        grants,
+        settled,
+        settled_refusal,
+    }
+}
+
+/// A record whose `answered_at` cannot be read is left out rather than shown with a
+/// made-up time; `ReviewStore` already refuses such records on write and read, so the
+/// skip is defensive.
+fn settled_from(reviewed: anyhow::Result<Vec<ReviewRecord>>) -> (Vec<SteerReview>, Option<String>) {
+    let records = match reviewed {
+        Ok(records) => records,
+        Err(err) => return (Vec::new(), Some(format!("{err:#}"))),
+    };
+    let rows = records
+        .into_iter()
+        .filter_map(|record| {
+            Some(SteerReview {
+                from: SessionId::new(record.handle.destination()),
+                user: UserId::new(record.handle.identity()),
+                settled: record.settled_text(),
+                settled_at: parse_rfc3339(&record.answered_at)?,
+                answered_by: record.answered_by,
+                text: if record.title.is_empty() {
+                    record.question
+                } else {
+                    record.title
+                },
+                answer: record.answer,
+            })
+        })
+        .collect();
+    (rows, None)
 }
 
 /// The pins `loaded` holds of a session `people` lists; a pin of any other
@@ -704,6 +859,7 @@ fn this_row(this: &ThisSession) -> Session {
         left_at: None,
         hops: None,
         card: Some(this.card.clone()),
+        kept_out: None,
     }
 }
 
@@ -728,6 +884,7 @@ fn read_people(
             left_at: peer.left_at,
             hops: listed_destination(peer).and_then(|hash| routed.get(&hash).copied()),
             card: runtime.last_card(destination).as_ref().map(card_of),
+            kept_out: lookup.kept_out(identity, destination),
         };
         lookup.file(people, identity, session);
     }
@@ -821,6 +978,7 @@ fn requests_of(
         key: RequestKey::Inbound(MessageId::new(&record.id)),
         from: SessionId::new(&record.peer_destination),
         at: record.received_at.time().unwrap_or(now),
+        steer: record.steer.as_ref().map(SteerProgress::of),
         kind: match record.kind {
             InboundKind::Question => RequestKind::Question {
                 text: record.question,
@@ -837,6 +995,7 @@ fn requests_of(
         from: SessionId::new(&knock.destination_hash),
         at: knock.received_at.time().unwrap_or(now),
         kind: RequestKind::Contact { intro: knock.intro },
+        steer: None,
     });
     let mut requests: Vec<Request> = inbound.chain(knocks).collect();
     requests.sort_by_key(|request| std::cmp::Reverse(request.at));
@@ -1026,6 +1185,9 @@ mod requests_live_tests;
 mod two_session_live_tests;
 
 #[cfg(test)]
+mod steering_live_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::mesh::PEER_STALE_AFTER;
@@ -1069,6 +1231,7 @@ mod tests {
             trust,
             own_identity,
             own_destination: hash("00"),
+            excluded_here: BTreeSet::new(),
         }
     }
 
@@ -1406,6 +1569,38 @@ mod tests {
         let (pinned, refusal) = pins_of(Err(anyhow::anyhow!("unreadable")), &people);
         assert!(pinned.is_empty());
         assert!(refusal.is_some());
+    }
+
+    #[test]
+    fn a_review_record_with_an_unreadable_time_is_left_out() {
+        use crate::mesh::rfc3339_utc;
+        use crate::mesh::steering::SteerHandle;
+        use crate::mesh::steering::review::{Disposition, STEER_REVIEW_RECORD_VERSION};
+
+        let record = |correlation_id: &str, answered_at: String| ReviewRecord {
+            version: STEER_REVIEW_RECORD_VERSION,
+            handle: SteerHandle::mint(&hash("ee"), &hash("07"), correlation_id).unwrap(),
+            title: String::new(),
+            question: format!("Question {correlation_id}?"),
+            answered_by: AnsweredBy::Model,
+            disposition: Disposition::Answered,
+            answer: "Yes.".to_string(),
+            answered_at,
+            delivered_to: None,
+        };
+        let reviewed = vec![
+            record("s-good", rfc3339_utc(at(1_700_000_000))),
+            record("s-bad", "not a time".to_string()),
+        ];
+
+        let (rows, refusal) = settled_from(Ok(reviewed));
+
+        assert_eq!(refusal, None);
+        let [row] = rows.as_slice() else {
+            panic!("{rows:?}");
+        };
+        assert_eq!(row.text, "Question s-good?");
+        assert_eq!(row.settled_at, at(1_700_000_000));
     }
 
     #[test]

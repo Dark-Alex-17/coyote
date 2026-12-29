@@ -22,7 +22,7 @@ use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 pub(crate) const STEER_REVIEW_RECORD_VERSION: u64 = 1;
-const REVIEW_KEPT_FOR: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+pub(crate) const REVIEW_KEPT_FOR: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// One line of `steering-review-<instance_id>.jsonl`. It rejects fields it does not know,
 /// so any other change to the layout bumps `STEER_REVIEW_RECORD_VERSION` and a reader
@@ -124,6 +124,22 @@ impl StoreRecord for ReviewRecord {
 }
 
 impl ReviewRecord {
+    /// `answered by your model`, `declined by you` and the like: how the steer was
+    /// settled and by whom.
+    pub(crate) fn settled_text(&self) -> String {
+        let settled = match self.disposition {
+            Disposition::Answered => "answered",
+            Disposition::Declined => "declined",
+            Disposition::Dismissed => "dismissed",
+        };
+        let by = match self.answered_by {
+            AnsweredBy::Owner => "you",
+            AnsweredBy::Model => "your model",
+            AnsweredBy::Envoy => "your envoy",
+        };
+        format!("{settled} by {by}")
+    }
+
     /// A record whose time does not parse reads as stale: the reader refuses such a line,
     /// so this only decides for a stamp it has already accepted. An answer dated in the
     /// future is kept, since a skewed clock must not erase it.
@@ -532,6 +548,38 @@ mod tests {
         assert_eq!(AnsweredBy::from(Closer::Owner), AnsweredBy::Owner);
         assert_eq!(AnsweredBy::from(Closer::Model), AnsweredBy::Model);
         assert_eq!(AnsweredBy::from(Closer::Envoy), AnsweredBy::Envoy);
+    }
+
+    #[test]
+    fn every_answerer_and_disposition_has_its_own_settled_words() {
+        let words = |answered_by, disposition| {
+            ReviewRecord {
+                answered_by,
+                disposition,
+                ..entry("m-1", 0)
+            }
+            .settled_text()
+        };
+        let (answered, declined, dismissed) = (
+            Disposition::Answered,
+            Disposition::Declined,
+            Disposition::Dismissed,
+        );
+        assert_eq!(words(AnsweredBy::Owner, answered), "answered by you");
+        assert_eq!(words(AnsweredBy::Model, answered), "answered by your model");
+        assert_eq!(words(AnsweredBy::Envoy, answered), "answered by your envoy");
+        assert_eq!(words(AnsweredBy::Owner, declined), "declined by you");
+        assert_eq!(words(AnsweredBy::Model, declined), "declined by your model");
+        assert_eq!(words(AnsweredBy::Envoy, declined), "declined by your envoy");
+        assert_eq!(words(AnsweredBy::Owner, dismissed), "dismissed by you");
+        assert_eq!(
+            words(AnsweredBy::Model, dismissed),
+            "dismissed by your model"
+        );
+        assert_eq!(
+            words(AnsweredBy::Envoy, dismissed),
+            "dismissed by your envoy"
+        );
     }
 
     #[cfg(unix)]

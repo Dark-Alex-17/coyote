@@ -1,6 +1,11 @@
 use super::*;
 use crate::config::AppState;
 use crate::mesh::message::{HumanView, InboxEntry};
+use crate::mesh::steering::PENDING_STEER_LEAD;
+#[cfg(test)]
+pub(crate) use crate::mesh::steering::{
+    PENDING_STEER_HANDED, PENDING_STEER_NO_TURN_YET, PENDING_STEER_TURN_BEGUN,
+};
 use crate::utils::create_abort_signal;
 use futures_util::FutureExt;
 
@@ -2823,12 +2828,10 @@ fn pending_entry(
             .expires_in
             .map(|left| format!("{PENDING_EXPIRES_IN_LEAD}{}", span_text(left)))
             .unwrap_or_default();
-        let steer = match row.steer {
-            Some(SteerProgress::TurnBegun) => PENDING_STEER_TURN_BEGUN,
-            Some(SteerProgress::Handed) => PENDING_STEER_HANDED,
-            Some(SteerProgress::NoTurnYet) => PENDING_STEER_NO_TURN_YET,
-            None => "",
-        };
+        let steer = row
+            .steer
+            .map(|steer| format!("{PENDING_STEER_LEAD}{}", steer.text()))
+            .unwrap_or_default();
         NoticeText::from(marker.clone()).then(peer).frame(format!(
             " {} {age}{expires}{steer}{PENDING_ID_LEAD}",
             row.when_label
@@ -2860,9 +2863,6 @@ fn pending_entry(
 
 pub(crate) const PENDING_SESSION_LEFT_LEAD: &str = " . session left ";
 pub(crate) const PENDING_OWN_MARK: &str = "-> ";
-pub(crate) const PENDING_STEER_TURN_BEGUN: &str = " . steer . turn begun";
-pub(crate) const PENDING_STEER_HANDED: &str = " . steer . handed to your model";
-pub(crate) const PENDING_STEER_NO_TURN_YET: &str = " . steer . no turn yet";
 
 /// The `.mesh messaging broadcast` report: one row per recipient, named by `who` from its
 /// destination as every other line names a session, then the tally.

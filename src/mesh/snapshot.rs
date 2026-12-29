@@ -1,3 +1,4 @@
+use crate::config::SteeringSource;
 use crate::config::mesh_config::MeshBrief;
 use crate::config::todo::TodoList;
 
@@ -110,12 +111,32 @@ pub(crate) struct BriefState {
 /// session's own switch only: the node opt-in `mesh.steering.enabled` is not folded in.
 /// `session_exclusions` holds the canonical destination hashes of the sending sessions
 /// excluded from steering this one.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// `autonomous_source` says whether `autonomous` is the session's own setting or the
+/// config's; `model_can_steer` is the model half of `capable` alone, which also holds
+/// outside the REPL, and `model` names the model it judges.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SteeringView {
     pub(crate) switch_on: bool,
     pub(crate) capable: bool,
     pub(crate) autonomous: bool,
+    pub(crate) autonomous_source: SteeringSource,
+    pub(crate) model_can_steer: bool,
+    pub(crate) model: String,
     pub(crate) session_exclusions: BTreeSet<String>,
+}
+
+impl Default for SteeringView {
+    fn default() -> Self {
+        Self {
+            switch_on: false,
+            capable: false,
+            autonomous: false,
+            autonomous_source: SteeringSource::Config,
+            model_can_steer: false,
+            model: String::new(),
+            session_exclusions: BTreeSet::new(),
+        }
+    }
 }
 
 /// Plain owned data captured from the session context at a turn boundary. Serving code reads
