@@ -438,6 +438,7 @@ impl TurnDriver<'_> {
         loop {
             // Every request of the turn passes here: its first, each tool round's, and
             // the inputs a checkpoint or the guardrail make afresh.
+            ctx.settle_mesh_join(&mut input);
             ctx.apply_steering(&mut input);
             ctx.apply_envoy_note(&mut input);
             let (output, tool_results) = (self.runner)(&input, ctx, abort_signal.clone()).await?;
@@ -2330,6 +2331,159 @@ mod tests {
                 assert!(!text.contains("user__"), "headless {headless}: {text}");
             }
             session.stop().await;
+        }
+    }
+
+    /// A headless turn while a join runs in the background, parked on the slot the way
+    /// a headless host parks it.
+    #[cfg(unix)]
+    mod background_join {
+        use super::*;
+        use crate::function::mesh::is_mesh_tool;
+        use crate::mesh::mesh_cache_dir;
+        use crate::mesh::test_support::envoy_model::function_calling_model;
+        use crate::mesh::test_support::{TempDir, loopback_relay, mesh_paths, rnsd_config};
+        use crate::repl::mesh::{JoinPlan, capture};
+        use tokio::sync::oneshot;
+
+        const HELD_INSTANCE_ID: &str = "00112233445566778899aabbccddeeff";
+
+        fn join_ctx(port: u16, session: Session) -> RequestContext {
+            let mut ctx = silent_ctx();
+            // Requests that declare no functions are left declaring none, so the turn
+            // starts with the todo tools for the mesh tools to join.
+            ctx.tool_scope.functions.append_todo_functions();
+            ctx.update_app_config(|app| {
+                app.function_calling_support = true;
+                app.auto_continue = true;
+                app.dry_run = true;
+                app.mesh = rnsd_config(port);
+            });
+            ctx.session = Some(session);
+            ctx.role_like_mut()
+                .unwrap()
+                .set_model(function_calling_model());
+            ctx
+        }
+
+        fn named_session() -> Session {
+            let mut session = Session::default();
+            session.set_name("headless-join".to_string());
+            session
+        }
+
+        /// Parks `plan`'s start on the slot behind a gate the returned sender opens.
+        fn park_gated(ctx: &RequestContext, plan: JoinPlan) -> oneshot::Sender<()> {
+            let (open, gate) = oneshot::channel::<()>();
+            let slot = Arc::clone(&ctx.app.mesh);
+            ctx.app.mesh.begin_join(tokio::spawn(async move {
+                gate.await?;
+                plan.start(slot).await
+            }));
+            open
+        }
+
+        /// A runner whose first request opens `gate`, waits for the join to finish and
+        /// asks for a tool round, and whose later requests end the turn. Each request
+        /// records whether it declared mesh tools and whether a node was up.
+        fn opening_runner(
+            gate: oneshot::Sender<()>,
+            seen: Arc<Mutex<Vec<(bool, bool)>>>,
+        ) -> impl for<'a> FnMut(
+            &'a Input,
+            &'a mut RequestContext,
+            AbortSignal,
+        ) -> CompletionFuture<'a>
+        + Send {
+            let mut gate = Some(gate);
+            completion_runner(move |input, ctx, _abort| {
+                let declared = input
+                    .declared_function_names()
+                    .iter()
+                    .any(|name| is_mesh_tool(name));
+                seen.lock().push((declared, ctx.app.mesh.get().is_some()));
+                let Some(gate) = gate.take() else {
+                    return boxed_completion(async { Ok(("done".to_string(), vec![])) });
+                };
+                let mesh = Arc::clone(&ctx.app.mesh);
+                boxed_completion(async move {
+                    gate.send(()).unwrap();
+                    mesh.await_join(Duration::from_secs(10)).await;
+                    let call = ToolCall::new(
+                        "unknown_tool".to_string(),
+                        json!({}),
+                        Some("id-1".to_string()),
+                    );
+                    let results = eval_tool_calls(ctx, vec![call]).await?;
+                    Ok((String::new(), results))
+                })
+            })
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn the_first_request_goes_out_before_a_held_join_and_the_next_one_settles_it() {
+            let _capture = capture::install();
+            let (addr, relay, _) = loopback_relay().await;
+            let tmp = TempDir::new("driver-headless-join");
+            let mut ctx = join_ctx(addr.port(), named_session());
+            let plan = JoinPlan::prepare(&ctx, false)
+                .unwrap()
+                .with_paths(mesh_paths(&tmp));
+            let gate = park_gated(&ctx, plan);
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let mut runner = opening_runner(gate, Arc::clone(&seen));
+
+            let outcome = drive(&mut ctx, TurnMode::Headless, "hi", &mut runner).await;
+
+            assert_eq!(outcome, TurnOutcome::Completed);
+            assert_eq!(*seen.lock(), [(false, false), (true, true)]);
+            let runtime = ctx.app.mesh.get().expect("the join installed the node");
+            assert_eq!(
+                ctx.session.as_ref().unwrap().mesh_instance_id(),
+                Some(runtime.current_instance_id().as_str())
+            );
+            let snapshot = ctx
+                .app
+                .mesh
+                .snapshot()
+                .expect("the settle published a snapshot");
+            assert!(snapshot.steering.capable);
+            assert!(ctx.app.mesh.stop().await.unwrap());
+            relay.abort();
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn a_join_refused_by_another_process_is_one_stderr_line_and_the_turn_finishes() {
+            let _capture = capture::install();
+            let (addr, relay, _) = loopback_relay().await;
+            let tmp = TempDir::new("driver-headless-join-refused");
+            let paths = mesh_paths(&tmp);
+            // Held the way another process holds it: locked, with that process's pid in it.
+            let locks = mesh_cache_dir(&paths.cache_dir);
+            std::fs::create_dir_all(&locks).unwrap();
+            let lock = locks.join(format!("{HELD_INSTANCE_ID}.lock"));
+            std::fs::write(&lock, "4242").unwrap();
+            let held = std::fs::File::open(&lock).unwrap();
+            held.try_lock().unwrap();
+            let mut session = named_session();
+            session.set_mesh_instance_id(HELD_INSTANCE_ID.to_string());
+            let mut ctx = join_ctx(addr.port(), session);
+            let plan = JoinPlan::prepare(&ctx, false).unwrap().with_paths(paths);
+            let gate = park_gated(&ctx, plan);
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let mut runner = opening_runner(gate, Arc::clone(&seen));
+
+            let outcome = drive(&mut ctx, TurnMode::Headless, "hi", &mut runner).await;
+
+            assert_eq!(outcome, TurnOutcome::Completed);
+            assert_eq!(*seen.lock(), [(false, false), (false, false)]);
+            let stderr = capture::stderr_lines();
+            assert_eq!(stderr.len(), 1, "{stderr:?}");
+            assert!(stderr[0].contains("(pid 4242)"), "{}", stderr[0]);
+            assert!(!ctx.app.config.mesh.enabled);
+            relay.abort();
         }
     }
 }
