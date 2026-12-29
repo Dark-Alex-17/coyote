@@ -2663,11 +2663,39 @@ impl WorkerProcess {
             signal(pid, "-KILL");
         }
     }
+
+    /// Prints the worker's stderr and the text files under its runs dir.
+    fn print_for_failure(&mut self) {
+        let left = Instant::now() + Duration::from_secs(5);
+        while let Ok(line) = self
+            .lines
+            .recv_timeout(left.saturating_duration_since(Instant::now()))
+        {
+            self.seen.push(line);
+        }
+        eprintln!("=== worker stderr\n{}", self.seen.join("\n"));
+        let mut pending = vec![self.tmp.path.join("cache").join("runs")];
+        while let Some(dir) = pending.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for path in entries.filter_map(|entry| entry.ok().map(|entry| entry.path())) {
+                if path.is_dir() {
+                    pending.push(path);
+                } else if path.is_file()
+                    && let Ok(text) = fs::read_to_string(&path)
+                {
+                    eprintln!("=== {}\n{text}", path.display());
+                }
+            }
+        }
+    }
 }
 
 /// Kills a worker a failed assertion left running, and its runs daemon, before the dir
 /// they write to goes. A root that outlives its removal fails the test, unless the test
-/// is already failing.
+/// is already failing, in which case the worker's stderr and its runs tree are printed
+/// first, since a timeout on the reference's side says nothing about the run.
 impl Drop for WorkerProcess {
     fn drop(&mut self) {
         if matches!(self.child.try_wait(), Ok(None)) {
@@ -2675,6 +2703,9 @@ impl Drop for WorkerProcess {
             let _ = self.child.wait();
         }
         self.stop_runs_daemon();
+        if thread::panicking() {
+            self.print_for_failure();
+        }
         let deadline = Instant::now() + WORKER_EXIT_GRACE;
         loop {
             let _ = fs::remove_dir_all(&self.tmp.path);

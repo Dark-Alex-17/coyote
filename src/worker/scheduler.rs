@@ -5653,6 +5653,24 @@ esac
         )
         .unwrap();
         fs::set_permissions(&sbx, fs::Permissions::from_mode(0o755)).unwrap();
+        // A thread forking while the stub was written can leave a child holding its
+        // write fd, so exec fails with ETXTBSY until that child execs; the scheduler's
+        // own exec is not retried, so one call here waits that out first.
+        let mut attempts = 0;
+        loop {
+            match std::process::Command::new(&sbx).arg("ls").output() {
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 20 =>
+                {
+                    attempts += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                done => {
+                    done.unwrap();
+                    break;
+                }
+            }
+        }
         fs::write(
             bin.join("boxes"),
             format!("{name} stopped\nother running\n"),

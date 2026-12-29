@@ -4,11 +4,13 @@
 use std::env;
 use std::ffi::OsString;
 use std::fs;
+use std::io;
 use std::iter;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Set in a CI lane that installs sbx, signs in and builds a dev kit, so a missing sbx
 /// or kit fails its tests instead of skipping them.
@@ -203,9 +205,7 @@ fn run_ok(command: &mut Command) {
 /// The worker boxes `sbx ls` lists, whose first column is the name.
 #[cfg(unix)]
 fn worker_boxes(dir: &Path) -> Result<Vec<String>, String> {
-    let listed = wrapped_sbx(dir)
-        .arg("ls")
-        .output()
+    let listed = output_once_not_busy(wrapped_sbx(dir).arg("ls"))
         .map_err(|err| format!("sbx did not run: {err}"))?;
     if !listed.status.success() {
         return Err(format!(
@@ -220,6 +220,24 @@ fn worker_boxes(dir: &Path) -> Result<Vec<String>, String> {
         .filter(|name| name.starts_with(BOX_PREFIX))
         .map(str::to_string)
         .collect())
+}
+
+/// Runs `command`, retrying while exec fails with ETXTBSY. A thread that forks while the
+/// wrapper is being written leaves the child holding its write fd until that child
+/// execs; once one exec of the wrapper succeeds, no such fd is left, so only the first
+/// call needs this.
+#[cfg(unix)]
+fn output_once_not_busy(command: &mut Command) -> io::Result<Output> {
+    let mut attempts = 0;
+    loop {
+        match command.output() {
+            Err(err) if err.kind() == io::ErrorKind::ExecutableFileBusy && attempts < 20 => {
+                attempts += 1;
+                thread::sleep(Duration::from_millis(50));
+            }
+            done => return done,
+        }
+    }
 }
 
 /// `text` as one single-quoted shell word.

@@ -841,12 +841,13 @@ fn a_task_from_a_trusted_identity_without_a_work_grant_queues_no_run() {
          \x20 worker: {{enabled: true, profiles: [{{name: open, macro: [hi]}}]}}\n",
         relay.port
     ));
-    worker.write_trust(&trust_list(
+    let granted = trust_list(
         &sender_identity,
         Some(&format!(
             "  - kind: work\n    profiles: all\n    granted_at: {STAMP}\n"
         )),
-    ));
+    );
+    worker.write_trust(&granted);
     let child = held_child(&worker);
     let log = worker.root.join("worker.log");
     let mut running = Worker::spawn(
@@ -860,27 +861,35 @@ fn a_task_from_a_trusted_identity_without_a_work_grant_queues_no_run() {
     sender.write_trust(&trust_list(&worker_identity, None));
     let mut session = sender_repl(&sender);
     let deadline = Instant::now() + WAIT;
-    loop {
-        let status = command(
-            &mut session,
-            &format!(".mesh people status {worker_destination}"),
-        );
-        let caps = status
-            .lines()
-            .find(|line| line.trim_start().starts_with("caps:"));
-        if caps.is_some_and(|caps| caps.contains("work")) {
-            break;
+    let sent = loop {
+        loop {
+            let status = command(
+                &mut session,
+                &format!(".mesh people status {worker_destination}"),
+            );
+            let caps = status
+                .lines()
+                .find(|line| line.trim_start().starts_with("caps:"));
+            if caps.is_some_and(|caps| caps.contains("work")) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "no work on the card: {status}");
+            thread::sleep(Duration::from_secs(1));
         }
-        assert!(Instant::now() < deadline, "no work on the card: {status}");
-        thread::sleep(Duration::from_secs(1));
-    }
-    // Trusted, but holding no work delegation any more.
-    worker.write_trust(&trust_list(&sender_identity, None));
-    let sent = command(
-        &mut session,
-        &format!(".mesh task send {worker_destination} \"{TASK_TEXT}\" --profile open --yes"),
-    );
-    assert!(!sent.contains("nothing was sent"), "{sent}");
+        // Trusted, but holding no work delegation any more.
+        worker.write_trust(&trust_list(&sender_identity, None));
+        let sent = command(
+            &mut session,
+            &format!(".mesh task send {worker_destination} \"{TASK_TEXT}\" --profile open --yes"),
+        );
+        if !sent.contains("nothing was sent") {
+            break sent;
+        }
+        // A background card fetch landed after the grant was dropped, so the sender
+        // holds a card without `work`; grant again and redo the round.
+        assert!(Instant::now() < deadline, "{sent}");
+        worker.write_trust(&granted);
+    };
     assert!(sent.contains("invalid data"), "{sent}");
     let refusal = format!("from {} ", &sender_identity[..8]);
     // The intake answers a task it is not accepting with the `Kind` refusal; with work
@@ -1099,6 +1108,25 @@ fn dump_tree(dir: &Path) {
     }
 }
 
+/// Prints what explains a boxed task's reply that is not `answered`: the worker's runs
+/// list, its stderr up to SIGTERM and its runs tree. The worker is stopped.
+fn dump_unanswered(running: &mut Worker, worker: &Node) {
+    let listed = worker
+        .command()
+        .args(["runs", "list", "--all", "--json"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    eprintln!(
+        "=== runs list --all --json\n{}{}",
+        String::from_utf8_lossy(&listed.stdout),
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    let (code, seen) = running.terminate();
+    eprintln!("=== worker stderr (exit {code:?})\n{}", seen.join("\n"));
+    dump_tree(&worker.dirs().cache.join("runs"));
+}
+
 /// Waits up to `BOX_WAIT` for the record of the task sent as `text` to hold its final
 /// reply.
 fn answered_record(sender: &Node, text: &str) -> serde_json::Value {
@@ -1162,7 +1190,7 @@ fn a_task_on_a_boxed_profile_is_answered_from_a_real_sbx_box() {
 
     let record = answered_record(&sender, TASK_TEXT);
     if record["reply"]["disposition"] != "answered" {
-        dump_tree(&worker.dirs().cache.join("runs"));
+        dump_unanswered(&mut running, &worker);
     }
     assert_eq!(record["reply"]["disposition"], "answered", "{record}");
 
@@ -1251,7 +1279,7 @@ fn a_boxed_task_is_answered_and_a_follow_up_on_its_thread_resumes_its_session() 
     let first = answered_record(&sender, TASK_TEXT);
     let reply = &first["reply"];
     if reply["disposition"] != "answered" {
-        dump_tree(&worker.dirs().cache.join("runs"));
+        dump_unanswered(&mut running, &worker);
     }
     assert_eq!(reply["disposition"], "answered", "{reply}");
     let text = full_reply_text(&sender, reply);
@@ -1270,6 +1298,9 @@ fn a_boxed_task_is_answered_and_a_follow_up_on_its_thread_resumes_its_session() 
         WAIT,
     );
     let second = answered_record(&sender, FOLLOW_UP_TEXT);
+    if second["reply"]["disposition"] != "answered" {
+        dump_unanswered(&mut running, &worker);
+    }
     assert_eq!(second["reply"]["disposition"], "answered", "{second}");
     assert!(
         full_reply_text(&sender, &second["reply"]).contains(FOLLOW_UP_TEXT),

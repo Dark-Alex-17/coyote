@@ -215,7 +215,9 @@ jobs:
 
     # The box runs the same debug binary the tests start on the host, so both ends speak
     # the same run protocol. The kit and the requirement reach the conformance step
-    # through GITHUB_ENV, so a run without the secrets sets neither.
+    # through GITHUB_ENV, so a run without the secrets sets neither. One throwaway box
+    # builds the kit image up front, so a test's box starts in seconds instead of
+    # waiting out a cold image build.
     - name: Build The Dev Kit
       if: env.SBX_SECRETS == 'true'
       run: |
@@ -225,6 +227,8 @@ jobs:
         objcopy --strip-debug target/debug/coyote "$kit/coyote"
         cp assets/sbx-kit/coyote/coyote.yaml assets/sbx-kit/coyote/coyote.dockerfile "$kit/"
         echo 'COPY --chmod=0755 coyote /home/agent/.cargo/bin/coyote' >> "$kit/coyote.dockerfile"
+        timeout 1500 sbx create --name coyote-kit-warm "$kit" "$(mktemp -d)" </dev/null
+        sbx rm -f coyote-kit-warm
         echo "COYOTE_SANDBOX_KIT=$kit" >> "$GITHUB_ENV"
         echo "COYOTE_TEST_REQUIRE_SBX=1" >> "$GITHUB_ENV"
 
@@ -333,7 +337,8 @@ jobs:
       run: printf '%s' "$DOCKER_PASSWORD" | sbx login --username "$DOCKER_USERNAME" --password-stdin
 
     # The box runs the same debug binary the suite starts on the host, so both ends speak
-    # the same run protocol.
+    # the same run protocol. One throwaway box builds the kit image up front, so a test's
+    # box starts in seconds instead of waiting out a cold image build.
     - name: Build The Dev Kit
       if: env.SBX_SECRETS == 'true'
       run: |
@@ -343,6 +348,8 @@ jobs:
         objcopy --strip-debug target/debug/coyote "$kit/coyote"
         cp assets/sbx-kit/coyote/coyote.yaml assets/sbx-kit/coyote/coyote.dockerfile "$kit/"
         echo 'COPY --chmod=0755 coyote /home/agent/.cargo/bin/coyote' >> "$kit/coyote.dockerfile"
+        timeout 1500 sbx create --name coyote-kit-warm "$kit" "$(mktemp -d)" </dev/null
+        sbx rm -f coyote-kit-warm
 
     - name: Worker Task E2E
       if: env.SBX_SECRETS == 'true'

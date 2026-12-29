@@ -516,7 +516,8 @@ fn sbx_job<'a>(ci: &'a Value, name: &str) -> &'a [Value] {
 }
 
 /// The kit step builds the dev kit from the debug binary the tests start, so the box and
-/// the host speak the same run protocol.
+/// the host speak the same run protocol, and builds its image once through a throwaway
+/// box, so a test's box does not wait out a cold image build inside the test's own wait.
 fn kit_step(steps: &[Value], name: &str) -> usize {
     let kit = only_position(steps, "building the dev kit", |step| {
         run(step).contains("sbx-dev-kit/kit/coyote")
@@ -529,6 +530,16 @@ fn kit_step(steps: &[Value], name: &str) -> usize {
         &steps[kit],
         "objcopy --strip-debug target/debug/coyote",
         "the box runs the debug binary the tests start",
+    );
+    assert_runs(
+        &steps[kit],
+        "timeout 1500 sbx create --name coyote-kit-warm \"$kit\"",
+        "the kit image is built before the tests create their boxes",
+    );
+    assert_runs(
+        &steps[kit],
+        "sbx rm -f coyote-kit-warm",
+        "the warming box is removed once the image is built",
     );
     kit
 }
