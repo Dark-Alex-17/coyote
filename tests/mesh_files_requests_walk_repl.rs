@@ -171,9 +171,21 @@ impl Node {
     fn run(&mut self, line: &str, secs: u64) -> String {
         let prompt = self.prompt();
         self.run_until(line, secs, |text| {
-            text.find(line)
+            // The editor redraws the line on every keystroke, so only the last copy is the
+            // submitted one.
+            text.rfind(line)
                 .is_some_and(|at| text[at + line.len()..].contains(&prompt))
         })
+    }
+
+    /// This session's full address, as `.mesh` shows it.
+    fn address(&mut self) -> String {
+        let overview = self.run(".mesh", 10);
+        let line = overview
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("session address: "))
+            .unwrap_or_else(|| panic!("no session address: {overview}"));
+        line.trim().to_string()
     }
 
     fn pick(&mut self, downs: usize) {
@@ -227,22 +239,20 @@ fn pair() -> (Relay, Node, Node) {
     let relay = relay();
     let mut owner = Node::start("alice", relay.port);
     let mut asker = Node::start("bob", relay.port);
-    let (owner_addr, asker_addr) = (owner.addr8.clone(), asker.addr8.clone());
+    let (owner_addr, asker_addr) = (owner.address(), asker.address());
     for (from, to) in [(&mut owner, asker_addr), (&mut asker, owner_addr)] {
-        let mut people = String::new();
-        for _ in 0..20 {
-            people = from.run(".mesh people list", 10);
-            if people.contains(&to) {
+        // A node that joined after the relay's last announce rebroadcast does not hear the
+        // other one for an hour; trusting by full address sends a path request instead,
+        // which the relay answers from its table.
+        let mut trusted = String::new();
+        for _ in 0..6 {
+            trusted = from.run(&format!(".mesh access trust session {to} --yes"), 30);
+            if trusted.contains("Trusted ") {
                 break;
             }
+            assert!(trusted.contains("did not answer within"), "{trusted}");
             thread::sleep(Duration::from_secs(2));
         }
-        assert!(
-            people.contains(&to),
-            "{} never heard {to}: {people}",
-            from.name
-        );
-        let trusted = from.run(&format!(".mesh access trust session {to} --yes"), 20);
         assert!(trusted.contains("Trusted "), "{trusted}");
     }
     // The project the owner shares from.

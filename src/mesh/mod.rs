@@ -126,6 +126,8 @@ pub(crate) use request::{RequestOptions, redact_hashes, short};
 pub(crate) use rfc3339::Rfc3339;
 #[cfg(test)]
 pub(crate) use routes::say_progress;
+#[cfg(test)]
+pub(crate) use routes::stale_route_sentence;
 pub(crate) use routes::with_progress;
 #[cfg(test)]
 pub(crate) use text::CUT_MARKER;

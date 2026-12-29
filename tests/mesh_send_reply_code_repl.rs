@@ -154,7 +154,9 @@ impl Node {
         let prompt = self.prompt();
         self.session.send(format!("{line}\r")).unwrap();
         read_until(&mut self.session, secs, |text| {
-            text.find(line)
+            // The editor redraws the line on every keystroke, so only the last copy is the
+            // submitted one.
+            text.rfind(line)
                 .is_some_and(|at| text[at + line.len()..].contains(&prompt))
         })
     }
@@ -188,22 +190,20 @@ fn pair() -> (Relay, Node, Node) {
     let relay = relay();
     let mut sender = Node::start("alice", relay.port);
     let mut inviter = Node::start("bob", relay.port);
-    let (sender_addr, inviter_addr) = (sender.addr8.clone(), inviter.addr8.clone());
+    let (sender_addr, inviter_addr) = (sender.address(), inviter.address());
     for (from, to) in [(&mut sender, inviter_addr), (&mut inviter, sender_addr)] {
-        let mut people = String::new();
-        for _ in 0..20 {
-            people = from.run(".mesh people list", 10);
-            if people.contains(&to) {
+        // A node that joined after the relay's last announce rebroadcast does not hear the
+        // other one for an hour; trusting by full address sends a path request instead,
+        // which the relay answers from its table.
+        let mut trusted = String::new();
+        for _ in 0..6 {
+            trusted = from.run(&format!(".mesh access trust session {to} --yes"), 30);
+            if trusted.contains("Trusted ") {
                 break;
             }
+            assert!(trusted.contains("did not answer within"), "{trusted}");
             thread::sleep(Duration::from_secs(2));
         }
-        assert!(
-            people.contains(&to),
-            "{} never heard {to}: {people}",
-            from.name
-        );
-        let trusted = from.run(&format!(".mesh access trust session {to} --yes"), 20);
         assert!(trusted.contains("Trusted "), "{trusted}");
     }
     (relay, sender, inviter)

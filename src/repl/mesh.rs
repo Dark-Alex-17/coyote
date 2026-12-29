@@ -28841,6 +28841,15 @@ mod tests {
                 format!("Sending your answer to {} over the mesh...", fx.who())
             }
 
+            /// `out` without the one progress line a link that failed over its held path adds
+            /// between the result's blank line and the result; the send still happened once,
+            /// which `heard()` checks.
+            fn settled(out: &str, fx: &PeerFixture) -> String {
+                let retry = format!("\n\n{}\n", crate::mesh::stale_route_sentence(&fx.who()));
+                assert!(out.matches(&retry).count() <= 1, "{out}");
+                out.replacen(&retry, "\n\n", 1)
+            }
+
             mod share_verbs {
                 use super::*;
                 use crate::mesh::shares::{RawEntry, ShareLocations};
@@ -36903,6 +36912,7 @@ mod tests {
                             .map(|path| (path.path.as_str(), path.uses))
                             .collect();
                         assert_eq!(uses, [("src/x.rs", 1), ("docs/y.md", 1)]);
+                        let out = settled(&out, &fx);
                         let lines: Vec<&str> = out.lines().collect();
                         assert_eq!(
                             lines,
@@ -37052,6 +37062,7 @@ mod tests {
                             .collect();
                         assert_eq!(uses, [("src/x.rs", 1), ("docs/y.md", 1)]);
                         assert!(out.starts_with("Access requests (1)"), "{out}");
+                        let out = settled(&out, &fx);
                         let tail = [
                             "Paths asked for: `src/x.rs`, `docs/y.md`.".to_string(),
                             "Reason: \"need it\"".to_string(),
@@ -37129,6 +37140,7 @@ mod tests {
 
                         let out = out_of(&mut fx.ctx, ".mesh files requests").await.unwrap();
 
+                        let out = settled(&out, &fx);
                         let identity = fx.stub.identity_hex();
                         let tail = [
                             format!(
@@ -37179,6 +37191,7 @@ mod tests {
 
                         let out = out_of(&mut fx.ctx, ".mesh files requests").await.unwrap();
 
+                        let out = settled(&out, &fx);
                         let tail = [
                             sending(&fx),
                             String::new(),
@@ -37326,6 +37339,7 @@ mod tests {
                             .await
                             .unwrap();
 
+                        let out = settled(&out, &fx);
                         let identity = fx.stub.identity_hex();
                         let lines: Vec<&str> = out.lines().collect();
                         assert_eq!(
@@ -37634,6 +37648,7 @@ mod tests {
                         assert_eq!(fx.pending_ids(), ["a-1"]);
 
                         let out = out_of(&mut fx.ctx, ".mesh files refuse a-1").await.unwrap();
+                        let out = settled(&out, &fx);
                         let lines: Vec<&str> = out.lines().collect();
                         assert_eq!(
                             lines,
@@ -37759,6 +37774,7 @@ mod tests {
 
                         let out = out_of(&mut fx.ctx, ".mesh files refuse a-1").await.unwrap();
 
+                        let out = settled(&out, &fx);
                         let lines: Vec<&str> = out.lines().collect();
                         assert_eq!(
                             lines,
@@ -37950,6 +37966,7 @@ mod tests {
                         let out = out_of(&mut fx.ctx, ".mesh files grant a-1 --standing")
                             .await
                             .unwrap();
+                        let out = settled(&out, &fx);
                         let lines: Vec<&str> = out.lines().collect();
                         assert_eq!(lines.len(), 4, "{out}");
                         assert!(
@@ -43127,6 +43144,7 @@ mod tests {
                         .await
                         .unwrap();
 
+                        let out = settled(&out, &fx);
                         let lines = after_question_block(&out, "p1", true);
                         assert_eq!(
                             lines,
@@ -43409,6 +43427,7 @@ mod tests {
                             out.lines().any(|line| line == "  which one?"),
                             "the peer's question is the body: {out}"
                         );
+                        let out = settled(&out, &fx);
                         assert_eq!(
                             after_question_block(&out, "p1", true),
                             [
@@ -43439,6 +43458,7 @@ mod tests {
                             .await
                             .unwrap();
                         assert_eq!(prompt_script::prompts_asked(), 0);
+                        let out = settled(&out, &fx);
                         assert_eq!(
                             after_question_block(&out, "p2", true),
                             [sending(&fx), String::new(), "Answered p2.".to_string()],
@@ -43861,6 +43881,7 @@ mod tests {
                         .await
                         .unwrap();
 
+                        let out = settled(&out, &fx);
                         let lines = after_question_block(&out, "p1", true);
                         assert_eq!(
                             lines,
