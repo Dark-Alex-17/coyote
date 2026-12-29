@@ -19,6 +19,7 @@ impl RequestContext {
         let repo = RepoInfo::discover(&cwd);
         let goal = self.todo().list().goal.trim();
         let brief = self.app.mesh.brief();
+        let (autonomous, autonomous_source) = self.autonomous_turns();
         MeshSnapshot {
             objective: (!goal.is_empty()).then(|| goal.to_string()),
             state,
@@ -34,7 +35,10 @@ impl RequestContext {
             steering: SteeringView {
                 switch_on: self.steering_switch(),
                 capable: self.steering_capable(),
-                autonomous: self.autonomous_turns().0,
+                autonomous,
+                autonomous_source,
+                model_can_steer: self.model_can_steer(),
+                model: self.current_model().id(),
                 session_exclusions: self.session_exclusions(),
             },
             captured_at: SystemTime::now(),

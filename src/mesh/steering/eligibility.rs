@@ -202,6 +202,7 @@ mod tests {
             capable,
             autonomous: false,
             session_exclusions: excluded.iter().map(|hash| hash.to_string()).collect(),
+            ..SteeringView::default()
         }
     }
 

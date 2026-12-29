@@ -1738,6 +1738,7 @@ mod tests {
                 capable,
                 autonomous: false,
                 session_exclusions: excluded.iter().map(AddressHash::to_hex_string).collect(),
+                ..crate::mesh::snapshot::SteeringView::default()
             };
             Policy::from_parts(opt_in, steering, Some(self.trust.clone()))
         }

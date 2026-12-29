@@ -1,11 +1,13 @@
 //! Made-up mesh states for the area's screen tests.
 
 use super::view::{
-    Activity, Card, DownloadId, Downloaded, Envoy, EnvoyMemory, Me, MeshView, MessageId,
-    MessageKind, Person, Presence, Received, Repo, Request, RequestKey, RequestKind, Sent, SentBy,
-    SentKind, SentState, Session, SessionId, ShareKind, ShareLayer, ShareRule, ShareWith, Shares,
-    Standing, ThisSession, Todo, UserId, builtin_denies, settings_of,
+    Activity, AnsweredBy, Card, DownloadId, Downloaded, Envoy, EnvoyMemory, GrantFacts, KeptOut,
+    Me, MeshView, MessageId, MessageKind, Person, Presence, Received, Repo, Request, RequestKey,
+    RequestKind, Sent, SentBy, SentKind, SentState, Session, SessionId, ShareKind, ShareLayer,
+    ShareRule, ShareWith, Shares, Standing, SteerProgress, SteerReview, Steering, SteeringView,
+    ThisSession, Todo, UserId, builtin_denies, settings_of,
 };
+use crate::config::SteeringSource;
 use crate::config::mesh_config::{MeshBrief, MeshConfig};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -91,6 +93,80 @@ pub(crate) fn view_with(edit: impl FnOnce(&mut MeshView)) -> MeshView {
     view
 }
 
+/// `view()` with steering in use: Maki may steer you at your default bound, Maki's
+/// review session is kept out in every session of yours, Maki's question is a steer
+/// handed to your model, two steers were settled in the past week, and ephemeris's
+/// card is pinned.
+pub(crate) fn steer_view() -> MeshView {
+    view_with(|view| {
+        let maki = user_id("Maki");
+        view.pinned = vec![session_id("ephemeris")];
+        for session in view
+            .people
+            .iter_mut()
+            .flat_map(|person| &mut person.sessions)
+        {
+            if session.id == session_id("review") {
+                session.kept_out = Some(KeptOut::EverySession);
+            }
+        }
+        for request in &mut view.requests {
+            if request.key == RequestKey::Inbound(MessageId::new("q3")) {
+                request.steer = Some(SteerProgress::Handed);
+            }
+        }
+        let settled =
+            |text: &str, answer: &str, by: AnsweredBy, settled: &str, minutes| SteerReview {
+                from: session_id("ephemeris"),
+                user: maki.clone(),
+                text: text.to_string(),
+                answer: answer.to_string(),
+                settled_at: ago(minutes),
+                answered_by: by,
+                settled: settled.to_string(),
+            };
+        view.steering = Steering {
+            enabled: true,
+            session: SteeringView {
+                switch_on: true,
+                capable: true,
+                autonomous: false,
+                autonomous_source: SteeringSource::Config,
+                model_can_steer: true,
+                model: "openai:gpt-4o".to_string(),
+                session_exclusions: Default::default(),
+            },
+            open: 1,
+            grants: [(
+                maki.clone(),
+                GrantFacts {
+                    bound_text: "6 per hour (your default)".to_string(),
+                    granted_at: ago(2 * 24 * 60),
+                },
+            )]
+            .into(),
+            settled: vec![
+                settled(
+                    "Skip the flaky test?",
+                    "Yes, skip it until the retry fix lands.",
+                    AnsweredBy::Owner,
+                    "answered by you",
+                    29 * 60,
+                ),
+                settled(
+                    "Pin the CI image?",
+                    "Yes, pin it to 1.82 for now. I've noted it in the parser-fix plan \
+                     and will unpin once the retry fix lands.",
+                    AnsweredBy::Model,
+                    "answered by your model",
+                    22 * 60 - 5,
+                ),
+            ],
+            settled_refusal: None,
+        };
+    })
+}
+
 pub(crate) fn off() -> MeshView {
     MeshView {
         on: false,
@@ -159,6 +235,7 @@ fn session(name: &str, standing: Standing, presence: Presence, heard: Option<u64
         left_at: None,
         hops: None,
         card: None,
+        kept_out: None,
     }
 }
 
@@ -322,6 +399,7 @@ fn requests() -> Vec<Request> {
                     .to_string(),
                 envoy_question: "Rebase parser-fix onto main first?".to_string(),
             },
+            steer: None,
         },
         Request {
             key: RequestKey::Inbound(MessageId::new("fr")),
@@ -331,6 +409,7 @@ fn requests() -> Vec<Request> {
                 paths: vec!["docs/plan.md".to_string(), "docs/rollout.md".to_string()],
                 reason: "For the rollout review on Thursday".to_string(),
             },
+            steer: None,
         },
         Request {
             key: RequestKey::Knock(session_id("build-bot")),
@@ -339,6 +418,7 @@ fn requests() -> Vec<Request> {
             kind: RequestKind::Contact {
                 intro: Some("Jo's CI bot; it posts build results".to_string()),
             },
+            steer: None,
         },
     ]
 }
@@ -594,6 +674,68 @@ mod tests {
         assert!(view.people.is_empty() && view.received.is_empty());
         assert!(view.requests.is_empty() && view.sent.is_empty());
         assert!(!view.me.settings.is_empty());
+    }
+
+    #[test]
+    fn the_plain_fixture_has_no_steering() {
+        let view = view();
+        assert_eq!(view.steering, Steering::default());
+        let sessions = view.people.iter().flat_map(|person| &person.sessions);
+        assert!(sessions.clone().all(|session| session.kept_out.is_none()));
+        assert!(view.requests.iter().all(|request| request.steer.is_none()));
+    }
+
+    #[test]
+    fn the_steer_fixture_adds_only_steering_and_a_pin_to_the_plain_one() {
+        let steer = steer_view();
+        let plain = view();
+        assert_eq!(
+            (&steer.received, &steer.sent, &steer.shares),
+            (&plain.received, &plain.sent, &plain.shares)
+        );
+        assert_eq!(steer.pinned, [session_id("ephemeris")]);
+
+        let (maki, _) = steer.session(&session_id("ephemeris")).unwrap();
+        let grant = steer.grant(maki).unwrap();
+        assert_eq!(grant.bound_text, "6 per hour (your default)");
+        assert_eq!(minutes_before_now(grant.granted_at), 2 * 24 * 60);
+        let granted: Vec<&UserId> = steer.steering.grants.keys().collect();
+        assert_eq!(granted, [&user_id("Maki")]);
+
+        let kept_out: Vec<_> = steer
+            .people
+            .iter()
+            .flat_map(|person| &person.sessions)
+            .filter_map(|session| Some((session.name.as_str(), session.kept_out?)))
+            .collect();
+        assert_eq!(kept_out, [("review", KeptOut::EverySession)]);
+
+        let steers: Vec<_> = steer
+            .requests
+            .iter()
+            .filter_map(|request| Some((request.key.clone(), request.steer?)))
+            .collect();
+        let q3 = RequestKey::Inbound(MessageId::new("q3"));
+        assert_eq!(steers, [(q3, SteerProgress::Handed)]);
+        assert_eq!(steer.steering.open, 1);
+
+        let settled: Vec<_> = steer
+            .steering
+            .settled
+            .iter()
+            .map(|row| (row.text.as_str(), row.settled.as_str()))
+            .collect();
+        assert_eq!(
+            settled,
+            [
+                ("Skip the flaky test?", "answered by you"),
+                ("Pin the CI image?", "answered by your model"),
+            ]
+        );
+        let session = &steer.steering.session;
+        assert!(steer.steering.enabled && session.switch_on && !session.autonomous);
+        assert_eq!(session.autonomous_source, SteeringSource::Config);
+        assert!(session.model_can_steer);
     }
 
     #[test]

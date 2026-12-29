@@ -7,6 +7,7 @@ pub(super) mod me;
 pub(super) mod requests;
 pub(super) mod sent;
 pub(super) mod shares;
+pub(super) mod steers;
 
 use super::actions::{ActionSpec, Target};
 use super::dialogs::OpenModal;
@@ -126,6 +127,7 @@ pub(super) fn spec(tab: Tab) -> &'static TabSpec {
         Tab::Downloaded => &files::DOWNLOADED,
         Tab::Shares => &shares::SPEC,
         Tab::Me => &me::SPEC,
+        Tab::Steers => &steers::SPEC,
     }
 }
 

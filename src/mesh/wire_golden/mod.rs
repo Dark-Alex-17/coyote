@@ -428,6 +428,7 @@ fn snapshot() -> MeshSnapshot {
             capable: true,
             autonomous: true,
             session_exclusions: BTreeSet::from(["ab".repeat(16)]),
+            ..SteeringView::default()
         },
         captured_at: now() - Duration::from_secs(7),
     }

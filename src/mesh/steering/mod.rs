@@ -13,6 +13,8 @@ pub(crate) use turn::NotedStep;
 
 use crate::mesh::canonical_hash;
 use crate::mesh::message::PEER_ID_MAX_CHARS;
+use crate::mesh::pending::SteerMark;
+use crate::mesh::trust::SteeringGrant;
 
 use anyhow::{Result, bail};
 use base64::Engine;
@@ -21,6 +23,56 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 
 const PREFIX: &str = "steer";
+
+pub(crate) const PENDING_STEER_LEAD: &str = " . steer . ";
+pub(crate) const PENDING_STEER_TURN_BEGUN: &str = " . steer . turn begun";
+pub(crate) const PENDING_STEER_HANDED: &str = " . steer . handed to your model";
+pub(crate) const PENDING_STEER_NO_TURN_YET: &str = " . steer . no turn yet";
+
+/// How far an open steer got, read from its mark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SteerProgress {
+    TurnBegun,
+    /// Handed to the model on some turn other than its own.
+    Handed,
+    NoTurnYet,
+}
+
+impl SteerProgress {
+    pub(crate) fn of(mark: &SteerMark) -> Self {
+        if mark.turn_begun {
+            SteerProgress::TurnBegun
+        } else if mark.delivered {
+            SteerProgress::Handed
+        } else {
+            SteerProgress::NoTurnYet
+        }
+    }
+
+    /// `turn begun`, `handed to your model` or `no turn yet`: the pending list's steer
+    /// segment without its lead.
+    pub(crate) fn text(&self) -> &'static str {
+        let pending = match self {
+            SteerProgress::TurnBegun => PENDING_STEER_TURN_BEGUN,
+            SteerProgress::Handed => PENDING_STEER_HANDED,
+            SteerProgress::NoTurnYet => PENDING_STEER_NO_TURN_YET,
+        };
+        &pending[PENDING_STEER_LEAD.len()..]
+    }
+}
+
+/// `6 per hour` or `unlimited`, the grant's own bound or else `default`, the
+/// `mesh.steering.max_per_hour` setting, which is then named as yours.
+pub(crate) fn grant_bound_text(grant: &SteeringGrant, default: u32) -> String {
+    let bound = match grant.max_per_hour_or(default) {
+        0 => "unlimited".to_string(),
+        n => format!("{n} per hour"),
+    };
+    match grant.max_per_hour {
+        Some(_) => bound,
+        None => format!("{bound} (your default)"),
+    }
+}
 
 /// A node-minted, opaque handle naming one filed steer: the sender's identity and
 /// destination hashes and the peer's message id. Its text form is
@@ -238,5 +290,41 @@ mod tests {
         let text = format!("steer:{}:{}:YR", identity(), destination());
         assert!(SteerHandle::parse(&text).is_err());
         assert_eq!(handle("a").to_string().rsplit(':').next(), Some("YQ"));
+    }
+
+    #[test]
+    fn steer_progress_text_is_the_pending_segment_without_its_lead() {
+        assert_eq!(SteerProgress::TurnBegun.text(), "turn begun");
+        assert_eq!(SteerProgress::Handed.text(), "handed to your model");
+        assert_eq!(SteerProgress::NoTurnYet.text(), "no turn yet");
+    }
+
+    fn grant(max_per_hour: Option<u32>) -> SteeringGrant {
+        SteeringGrant {
+            granted_at: std::time::SystemTime::UNIX_EPOCH,
+            max_per_hour,
+        }
+    }
+
+    #[test]
+    fn a_grant_with_its_own_bound_names_only_that_bound() {
+        assert_eq!(grant_bound_text(&grant(Some(3)), 6), "3 per hour");
+    }
+
+    #[test]
+    fn a_grant_without_its_own_bound_names_the_default_as_yours() {
+        assert_eq!(
+            grant_bound_text(&grant(None), 6),
+            "6 per hour (your default)"
+        );
+    }
+
+    #[test]
+    fn a_zero_bound_reads_unlimited() {
+        assert_eq!(grant_bound_text(&grant(Some(0)), 6), "unlimited");
+        assert_eq!(
+            grant_bound_text(&grant(None), 0),
+            "unlimited (your default)"
+        );
     }
 }

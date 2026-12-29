@@ -23,6 +23,10 @@ const OTHER_SESSION: &str = "your other session";
 const THIS_SESSION: &str = "this session";
 const EVERY_SESSION: &str = "every session";
 const ASKS_FOR_TRUST: &str = "asks for trust";
+/// The tag of a person who may steer the user's sessions.
+const STEERS: &str = "steers";
+/// The tag of a session kept out of steering the user's.
+const NO_STEERING: &str = "no steering";
 
 /// What a row of the tree stands for.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -73,6 +77,8 @@ pub(super) enum Tone {
     Envoy,
     /// What shuts a peer out.
     Danger,
+    /// What a peer may do on the user's behalf.
+    Delegated,
 }
 
 /// A piece of a row's text and how it is coloured.
@@ -243,7 +249,8 @@ pub(super) fn build(view: &MeshView, spec: &TabSpec, now: SystemTime) -> Tree {
 /// What a tab adds to the people tree beyond names, presence and items.
 pub(super) struct PeopleOptions {
     /// How far each person is trusted, and when each session was last
-    /// heard or asked for trust, at the row's right edge.
+    /// heard or asked for trust, at the row's right edge; also who may steer
+    /// the user's sessions and which sessions are kept out of it.
     pub(super) tags: bool,
     /// Whether the session the user is in is noted as such.
     pub(super) this_session_note: bool,
@@ -308,7 +315,7 @@ pub(super) fn people_with(
                     &format!("{} {}", person.id.as_str(), standing_label(standing)),
                 );
                 if options.tags {
-                    row.tag = user_tag(person, standing, sessions.len());
+                    row.tag = user_tag(view, person, standing, sessions.len());
                 }
                 group.push(row);
                 2
@@ -360,9 +367,12 @@ fn standing_label(standing: Standing) -> &'static str {
     }
 }
 
-/// How far a trusted person is trusted: for every session, or for the
-/// `sessions` listed under them.
-fn user_tag(person: &Person, standing: Standing, sessions: usize) -> Vec<Segment> {
+/// Whether a person may steer the user's sessions, else how far a trusted
+/// person is trusted: for every session, or for the `sessions` listed under them.
+fn user_tag(view: &MeshView, person: &Person, standing: Standing, sessions: usize) -> Vec<Segment> {
+    if view.grant(person).is_some() {
+        return vec![(STEERS.to_string(), Tone::Delegated)];
+    }
     match (standing, person.every_session, sessions) {
         (Standing::Trusted, true, _) => {
             vec![(EVERY_SESSION.to_string(), Tone::Standing(standing))]
@@ -374,7 +384,8 @@ fn user_tag(person: &Person, standing: Standing, sessions: usize) -> Vec<Segment
 }
 
 /// Whether a session waits on the user's trust and since when, else when it
-/// left or was last heard; nothing for the user's own.
+/// left or was last heard, after whether it is kept out of steering; nothing
+/// for the user's own.
 fn session_tag(view: &MeshView, session: &Session, now: SystemTime) -> Vec<Segment> {
     if session.standing == Standing::Me {
         return Vec::new();
@@ -388,12 +399,20 @@ fn session_tag(view: &MeshView, session: &Session, now: SystemTime) -> Vec<Segme
             (age(knock.at, now), Tone::Faded),
         ]);
     }
-    match (session.left_at, session.last_heard) {
+    let seen = match (session.left_at, session.last_heard) {
         (Some(left), _) if session.presence == Presence::Left => {
             vec![(format!("left {}", age(left, now)), Tone::Faded)]
         }
         (_, Some(heard)) => vec![(age(heard, now), Tone::Faded)],
         _ => Vec::new(),
+    };
+    match session.kept_out {
+        Some(_) => spaced(
+            std::iter::once((NO_STEERING.to_string(), Tone::Faded))
+                .chain(seen)
+                .collect(),
+        ),
+        None => seen,
     }
 }
 
@@ -575,6 +594,7 @@ pub(super) fn printable(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::super::fixtures::{self, now, session_id, user_id};
+    use super::super::view::KeptOut;
     use super::super::{Tab, tabs};
     use super::*;
     use crate::tui::fold::{fold, unfold};
@@ -690,6 +710,65 @@ mod tests {
 
     fn tag_text(row: &Row) -> String {
         row.tag.iter().map(|(text, _)| text.as_str()).collect()
+    }
+
+    const TAGGED: PeopleOptions = PeopleOptions {
+        tags: true,
+        ..PeopleOptions::PLAIN
+    };
+
+    #[test]
+    fn a_person_who_may_steer_is_tagged_steers_in_place_of_their_trust() {
+        let tree = people_with(&fixtures::steer_view(), &[], false, now(), &TAGGED);
+        let row = |key: RowKey| tree.row(tree.position(&key).unwrap());
+        assert_eq!(
+            row(user(Standing::Trusted, "Maki")).tag,
+            [(STEERS.to_string(), Tone::Delegated)]
+        );
+        assert_eq!(tag_text(row(user(Standing::Trusted, "Bea"))), "1 session");
+    }
+
+    #[test]
+    fn a_session_kept_out_of_steering_says_so_before_its_age() {
+        let tree = people_with(&fixtures::steer_view(), &[], false, now(), &TAGGED);
+        let session =
+            |name: &str| tree.row(tree.position(&RowKey::Session(session_id(name))).unwrap());
+        assert_eq!(
+            session("review").tag,
+            [
+                (NO_STEERING.to_string(), Tone::Faded),
+                (" ".to_string(), Tone::Text),
+                ("3h".to_string(), Tone::Faded),
+            ]
+        );
+        assert_eq!(tag_text(session("ephemeris")), "1m");
+    }
+
+    #[test]
+    fn a_session_kept_out_only_here_is_tagged_the_same() {
+        let view = fixtures::view_with(|view| {
+            for session in view
+                .people
+                .iter_mut()
+                .flat_map(|person| &mut person.sessions)
+            {
+                if session.name == "laptop" {
+                    session.kept_out = Some(KeptOut::ThisSession);
+                }
+            }
+        });
+        let tree = people_with(&view, &[], false, now(), &TAGGED);
+        let laptop = tree.row(
+            tree.position(&RowKey::Session(session_id("laptop")))
+                .unwrap(),
+        );
+        assert_eq!(tag_text(laptop), "no steering left 2h");
+    }
+
+    #[test]
+    fn plain_options_show_no_steering_tags() {
+        let tree = people(&fixtures::steer_view(), &[], false, now());
+        assert!(tree.0.iter().all(|row| row.tag.is_empty()));
     }
 
     #[test]

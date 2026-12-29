@@ -16,6 +16,8 @@ mod overlay_tests;
 mod status;
 #[cfg(test)]
 mod status_tests;
+#[cfg(test)]
+mod steer_tests;
 mod tabs;
 #[cfg(test)]
 mod test_support;
@@ -173,6 +175,8 @@ enum Tab {
     Downloaded,
     Shares,
     Me,
+    #[expect(dead_code, reason = "TASK-1897: the Me tab's l key constructs it")]
+    Steers,
 }
 
 pub(crate) struct State {
@@ -1136,6 +1140,7 @@ fn tone_style(tone: Tone, theme: &Theme) -> Style {
         Tone::Attention => theme.thread_running.add_modifier(Modifier::BOLD),
         Tone::Envoy => theme.thread_completed,
         Tone::Danger => theme.thread_failed,
+        Tone::Delegated => theme.your_turn.remove_modifier(Modifier::BOLD),
     }
 }
 
@@ -2298,6 +2303,7 @@ mod tests {
                 Tab::Files | Tab::Downloaded | Tab::Shares => 3,
                 Tab::Requests => 4,
                 Tab::Contacts | Tab::Me => 0,
+                Tab::Steers => 0,
             };
             // The hint row on the frame's foot names the same keys.
             let above_foot = screen.lines().filter(|row| !row.contains('└')); // debris-exempt: the drawn corner

@@ -62,7 +62,7 @@ use crate::mesh::message::{
 use crate::mesh::notify::{NoticeText, QuotingError, error_notice};
 use crate::mesh::pending::{
     Correlation, CorrelationKind, INBOUND_ENVOY_QUESTION_MAX_CHARS, InboundKind, InboundRecord,
-    PENDING_QUESTION_MAX_CHARS, PENDING_TTL, PendingRecord, PendingState, SentBy, SteerMark,
+    PENDING_QUESTION_MAX_CHARS, PENDING_TTL, PendingRecord, PendingState, SentBy,
     access_not_a_question, question_not_an_access_request,
 };
 use crate::mesh::people::{AliasSource, NAME_TAKEN, Namer, Who, YOU, hash_after, with_hash};
@@ -73,6 +73,7 @@ use crate::mesh::shares::{
     WriteScope, case_folding_hint, is_broad_pattern, is_canonical_peer, protected_segment,
     quoted_share_write, refused_at_load, shown_refusal, validate_override, validate_pattern,
 };
+use crate::mesh::steering::SteerProgress;
 use crate::mesh::trust::{
     BindingConflict, Decision, DroppedDelegations, Forgotten, IdentityStanding, KeyChange,
     LiveMesh, Rule, SELF_TRUST_LABEL, SelfTrustRotation, ServedBy, TRUST_LABELS, Tier, TrustChange,
@@ -3828,26 +3829,6 @@ struct QuestionRow {
     kind: CorrelationKind,
     /// Set on a peer's question filed as a steer: how far it got.
     steer: Option<SteerProgress>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SteerProgress {
-    TurnBegun,
-    /// Handed to the model on some turn other than its own.
-    Handed,
-    NoTurnYet,
-}
-
-impl SteerProgress {
-    fn of(mark: &SteerMark) -> Self {
-        if mark.turn_begun {
-            SteerProgress::TurnBegun
-        } else if mark.delivered {
-            SteerProgress::Handed
-        } else {
-            SteerProgress::NoTurnYet
-        }
-    }
 }
 
 impl QuestionRow {
