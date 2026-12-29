@@ -654,7 +654,7 @@ mod tests {
             kind: InboundKind::Question,
             paths: Vec::new(),
             reason: String::new(),
-            session_thread: String::new(),
+            ..InboundRecord::fixture()
         };
         let inbound = slot.inbound_store().unwrap();
         for record in [

@@ -344,7 +344,10 @@ pub fn handle_todo_tool(ctx: &mut RequestContext, cmd_name: &str, args: &Value) 
             if let Some(text) = dropped_notice(&dropped, "replaced", None) {
                 notify(ctx, text);
             }
-            Ok(json!({"status": "ok", "message": "Initialized new todo list"}))
+            Ok(with_envoy_note_hint(
+                ctx,
+                json!({"status": "ok", "message": "Initialized new todo list"}),
+            ))
         }
         "add" => {
             let task = args.get("task").and_then(Value::as_str).unwrap_or_default();
@@ -393,7 +396,7 @@ pub fn handle_todo_tool(ctx: &mut RequestContext, cmd_name: &str, args: &Value) 
                              is not met, add the remaining work with todo__add."
                         );
                     }
-                    Ok(result)
+                    Ok(with_envoy_note_hint(ctx, result))
                 }
                 Err(e) => Ok(json!({"error": e.to_string()})),
             }
@@ -407,7 +410,10 @@ pub fn handle_todo_tool(ctx: &mut RequestContext, cmd_name: &str, args: &Value) 
             if let Some(text) = dropped_notice(&dropped, "cleared", Some(&reason)) {
                 notify(ctx, text);
             }
-            Ok(json!({"status": "ok", "message": "Todo list cleared"}))
+            Ok(with_envoy_note_hint(
+                ctx,
+                json!({"status": "ok", "message": "Todo list cleared"}),
+            ))
         }
         "pause" => {
             let Some(reason) = required_reason(args) else {
@@ -416,15 +422,31 @@ pub fn handle_todo_tool(ctx: &mut RequestContext, cmd_name: &str, args: &Value) 
 
             ctx.edit_todos(|t| t.pause(&reason));
 
-            Ok(json!({
-                "status": "ok",
-                "message": "Auto-continue paused; incomplete todos are preserved. Tell the user \
-                            what you need from them, then end your turn. Auto-continue resumes \
-                            on their next message."
-            }))
+            Ok(with_envoy_note_hint(
+                ctx,
+                json!({
+                    "status": "ok",
+                    "message": "Auto-continue paused; incomplete todos are preserved. Tell the \
+                                user what you need from them, then end your turn. Auto-continue \
+                                resumes on their next message."
+                }),
+            ))
         }
         _ => bail!("Unknown todo action: {action}"),
     }
+}
+
+pub(crate) const ENVOY_NOTE_HINT: &str = "The todo list is already in your envoy's brief; if \
+                                          your direction, decisions or blockers changed, update \
+                                          them with mesh__envoy_note.";
+
+/// Adds `ENVOY_NOTE_HINT` to a result of the todo actions that change the plan's shape
+/// rather than tick it off, while the model may write the envoy note.
+fn with_envoy_note_hint(ctx: &RequestContext, mut result: Value) -> Value {
+    if ctx.envoy_note_open() {
+        result["hint"] = json!(ENVOY_NOTE_HINT);
+    }
+    result
 }
 
 /// A todo id given as a JSON number or a numeric string.

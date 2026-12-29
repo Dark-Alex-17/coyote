@@ -126,6 +126,28 @@ fn group_concepts(group: &str) -> Vec<(String, String)> {
                 "The mesh service has a working connection to the entry right now.",
             ),
         ],
+        "steering" => &[
+            (
+                "steer",
+                "What a session of a user you granted it does: it puts a proposal to your working model, which answers and acts on it without asking you first.",
+            ),
+            (
+                "grant",
+                "Your yes to one user steering, covering every session of theirs, with an hourly bound: your mesh.steering.max_per_hour unless you gave one.",
+            ),
+            (
+                "exclusion",
+                "A session address of a user whose steering you refuse, in every session of yours or in this one only.",
+            ),
+            (
+                "user ID",
+                "What a user is known by, the same for every session of theirs; `.mesh people info <who>` shows it whole.",
+            ),
+            (
+                "session address",
+                "What one session is reached at; its first 8 characters, the short address, can be typed in its place.",
+            ),
+        ],
         "messaging" => &[
             (
                 "inbox",
@@ -257,6 +279,9 @@ fn group_under_the_hood(group: &str) -> &'static str {
         "network" => {
             "Under the hood: the list comes from directory.rns.recipes, or from the copy shipped with Coyote when it does not answer; each pick becomes its own block in the mesh service config, and once discovery is on the mesh service finds further entries by itself; `.mesh network remove` deletes only the blocks Coyote added."
         }
+        "steering" => {
+            "Under the hood: a grant and the exclusions for every session of yours live in your trust list, mesh/trust.yaml; an exclusion for this session only is saved with the session. Revoking, blocking or forgetting a user takes their steering records with them."
+        }
         "messaging" => {
             "Under the hood: a message goes straight to the session's address when it is reachable; when it is not, it waits on a mailbox server. Your session checks in with the nearest one it has seen when it joins and on a timer, and `.mesh messaging sync` asks it now."
         }
@@ -325,6 +350,7 @@ mod help_output_tests {
                 ".mesh access | Decide whom you trust, block or forget, and answer requests to be trusted",
                 ".mesh invite | Make invite codes for people you want to trust, accept the codes they send back, and see or cancel the open ones",
                 ".mesh network | Find, list and remove public entries that connect this machine to sessions beyond this network",
+                ".mesh steering | Let a user you trust steer your working model, and keep chosen sessions of theirs out",
                 ".mesh messaging | Send to people's sessions, read your inbox and follow up on what you asked",
                 ".mesh envoy | Shape what your envoy tells other sessions and handle what it escalates to you",
                 ".mesh files | Share files, decide requests for them and fetch other sessions' files",
@@ -575,6 +601,35 @@ mod help_output_tests {
                 "reach | How far your sessions are visible: this network, a relay, or the internet.",
                 "user ID | What every user who trusts you knows you by; `.mesh config rotate-identity` gives you a new one, and they must trust you again.",
                 "Under the hood: your user ID comes from the key under the mesh/ directory, and each session's address is derived from it, so rotating the key changes your user ID and every session address.",
+            ]
+        );
+    }
+
+    #[test]
+    fn steering_help_explains_the_grant_and_the_exclusions() {
+        assert_eq!(
+            flat(&render_group_help("steering")),
+            [
+                "steering: Let a user you trust steer your working model, and keep chosen sessions of theirs out",
+                "command | what it does",
+                ".mesh steering grant | Let every session of a user steer your working model, after a warning and your yes",
+                ".mesh steering revoke | Take back a user's steering grant",
+                ".mesh steering exclude | Refuse steering from one session of a user, in every session of yours or in this one only",
+                ".mesh steering include | Lift the exclusion of a session address, in every session of yours and in this one",
+                ".mesh steering list | List the steering grants and the session addresses kept out of steering",
+                ".mesh steering log | List the steers this session settled in the last seven days, who answered and what",
+                ".mesh steering on | Let the users you granted steer this session again",
+                ".mesh steering off | Put every proposal in this session to you as an ordinary question, whatever the grants",
+                ".mesh steering autonomous | Decide whether a steer may start a turn in this session on its own",
+                "`.mesh steering <command> --help` shows a command's usage.",
+                "What the words mean:",
+                "word | meaning",
+                "steer | What a session of a user you granted it does: it puts a proposal to your working model, which answers and acts on it without asking you first.",
+                "grant | Your yes to one user steering, covering every session of theirs, with an hourly bound: your mesh.steering.max_per_hour unless you gave one.",
+                "exclusion | A session address of a user whose steering you refuse, in every session of yours or in this one only.",
+                "user ID | What a user is known by, the same for every session of theirs; `.mesh people info <who>` shows it whole.",
+                "session address | What one session is reached at; its first 8 characters, the short address, can be typed in its place.",
+                "Under the hood: a grant and the exclusions for every session of yours live in your trust list, mesh/trust.yaml; an exclusion for this session only is saved with the session. Revoking, blocking or forgetting a user takes their steering records with them.",
             ]
         );
     }

@@ -18,6 +18,7 @@ use super::theme::Theme;
 use super::{ChromeKind, DIM, chrome_style};
 use crate::client::{Message, MessageContent, MessageContentPart, MessageRole};
 use crate::config::{RequestContext, Session};
+use crate::mesh::steering::handoff::steer_opening_header;
 use anyhow::{Context, Result, bail};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
@@ -111,7 +112,11 @@ fn entries(messages: &[Message]) -> Vec<ChildEntry> {
         };
         match message.role {
             MessageRole::System => {}
-            MessageRole::User => entries.push(ChildEntry::User(text)),
+            MessageRole::User => {
+                entries.push(ChildEntry::User(
+                    steer_opening_header(&text).unwrap_or(text),
+                ));
+            }
             MessageRole::Assistant => entries.push(ChildEntry::Assistant(text)),
             MessageRole::Tool => entries.push(ChildEntry::Tool {
                 call_id: String::new(),

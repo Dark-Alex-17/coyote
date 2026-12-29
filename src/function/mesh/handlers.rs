@@ -1,6 +1,7 @@
 use super::*;
 use crate::mesh::doctor::reply_code_waiting_tail;
 use crate::mesh::pending::SentBy;
+use crate::mesh::steering::answer;
 
 /// Command hints in the result's top-level prose (`message`, `next_action`) are written
 /// in the session's prefix; nested values carry peer content and are never touched. Of
@@ -30,6 +31,15 @@ pub async fn handle_mesh_tool(
         }));
     }
 
+    // The note lives on the slot, not the node; dispatch admits the call only while the
+    // mesh takes progress points, which is while a node runs.
+    if cmd_name == envoy_note::name() {
+        return Ok(refusal_hints(
+            envoy_note::handle(&ctx.app.mesh, args),
+            prefix,
+        ));
+    }
+
     let Some(runtime) = ctx.app.mesh.get() else {
         return Ok(with_prose_hints(
             json!({
@@ -39,6 +49,13 @@ pub async fn handle_mesh_tool(
             prefix,
         ));
     };
+
+    if cmd_name == answer::name() {
+        return Ok(refusal_hints(
+            answer::handle_for(&ctx.app.mesh, args, |handle| ctx.steer_shown_here(handle)).await,
+            prefix,
+        ));
+    }
 
     let Some(tool) = MeshTool::from_action(action) else {
         bail!("Unknown mesh action: {action}");

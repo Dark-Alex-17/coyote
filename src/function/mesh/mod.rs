@@ -50,6 +50,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncReadExt;
 
 mod declarations;
+pub(crate) mod envoy_note;
 mod handlers;
 mod results;
 

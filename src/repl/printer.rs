@@ -843,13 +843,8 @@ mod tests {
         assert!(platform_note.contains("ConPTY"));
     }
 
-    /// The whole idle path, as the REPL wires it: an over-budget ask the envoy
-    /// escalated is recorded on the slot, the real idle driver takes it off the slot's
-    /// idle sink, renders it, and the painted printer hands it to the editor. The
-    /// first row carries the painted prefix and the rest are plain indented rows,
-    /// however many the terminal width wraps the line into; the bodies joined back are
-    /// the one composed line, whose peer words stop on a word within the budget and
-    /// whose tail (`is in the inbox` and the pointer) sits whole after them.
+    /// The bodies joined back are the one composed line, whose peer words stop on a word
+    /// within the budget and whose tail (the inbox pointer) sits whole after them.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_cut_peer_ask_reaches_the_editor_painted_with_its_tail_whole() {
         use crate::config::{AppState, RequestContext, WorkingMode};
@@ -883,7 +878,7 @@ mod tests {
             .with_content(words)
             .with_message_id("a-1")
             .with_kind(PeerKind::Ask);
-        app.mesh.record_envoy_escalated(original, "a-1");
+        app.mesh.record_envoy_escalated(original);
 
         let deadline = Instant::now() + Duration::from_secs(5);
         let payload = loop {
@@ -917,7 +912,7 @@ mod tests {
         assert_eq!(
             line,
             format!(
-                "envoy escalated to the human; {} / {} asks: {kept}... is in the inbox (full text: .mesh messaging inbox)",
+                "envoy escalated to the human; {} / {} asks: {kept}... (full text: .mesh messaging inbox)",
                 "cd".repeat(4),
                 &instance[..8]
             )
@@ -957,7 +952,7 @@ mod tests {
             .with_content("q".repeat(300))
             .with_message_id("a-2")
             .with_kind(PeerKind::Ask);
-        app.mesh.record_envoy_escalated(original, "a-2");
+        app.mesh.record_envoy_escalated(original);
 
         let deadline = Instant::now() + Duration::from_secs(5);
         let payload = loop {
@@ -978,7 +973,7 @@ mod tests {
         assert_eq!(
             squeezed(&bodies(&rows, Source::Message.prefix()).join(" ")),
             squeezed(&format!(
-                "envoy escalated to the human; cdcdcdcd / abababab asks: {}... is in the inbox (full text: .mesh messaging inbox)",
+                "envoy escalated to the human; cdcdcdcd / abababab asks: {}... (full text: .mesh messaging inbox)",
                 "q".repeat(160)
             ))
         );

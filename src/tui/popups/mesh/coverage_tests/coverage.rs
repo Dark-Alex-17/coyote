@@ -39,7 +39,7 @@ enum Place {
     Dialog(Modal),
 }
 
-const VERBS: [Verb; 48] = [
+const VERBS: [Verb; 57] = [
     Verb::Setup,
     Verb::On,
     Verb::Off,
@@ -88,6 +88,15 @@ const VERBS: [Verb; 48] = [
     Verb::FilesFetch,
     Verb::ConfigShow,
     Verb::ConfigRotateIdentity,
+    Verb::SteeringGrant,
+    Verb::SteeringRevoke,
+    Verb::SteeringExclude,
+    Verb::SteeringInclude,
+    Verb::SteeringList,
+    Verb::SteeringLog,
+    Verb::SteeringOn,
+    Verb::SteeringOff,
+    Verb::SteeringAutonomous,
 ];
 
 /// `None` for a verb some table's action runs. The match has no catch-all,
@@ -144,6 +153,15 @@ fn exclusion(verb: Verb) -> Option<Excluded> {
         Verb::FilesRequest => Some(Excluded::NotOnScreen),
         Verb::FilesFetch => Some(Excluded::NotOnScreen),
         Verb::ConfigShow => Some(Excluded::EnterOn(Tab::Me)),
+        Verb::SteeringGrant
+        | Verb::SteeringRevoke
+        | Verb::SteeringExclude
+        | Verb::SteeringInclude
+        | Verb::SteeringList
+        | Verb::SteeringLog
+        | Verb::SteeringOn
+        | Verb::SteeringOff
+        | Verb::SteeringAutonomous => Some(Excluded::NotOnScreen),
     }
 }
 

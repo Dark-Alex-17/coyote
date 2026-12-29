@@ -80,7 +80,9 @@ impl TurnDriver<'_> {
             }
             TurnMode::Headless => Box::pin(self.run_headless(ctx, abort_signal, input)),
         };
-        turn.await
+        let outcome = turn.await;
+        ctx.release_steer_handoffs();
+        outcome
     }
 
     async fn run_repl(
@@ -172,6 +174,10 @@ impl TurnDriver<'_> {
                 }
             }
 
+            // Every request of the turn passes here: its first, each tool round's, and
+            // the inputs a checkpoint, the guardrail or an auto-continue make afresh.
+            ctx.apply_steering(&mut input);
+            ctx.apply_envoy_note(&mut input);
             let (output, mut tool_results) = {
                 let result = (self.runner)(&input, ctx, abort_signal.clone()).await;
                 match result {
@@ -216,6 +222,9 @@ impl TurnDriver<'_> {
                     }
                 }
             };
+            // Every handoff route commits here: only now has a request carrying the
+            // input's steers been accepted.
+            ctx.commit_steer_handoffs(&input);
             // Cleared before anything stores `input`: `.regenerate` and
             // `.continue` must not resend a forced request text-only.
             let forced = input.reply_only();
@@ -241,7 +250,9 @@ impl TurnDriver<'_> {
                             .map(|task| task.id)
                             .collect::<Vec<_>>()
                     );
-                    let merged = input.merge_tool_results(output.clone(), tool_results);
+                    let mut merged = input.merge_tool_results(output.clone(), tool_results);
+                    ctx.carry_steer_handoffs(&mut merged);
+                    ctx.withhold_unhanded_steers(&mut merged);
                     ctx.after_chat_completion(app.as_ref(), &merged, TURN_INTERRUPTED_TEXT, &[])?;
                     // The marker is bookkeeping, not model text: `.continue` and
                     // `%%` must not replay it. `continuous` stays set so
@@ -271,6 +282,7 @@ impl TurnDriver<'_> {
                         .map(|r| r.user_messages.clone())
                         .unwrap_or_default();
                     input = input.merge_tool_results(output, tool_results);
+                    ctx.carry_steer_handoffs(&mut input);
                     if !delivered.is_empty() {
                         let model = input.role().model();
                         let forces = model.forces_mid_turn_reply() && !app.dry_run;
@@ -425,10 +437,12 @@ impl TurnDriver<'_> {
         let mut input = input;
         loop {
             let (output, tool_results) = (self.runner)(&input, ctx, abort_signal.clone()).await?;
+            ctx.commit_steer_handoffs(&input);
             ctx.after_chat_completion(app.as_ref(), &input, &output, &tool_results)?;
 
             if !tool_results.is_empty() {
                 input = input.merge_tool_results(output, tool_results);
+                ctx.carry_steer_handoffs(&mut input);
                 let (next, _) = ctx.maybe_checkpoint_tool_loop(input)?;
                 input = next;
                 continue;
@@ -1281,6 +1295,53 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
+    #[tokio::test]
+    #[serial]
+    async fn a_turn_declares_the_envoy_note_tool_and_serves_the_note_before_it_ends() {
+        use crate::function::mesh::envoy_note::{self, note_taking_ctx};
+
+        const NOTE: &str = "Chose the streaming parser";
+        let mut ctx = note_taking_ctx();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let mut runner = completion_runner(move |input, ctx, _abort| {
+            let declared = input
+                .declared_function_names()
+                .contains(&envoy_note::name());
+            match seen.fetch_add(1, Ordering::SeqCst) + 1 {
+                1 => boxed_completion(async move {
+                    assert!(declared, "the first request declares the tool");
+                    let call = ToolCall::new(
+                        envoy_note::name(),
+                        json!({"text": NOTE}),
+                        Some("id-1".to_string()),
+                    );
+                    let results = eval_tool_calls(ctx, vec![call]).await?;
+                    assert_eq!(results[0].output["status"], "ok", "{:?}", results[0]);
+                    Ok((String::new(), results))
+                }),
+                _ => {
+                    let served = ctx
+                        .app
+                        .mesh
+                        .brief()
+                        .map(|brief| brief.text.clone())
+                        .unwrap_or_default();
+                    assert!(
+                        served.contains(&format!("## Notes from the session\n{NOTE}")),
+                        "{served}"
+                    );
+                    boxed_completion(async { Ok(("done".to_string(), vec![])) })
+                }
+            }
+        });
+
+        let outcome = drive_scripted(&mut ctx, &mut runner).await;
+
+        assert_eq!(outcome, TurnOutcome::Completed);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
     /// One tool round through `eval_tool_calls`, so a queued user line is
     /// delivered on its last result.
     fn tool_round<'a>(ctx: &'a mut RequestContext, text: &str) -> CompletionFuture<'a> {
@@ -1335,6 +1396,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn a_delivered_message_gets_a_text_only_request_and_its_reply_is_kept() {
+        let _config = crate::testing::TestConfigDirGuard::new("turn-driver-forced-reply");
         let mut ctx = claude_ctx();
         let mut session = Session::default();
         session.set_model(ctx.model.clone());
@@ -1442,6 +1504,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn the_text_only_request_goes_out_before_a_due_checkpoint() {
+        let _config = crate::testing::TestConfigDirGuard::new("turn-driver-checkpoint");
         let mut ctx = silent_ctx();
         let mut data = ModelData::new("small-window");
         data.max_input_tokens = Some(8_000);

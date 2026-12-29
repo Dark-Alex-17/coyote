@@ -32,6 +32,7 @@ pub const DEFAULT_ENVOY_MEMORY_MAX_PER_IDENTITY: u64 = 16;
 pub const DEFAULT_ENVOY_MEMORY_MAX_TURNS: u64 = 40;
 pub const DEFAULT_ENVOY_MEMORY_MAX_BYTES: u64 = 65536;
 pub const DEFAULT_ENVOY_MEMORY_TTL_HOURS: u64 = 168;
+pub const DEFAULT_STEERING_MAX_PER_HOUR: u32 = 6;
 /// The loopback TCP port rnsd's shared instance listens on where there are no abstract
 /// sockets and `mesh.rnsd.port` is unset.
 pub const DEFAULT_LOCAL_RNSD_PORT: u16 = 37428;
@@ -47,7 +48,19 @@ pub(crate) const RNSD_PORT_ZERO: &str = "mesh.rnsd.port 0 is out of range; use 1
 /// starts in one column.
 const MESH_INFO_LABEL_WIDTH: usize = 38;
 
-pub(crate) const MESH_DIGEST_PROMPT: &str = r#"The session above may be shared with a trusted collaborator's Coyote instance. Write a digest of it that lets that collaborator understand what is happening here without reading the transcript.
+/// A macro rather than only a const because `concat!` takes literals, and the digest
+/// prompt must stay a `const &str`.
+macro_rules! omit_other_sessions_rule {
+    () => {
+        "Omit messages from other sessions, steer proposals, answers or replies given to other sessions, and steering grants or steering state, including anything proposed to this session that it has not adopted (dismissed, declined or unanswered), which is never presented as this session's own open question or undecided item."
+    };
+}
+
+/// The omission rule the digest prompt and the `mesh__envoy_note` description share.
+pub(crate) const OMIT_OTHER_SESSIONS_RULE: &str = omit_other_sessions_rule!();
+
+pub(crate) const MESH_DIGEST_PROMPT: &str = concat!(
+    r#"The session above may be shared with a trusted collaborator's Coyote instance. Write a digest of it that lets that collaborator understand what is happening here without reading the transcript.
 
 Cover, when present:
 - What is being worked on and its current state.
@@ -55,9 +68,12 @@ Cover, when present:
 - Names and interfaces that were chosen: types, functions, commands, config keys, endpoints, file paths.
 - Open questions and anything a collaborator is likely to ask about.
 
-Omit secrets, credentials, tokens, API keys, file contents, and anything the user marked private or asked not to share. Refer to files by path only.
+Omit secrets, credentials, tokens, API keys, file contents, and anything the user marked private or asked not to share. Refer to files by path only. "#,
+    omit_other_sessions_rule!(),
+    r#"
 
-Be dense and factual; prefer bullet points; no preamble or commentary before or after the digest. Keep it under roughly 200 words."#;
+Be dense and factual; prefer bullet points; no preamble or commentary before or after the digest. Keep it under roughly 200 words."#
+);
 
 /// The `mesh:` block of config.yaml: how this Coyote joins and behaves on the Coyote Mesh.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -149,6 +165,8 @@ pub struct MeshConfig {
     pub propagation_nodes: Vec<String>,
     pub fetch: MeshFetch,
     pub envoy_memory: EnvoyMemoryConfig,
+    /// Whether and how often trusted peers may steer this node's sessions.
+    pub steering: SteeringConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -242,6 +260,29 @@ impl Default for EnvoyMemoryConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SteeringConfig {
+    /// The node opt-in for peers steering this node's sessions; only the config file
+    /// changes it, no command or tool flips it.
+    pub enabled: bool,
+    /// Steers accepted from one sending identity per hour; 0 = unlimited.
+    pub max_per_hour: u32,
+    /// Whether a steer may start a turn on its own in a session that has no setting
+    /// of its own; a session's own setting always wins.
+    pub autonomous_turns: bool,
+}
+
+impl Default for SteeringConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_per_hour: DEFAULT_STEERING_MAX_PER_HOUR,
+            autonomous_turns: false,
+        }
+    }
+}
+
 impl MeshFetch {
     /// `inbox_dir` as configured, or its sandboxed-home translation when the configured
     /// directory does not exist and the translation does. Repeatable, and logs at debug
@@ -314,6 +355,7 @@ impl Default for MeshConfig {
             propagation_nodes: Vec::new(),
             fetch: MeshFetch::default(),
             envoy_memory: EnvoyMemoryConfig::default(),
+            steering: SteeringConfig::default(),
         }
     }
 }
@@ -609,6 +651,15 @@ pub fn mesh_settings_rows(mesh: &MeshConfig) -> Vec<(String, String)> {
     );
     row("rnsd.instance", mesh.rnsd.instance().to_string());
     row("rnsd.port", super::format_option_value(&mesh.rnsd.port));
+    row("steering.enabled", mesh.steering.enabled.to_string());
+    row(
+        "steering.max_per_hour",
+        budget(u64::from(mesh.steering.max_per_hour)),
+    );
+    row(
+        "steering.autonomous_turns",
+        mesh.steering.autonomous_turns.to_string(),
+    );
     let memory = &mesh.envoy_memory;
     row("envoy_memory.enabled", memory.enabled.to_string());
     row("envoy_memory.max_sessions", memory.max_sessions.to_string());
@@ -675,6 +726,10 @@ mod tests {
         assert_eq!(mesh.envoy_memory.max_turns, 40);
         assert_eq!(mesh.envoy_memory.max_bytes, 65_536);
         assert_eq!(mesh.envoy_memory.ttl_hours, 168);
+        assert!(!mesh.steering.enabled);
+        assert_eq!(mesh.steering.max_per_hour, 6);
+        assert!(!mesh.steering.autonomous_turns);
+        assert_eq!(DEFAULT_STEERING_MAX_PER_HOUR, 6);
         assert_eq!(DEFAULT_INLINE_MAX_BYTES, 65_536);
         assert_eq!(MAX_INLINE_FILE_TOTAL, 98_304);
         assert_eq!(DEFAULT_FETCH_MAX_BYTES, 4_194_304);
@@ -684,6 +739,25 @@ mod tests {
         assert_eq!(DEFAULT_ENVOY_MEMORY_MAX_TURNS, 40);
         assert_eq!(DEFAULT_ENVOY_MEMORY_MAX_BYTES, 65_536);
         assert_eq!(DEFAULT_ENVOY_MEMORY_TTL_HOURS, 168);
+    }
+
+    #[test]
+    fn mesh_block_without_steering_uses_steering_defaults() {
+        let cfg: Config =
+            serde_yaml::from_str("model: provider:test\nmesh:\n  enabled: true\n").unwrap();
+        assert!(cfg.mesh.enabled);
+        assert_eq!(cfg.mesh.steering, SteeringConfig::default());
+    }
+
+    #[test]
+    fn steering_block_overrides_only_the_keys_it_sets() {
+        let cfg: Config = serde_yaml::from_str(
+            "model: provider:test\nmesh:\n  steering:\n    autonomous_turns: true\n",
+        )
+        .unwrap();
+        assert!(!cfg.mesh.steering.enabled);
+        assert_eq!(cfg.mesh.steering.max_per_hour, 6);
+        assert!(cfg.mesh.steering.autonomous_turns);
     }
 
     #[test]
@@ -1723,6 +1797,10 @@ mod tests {
             peer_max_concurrent: 0,
             peer_max_messages_per_hour: 0,
             peer_max_tokens_per_hour: 0,
+            steering: SteeringConfig {
+                max_per_hour: 0,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let info = render_mesh_info(&unlimited);
@@ -1730,6 +1808,7 @@ mod tests {
             "peer_max_concurrent",
             "peer_max_messages_per_hour",
             "peer_max_tokens_per_hour",
+            "steering.max_per_hour",
         ] {
             let row = format!("  {key:<MESH_INFO_LABEL_WIDTH$}0 (unlimited)\n");
             assert!(info.contains(&row), "{key}: {info}");
@@ -1849,6 +1928,9 @@ mod tests {
                 "  fetch.inbox_dir                       null\n",
                 "  rnsd.instance                         default\n",
                 "  rnsd.port                             null\n",
+                "  steering.enabled                      false\n",
+                "  steering.max_per_hour                 6\n",
+                "  steering.autonomous_turns             false\n",
                 "  envoy_memory.enabled                  true\n",
                 "  envoy_memory.max_sessions             256\n",
                 "  envoy_memory.max_per_identity         16\n",

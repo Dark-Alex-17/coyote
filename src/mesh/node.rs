@@ -32,14 +32,15 @@ pub(crate) use delivery::DRAINED_ON_ABANDON;
 #[cfg(all(test, unix))]
 use delivery::REGISTERED_REQUEST_PATHS;
 use delivery::{
-    AllowedRequestHook, BodyDedup, HandOff, HeldEnd, HeldMessage, HumanReply, OwnEntryMarks,
-    ReceivedFacts, RefusalPath, abandon_start, answer_held_by_envoy, decline_not_told,
-    drain_request_handlers, envoy_bound, fold_lines, fold_report_lines, register_destination,
-    take_question,
+    AllowedRequestHook, BodyDedup, EnvoyOffer, HeldEnd, HeldMessage, HumanReply, OwnEntryMarks,
+    ReceivedFacts, RefusalPath, SharedCloseLog, abandon_start, answer_held_by_envoy,
+    close_question, decline_not_told, drain_request_handlers, envoy_bound, fold_lines,
+    fold_report_lines, register_destination,
 };
 pub(crate) use delivery::{
-    AlreadyClosed, Background, CorrelationOpen, ForegroundLending, SendMode, TrackedOpen,
-    TrackedSend, already_closed, dismiss_held_by_envoy, refusal_reply,
+    AlreadyClosed, Background, CloseError, ClosedQuestion, Closer, CorrelationOpen,
+    ForegroundLending, SendMode, TrackedOpen, TrackedSend, already_closed, dismiss_held_by_envoy,
+    refusal_reply,
 };
 #[cfg(test)]
 pub(crate) use delivery::{DECLINE_NOT_TOLD_LEAD, DECLINE_NOT_TOLD_TAIL};
@@ -116,8 +117,8 @@ use crate::mesh::card_refusals::card_refusals_path;
 use crate::mesh::decline::{DeclineKind, PeerDecline};
 use crate::mesh::envoy::{EnvoyJob, EnvoySink};
 use crate::mesh::envoy_sessions::{
-    EnvoyMemoryError, EnvoyMemorySink, EnvoyRole, EnvoySessions, EnvoyTurn, Forgotten,
-    RememberedOf, UnusedStores,
+    EnvoyMemoryError, EnvoyMemorySink, EnvoySessions, EnvoyTurn, Forgotten, RememberedOf,
+    UnusedStores,
 };
 use crate::mesh::events::{
     BriefUpdateSource, MeshEvent, MeshHookSink, MeshHooks, NodeFacts, Routed, TrustHookObserver,

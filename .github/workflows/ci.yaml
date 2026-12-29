@@ -56,6 +56,9 @@ jobs:
 
     env:
       RUSTFLAGS: --deny warnings
+      # Full debug info makes linking the test binaries the slowest part of the
+      # build, worst on macOS; line tables keep file:line in panics and backtraces.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
     steps:
     # The hygiene checks in src/hygiene_pins.rs diff origin/main...HEAD, which needs the
@@ -74,22 +77,34 @@ jobs:
       uses: dtolnay/rust-toolchain@stable
 
     - uses: Swatinem/rust-cache@v2
+      with:
+        # Without it a red run saves nothing and the next run builds cold.
+        cache-on-failure: true
 
     - name: Install cargo-nextest
       uses: taiki-e/install-action@v2
       with:
         tool: cargo-nextest
 
-    - name: Cache DuckDB Extensions
+    - name: Restore DuckDB Extensions
       id: duckdb-extensions
-      uses: actions/cache@v4
+      uses: actions/cache/restore@v4
       with:
         path: ~/.duckdb/extensions
         key: duckdb-ext-${{ matrix.os }}-${{ hashFiles('Cargo.lock') }}
 
     - name: Install DuckDB Extensions
+      id: duckdb-install
       if: steps.duckdb-extensions.outputs.cache-hit != 'true'
       run: cargo test --all duckdb
+
+    # Saved as soon as the install succeeds, so a later test failure does not throw it away.
+    - name: Save DuckDB Extensions
+      if: steps.duckdb-install.outcome == 'success'
+      uses: actions/cache/save@v4
+      with:
+        path: ~/.duckdb/extensions
+        key: ${{ steps.duckdb-extensions.outputs.cache-primary-key }}
 
     # The suite includes the mesh fuzz harness (src/mesh/fuzz): 2000 iterations per target under
     # a 10 s wall cap, on all three legs. Setting COYOTE_MESH_FUZZ_ITERS=<n> runs exactly n
@@ -166,7 +181,7 @@ jobs:
       run: sudo scripts/mesh-netns/setup.sh
 
     - name: Conformance Including Interop
-      run: COYOTE_MESH_INTEROP=1 cargo test --all mesh::conformance -- --include-ignored
+      run: scripts/mesh-interop/retry-failed.sh COYOTE_MESH_INTEROP=1 cargo test --all mesh::conformance -- --include-ignored
 
     - name: Remove The Network Namespaces
       if: always()

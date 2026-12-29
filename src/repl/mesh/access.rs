@@ -754,7 +754,7 @@ fn forget_pending_connect(app: &AppState, hash: &str) -> Option<NoticeText> {
 
 /// The namer for the trust verbs: the running node's, else one read from `store` alone
 /// when the node is off, which knows no session of yours.
-fn trust_namer(app: &AppState, store: &TrustStore) -> Namer {
+pub(super) fn trust_namer(app: &AppState, store: &TrustStore) -> Namer {
     match app.mesh.get() {
         Some(runtime) => runtime.namer(),
         None => Namer::new(store.people(&[]), None, HashMap::new()),
@@ -822,6 +822,40 @@ fn unreadable_memory_stores(stores: usize) -> Option<String> {
             "{n} envoy memory stores whose index cannot be read may hold more of it; run .mesh envoy memory forget all to empty them"
         )),
     }
+}
+
+/// The steering records a revoke, block or forget of a user takes, as the item of a list
+/// (`their steering grant and 2 session-address exclusions`), and whether it names more
+/// than one; `None` when the user holds none.
+fn steering_records(their: &str, dropped: &DroppedDelegations) -> Option<(String, bool)> {
+    let exclusions = plural(
+        dropped.exclusions,
+        "session-address exclusion",
+        "session-address exclusions",
+    );
+    match (dropped.steering_grant, dropped.exclusions) {
+        (false, 0) => None,
+        (true, 0) => Some((format!("{their} steering grant"), false)),
+        (false, n) => Some((format!("{their} {exclusions}"), n > 1)),
+        (true, _) => Some((format!("{their} steering grant and {exclusions}"), true)),
+    }
+}
+
+/// The sentence a revoke or block line adds, space first, when the user's steering
+/// records go with it: `go too` before it runs, `are gone too` once `done`. Empty when
+/// the user holds none.
+fn steering_records_line(their: &str, dropped: &DroppedDelegations, done: bool) -> String {
+    let Some((mut records, many)) = steering_records(their, dropped) else {
+        return String::new();
+    };
+    records[..1].make_ascii_uppercase();
+    let verb = match (done, many) {
+        (false, false) => "goes too",
+        (false, true) => "go too",
+        (true, false) => "is gone too",
+        (true, true) => "are gone too",
+    };
+    format!(" {records} {verb}.")
 }
 
 /// Like `access revoke user`, a dry run until the printed token comes back, with the
@@ -1039,7 +1073,7 @@ fn unblocked_standing(namer: &Namer, destination: &str, served_by: &ServedBy) ->
 
 /// The store behind every trust mutation, refused with the store's own teaching text while
 /// the mesh is off; the store checks again through `LiveMesh` on the call itself.
-fn trust_store(app: &AppState) -> Result<Arc<TrustStore>> {
+pub(super) fn trust_store(app: &AppState) -> Result<Arc<TrustStore>> {
     app.mesh
         .get()
         .map(|runtime| runtime.trust())
@@ -1589,7 +1623,7 @@ pub(crate) struct UserTarget<'a> {
 /// hash or prefix of a user; failing those, a session's address, which names that
 /// session's user (returned with the session's destination so the confirmation can say
 /// so). A whole hash is a user unless only a session is known by it.
-fn user_target(ctx: &RequestContext, token: &str) -> Result<(String, Option<String>)> {
+pub(super) fn user_target(ctx: &RequestContext, token: &str) -> Result<(String, Option<String>)> {
     let as_user = identity_hash(ctx, token);
     if let Ok(identity) = &as_user {
         let known_user = known_hashes(ctx, HashKind::Identity)
@@ -1611,7 +1645,7 @@ fn user_target(ctx: &RequestContext, token: &str) -> Result<(String, Option<Stri
 /// The proven identity of the session at `destination`, the only kind a user-wide verb
 /// may act on: a peer row the destination re-derives from, the trust record it is bound
 /// to, or one of the sessions `<user>/<session>` picks from.
-fn proven_identity_of_session(app: &AppState, destination: &str) -> Option<String> {
+pub(super) fn proven_identity_of_session(app: &AppState, destination: &str) -> Option<String> {
     let runtime = app.mesh.get()?;
     if let Some(identity) = runtime.identity_at(destination) {
         return Some(identity);
@@ -1644,7 +1678,7 @@ fn named_identity_of_session(app: &AppState, destination: &str) -> Option<String
 }
 
 /// What a confirmation says first when a user was named by one of their sessions.
-fn via_session_clause(namer: &Namer, identity: &str, via: Option<&str>) -> String {
+pub(super) fn via_session_clause(namer: &Namer, identity: &str, via: Option<&str>) -> String {
     match via {
         Some(destination) => format!(
             "{} is a session of {user}, so this acts on {user} and every session of theirs. ",

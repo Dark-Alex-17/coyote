@@ -34,6 +34,8 @@ fn push_missing(values: &mut Vec<(String, Option<String>)>, extra: Vec<(String, 
 /// rather than on literals, so a test can hold each one against the command table and a
 /// renamed row cannot silently lose its completion.
 mod mesh_path {
+    use super::super::steering_command::{AUTONOMOUS, EXCLUDE, GRANT, GROUP, INCLUDE, REVOKE};
+
     pub(super) const ON: (&str, &str) = ("", "on");
     pub(super) const OFF: (&str, &str) = ("", "off");
     pub(super) const CONNECT: (&str, &str) = ("", "connect");
@@ -52,6 +54,11 @@ mod mesh_path {
     pub(super) const INVITE_CREATE: (&str, &str) = ("invite", "create");
     pub(super) const NETWORK_FIND: (&str, &str) = ("network", "find");
     pub(super) const NETWORK_REMOVE: (&str, &str) = ("network", "remove");
+    pub(super) const STEERING_GRANT: (&str, &str) = (GROUP, GRANT);
+    pub(super) const STEERING_REVOKE: (&str, &str) = (GROUP, REVOKE);
+    pub(super) const STEERING_EXCLUDE: (&str, &str) = (GROUP, EXCLUDE);
+    pub(super) const STEERING_INCLUDE: (&str, &str) = (GROUP, INCLUDE);
+    pub(super) const STEERING_AUTONOMOUS: (&str, &str) = (GROUP, AUTONOMOUS);
     pub(super) const MESSAGING_SEND: (&str, &str) = ("messaging", "send");
     pub(super) const MESSAGING_BROADCAST: (&str, &str) = ("messaging", "broadcast");
     pub(super) const MESSAGING_INBOX: (&str, &str) = ("messaging", "inbox");
@@ -90,6 +97,11 @@ mod mesh_path {
         INVITE_CREATE,
         NETWORK_FIND,
         NETWORK_REMOVE,
+        STEERING_GRANT,
+        STEERING_REVOKE,
+        STEERING_EXCLUDE,
+        STEERING_INCLUDE,
+        STEERING_AUTONOMOUS,
         MESSAGING_SEND,
         MESSAGING_BROADCAST,
         MESSAGING_INBOX,
@@ -888,6 +900,58 @@ impl RequestContext {
         blocked_rows(runtime.trust().blocked())
     }
 
+    /// The users `.mesh steering revoke user <TAB>` can take a grant back from, each
+    /// described by name. Empty while the mesh is off.
+    fn mesh_completion_steering_grantees(&self) -> Vec<(String, Option<String>)> {
+        let Some(runtime) = self.app.mesh.get() else {
+            return Vec::new();
+        };
+        let namer = runtime.namer();
+        runtime
+            .trust()
+            .steering_records()
+            .grants
+            .into_keys()
+            .map(|identity| {
+                let who = namer.user(Some(&identity));
+                (identity, Some(who))
+            })
+            .collect()
+    }
+
+    /// The session addresses `.mesh steering include session <TAB>` can lift: those kept
+    /// out in every session of yours, then those kept out in this one only. Empty while
+    /// the mesh is off.
+    fn mesh_completion_exclusions(&self) -> Vec<(String, Option<String>)> {
+        let Some(runtime) = self.app.mesh.get() else {
+            return Vec::new();
+        };
+        let namer = runtime.namer();
+        let store = runtime.trust();
+        let mut values: Vec<(String, Option<String>)> = store
+            .steering_records()
+            .exclusions
+            .into_iter()
+            .flat_map(|(identity, excluded)| {
+                let namer = &namer;
+                excluded.into_iter().map(move |destination| {
+                    let who = namer.who(Some(&identity), &destination).to_string();
+                    (destination, Some(format!("{who} . every session of yours")))
+                })
+            })
+            .collect();
+        let here = self
+            .session_exclusions()
+            .into_iter()
+            .map(|destination| {
+                let who = super::access::session_who(&self.app, &store, &destination).to_string();
+                (destination, Some(format!("{who} . this session")))
+            })
+            .collect();
+        push_missing(&mut values, here);
+        values
+    }
+
     /// What the envoy remembers, every instance's store merged, under the running node's
     /// cache directory or, with the mesh off, the configured one: the records outlive
     /// the node and `mesh.envoy_memory.enabled` alike. An unreadable store completes to
@@ -1123,6 +1187,25 @@ impl RequestContext {
                 [reach @ ("user" | "session"), _, after @ ..],
             ) => access_flag_values(verb, reach, after),
             (mesh_path::CONNECT, [_, ..]) => mesh_completion_connect(rest),
+            (mesh_path::STEERING_GRANT | mesh_path::STEERING_REVOKE, [_]) => {
+                map_completion_values(vec!["user "])
+            }
+            (mesh_path::STEERING_EXCLUDE | mesh_path::STEERING_INCLUDE, [_]) => {
+                map_completion_values(vec!["session "])
+            }
+            (mesh_path::STEERING_GRANT, ["user", _]) => self.mesh_completion_trusted_identities(),
+            (mesh_path::STEERING_GRANT, ["user", _, _]) => {
+                map_completion_values(vec!["--max-per-hour "])
+            }
+            (mesh_path::STEERING_REVOKE, ["user", _]) => self.mesh_completion_steering_grantees(),
+            (mesh_path::STEERING_EXCLUDE, ["session", _]) => {
+                self.mesh_completion_destinations(DestinationFilter::HeardOrKnocked)
+            }
+            (mesh_path::STEERING_EXCLUDE, ["session", _, _]) => {
+                map_completion_values(vec!["--this-session"])
+            }
+            (mesh_path::STEERING_INCLUDE, ["session", _]) => self.mesh_completion_exclusions(),
+            (mesh_path::STEERING_AUTONOMOUS, [_]) => map_completion_values(vec!["on", "off"]),
             (mesh_path::ENVOY_ANSWER, [_]) => {
                 self.mesh_completion_escalated_questions("envoy answer", SystemTime::now())
             }
@@ -4256,6 +4339,96 @@ mod tests {
         fixture.stop().await;
     }
 
+    /// The steering verbs complete their `user` or `session` word, then their flag; `revoke
+    /// user` offers only the users holding a grant and `include session` only the session
+    /// addresses kept out of steering.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn repl_complete_mesh_steering_offers_its_words_grantees_and_exclusions() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut fixture = seed_mesh_completion_fixture("rc-mesh-complete-steering").await;
+        let values = |args: &[&str]| -> Vec<String> {
+            fixture
+                .complete(args)
+                .into_iter()
+                .map(|(value, _)| value)
+                .collect()
+        };
+        assert_eq!(
+            values(&["steering", ""]),
+            [
+                "grant ",
+                "revoke ",
+                "exclude ",
+                "include ",
+                "list ",
+                "log ",
+                "on ",
+                "off ",
+                "autonomous "
+            ]
+        );
+        assert_eq!(values(&["steering", "grant", ""]), ["user "]);
+        assert_eq!(values(&["steering", "revoke", ""]), ["user "]);
+        assert_eq!(values(&["steering", "exclude", ""]), ["session "]);
+        assert_eq!(values(&["steering", "include", ""]), ["session "]);
+        assert_eq!(values(&["steering", "autonomous", ""]), ["on", "off"]);
+        assert!(values(&["steering", "on", ""]).is_empty());
+        assert!(values(&["steering", "off", ""]).is_empty());
+        assert_eq!(
+            values(&["steering", "grant", "user", "x", ""]),
+            ["--max-per-hour "]
+        );
+        assert_eq!(
+            values(&["steering", "exclude", "session", "x", ""]),
+            ["--this-session"]
+        );
+        assert!(values(&["steering", "grant", "user", ""]).contains(&fixture.trusted_identity));
+        assert!(values(&["steering", "revoke", "user", ""]).is_empty());
+        assert!(values(&["steering", "include", "session", ""]).is_empty());
+
+        let trust = fixture.started.runtime.trust();
+        trust
+            .grant_steering(&fixture.trusted_peer_identity, None, SystemTime::now())
+            .unwrap();
+        assert!(
+            trust
+                .exclude_destination(&fixture.trusted_peer_identity, &fixture.trusted_destination)
+                .unwrap()
+        );
+
+        assert_eq!(
+            values(&["steering", "revoke", "user", ""]),
+            std::slice::from_ref(&fixture.trusted_peer_identity)
+        );
+        assert_eq!(
+            values(&["steering", "include", "session", ""]),
+            std::slice::from_ref(&fixture.trusted_destination)
+        );
+
+        let heard = fixture.heard_destination.clone();
+        fixture.ctx.session = Some(crate::config::Session::default());
+        assert!(
+            fixture
+                .ctx
+                .update_session_steering(|steering| {
+                    steering.excluded.insert(heard.clone());
+                })
+                .unwrap()
+        );
+        let rows = fixture.complete(&["steering", "include", "session", ""]);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(
+            rows.iter().any(|(value, description)| *value == heard
+                && description
+                    .as_deref()
+                    .is_some_and(|text| text.ends_with(" . this session"))),
+            "{rows:?}"
+        );
+        fixture.stop().await;
+    }
+
     /// Across the verbs: once `block session <dest>` has refused an instance under a trusted-all
     /// identity, `untrust` stops offering that destination (its record went with the
     /// deny), `block` stops offering it too, `unblock` offers it, `trust` keeps offering
@@ -4893,8 +5066,8 @@ mod tests {
         use crate::mesh::Rfc3339;
         use crate::mesh::hex_lower;
         use crate::mesh::pending::{
-            CorrelationKind, INBOUND_RECORD_VERSION, InboundKind, InboundRecord,
-            PENDING_RECORD_VERSION, PendingRecord, PendingState, SentBy,
+            CorrelationKind, InboundKind, InboundRecord, PENDING_RECORD_VERSION, PendingRecord,
+            PendingState, SentBy,
         };
         use crate::mesh::test_support::{PeerSighting, derived_sighting};
         use crate::mesh::trust::TrustOptions;
@@ -5008,18 +5181,13 @@ mod tests {
             .expect("install attaches an inbound store")
             .upsert(
                 InboundRecord {
-                    version: INBOUND_RECORD_VERSION,
                     id: "p1".to_string(),
                     peer_destination: hex_lower(&[0x12; 16]),
                     peer_identity: hex_lower(&[0xef; 16]),
                     thread: "p1".to_string(),
                     question: "may I read the plan?".to_string(),
-                    envoy_question: String::new(),
                     received_at: Rfc3339::at(now),
-                    kind: InboundKind::Question,
-                    paths: Vec::new(),
-                    reason: String::new(),
-                    session_thread: String::new(),
+                    ..InboundRecord::fixture()
                 },
                 now,
             )
@@ -5077,18 +5245,13 @@ mod tests {
             .unwrap()
             .upsert(
                 InboundRecord {
-                    version: INBOUND_RECORD_VERSION,
                     id: "p3".to_string(),
                     peer_destination: hex_lower(&[0x15; 16]),
                     peer_identity: hex_lower(&[0xec; 16]),
                     thread: "p3".to_string(),
                     question: long.to_string(),
-                    envoy_question: String::new(),
                     received_at: Rfc3339::at(now),
-                    kind: InboundKind::Question,
-                    paths: Vec::new(),
-                    reason: String::new(),
-                    session_thread: String::new(),
+                    ..InboundRecord::fixture()
                 },
                 now,
             )
@@ -5114,18 +5277,13 @@ mod tests {
             .unwrap()
             .upsert(
                 InboundRecord {
-                    version: INBOUND_RECORD_VERSION,
                     id: "p2".to_string(),
                     peer_destination: hex_lower(&[0x13; 16]),
                     peer_identity: hex_lower(&[0xee; 16]),
                     thread: "p2".to_string(),
                     question: "line one\nline two\x1b[31m\x07 tail".to_string(),
-                    envoy_question: String::new(),
                     received_at: Rfc3339::at(now),
-                    kind: InboundKind::Question,
-                    paths: Vec::new(),
-                    reason: String::new(),
-                    session_thread: String::new(),
+                    ..InboundRecord::fixture()
                 },
                 now,
             )
@@ -5154,18 +5312,15 @@ mod tests {
             .unwrap()
             .upsert(
                 InboundRecord {
-                    version: INBOUND_RECORD_VERSION,
                     id: "acc-1".to_string(),
                     peer_destination: hex_lower(&[0x14; 16]),
                     peer_identity: hex_lower(&[0xed; 16]),
                     thread: "acc-1".to_string(),
                     question: String::new(),
-                    envoy_question: String::new(),
                     received_at: Rfc3339::at(now),
                     kind: InboundKind::Access,
                     paths: vec!["src/x.rs".to_string()],
-                    reason: String::new(),
-                    session_thread: String::new(),
+                    ..InboundRecord::fixture()
                 },
                 now,
             )
@@ -5247,9 +5402,7 @@ mod tests {
     fn mesh_completion_judges_expiry_and_age_by_the_callers_clock() {
         use crate::mesh::Rfc3339;
         use crate::mesh::hex_lower;
-        use crate::mesh::pending::{
-            INBOUND_RECORD_VERSION, InboundKind, InboundRecord, InboundStore, PENDING_TTL,
-        };
+        use crate::mesh::pending::{InboundKind, InboundRecord, InboundStore, PENDING_TTL};
         use std::time::Duration;
 
         let _guard = HelperConfigDirGuard::new();
@@ -5263,7 +5416,6 @@ mod tests {
             store
                 .upsert(
                     InboundRecord {
-                        version: INBOUND_RECORD_VERSION,
                         id: id.to_string(),
                         peer_destination: hex_lower(&[0x12; 16]),
                         peer_identity: hex_lower(&[0xef; 16]),
@@ -5273,7 +5425,6 @@ mod tests {
                         } else {
                             String::new()
                         },
-                        envoy_question: String::new(),
                         received_at: Rfc3339::at(received_at),
                         kind,
                         paths: if kind == InboundKind::Access {
@@ -5281,8 +5432,7 @@ mod tests {
                         } else {
                             Vec::new()
                         },
-                        reason: String::new(),
-                        session_thread: String::new(),
+                        ..InboundRecord::fixture()
                     },
                     received_at,
                 )
@@ -6365,7 +6515,6 @@ mod tests {
     ) {
         use crate::mesh::Rfc3339;
         use crate::mesh::hex_lower;
-        use crate::mesh::pending::INBOUND_RECORD_VERSION;
 
         ctx.app
             .mesh
@@ -6373,18 +6522,16 @@ mod tests {
             .expect("install attaches an inbound store")
             .upsert(
                 InboundRecord {
-                    version: INBOUND_RECORD_VERSION,
                     id: id.to_string(),
                     peer_destination: hex_lower(&[0x12; 16]),
                     peer_identity: hex_lower(&[0xef; 16]),
                     thread: id.to_string(),
                     question: String::new(),
-                    envoy_question: String::new(),
                     received_at: Rfc3339::at(now),
                     kind,
                     paths: paths.iter().map(|path| (*path).to_string()).collect(),
                     reason: reason.to_string(),
-                    session_thread: String::new(),
+                    ..InboundRecord::fixture()
                 },
                 now,
             )
@@ -7184,10 +7331,16 @@ mod tests {
             EnvoyTurn {
                 role: EnvoyRole::User,
                 text: "where were we?".into(),
+                answered_by: None,
+                correlation: None,
+                interim: false,
             },
             EnvoyTurn {
                 role: EnvoyRole::Assistant,
                 text: "the build".into(),
+                answered_by: None,
+                correlation: None,
+                interim: false,
             },
         ];
         let own = EnvoySessions::open(cache_dir, "inst", &config).unwrap();
@@ -7357,6 +7510,9 @@ mod tests {
         let turns = vec![crate::mesh::envoy_sessions::EnvoyTurn {
             role: crate::mesh::envoy_sessions::EnvoyRole::User,
             text: "where were we?".into(),
+            answered_by: None,
+            correlation: None,
+            interim: false,
         }];
         store
             .save(

@@ -36,6 +36,11 @@ const DISPATCHER_ONLY: &[&str] = &[
     ".mesh envoy brief auto",
     ".mesh envoy brief manual",
     ".mesh envoy brief off",
+    ".mesh steering exclude",
+    ".mesh steering include",
+    ".mesh steering on",
+    ".mesh steering off",
+    ".mesh steering autonomous",
     ".mesh config rotate-identity",
 ];
 
@@ -348,6 +353,10 @@ const MESH_NOW: &[(&str, &str)] = &[
     ("network", "find"),
     ("network", "list"),
     ("network", "remove"),
+    ("steering", "grant"),
+    ("steering", "revoke"),
+    ("steering", "list"),
+    ("steering", "log"),
     ("messaging", "send"),
     ("messaging", "broadcast"),
     ("messaging", "inbox"),
@@ -376,6 +385,11 @@ const MESH_QUEUED: &[(&str, &str)] = &[
     ("", "setup"),
     ("", "on"),
     ("", "off"),
+    ("steering", "exclude"),
+    ("steering", "include"),
+    ("steering", "on"),
+    ("steering", "off"),
+    ("steering", "autonomous"),
     ("config", "rotate-identity"),
 ];
 

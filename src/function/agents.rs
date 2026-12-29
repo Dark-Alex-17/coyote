@@ -7,7 +7,7 @@ use crate::config::child_sessions::{
 use crate::config::usage_ledger::UsagePurpose;
 use crate::config::{
     Agent, AgentVariable, AgentVariables, AppConfig, AppState, Input, RequestContext, Role,
-    RoleLike, Session, TEMP_SESSION_NAME, child_sessions_enabled, default_max_agent_depth,
+    RoleLike, Session, TEMP_SESSION_NAME, Wake, child_sessions_enabled, default_max_agent_depth,
     effective_max_concurrent_jobs, jobs_enabled, list_agents_with_descriptions,
     load_agent_variables, paths, reserved_agent, reserved_agent_refusal, roster_line,
     validate_agent_name,
@@ -17,9 +17,7 @@ use crate::hooks::{self, HookEvent, ResolvedHook};
 use crate::mcp::{McpMissingSecrets, is_auth_required_error};
 use crate::mesh::MeshSlot;
 use crate::supervisor::mailbox::{Envelope, EnvelopePayload, Inbox, PeerRegistry, graph_agent_id};
-use crate::supervisor::notification::{
-    MID_TURN_REPLY_RULE, SystemNotification, agent_notification,
-};
+use crate::supervisor::notification::{SystemNotification, agent_notification};
 use crate::supervisor::{AgentExitStatus, AgentHandle, AgentResult, Supervisor, TaskKind};
 use crate::utils::fs::{refuse_symlinked_dir, write_private_atomic};
 use crate::utils::process::ProcessStamp;
@@ -3022,12 +3020,16 @@ async fn handle_collect(ctx: &mut RequestContext, args: &Value) -> Result<Value>
     };
 
     let interrupted = || collect_interrupted(id, &session_id);
-    let message_arrived = || {
+    let woken = |wake: Wake| {
         json!({
-            "status": "user_message",
+            "status": wake.status(),
             "id": id,
             "session_id": session_id,
-            "message": format!("agent__collect returned early because the user sent you a message. {MID_TURN_REPLY_RULE} Agent '{id}' is still running in the background: after your reply, call agent__collect on it again."),
+            "message": wake.early_return_message(
+                "agent__collect",
+                &format!("Agent '{id}' is still running in the background"),
+                "call agent__collect on it again",
+            ),
         })
     };
 
@@ -3047,14 +3049,14 @@ async fn handle_collect(ctx: &mut RequestContext, args: &Value) -> Result<Value>
         }
 
         super::wait_race_point();
-        if ctx.user_message_waiting() {
+        if let Some(wake) = ctx.wake_reason() {
             // An agent that finished since the check above is collected:
             // its result is not given up for the message, which reaches
             // the model with it.
             if supervisor.read().is_finished(id).unwrap_or(false) {
                 break;
             }
-            return Ok(message_arrived());
+            return Ok(woken(wake));
         }
 
         if let Some(queue) = ctx.root_escalation_queue()
@@ -3302,7 +3304,7 @@ async fn handle_wait(ctx: &mut RequestContext, args: &Value) -> Result<Value> {
         }
 
         super::wait_race_point();
-        if ctx.user_message_waiting() {
+        if let Some(wake) = ctx.wake_reason() {
             // An agent that finished since the pass above is reported
             // ready on the next pass rather than given up for the message.
             let finished_since = {
@@ -3315,11 +3317,15 @@ async fn handle_wait(ctx: &mut RequestContext, args: &Value) -> Result<Value> {
                 continue;
             }
             break json!({
-                "status": "user_message",
+                "status": wake.status(),
                 "ready": [],
                 "running": running,
                 "unknown": unknown,
-                "message": format!("agent__wait returned early because the user sent you a message. {MID_TURN_REPLY_RULE} The watched agents are still running in the background: after your reply, wait again."),
+                "message": wake.early_return_message(
+                    "agent__wait",
+                    "The watched agents are still running in the background",
+                    "wait again",
+                ),
             });
         }
 
@@ -4211,6 +4217,7 @@ mod tests {
     use crate::function::{ToolCall, ToolResult};
     use crate::mcp::{McpServer, McpServersConfig, McpTransportType};
     use crate::supervisor::escalation::{EscalationQueue, EscalationRequest};
+    use crate::supervisor::notification::MID_TURN_REPLY_RULE;
     use crate::supervisor::{JobHandle, JobResult, JobState, JobStatus};
     use crate::testing::TestConfigDirGuard;
     use crate::utils::fs::ExclusiveLock;

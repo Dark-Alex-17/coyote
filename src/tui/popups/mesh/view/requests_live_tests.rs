@@ -70,6 +70,8 @@ impl Asked {
             paths: vec!["docs/plan.md".to_string()],
             reason: "for the review".to_string(),
             session_thread: String::new(),
+            class: crate::mesh::pending::EscalationClass::Unclassified,
+            steer: None,
         };
         app.mesh
             .inbound_store()

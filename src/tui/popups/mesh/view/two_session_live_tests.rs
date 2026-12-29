@@ -87,6 +87,8 @@ impl Node {
             paths: Vec::new(),
             reason: String::new(),
             session_thread: String::new(),
+            class: crate::mesh::pending::EscalationClass::Unclassified,
+            steer: None,
         };
         let store = self.app.mesh.inbound_store().unwrap();
         store.upsert(record, SystemTime::now()).unwrap();

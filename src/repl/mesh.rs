@@ -14,6 +14,7 @@ mod overview;
 mod people;
 mod service_restart;
 mod setup;
+mod steering;
 #[cfg(test)]
 mod test_support;
 
@@ -27,6 +28,7 @@ pub(crate) use output::*;
 pub(crate) use overview::*;
 pub(crate) use people::*;
 pub(crate) use setup::first_run_offer;
+use steering::*;
 
 pub(crate) use args::ForgetScope;
 pub(crate) use args::parse_duration_text;
@@ -69,7 +71,7 @@ use crate::mesh::message::{
 use crate::mesh::notify::{NoticeText, QuotingError, error_notice};
 use crate::mesh::pending::{
     Correlation, CorrelationKind, INBOUND_ENVOY_QUESTION_MAX_CHARS, InboundKind, InboundRecord,
-    PENDING_QUESTION_MAX_CHARS, PENDING_TTL, PendingRecord, PendingState, SentBy,
+    PENDING_QUESTION_MAX_CHARS, PENDING_TTL, PendingRecord, PendingState, SentBy, SteerMark,
     access_not_a_question, question_not_an_access_request,
 };
 use crate::mesh::people::{AliasSource, NAME_TAKEN, Namer, Who, YOU, hash_after, with_hash};
@@ -83,9 +85,9 @@ use crate::mesh::shares::{
 #[cfg(test)]
 use crate::mesh::trust::KeyChange;
 use crate::mesh::trust::{
-    BindingConflict, Decision, Forgotten, IdentityStanding, LiveMesh, Rule, SELF_TRUST_LABEL,
-    SelfTrustRotation, ServedBy, TRUST_LABELS, Tier, TrustChange, TrustOptions, TrustOutcome,
-    TrustRecord, TrustStore, Verdict, same_hash, trust_label,
+    BindingConflict, Decision, DroppedDelegations, Forgotten, IdentityStanding, LiveMesh, Rule,
+    SELF_TRUST_LABEL, SelfTrustRotation, ServedBy, TRUST_LABELS, Tier, TrustChange, TrustOptions,
+    TrustOutcome, TrustRecord, TrustStore, Verdict, same_hash, trust_label,
 };
 #[cfg(all(test, unix))]
 use crate::mesh::trust::{decode_name_hash, parse_hash};
@@ -174,6 +176,15 @@ pub(crate) enum Verb {
     NetworkFind,
     NetworkList,
     NetworkRemove,
+    SteeringGrant,
+    SteeringRevoke,
+    SteeringExclude,
+    SteeringInclude,
+    SteeringList,
+    SteeringLog,
+    SteeringOn,
+    SteeringOff,
+    SteeringAutonomous,
     MessagingSend,
     MessagingBroadcast,
     MessagingInbox,
@@ -198,6 +209,21 @@ pub(crate) enum Verb {
     ConfigRotateIdentity,
 }
 
+/// The `.mesh steering` group and verb names, which the command table, the steering
+/// parser's usage and refusals, and the completer all spell through these.
+mod steering_command {
+    pub(super) const GROUP: &str = "steering";
+    pub(super) const GRANT: &str = "grant";
+    pub(super) const REVOKE: &str = "revoke";
+    pub(super) const EXCLUDE: &str = "exclude";
+    pub(super) const INCLUDE: &str = "include";
+    pub(super) const LIST: &str = "list";
+    pub(super) const LOG: &str = "log";
+    pub(super) const ON: &str = "on";
+    pub(super) const OFF: &str = "off";
+    pub(super) const AUTONOMOUS: &str = "autonomous";
+}
+
 /// The groups, in `.mesh help` order.
 pub(crate) const GROUPS: &[GroupSpec] = &[
     GroupSpec {
@@ -219,6 +245,12 @@ pub(crate) const GROUPS: &[GroupSpec] = &[
         name: "network",
         summary: "Find, list and remove public entries that connect this machine to sessions beyond this network",
         default: Some("find"),
+    },
+    GroupSpec {
+        name: steering_command::GROUP,
+        summary: "Let a user you trust steer your working model, and keep chosen sessions of theirs out",
+
+        default: None,
     },
     GroupSpec {
         name: "messaging",
@@ -551,6 +583,110 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         summary: "Remove a public entry Coyote added, then restart the mesh service",
         note: Some(
             "`<name>` is a name `.mesh network list` shows. `--yes` answers yes to every question: removing the last entry turns discovery off too, and the mesh service restarts.",
+        ),
+    },
+    VerbSpec {
+        group: steering_command::GROUP,
+        verb: steering_command::GRANT,
+        id: Verb::SteeringGrant,
+        usage: ".mesh steering grant user <who> [--max-per-hour N]",
+        flags: &[],
+        refused_flags: &[],
+        summary: "Let every session of a user steer your working model, after a warning and your yes",
+        note: Some(
+            "What they propose goes to your working model, which answers and acts on it without asking you; `--max-per-hour 0` sets no limit.",
+        ),
+    },
+    VerbSpec {
+        group: steering_command::GROUP,
+        verb: steering_command::REVOKE,
+        id: Verb::SteeringRevoke,
+        usage: ".mesh steering revoke user <who>",
+        flags: &[],
+        refused_flags: &[],
+        summary: "Take back a user's steering grant",
+        note: Some("Their session-address exclusions stay, so a later grant starts from them."),
+    },
+    VerbSpec {
+        group: steering_command::GROUP,
+        verb: steering_command::EXCLUDE,
+        id: Verb::SteeringExclude,
+        usage: ".mesh steering exclude session <address> [--this-session]",
+        flags: &[],
+        refused_flags: &[],
+        summary: "Refuse steering from one session of a user, in every session of yours or in this one only",
+        note: Some(
+            "The exclusion holds with or without a grant; `--this-session` saves it with this session alone.",
+        ),
+    },
+    VerbSpec {
+        group: steering_command::GROUP,
+        verb: steering_command::INCLUDE,
+        id: Verb::SteeringInclude,
+        usage: ".mesh steering include session <address>",
+        flags: &[],
+        refused_flags: &[],
+        summary: "Lift the exclusion of a session address, in every session of yours and in this one",
+        note: Some("It says which exclusions it lifted, or that there was none to lift."),
+    },
+    VerbSpec {
+        group: steering_command::GROUP,
+        verb: steering_command::LIST,
+        id: Verb::SteeringList,
+        usage: ".mesh steering list",
+        flags: &[],
+        refused_flags: &[],
+        summary: "List the steering grants and the session addresses kept out of steering",
+        note: Some(
+            "Each grant shows when it was made and its hourly bound; the exclusions show for every session of yours and for this one.",
+        ),
+    },
+    VerbSpec {
+        group: steering_command::GROUP,
+        verb: steering_command::LOG,
+        id: Verb::SteeringLog,
+        usage: ".mesh steering log",
+        flags: &[],
+        refused_flags: &[],
+        summary: "List the steers this session settled in the last seven days, who answered and what",
+        note: Some(
+            "Each shows when it was settled, the user ID and session address that sent it, its title or question, and the answer.",
+        ),
+    },
+    VerbSpec {
+        group: steering_command::GROUP,
+        verb: steering_command::ON,
+        id: Verb::SteeringOn,
+        usage: ".mesh steering on",
+        flags: &[],
+        refused_flags: &[],
+        summary: "Let the users you granted steer this session again",
+        note: Some(
+            "It is saved with the session; steering still needs mesh.steering.enabled in config.yaml.",
+        ),
+    },
+    VerbSpec {
+        group: steering_command::GROUP,
+        verb: steering_command::OFF,
+        id: Verb::SteeringOff,
+        usage: ".mesh steering off",
+        flags: &[],
+        refused_flags: &[],
+        summary: "Put every proposal in this session to you as an ordinary question, whatever the grants",
+        note: Some(
+            "It is saved with the session and leaves the grants and exclusions as they are; `.mesh steering on` lifts it.",
+        ),
+    },
+    VerbSpec {
+        group: steering_command::GROUP,
+        verb: steering_command::AUTONOMOUS,
+        id: Verb::SteeringAutonomous,
+        usage: ".mesh steering autonomous on|off",
+        flags: &[],
+        refused_flags: &[],
+        summary: "Decide whether a steer may start a turn in this session on its own",
+        note: Some(
+            "It is saved with the session and beats mesh.steering.autonomous_turns for it; `.mesh steering list` shows the value in effect and where it came from.",
         ),
     },
     VerbSpec {
@@ -947,6 +1083,15 @@ async fn run_verb(
         Verb::NetworkFind => network::network_find(ctx, rest).await,
         Verb::NetworkList => network::network_list(ctx, rest).await,
         Verb::NetworkRemove => network::network_remove(ctx, rest).await,
+        Verb::SteeringGrant => steering_grant(ctx, rest),
+        Verb::SteeringRevoke => steering_revoke(ctx, rest),
+        Verb::SteeringExclude => steering_exclude(ctx, rest),
+        Verb::SteeringInclude => steering_include(ctx, rest),
+        Verb::SteeringList => steering_list(ctx, rest),
+        Verb::SteeringLog => steering_log(ctx, rest),
+        Verb::SteeringOn => steering_set_switch(ctx, rest, true),
+        Verb::SteeringOff => steering_set_switch(ctx, rest, false),
+        Verb::SteeringAutonomous => steering_autonomous(ctx, rest),
         Verb::MessagingSend => message(ctx, &abort_signal, rest).await,
         Verb::MessagingBroadcast => broadcast(ctx, rest).await,
         Verb::MessagingInbox => inbox(ctx, rest),
@@ -3538,6 +3683,7 @@ mod name_addressing_tests {
             peer_left: None,
             route: AnswerRoute::Inbound,
             kind: CorrelationKind::Ask,
+            steer: None,
         };
         let now = SystemTime::now();
         let pending = render_pending_lists(&[], std::slice::from_ref(&row), &[], now, 80, false);
@@ -3860,6 +4006,28 @@ struct QuestionRow {
     /// Whether an outbound row is a question or a message, which `.mesh messaging sent`
     /// lists in sections of their own; a peer's question or access request is `Ask`.
     kind: CorrelationKind,
+    /// Set on a peer's question filed as a steer: how far it got.
+    steer: Option<SteerProgress>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SteerProgress {
+    TurnBegun,
+    /// Handed to the model on some turn other than its own.
+    Handed,
+    NoTurnYet,
+}
+
+impl SteerProgress {
+    fn of(mark: &SteerMark) -> Self {
+        if mark.turn_begun {
+            SteerProgress::TurnBegun
+        } else if mark.delivered {
+            SteerProgress::Handed
+        } else {
+            SteerProgress::NoTurnYet
+        }
+    }
 }
 
 impl QuestionRow {
@@ -3918,6 +4086,7 @@ impl QuestionRow {
             peer_left: None,
             route: AnswerRoute::Outbound,
             kind: record.kind,
+            steer: None,
         }
     }
 
@@ -3936,6 +4105,7 @@ impl QuestionRow {
             peer_left: None,
             route: AnswerRoute::Inbound,
             kind: CorrelationKind::Ask,
+            steer: record.steer.as_ref().map(SteerProgress::of),
         }
     }
 
@@ -3954,6 +4124,7 @@ impl QuestionRow {
             peer_left: None,
             route: AnswerRoute::Inbound,
             kind: CorrelationKind::Ask,
+            steer: None,
         }
     }
 }
@@ -4023,7 +4194,7 @@ mod tests {
     use crate::mesh::knocks::KNOCK_RECORD_VERSION;
     use crate::mesh::message::RecipientReport;
     use crate::mesh::pending::{
-        CorrelationKind, INBOUND_RECORD_VERSION, InboundKind, PENDING_RECORD_VERSION, PendingRecord,
+        CorrelationKind, InboundKind, PENDING_RECORD_VERSION, PendingRecord,
     };
     use crate::mesh::test_support::Compatibility;
     use crate::source_scan;
@@ -4945,7 +5116,6 @@ mod tests {
 
     pub(super) fn inbound(id: &str, envoy_question: &str) -> InboundRecord {
         InboundRecord {
-            version: INBOUND_RECORD_VERSION,
             id: id.to_string(),
             peer_destination: "12".repeat(16),
             peer_identity: "ef".repeat(16),
@@ -4953,10 +5123,7 @@ mod tests {
             question: "may I read the plan?".to_string(),
             envoy_question: envoy_question.to_string(),
             received_at: "2026-09-21T14:13:20Z".into(),
-            kind: InboundKind::Question,
-            paths: Vec::new(),
-            reason: String::new(),
-            session_thread: String::new(),
+            ..InboundRecord::fixture()
         }
     }
 
@@ -6469,9 +6636,17 @@ mod tests {
                 "{out}"
             );
             assert_eq!(
-                rows[..rows.len() - 1].to_vec(),
+                rows[..rows.len() - 2].to_vec(),
                 mesh_settings_rows(&ctx.app.config.mesh),
-                "the settings rows precede `reach`: {out}"
+                "the settings rows come first: {out}"
+            );
+            assert_eq!(
+                rows[rows.len() - 2],
+                (
+                    SESSION_STEERING_ROW.to_string(),
+                    "opt-in: off; switch: on; autonomous: off (config)".to_string()
+                ),
+                "the session's steering sits between the settings and `reach`: {out}"
             );
         }
 
@@ -6566,6 +6741,66 @@ mod tests {
                 );
             }
             assert_eq!(prompt_script::prompts_asked(), 0);
+        }
+
+        /// The arguments a command's usage asks for before its first optional part, a
+        /// placeholder filled with `hash`, so the line gets past the usage to the verb.
+        fn required_arguments(spec: &VerbSpec, hash: &str) -> String {
+            spec.usage
+                .split_whitespace()
+                .skip(3)
+                .take_while(|word| !word.starts_with('[') && *word != "|")
+                .map(|word| if word.starts_with('<') { hash } else { word })
+                .collect::<Vec<_>>()
+                .join(" ")
+        }
+
+        /// No steering verb, of those the group has now or gains later, changes or shows
+        /// a grant while the mesh is off, and none asks first.
+        #[test]
+        #[serial]
+        fn every_steering_verb_is_refused_while_the_mesh_is_off_before_any_prompt() {
+            let _capture = capture::install();
+            let _script = prompt_script::install(&[true; 8]);
+            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+            ctx.session = Some(Session::default());
+            let h = "ab".repeat(16);
+            let mut verbs = 0;
+            for spec in COMMANDS.iter().filter(|spec| spec.group == "steering") {
+                verbs += 1;
+                let line = format!(
+                    ".mesh steering {} {}",
+                    spec.verb,
+                    required_arguments(spec, &h)
+                );
+                let err = err_of(&mut ctx, line.trim_end());
+                assert!(err.starts_with("Mesh is off"), "{line}: {err}");
+            }
+            assert!(verbs >= 9, "the steering group has {verbs} verbs");
+            assert_eq!(prompt_script::prompts_asked(), 0);
+            assert!(stdout_lines().is_empty(), "{:?}", stdout_lines());
+            assert_eq!(ctx.session.as_ref().unwrap().steering(), None);
+        }
+
+        /// A macro runs commands the owner did not type one by one, so no steering verb
+        /// runs inside one, whatever its arguments.
+        #[test]
+        fn every_steering_verb_is_refused_inside_a_macro() {
+            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+            ctx.macro_flag = true;
+            let h = "ab".repeat(16);
+            for spec in COMMANDS.iter().filter(|spec| spec.group == "steering") {
+                let line = format!(
+                    ".mesh steering {} {}",
+                    spec.verb,
+                    required_arguments(spec, &h)
+                );
+                assert_eq!(
+                    err_of(&mut ctx, line.trim_end()),
+                    "Cannot perform this operation because you are in a macro",
+                    "{line}"
+                );
+            }
         }
 
         /// Both verbs refuse with the same teaching text as every other node verb, before
@@ -6747,7 +6982,8 @@ mod tests {
 
         /// The `sections:` line names every section of the served brief, present or not:
         /// a missing digest reads differently under auto (none yet) and manual (not used),
-        /// and a missing note says what sets it.
+        /// a missing note says what sets it, and the session note shows as served under
+        /// auto and as not served, with the reason, under manual.
         #[test]
         #[serial]
         fn bare_mesh_brief_names_each_section_present_or_not() {
@@ -6763,7 +6999,7 @@ mod tests {
             assert_eq!(lines[0], "brief mode: auto", "{out}");
             assert_eq!(
                 lines[1],
-                "sections: card . digest (none yet) . your note (none; .mesh envoy brief note \"text\" sets it) . todo (empty)",
+                "sections: card . digest (none yet) . session notes (none; the model writes them with mesh__envoy_note) . your note (none; .mesh envoy brief note \"text\" sets it) . todo (empty)",
                 "{out}"
             );
             assert_eq!(
@@ -6781,12 +7017,23 @@ mod tests {
             ctx.app
                 .mesh
                 .set_user_brief(Some("we ship on Friday".to_string()));
+            ctx.app
+                .mesh
+                .set_session_note(Some("switched to the streaming parser".to_string()));
             let out = run_async(out_of(&mut ctx, ".mesh envoy brief")).unwrap();
             assert!(
                 out.contains(&format!(
-                    "\nsections: card . digest (as of {}) . your note . todo (empty)\n",
+                    "\nsections: card . digest (as of {}) . session notes . your note . todo (empty)\n",
                     rfc3339_utc(generated_at)
                 )),
+                "{out}"
+            );
+            assert!(
+                out.contains("## Notes from the session\nswitched to the streaming parser"),
+                "{out}"
+            );
+            assert!(
+                out.contains(ctx.app.mesh.brief().unwrap().render_for_human()),
                 "{out}"
             );
 
@@ -6797,10 +7044,11 @@ mod tests {
             let out = run_async(out_of(&mut ctx, ".mesh envoy brief")).unwrap();
             assert!(
                 out.contains(
-                    "\nsections: card . digest (not used in manual mode) . your note . todo (empty)\n"
+                    "\nsections: card . digest (not used in manual mode) . session notes (not served in manual mode, which keeps model-written text out) . your note . todo (empty)\n"
                 ),
                 "{out}"
             );
+            assert!(!out.contains("streaming parser"), "{out}");
         }
 
         /// Each mode confirmation says what the envoy answers peers from under that mode
@@ -7733,11 +7981,11 @@ mod tests {
         const PINNED_HELP: &[(&str, &str)] = &[
             (
                 "--help",
-                "dc1bd80b7815bdd159f17f8ad6d260dc1295dd231447446f300d9b54300e7ec8",
+                "e5d9f6341a51b2ae18bbc367295b02d869c72520c526f1223493c36ae45b0b46",
             ),
             (
                 "help",
-                "dc1bd80b7815bdd159f17f8ad6d260dc1295dd231447446f300d9b54300e7ec8",
+                "e5d9f6341a51b2ae18bbc367295b02d869c72520c526f1223493c36ae45b0b46",
             ),
             (
                 "people",
@@ -7794,6 +8042,22 @@ mod tests {
             (
                 "help network",
                 "35d96f020a09749dd9dcb4ed7f6fb7b582eeabb6a1e8fb7a8b2baba222dbb535",
+            ),
+            (
+                "steering",
+                "bb2a2a4fe6a49cebdd7182ade3016f71a21bf356e6a5fe8f603d1f8b1e4938d8",
+            ),
+            (
+                "steering help",
+                "bb2a2a4fe6a49cebdd7182ade3016f71a21bf356e6a5fe8f603d1f8b1e4938d8",
+            ),
+            (
+                "steering --help",
+                "bb2a2a4fe6a49cebdd7182ade3016f71a21bf356e6a5fe8f603d1f8b1e4938d8",
+            ),
+            (
+                "help steering",
+                "bb2a2a4fe6a49cebdd7182ade3016f71a21bf356e6a5fe8f603d1f8b1e4938d8",
             ),
             (
                 "messaging",
@@ -7962,6 +8226,42 @@ mod tests {
             (
                 "network remove --help",
                 "1762c33fbe1131e39668a0ad311782c06ac4a19fd11248134b4e77a51ba6e9d1",
+            ),
+            (
+                "steering grant --help",
+                "d3bbe3decb744e5b65418cc5848fe5d5bbbdb4a2d7e3a8938977b7a61e64dad0",
+            ),
+            (
+                "steering revoke --help",
+                "3e10d92c025444475258c9166dee7adbdf8f66d68e50da3f8e0c45473f69ca9b",
+            ),
+            (
+                "steering exclude --help",
+                "d28b894bff4f9285c2d1739732a36ed47bd7a426d35ab9dd2b1f22b7d39dd6d3",
+            ),
+            (
+                "steering include --help",
+                "f8867dd78a40dc9e1def56c23a09aa4f0dcc892168b13ddad2e7cf9007e380c7",
+            ),
+            (
+                "steering list --help",
+                "e08af00ab481bddaa9e04042e4ccce94ad07edd90061a941d88a4367c15fb173",
+            ),
+            (
+                "steering log --help",
+                "d1e66f85a347e3ecf4c488e4f57b5fd976c265feed5bc89450938495e0100ace",
+            ),
+            (
+                "steering on --help",
+                "9d75e752a246fa2a573521cb8a662eb74aabeb814845c5e2728bbbe7e05003d2",
+            ),
+            (
+                "steering off --help",
+                "498d7bdcc5af00e2e1d382d8d3e8b55ecb989cf81e4102247bec4a96e705b723",
+            ),
+            (
+                "steering autonomous --help",
+                "d20b12ff99a77c881b3656ce456dd724e8821b77caff42b175f7289c47097237",
             ),
             (
                 "messaging send --help",
@@ -9374,7 +9674,7 @@ mod tests {
             use crate::mesh::MeshSlot;
             use crate::mesh::brief::Digest;
             use crate::mesh::card_cadence::CardTrigger;
-            use crate::mesh::envoy::{EnvoyJob, EnvoySink};
+            use crate::mesh::envoy::{ClosedQuestion, EnvoyJob, EnvoySink};
             use crate::mesh::events::RecordingHookSink;
             use crate::mesh::grants::GrantRecord;
             use crate::mesh::hex_lower;
@@ -9383,7 +9683,6 @@ mod tests {
             use crate::mesh::invites::{InviteScope, InviteStore, NewInvite};
             use crate::mesh::limits::{PeerRefusal, RefusalReason};
             use crate::mesh::notify::{Notification, Source};
-            use crate::mesh::pending::INBOUND_RECORD_VERSION;
             use crate::mesh::rfc3339_utc;
             use crate::mesh::test_support::{
                 FakeNode, PEER_TTL, PeerSighting, PeerStub, RecordingIdleSink, RecordingSink,
@@ -9876,6 +10175,9 @@ mod tests {
                         let turns = vec![EnvoyTurn {
                             role: EnvoyRole::User,
                             text: "where were we?".into(),
+                            answered_by: None,
+                            correlation: None,
+                            interim: false,
                         }];
                         EnvoySessions::open(runtime.cache_dir(), "fork-instance", &config)
                             .unwrap()
@@ -10438,8 +10740,12 @@ mod tests {
                     Err(PeerRefusal::capacity(RefusalReason::EnvoyBusy))
                 }
 
-                fn answer(&self, _id: &str, _text: &str) -> bool {
-                    false
+                fn answer_closed(
+                    &self,
+                    closed: ClosedQuestion,
+                    _text: &str,
+                ) -> Result<(), ClosedQuestion> {
+                    Err(closed)
                 }
 
                 fn holds(&self, _id: &str) -> bool {
@@ -11143,7 +11449,6 @@ mod tests {
 
             mod own_session_rows_tests {
                 use super::*;
-                use crate::mesh::pending::InboundKind;
 
                 async fn start_as(name: &str, tmp: &TempDir, port: u16) -> Arc<MeshRuntime> {
                     let mut session = Session::default();
@@ -11241,18 +11546,13 @@ mod tests {
                             .expect("install attaches a store")
                             .upsert(
                                 InboundRecord {
-                                    version: INBOUND_RECORD_VERSION,
                                     id: "q-1".to_string(),
                                     peer_destination: temp_dest.clone(),
                                     peer_identity: a.fingerprint().to_string(),
                                     thread: "q-1".to_string(),
                                     question: "Which branch?".to_string(),
-                                    envoy_question: String::new(),
                                     received_at: Rfc3339::at(now),
-                                    kind: InboundKind::Question,
-                                    paths: Vec::new(),
-                                    reason: String::new(),
-                                    session_thread: String::new(),
+                                    ..InboundRecord::fixture()
                                 },
                                 now,
                             )
@@ -11842,18 +12142,13 @@ mod tests {
                                 store
                                     .upsert(
                                         InboundRecord {
-                                            version: INBOUND_RECORD_VERSION,
                                             id: id.to_string(),
                                             peer_destination: destination.clone(),
                                             peer_identity: identity.clone(),
                                             thread: id.to_string(),
                                             question: "Which branch?".to_string(),
-                                            envoy_question: String::new(),
                                             received_at: Rfc3339::at(now),
-                                            kind: InboundKind::Question,
-                                            paths: Vec::new(),
-                                            reason: String::new(),
-                                            session_thread: String::new(),
+                                            ..InboundRecord::fixture()
                                         },
                                         now,
                                     )
@@ -12134,9 +12429,11 @@ mod tests {
                         .with_destination(own.clone())
                         .with_content("content of m1")
                         .with_timestamp(0.0);
-                    ctx.app
-                        .mesh
-                        .record_envoy_exchange(&question, "content of r1");
+                    ctx.app.mesh.record_envoy_exchange(
+                        &question,
+                        "content of r1",
+                        crate::mesh::message::Filing::Model,
+                    );
 
                     let out = out_of(&mut ctx, ".mesh messaging inbox").await.unwrap();
 
@@ -12197,7 +12494,11 @@ mod tests {
                         .with_message_id("a1".repeat(16))
                         .with_kind(PeerKind::Ask);
 
-                    ctx.app.mesh.record_envoy_exchange(&question, "yes, green");
+                    ctx.app.mesh.record_envoy_exchange(
+                        &question,
+                        "yes, green",
+                        crate::mesh::message::Filing::Model,
+                    );
                     let out = out_of(&mut ctx, ".mesh messaging inbox").await.unwrap();
 
                     let blocks: Vec<&str> = out.split("\n\n").collect();
@@ -12252,7 +12553,11 @@ mod tests {
                         .with_timestamp(0.0)
                         .with_message_id("a1".repeat(16))
                         .with_kind(PeerKind::Ask);
-                    ctx.app.mesh.record_envoy_exchange(&question, "yes, green");
+                    ctx.app.mesh.record_envoy_exchange(
+                        &question,
+                        "yes, green",
+                        crate::mesh::message::Filing::Model,
+                    );
                     assert!(ctx.app.mesh.stop().await.unwrap());
                     started.relay_handle.abort();
 
@@ -13514,9 +13819,6 @@ mod tests {
                 assert_eq!(silent[1].1, "never (`announce` is off)", "{silent:?}");
             }
 
-            /// The hidden rows, the `node` row and the `selection` row stay out of the
-            /// REPL's own table too, and the rows that remain follow the fixed order with
-            /// `reach` between the settings and `identity`.
             #[test]
             #[serial]
             fn info_table_order_through_the_repl_is_the_fixed_one() {
@@ -13538,6 +13840,7 @@ mod tests {
                     expected.extend(
                         [
                             "reach",
+                            SESSION_STEERING_ROW,
                             "user ID",
                             "session address",
                             "session id",
@@ -13627,10 +13930,16 @@ mod tests {
                         EnvoyTurn {
                             role: EnvoyRole::User,
                             text: "where were we?".into(),
+                            answered_by: None,
+                            correlation: None,
+                            interim: false,
                         },
                         EnvoyTurn {
                             role: EnvoyRole::Assistant,
                             text: "the build".into(),
+                            answered_by: None,
+                            correlation: None,
+                            interim: false,
                         },
                     ];
                     let (_, id_a) = heard_peer(&started.runtime, "Ann", now);
@@ -15196,9 +15505,7 @@ mod tests {
             #[test]
             #[serial]
             fn answer_routes_by_store_and_message_is_never_an_alias() {
-                use crate::mesh::pending::{
-                    INBOUND_RECORD_VERSION, InboundKind, PENDING_RECORD_VERSION,
-                };
+                use crate::mesh::pending::PENDING_RECORD_VERSION;
 
                 let _guard = TestConfigDirGuard::new("repl-mesh-answer");
                 let _capture = capture::install();
@@ -15236,18 +15543,13 @@ mod tests {
                     store
                         .upsert(
                             InboundRecord {
-                                version: INBOUND_RECORD_VERSION,
                                 id: "p1".to_string(),
                                 peer_destination: asker_peer.clone(),
                                 peer_identity: "ef".repeat(16),
                                 thread: "p1".to_string(),
                                 question: "may I read the plan?".to_string(),
-                                envoy_question: String::new(),
                                 received_at: Rfc3339::at(now),
-                                kind: InboundKind::Question,
-                                paths: Vec::new(),
-                                reason: String::new(),
-                                session_thread: String::new(),
+                                ..InboundRecord::fixture()
                             },
                             now,
                         )
@@ -15388,7 +15690,7 @@ mod tests {
             #[test]
             #[serial]
             fn grant_and_refuse_name_the_session_by_the_user_the_request_was_filed_under() {
-                use crate::mesh::pending::{INBOUND_RECORD_VERSION, InboundRecord};
+                use crate::mesh::pending::InboundRecord;
 
                 let _guard = TestConfigDirGuard::new("repl-mesh-grant-refuse-names");
                 let _capture = capture::install();
@@ -15415,18 +15717,16 @@ mod tests {
                             .unwrap()
                             .upsert(
                                 InboundRecord {
-                                    version: INBOUND_RECORD_VERSION,
                                     id: id.to_string(),
                                     peer_destination: peer.clone(),
                                     peer_identity: identity.clone(),
                                     thread: id.to_string(),
                                     question: String::new(),
-                                    envoy_question: String::new(),
                                     received_at: Rfc3339::at(now),
                                     kind: InboundKind::Access,
                                     paths: vec!["docs/a.md".to_string()],
                                     reason: "need it".to_string(),
-                                    session_thread: String::new(),
+                                    ..InboundRecord::fixture()
                                 },
                                 now,
                             )
@@ -15461,9 +15761,7 @@ mod tests {
             #[test]
             #[serial]
             fn answer_prints_the_question_block_and_prompts_when_no_text_is_given() {
-                use crate::mesh::pending::{
-                    INBOUND_RECORD_VERSION, InboundKind, PENDING_RECORD_VERSION,
-                };
+                use crate::mesh::pending::PENDING_RECORD_VERSION;
 
                 let _guard = TestConfigDirGuard::new("repl-mesh-answer-block");
                 let _capture = capture::install();
@@ -15498,7 +15796,6 @@ mod tests {
                         .expect("install attaches a store")
                         .upsert(
                             InboundRecord {
-                                version: INBOUND_RECORD_VERSION,
                                 id: "p1".to_string(),
                                 peer_destination: asker_peer.clone(),
                                 peer_identity: "ef".repeat(16),
@@ -15506,10 +15803,7 @@ mod tests {
                                 question: "may I read the plan?".to_string(),
                                 envoy_question: "Share the plan?".to_string(),
                                 received_at: Rfc3339::at(now),
-                                kind: InboundKind::Question,
-                                paths: Vec::new(),
-                                reason: String::new(),
-                                session_thread: String::new(),
+                                ..InboundRecord::fixture()
                             },
                             now,
                         )
@@ -15659,9 +15953,7 @@ mod tests {
             #[serial]
             fn an_empty_quoted_answer_on_the_line_opens_the_prompt_and_never_sends_an_empty_reply()
             {
-                use crate::mesh::pending::{
-                    INBOUND_RECORD_VERSION, InboundKind, PENDING_RECORD_VERSION,
-                };
+                use crate::mesh::pending::PENDING_RECORD_VERSION;
 
                 let _guard = TestConfigDirGuard::new("repl-mesh-answer-empty-quoted");
                 let _capture = capture::install();
@@ -15696,7 +15988,6 @@ mod tests {
                         .expect("install attaches a store")
                         .upsert(
                             InboundRecord {
-                                version: INBOUND_RECORD_VERSION,
                                 id: "p1".to_string(),
                                 peer_destination: asker_peer.clone(),
                                 peer_identity: "ef".repeat(16),
@@ -15704,10 +15995,7 @@ mod tests {
                                 question: "may I read the plan?".to_string(),
                                 envoy_question: "Share the plan?".to_string(),
                                 received_at: Rfc3339::at(now),
-                                kind: InboundKind::Question,
-                                paths: Vec::new(),
-                                reason: String::new(),
-                                session_thread: String::new(),
+                                ..InboundRecord::fixture()
                             },
                             now,
                         )
@@ -15847,7 +16135,7 @@ mod tests {
             #[test]
             #[serial]
             fn answer_refuses_an_access_id_and_pending_lists_it_without_paths() {
-                use crate::mesh::pending::{INBOUND_RECORD_VERSION, InboundKind};
+                use crate::mesh::pending::InboundKind;
 
                 let _guard = TestConfigDirGuard::new("repl-mesh-answer-access");
                 let _capture = capture::install();
@@ -15865,13 +16153,11 @@ mod tests {
                     store
                         .upsert(
                             InboundRecord {
-                                version: INBOUND_RECORD_VERSION,
                                 id: "acc-1".to_string(),
                                 peer_destination: asker_peer.clone(),
                                 peer_identity: "ef".repeat(16),
                                 thread: "acc-1".to_string(),
                                 question: String::new(),
-                                envoy_question: String::new(),
                                 received_at: Rfc3339::at(now),
                                 kind: InboundKind::Access,
                                 paths: vec![
@@ -15879,7 +16165,7 @@ mod tests {
                                     "src/probe-leak-x.rs".to_string(),
                                 ],
                                 reason: "need the struct".to_string(),
-                                session_thread: String::new(),
+                                ..InboundRecord::fixture()
                             },
                             now,
                         )
@@ -15967,18 +16253,13 @@ mod tests {
                     store
                         .upsert(
                             InboundRecord {
-                                version: INBOUND_RECORD_VERSION,
                                 id: "p1".to_string(),
                                 peer_destination: asker_peer.clone(),
                                 peer_identity: "ef".repeat(16),
                                 thread: "p1".to_string(),
                                 question: "may I read the plan?".to_string(),
-                                envoy_question: String::new(),
                                 received_at: Rfc3339::at(now),
-                                kind: InboundKind::Question,
-                                paths: Vec::new(),
-                                reason: String::new(),
-                                session_thread: String::new(),
+                                ..InboundRecord::fixture()
                             },
                             now,
                         )
@@ -21574,10 +21855,16 @@ mod tests {
                         EnvoyTurn {
                             role: EnvoyRole::User,
                             text: "where were we?".into(),
+                            answered_by: None,
+                            correlation: None,
+                            interim: false,
                         },
                         EnvoyTurn {
                             role: EnvoyRole::Assistant,
                             text: "the build".into(),
+                            answered_by: None,
+                            correlation: None,
+                            interim: false,
                         },
                     ];
                     let dest_a = heard_trusted_peer(&started.runtime, slot);
@@ -21737,6 +22024,9 @@ mod tests {
                     let turns = vec![EnvoyTurn {
                         role: EnvoyRole::User,
                         text: "where were we?".into(),
+                        answered_by: None,
+                        correlation: None,
+                        interim: false,
                     }];
                     store
                         .save(
@@ -21902,10 +22192,16 @@ mod tests {
                         EnvoyTurn {
                             role: EnvoyRole::User,
                             text: "where were we?".into(),
+                            answered_by: None,
+                            correlation: None,
+                            interim: false,
                         },
                         EnvoyTurn {
                             role: EnvoyRole::Assistant,
                             text: "the build".into(),
+                            answered_by: None,
+                            correlation: None,
+                            interim: false,
                         },
                     ];
                     let dest_a = heard_trusted_peer(&started.runtime, slot);
@@ -22049,10 +22345,16 @@ mod tests {
                         EnvoyTurn {
                             role: EnvoyRole::User,
                             text: "where were we?".into(),
+                            answered_by: None,
+                            correlation: None,
+                            interim: false,
                         },
                         EnvoyTurn {
                             role: EnvoyRole::Assistant,
                             text: "the build".into(),
+                            answered_by: None,
+                            correlation: None,
+                            interim: false,
                         },
                     ];
                     let dest_a = heard_trusted_peer(&started.runtime, slot);
@@ -22220,10 +22522,16 @@ mod tests {
                         EnvoyTurn {
                             role: EnvoyRole::User,
                             text: "where were we?".into(),
+                            answered_by: None,
+                            correlation: None,
+                            interim: false,
                         },
                         EnvoyTurn {
                             role: EnvoyRole::Assistant,
                             text: "the build".into(),
+                            answered_by: None,
+                            correlation: None,
+                            interim: false,
                         },
                     ];
                     let dest_a = heard_trusted_peer(&started.runtime, slot);
@@ -22456,10 +22764,16 @@ mod tests {
                         EnvoyTurn {
                             role: EnvoyRole::User,
                             text: "where were we?".into(),
+                            answered_by: None,
+                            correlation: None,
+                            interim: false,
                         },
                         EnvoyTurn {
                             role: EnvoyRole::Assistant,
                             text: "the build".into(),
+                            answered_by: None,
+                            correlation: None,
+                            interim: false,
                         },
                     ];
                     let dest_a = heard_trusted_peer(&started.runtime, slot);
@@ -22752,10 +23066,16 @@ mod tests {
                                 EnvoyTurn {
                                     role: EnvoyRole::User,
                                     text: "where were we?".into(),
+                                    answered_by: None,
+                                    correlation: None,
+                                    interim: false,
                                 },
                                 EnvoyTurn {
                                     role: EnvoyRole::Assistant,
                                     text: "the build".into(),
+                                    answered_by: None,
+                                    correlation: None,
+                                    interim: false,
                                 },
                             ],
                             now,
@@ -23340,10 +23660,16 @@ mod tests {
                         EnvoyTurn {
                             role: EnvoyRole::User,
                             text: "where were we?".into(),
+                            answered_by: None,
+                            correlation: None,
+                            interim: false,
                         },
                         EnvoyTurn {
                             role: EnvoyRole::Assistant,
                             text: "the build".into(),
+                            answered_by: None,
+                            correlation: None,
+                            interim: false,
                         },
                     ];
                     store
@@ -28928,18 +29254,16 @@ mod tests {
                         .unwrap()
                         .upsert(
                             InboundRecord {
-                                version: INBOUND_RECORD_VERSION,
                                 id: id.to_string(),
                                 peer_destination: self.stub.destination_hex(),
                                 peer_identity: self.stub.identity_hex(),
                                 thread: id.to_string(),
                                 question: question.to_string(),
-                                envoy_question: String::new(),
                                 received_at: Rfc3339::at(received_at),
                                 kind,
                                 paths: paths.iter().map(|path| path.to_string()).collect(),
                                 reason: reason.to_string(),
-                                session_thread: String::new(),
+                                ..InboundRecord::fixture()
                             },
                             received_at,
                         )
@@ -38629,18 +38953,16 @@ mod tests {
                             .unwrap()
                             .upsert(
                                 InboundRecord {
-                                    version: INBOUND_RECORD_VERSION,
                                     id: "a-1".to_string(),
                                     peer_destination: b_hex.clone(),
                                     peer_identity: b_identity.clone(),
                                     thread: "a-1".to_string(),
                                     question: String::new(),
-                                    envoy_question: String::new(),
                                     received_at: Rfc3339::at(now),
                                     kind: InboundKind::Access,
                                     paths: vec!["docs/a.md".to_string()],
                                     reason: "need it".to_string(),
-                                    session_thread: String::new(),
+                                    ..InboundRecord::fixture()
                                 },
                                 now,
                             )
@@ -39824,18 +40146,13 @@ mod tests {
                             .unwrap()
                             .upsert(
                                 InboundRecord {
-                                    version: INBOUND_RECORD_VERSION,
                                     id: "s1".to_string(),
                                     peer_destination: stranger.clone(),
                                     peer_identity: hex_lower(&[0xcd; 16]),
                                     thread: "s1".to_string(),
                                     question: "anyone there?".to_string(),
-                                    envoy_question: String::new(),
                                     received_at: Rfc3339::at(now),
-                                    kind: InboundKind::Question,
-                                    paths: Vec::new(),
-                                    reason: String::new(),
-                                    session_thread: String::new(),
+                                    ..InboundRecord::fixture()
                                 },
                                 now,
                             )
@@ -39900,18 +40217,13 @@ mod tests {
                         let store = fx.ctx.app.mesh.inbound_store().unwrap();
                         let plant = |id: &str| {
                             let record = InboundRecord {
-                                version: INBOUND_RECORD_VERSION,
                                 id: id.to_string(),
                                 peer_destination: stranger.clone(),
                                 peer_identity: hex_lower(&[0xcd; 16]),
                                 thread: id.to_string(),
                                 question: "x".repeat(PENDING_QUESTION_MAX_CHARS + 1),
-                                envoy_question: String::new(),
                                 received_at: Rfc3339::at(SystemTime::now()),
-                                kind: InboundKind::Question,
-                                paths: Vec::new(),
-                                reason: String::new(),
-                                session_thread: String::new(),
+                                ..InboundRecord::fixture()
                             };
                             let mut text = fs::read_to_string(store.path()).unwrap_or_default();
                             text.push_str(&serde_json::to_string(&record).unwrap());
@@ -39995,18 +40307,13 @@ mod tests {
                             .unwrap()
                             .upsert(
                                 InboundRecord {
-                                    version: INBOUND_RECORD_VERSION,
                                     id: "s1".to_string(),
                                     peer_destination: stranger.clone(),
                                     peer_identity: hex_lower(&[0xcd; 16]),
                                     thread: "s1".to_string(),
                                     question: "anyone there?".to_string(),
-                                    envoy_question: String::new(),
                                     received_at: Rfc3339::at(now),
-                                    kind: InboundKind::Question,
-                                    paths: Vec::new(),
-                                    reason: String::new(),
-                                    session_thread: String::new(),
+                                    ..InboundRecord::fixture()
                                 },
                                 now,
                             )
@@ -40080,18 +40387,13 @@ mod tests {
                             .unwrap()
                             .upsert(
                                 InboundRecord {
-                                    version: INBOUND_RECORD_VERSION,
                                     id: "s1".to_string(),
                                     peer_destination: stranger.clone(),
                                     peer_identity: hex_lower(&[0xcd; 16]),
                                     thread: "s1".to_string(),
                                     question: "anyone there?".to_string(),
-                                    envoy_question: String::new(),
                                     received_at: Rfc3339::at(now),
-                                    kind: InboundKind::Question,
-                                    paths: Vec::new(),
-                                    reason: String::new(),
-                                    session_thread: String::new(),
+                                    ..InboundRecord::fixture()
                                 },
                                 now,
                             )
@@ -40308,7 +40610,6 @@ mod tests {
                         let store = fx.ctx.app.mesh.inbound_store().unwrap();
                         let long_ago = SystemTime::now() - Duration::from_secs(8 * 86_400);
                         let stale = |id: &str, kind: InboundKind| InboundRecord {
-                            version: INBOUND_RECORD_VERSION,
                             id: id.to_string(),
                             peer_destination: fx.stub.destination_hex(),
                             peer_identity: fx.stub.identity_hex(),
@@ -40317,15 +40618,13 @@ mod tests {
                                 InboundKind::Question => "still there?".to_string(),
                                 InboundKind::Access => String::new(),
                             },
-                            envoy_question: String::new(),
                             received_at: Rfc3339::at(long_ago),
                             kind,
                             paths: match kind {
                                 InboundKind::Question => Vec::new(),
                                 InboundKind::Access => vec!["src/x.rs".to_string()],
                             },
-                            reason: String::new(),
-                            session_thread: String::new(),
+                            ..InboundRecord::fixture()
                         };
                         // Upserted as of their own time, so the store keeps them.
                         store
@@ -40385,7 +40684,6 @@ mod tests {
                             store
                                 .upsert(
                                     InboundRecord {
-                                        version: INBOUND_RECORD_VERSION,
                                         id: id.to_string(),
                                         peer_destination: fx.stub.destination_hex(),
                                         peer_identity: fx.stub.identity_hex(),
@@ -40394,15 +40692,13 @@ mod tests {
                                             InboundKind::Question => "still there?".to_string(),
                                             InboundKind::Access => String::new(),
                                         },
-                                        envoy_question: String::new(),
                                         received_at: Rfc3339::at(long_ago),
                                         kind,
                                         paths: match kind {
                                             InboundKind::Question => Vec::new(),
                                             InboundKind::Access => vec!["src/x.rs".to_string()],
                                         },
-                                        reason: String::new(),
-                                        session_thread: String::new(),
+                                        ..InboundRecord::fixture()
                                     },
                                     long_ago,
                                 )
@@ -40587,6 +40883,9 @@ mod tests {
                             out.replacen(" . answering p1 . new", " . answering p1", 1),
                             "the copy stays once read, no longer new"
                         );
+                        let (model_reads, _) = fx.ctx.app.mesh.peer_inbox().read_for_model();
+                        assert!(model_reads.is_empty(), "{model_reads:?}");
+                        assert!(fx.ctx.app.mesh.take_model_notes().is_empty());
                         assert!(fx.pending_ids().is_empty());
                         fx.stop().await;
                     });
@@ -40628,6 +40927,9 @@ mod tests {
                             ],
                             "{out}"
                         );
+                        let (model_reads, _) = fx.ctx.app.mesh.peer_inbox().read_for_model();
+                        assert!(model_reads.is_empty(), "{model_reads:?}");
+                        assert!(fx.ctx.app.mesh.take_model_notes().is_empty());
                         assert_eq!(fx.heard(), "the left one");
                         assert!(fx.pending_ids().is_empty());
                         fx.stop().await;
@@ -40647,6 +40949,7 @@ mod tests {
                 #[serial]
                 fn dismiss_all_speaks_in_the_singular_for_one_question_and_a_question_another_process_closes_meanwhile_is_reported()
                  {
+                    use crate::mesh::envoy::ClosedQuestion;
                     use crate::mesh::limits::PeerRefusal;
                     use crate::mesh::pending::InboundStore;
                     use std::sync::Mutex;
@@ -40667,8 +40970,12 @@ mod tests {
                             unreachable!("nothing is offered to this sink")
                         }
 
-                        fn answer(&self, _id: &str, _text: &str) -> bool {
-                            false
+                        fn answer_closed(
+                            &self,
+                            closed: ClosedQuestion,
+                            _text: &str,
+                        ) -> Result<(), ClosedQuestion> {
+                            Err(closed)
                         }
 
                         fn holds(&self, id: &str) -> bool {
@@ -40888,18 +41195,13 @@ mod tests {
                         let store = fx.ctx.app.mesh.inbound_store().unwrap();
                         let question =
                             |id: &str, received_at: SystemTime, text: &str| InboundRecord {
-                                version: INBOUND_RECORD_VERSION,
                                 id: id.to_string(),
                                 peer_destination: fx.stub.destination_hex(),
                                 peer_identity: fx.stub.identity_hex(),
                                 thread: id.to_string(),
                                 question: text.to_string(),
-                                envoy_question: String::new(),
                                 received_at: Rfc3339::at(received_at),
-                                kind: InboundKind::Question,
-                                paths: Vec::new(),
-                                reason: String::new(),
-                                session_thread: String::new(),
+                                ..InboundRecord::fixture()
                             };
                         let now = SystemTime::now();
                         let long_ago = now - Duration::from_secs(8 * 86_400);
@@ -41031,6 +41333,7 @@ mod tests {
                 #[serial]
                 fn a_question_closed_before_the_nodes_lookup_is_the_race_sentence_from_every_repl_arm()
                  {
+                    use crate::mesh::envoy::ClosedQuestion;
                     use crate::mesh::limits::PeerRefusal;
                     use crate::mesh::pending::InboundStore;
                     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -41050,8 +41353,12 @@ mod tests {
                             unreachable!("nothing is offered to this sink")
                         }
 
-                        fn answer(&self, _id: &str, _text: &str) -> bool {
-                            false
+                        fn answer_closed(
+                            &self,
+                            closed: ClosedQuestion,
+                            _text: &str,
+                        ) -> Result<(), ClosedQuestion> {
+                            Err(closed)
                         }
 
                         fn holds(&self, id: &str) -> bool {
@@ -41539,18 +41846,13 @@ mod tests {
                             .unwrap()
                             .upsert(
                                 InboundRecord {
-                                    version: INBOUND_RECORD_VERSION,
                                     id: stayed_id.to_string(),
                                     peer_destination: stranger.clone(),
                                     peer_identity: hex_lower(&[0xcd; 16]),
                                     thread: stayed_id.to_string(),
                                     question: "anyone there?".to_string(),
-                                    envoy_question: String::new(),
                                     received_at: Rfc3339::at(now),
-                                    kind: InboundKind::Question,
-                                    paths: Vec::new(),
-                                    reason: String::new(),
-                                    session_thread: String::new(),
+                                    ..InboundRecord::fixture()
                                 },
                                 now,
                             )
@@ -41713,6 +42015,9 @@ mod tests {
                         let asked = EnvoyTurn {
                             role: EnvoyRole::User,
                             text: "which one?".to_string(),
+                            answered_by: None,
+                            correlation: None,
+                            interim: false,
                         };
                         memory
                             .save(&identity, &to, id, vec![asked.clone()], now)
@@ -41845,6 +42150,11 @@ mod tests {
                                 EnvoyTurn {
                                     role: EnvoyRole::Assistant,
                                     text: HUMAN_DECLINED.to_string(),
+                                    answered_by: Some(
+                                        crate::mesh::steering::review::AnsweredBy::Owner
+                                    ),
+                                    correlation: Some(id.to_string()),
+                                    interim: false,
                                 }
                             ],
                             "the sent refusal is the thread's next turn"
@@ -41877,18 +42187,13 @@ mod tests {
                         store
                             .upsert(
                                 InboundRecord {
-                                    version: INBOUND_RECORD_VERSION,
                                     id: "old-q".to_string(),
                                     peer_destination: fx.stub.destination_hex(),
                                     peer_identity: fx.stub.identity_hex(),
                                     thread: "old-q".to_string(),
                                     question: "still there?".to_string(),
-                                    envoy_question: String::new(),
                                     received_at: Rfc3339::at(long_ago),
-                                    kind: InboundKind::Question,
-                                    paths: Vec::new(),
-                                    reason: String::new(),
-                                    session_thread: String::new(),
+                                    ..InboundRecord::fixture()
                                 },
                                 long_ago,
                             )
@@ -43347,6 +43652,7 @@ mod tests {
                 #[serial]
                 fn answer_of_a_question_closed_under_the_verb_is_the_race_sentence_with_nothing_sent()
                  {
+                    use crate::mesh::envoy::ClosedQuestion;
                     use crate::mesh::limits::PeerRefusal;
                     use crate::mesh::pending::InboundStore;
                     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -43365,7 +43671,11 @@ mod tests {
                             unreachable!("nothing is offered to this sink")
                         }
 
-                        fn answer(&self, _id: &str, _text: &str) -> bool {
+                        fn answer_closed(
+                            &self,
+                            _closed: ClosedQuestion,
+                            _text: &str,
+                        ) -> Result<(), ClosedQuestion> {
                             unreachable!("a question that is gone is never offered")
                         }
 
@@ -47211,6 +47521,783 @@ mod tests {
                     });
                 }
             }
+
+            /// The `.mesh steering` verbs against a running node.
+            mod steering_verbs {
+                use super::*;
+                use std::collections::BTreeSet;
+
+                /// Hears `name`'s user and trusts that session, so the trust list on disk
+                /// knows them; returns the session address and the user ID.
+                fn known_peer(
+                    runtime: &MeshRuntime,
+                    slot: &dyn LiveMesh,
+                    name: &str,
+                ) -> (String, String) {
+                    let now = SystemTime::now();
+                    let (destination, identity) = heard_peer(runtime, name, now);
+                    runtime
+                        .trust()
+                        .trust_destination(slot, &destination, TrustOptions::default(), now)
+                        .unwrap();
+                    (destination, identity)
+                }
+
+                /// The trust list as a restarted node reads it from disk.
+                fn reopened(trust: &TrustStore) -> TrustStore {
+                    let config_dir = trust.path().parent().and_then(Path::parent).unwrap();
+                    TrustStore::open(config_dir).unwrap()
+                }
+
+                /// A session as read from a file whose steering exclusions were edited by
+                /// hand to hold one that is not a hash.
+                fn hand_edited_session() -> Session {
+                    serde_yaml::from_str(
+                        "model: provider:test\nmessages: []\nsteering:\n  excluded:\n  - not-a-hash\n",
+                    )
+                    .unwrap()
+                }
+
+                /// The warning comes first and the answer is the consent: a no, or no
+                /// prompt to answer, writes nothing; a yes writes the grant, which the list
+                /// shows and a restart keeps. With steering off in the config the grant
+                /// says how to turn it on.
+                #[test]
+                #[serial]
+                fn grant_warns_then_writes_only_on_a_yes() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-steering-grant");
+                    let _capture = capture::install();
+                    run_async(async {
+                        let started = started_runtime("repl-mesh-steering-grant").await;
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                        let trust = started.runtime.trust();
+                        let (_, id) = known_peer(&started.runtime, ctx.app.mesh.as_ref(), "Tia");
+                        let before = fs::read(trust.path()).unwrap();
+
+                        let declined = prompt_script::install(&[false]);
+                        let out = out_of(&mut ctx, ".mesh steering grant user Tia")
+                            .await
+                            .unwrap();
+                        for says in [
+                            "A proposal from any session of Tia, whatever model drives it and however it was prompted, is put to the model working for you here",
+                            "acts on it without asking you first",
+                            "Your own instructions to that model are the only limit on what it may agree to.",
+                            "The grant's bound is 6 per hour (your default).",
+                        ] {
+                            assert!(out.contains(says), "{out}");
+                        }
+                        assert!(out.ends_with(NOTHING_CHANGED), "{out}");
+                        assert_eq!(prompt_script::prompts_asked(), 1);
+                        drop(declined);
+
+                        let out = out_of(&mut ctx, ".mesh steering grant user Tia")
+                            .await
+                            .unwrap();
+                        assert!(out.contains(GRANT_NEEDS_A_PROMPT), "{out}");
+                        assert!(out.ends_with(NOTHING_CHANGED), "{out}");
+                        assert_eq!(fs::read(trust.path()).unwrap(), before);
+                        assert_eq!(trust.steering_grant(&id), None);
+
+                        let _script = prompt_script::install(&[true]);
+                        let out = out_of(
+                            &mut ctx,
+                            &format!(".mesh steering grant user {id} --max-per-hour 3"),
+                        )
+                        .await
+                        .unwrap();
+                        assert!(
+                            out.ends_with(&format!(
+                                "Granted Tia steering, bound 3 per hour. .mesh steering revoke user {id} takes it back. (steering is off on this Coyote: set mesh.steering.enabled: true in config.yaml) (model: not steering-capable ())"
+                            )),
+                            "{out}"
+                        );
+                        assert_eq!(prompt_script::prompts_asked(), 1);
+                        assert_eq!(
+                            reopened(&trust)
+                                .steering_grant(&id)
+                                .map(|grant| grant.max_per_hour),
+                            Some(Some(3))
+                        );
+                        let listed = out_of(&mut ctx, ".mesh steering list").await.unwrap();
+                        assert!(
+                            listed.contains(&format!("  Tia  user ID {id}  granted ")),
+                            "{listed}"
+                        );
+                        assert!(listed.contains("  3 per hour\n"), "{listed}");
+
+                        assert!(ctx.app.mesh.stop().await.unwrap());
+                        started.relay_handle.abort();
+                    });
+                }
+
+                /// A model that calls no functions leaves steering inert, so the list's
+                /// session line and a grant made then name it; a model that does gets
+                /// neither hint.
+                #[test]
+                #[serial]
+                fn list_and_grant_name_a_model_that_cannot_steer() {
+                    use crate::client::{Model, ModelData};
+
+                    let _guard = TestConfigDirGuard::new("repl-mesh-steering-model");
+                    let _capture = capture::install();
+                    run_async(async {
+                        let started = started_runtime("repl-mesh-steering-model").await;
+                        let mut mesh = MeshConfig::default();
+                        mesh.steering.enabled = true;
+                        let mut ctx = test_ctx(CtxMode::Tools, mesh);
+                        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                        let (_, id) = known_peer(&started.runtime, ctx.app.mesh.as_ref(), "Tia");
+                        let model = |function_calling: bool| {
+                            let mut data = ModelData::new("chat-model");
+                            data.supports_function_calling = function_calling;
+                            Model::from_config("openai", &[data]).remove(0)
+                        };
+                        let hint = "model: not steering-capable (openai:chat-model)";
+
+                        ctx.model = model(false);
+                        let _script = prompt_script::install(&[true, true]);
+                        let out = out_of(&mut ctx, ".mesh steering grant user Tia")
+                            .await
+                            .unwrap();
+                        assert!(
+                            out.ends_with(&format!(
+                                ".mesh steering revoke user {id} takes it back. ({hint})"
+                            )),
+                            "{out}"
+                        );
+                        let listed = out_of(&mut ctx, ".mesh steering list").await.unwrap();
+                        assert!(
+                            listed.trim_end().ends_with(&format!(
+                                "This session: opt-in: on; switch: on; autonomous: off (config); {hint}"
+                            )),
+                            "{listed}"
+                        );
+
+                        ctx.model = model(true);
+                        let out = out_of(&mut ctx, ".mesh steering grant user Tia")
+                            .await
+                            .unwrap();
+                        assert!(
+                            out.ends_with(&format!(
+                                ".mesh steering revoke user {id} takes it back."
+                            )),
+                            "{out}"
+                        );
+                        let listed = out_of(&mut ctx, ".mesh steering list").await.unwrap();
+                        assert!(
+                            listed.trim_end().ends_with(
+                                "This session: opt-in: on; switch: on; autonomous: off (config)"
+                            ),
+                            "{listed}"
+                        );
+                        assert!(!out.contains("steering-capable"), "{out}");
+                        assert!(!listed.contains("steering-capable"), "{listed}");
+
+                        assert!(ctx.app.mesh.stop().await.unwrap());
+                        started.relay_handle.abort();
+                    });
+                }
+
+                /// A user the trust list does not know is refused before the warning, with
+                /// the listing that shows whom you know.
+                #[test]
+                #[serial]
+                fn grant_refuses_a_user_the_trust_list_does_not_know_before_asking() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-steering-unknown");
+                    let _capture = capture::install();
+                    run_async(async {
+                        let started = started_runtime("repl-mesh-steering-unknown").await;
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                        let trust = started.runtime.trust();
+                        let (_, heard) = heard_peer(&started.runtime, "Uma", SystemTime::now());
+                        let _script = prompt_script::install(&[true, true]);
+                        let printed = stdout_lines().len();
+
+                        let stranger = "cd".repeat(16);
+                        for who in [stranger.as_str(), "Uma"] {
+                            let err =
+                                refusal(&mut ctx, &format!(".mesh steering grant user {who}"))
+                                    .await;
+                            assert!(err.contains("is not on your trust list"), "{err}");
+                            assert!(err.contains(".mesh people list"), "{err}");
+                        }
+                        assert_eq!(prompt_script::prompts_asked(), 0);
+                        assert_eq!(stdout_lines().len(), printed, "{:?}", stdout_lines());
+                        assert_eq!(trust.steering_grant(&heard), None);
+
+                        assert!(ctx.app.mesh.stop().await.unwrap());
+                        started.relay_handle.abort();
+                    });
+                }
+
+                /// An exclusion for every session of yours is written to the trust list in
+                /// its canonical form and outlives a restart; one for this session only is
+                /// saved with the session and never reaches the list. `include` lifts each
+                /// and says which.
+                #[test]
+                #[serial]
+                fn exclusions_keep_to_their_scope_and_include_lifts_them() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-steering-exclude");
+                    let _capture = capture::install();
+                    run_async(async {
+                        let started = started_runtime("repl-mesh-steering-exclude").await;
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                        let trust = started.runtime.trust();
+                        let (tia_dest, tia) =
+                            known_peer(&started.runtime, ctx.app.mesh.as_ref(), "Tia");
+                        let (uma_dest, uma) =
+                            known_peer(&started.runtime, ctx.app.mesh.as_ref(), "Uma");
+                        ctx.session = Some(Session::default());
+
+                        let unknown = "ef".repeat(16);
+                        let err = refusal(
+                            &mut ctx,
+                            &format!(".mesh steering exclude session {unknown}"),
+                        )
+                        .await;
+                        assert!(err.contains(".mesh people list"), "{err}");
+
+                        let typed =
+                            format!(".mesh steering exclude session {}", tia_dest.to_uppercase());
+                        let out = out_of(&mut ctx, &typed).await.unwrap();
+                        assert!(
+                            out.contains(
+                                "is refused in every session of yours, now and after a restart."
+                            ),
+                            "{out}"
+                        );
+                        assert_eq!(
+                            reopened(&trust).steering_records().exclusions,
+                            BTreeMap::from([(tia.clone(), BTreeSet::from([tia_dest.clone()]))])
+                        );
+                        let again = out_of(&mut ctx, &typed).await.unwrap();
+                        assert!(again.ends_with(NOTHING_CHANGED), "{again}");
+                        assert_eq!(ctx.session.as_ref().unwrap().steering(), None);
+
+                        let this_session = format!(
+                            ".mesh steering exclude session {} --this-session",
+                            uma_dest.to_uppercase()
+                        );
+                        ctx.session = None;
+                        assert_eq!(refusal(&mut ctx, &this_session).await, NO_SESSION_TO_SAVE);
+
+                        ctx.session = Some(hand_edited_session());
+                        let hand_edited = ctx.session.as_ref().unwrap().steering().cloned();
+                        let printed = stdout_lines().len();
+                        let err = refusal(&mut ctx, &this_session).await;
+                        assert!(err.contains("not-a-hash"), "{err}");
+                        assert_eq!(stdout_lines().len(), printed, "{:?}", stdout_lines());
+                        assert_eq!(
+                            ctx.session.as_ref().unwrap().steering().cloned(),
+                            hand_edited
+                        );
+
+                        ctx.session = Some(Session::default());
+                        let out = out_of(&mut ctx, &this_session).await.unwrap();
+                        assert!(
+                            out.contains("is refused in this session only; the exclusion is saved with the session."),
+                            "{out}"
+                        );
+                        assert_eq!(ctx.session_exclusions(), BTreeSet::from([uma_dest.clone()]));
+                        assert!(!reopened(&trust).is_excluded(&uma, &uma_dest));
+
+                        let listed = out_of(&mut ctx, ".mesh steering list").await.unwrap();
+                        let lines: Vec<&str> = listed.lines().collect();
+                        assert_eq!(lines[..2], ["Steering grants:", "  none"], "{listed}");
+                        assert_eq!(
+                            lines[2], "Kept out of steering in every session of yours:",
+                            "{listed}"
+                        );
+                        assert!(lines[3].ends_with(&format!("  {tia_dest}")), "{listed}");
+                        assert_eq!(
+                            lines[4], "Kept out of steering in this session:",
+                            "{listed}"
+                        );
+                        assert!(lines[5].ends_with(&format!("  {uma_dest}")), "{listed}");
+                        assert_eq!(
+                            lines[6],
+                            "This session: opt-in: off; switch: on; autonomous: off (config); model: not steering-capable ()",
+                            "{listed}"
+                        );
+                        assert_eq!(lines.len(), 7, "{listed}");
+
+                        let out = out_of(
+                            &mut ctx,
+                            &format!(".mesh steering include session {uma_dest}"),
+                        )
+                        .await
+                        .unwrap();
+                        assert!(
+                            out.ends_with(": the exclusion for this session is lifted."),
+                            "{out}"
+                        );
+                        assert_eq!(ctx.session.as_ref().unwrap().steering(), None);
+                        let include_tia = format!(".mesh steering include session {tia_dest}");
+                        let out = out_of(&mut ctx, &include_tia).await.unwrap();
+                        assert!(
+                            out.ends_with(": the exclusion for every session of yours is lifted."),
+                            "{out}"
+                        );
+                        assert!(!reopened(&trust).is_excluded(&tia, &tia_dest));
+                        let out = out_of(&mut ctx, &include_tia).await.unwrap();
+                        assert!(out.contains("is not kept out of steering"), "{out}");
+                        assert!(out.ends_with(NOTHING_CHANGED), "{out}");
+
+                        assert!(ctx.app.mesh.stop().await.unwrap());
+                        started.relay_handle.abort();
+                    });
+                }
+
+                /// A session exclusion hand-edited in upper case is lifted by the
+                /// address as the mesh spells it.
+                #[test]
+                #[serial]
+                fn include_lifts_a_session_exclusion_saved_in_upper_case() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-steering-include-upper");
+                    let _capture = capture::install();
+                    run_async(async {
+                        let started = started_runtime("repl-mesh-steering-include-upper").await;
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                        let (dest, _) = known_peer(&started.runtime, ctx.app.mesh.as_ref(), "Uma");
+                        ctx.session = Some(
+                            serde_yaml::from_str(&format!(
+                                "model: provider:test\nmessages: []\nsteering:\n  excluded:\n  - {}\n",
+                                dest.to_uppercase()
+                            ))
+                            .unwrap(),
+                        );
+
+                        let out =
+                            out_of(&mut ctx, &format!(".mesh steering include session {dest}"))
+                                .await
+                                .unwrap();
+                        assert!(
+                            out.ends_with(": the exclusion for this session is lifted."),
+                            "{out}"
+                        );
+                        assert_eq!(ctx.session.as_ref().unwrap().steering(), None);
+
+                        assert!(ctx.app.mesh.stop().await.unwrap());
+                        started.relay_handle.abort();
+                    });
+                }
+
+                /// The switch is saved with the session alone and the next published
+                /// snapshot carries it; with no session, or a session whose steering the
+                /// setter refuses, nothing changes and the user is told why.
+                #[test]
+                #[serial]
+                fn the_switch_reaches_the_next_published_snapshot() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-steering-switch");
+                    let _capture = capture::install();
+                    run_async(async {
+                        let started = started_runtime("repl-mesh-steering-switch").await;
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                        let switch_on = |ctx: &RequestContext| {
+                            ctx.app.mesh.snapshot().unwrap().steering.switch_on
+                        };
+
+                        for line in [".mesh steering off", ".mesh steering on"] {
+                            assert_eq!(refusal(&mut ctx, line).await, NO_SESSION_FOR_SETTING);
+                        }
+                        ctx.session = Some(hand_edited_session());
+                        let hand_edited = ctx.session.as_ref().unwrap().steering().cloned();
+                        let err = refusal(&mut ctx, ".mesh steering off").await;
+                        assert!(err.contains("not-a-hash"), "{err}");
+                        assert_eq!(
+                            ctx.session.as_ref().unwrap().steering().cloned(),
+                            hand_edited
+                        );
+
+                        ctx.session = Some(Session::default());
+                        crate::config::publish_mesh_snapshot(
+                            &ctx,
+                            crate::mesh::snapshot::TurnState::idle_now(),
+                        );
+                        assert!(switch_on(&ctx));
+                        let out = out_of(&mut ctx, ".mesh steering off").await.unwrap();
+                        assert_eq!(
+                            out.trim_end(),
+                            "Steering is off in this session: proposals go to you as ordinary questions, whatever the grants, and the setting is saved with the session. .mesh steering on turns it back on."
+                        );
+                        assert!(!switch_on(&ctx));
+                        assert!(!ctx.steering_switch());
+                        let again = out_of(&mut ctx, ".mesh steering off").await.unwrap();
+                        assert_eq!(
+                            again.trim_end(),
+                            format!("Steering is off in this session already. {NOTHING_CHANGED}")
+                        );
+                        let listed = out_of(&mut ctx, ".mesh steering list").await.unwrap();
+                        assert!(
+                            listed.trim_end().ends_with(
+                                "This session: opt-in: off; switch: off; autonomous: off (config); model: not steering-capable ()"
+                            ),
+                            "{listed}"
+                        );
+
+                        let out = out_of(&mut ctx, ".mesh steering on").await.unwrap();
+                        assert!(
+                            out.contains("You have not opted in, so nothing steers it until mesh.steering.enabled is true in config.yaml."),
+                            "{out}"
+                        );
+                        assert!(switch_on(&ctx));
+                        let err = refusal(&mut ctx, ".mesh steering on now").await;
+                        assert!(err.starts_with("Unexpected 'now'."), "{err}");
+
+                        assert!(ctx.app.mesh.stop().await.unwrap());
+                        started.relay_handle.abort();
+                    });
+                }
+
+                /// A session without its own autonomous setting follows the config and
+                /// says so; once set, the session's value beats the config, in `list`, in
+                /// `.mesh config show` and in the next published snapshot.
+                #[test]
+                #[serial]
+                fn autonomous_on_in_a_session_beats_the_config() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-steering-autonomous");
+                    let _capture = capture::install();
+                    run_async(async {
+                        let started = started_runtime("repl-mesh-steering-autonomous").await;
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                        let last_listed =
+                            |listed: String| listed.trim_end().lines().last().unwrap().to_string();
+
+                        assert_eq!(
+                            refusal(&mut ctx, ".mesh steering autonomous on").await,
+                            NO_SESSION_FOR_SETTING
+                        );
+                        ctx.session = Some(hand_edited_session());
+                        let err = refusal(&mut ctx, ".mesh steering autonomous on").await;
+                        assert!(err.contains("not-a-hash"), "{err}");
+                        assert_eq!(
+                            ctx.autonomous_turns().1,
+                            crate::config::SteeringSource::Config
+                        );
+
+                        ctx.session = Some(Session::default());
+                        let listed = out_of(&mut ctx, ".mesh steering list").await.unwrap();
+                        assert_eq!(
+                            last_listed(listed),
+                            "This session: opt-in: off; switch: on; autonomous: off (config); model: not steering-capable ()"
+                        );
+                        ctx.update_app_config(|app| app.mesh.steering.autonomous_turns = true);
+                        let listed = out_of(&mut ctx, ".mesh steering list").await.unwrap();
+                        assert_eq!(
+                            last_listed(listed),
+                            "This session: opt-in: off; switch: on; autonomous: on (config); model: not steering-capable ()"
+                        );
+                        ctx.update_app_config(|app| app.mesh.steering.autonomous_turns = false);
+
+                        let out = out_of(&mut ctx, ".mesh steering autonomous on")
+                            .await
+                            .unwrap();
+                        assert_eq!(
+                            out.trim_end(),
+                            "Autonomous turns are on in this session: a steer may start a turn on its own. The setting is saved with the session and beats mesh.steering.autonomous_turns; .mesh steering autonomous off changes it."
+                        );
+                        assert!(ctx.app.mesh.snapshot().unwrap().steering.autonomous);
+                        let listed = out_of(&mut ctx, ".mesh steering list").await.unwrap();
+                        assert_eq!(
+                            last_listed(listed),
+                            "This session: opt-in: off; switch: on; autonomous: on (session); model: not steering-capable ()"
+                        );
+                        let shown = out_of(&mut ctx, ".mesh config show").await.unwrap();
+                        assert_eq!(
+                            info_row(&shown, SESSION_STEERING_ROW),
+                            "opt-in: off; switch: on; autonomous: on (session)"
+                        );
+                        assert_eq!(info_row(&shown, "steering.autonomous_turns"), "false");
+                        let again = out_of(&mut ctx, ".mesh steering autonomous on")
+                            .await
+                            .unwrap();
+                        assert_eq!(
+                            again.trim_end(),
+                            format!(
+                                "Autonomous turns are on in this session already. {NOTHING_CHANGED}"
+                            )
+                        );
+
+                        let usage = out_of(&mut ctx, ".mesh steering autonomous").await.unwrap();
+                        assert!(
+                            usage.contains(".mesh steering autonomous on|off"),
+                            "{usage}"
+                        );
+                        for (line, token) in [
+                            (".mesh steering autonomous maybe", "maybe"),
+                            (".mesh steering autonomous on off", "off"),
+                        ] {
+                            let err = refusal(&mut ctx, line).await;
+                            assert!(err.starts_with(&format!("Unexpected '{token}'.")), "{err}");
+                        }
+                        assert_eq!(
+                            ctx.autonomous_turns(),
+                            (true, crate::config::SteeringSource::Session)
+                        );
+
+                        assert!(ctx.app.mesh.stop().await.unwrap());
+                        started.relay_handle.abort();
+                    });
+                }
+
+                /// Revoking the trust in a session leaves its user's steering grant; only
+                /// `.mesh steering revoke` takes the grant back, and it says what it took and
+                /// what stays.
+                #[test]
+                #[serial]
+                fn steering_is_never_taken_back_silently() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-steering-revoke");
+                    let _capture = capture::install();
+                    run_async(async {
+                        let started = started_runtime("repl-mesh-steering-revoke").await;
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                        let trust = started.runtime.trust();
+                        let (dest, tia) =
+                            known_peer(&started.runtime, ctx.app.mesh.as_ref(), "Tia");
+                        trust.grant_steering(&tia, None, SystemTime::now()).unwrap();
+                        assert!(trust.exclude_destination(&tia, &dest).unwrap());
+
+                        out_of(
+                            &mut ctx,
+                            &format!(".mesh access revoke session {dest} --yes"),
+                        )
+                        .await
+                        .unwrap();
+                        assert!(trust.steering_grant(&tia).is_some());
+                        assert!(trust.is_excluded(&tia, &dest));
+
+                        let out = out_of(&mut ctx, &format!(".mesh steering revoke user {tia}"))
+                            .await
+                            .unwrap();
+                        assert!(
+                            out.starts_with("Took back the steering grant of Tia, made "),
+                            "{out}"
+                        );
+                        assert!(
+                            out.ends_with(", bound 6 per hour (your default): no session of theirs steers your working model now. Their 1 session-address exclusion stays for a later grant; .mesh steering list shows them."),
+                            "{out}"
+                        );
+                        assert_eq!(trust.steering_grant(&tia), None);
+                        assert!(trust.is_excluded(&tia, &dest));
+                        let err =
+                            refusal(&mut ctx, &format!(".mesh steering revoke user {tia}")).await;
+                        assert!(
+                            err.contains("holds no steering grant, so there is nothing to revoke"),
+                            "{err}"
+                        );
+
+                        assert!(ctx.app.mesh.stop().await.unwrap());
+                        started.relay_handle.abort();
+                    });
+                }
+
+                /// A second grant names the one it replaces before asking and once
+                /// written; excluding, including and listing leave the grant as it was.
+                /// With steering on in the config the grant carries no hint to turn it on.
+                #[test]
+                #[serial]
+                fn a_grant_is_replaced_only_by_a_grant_that_says_so() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-steering-replace");
+                    let _capture = capture::install();
+                    run_async(async {
+                        let started = started_runtime("repl-mesh-steering-replace").await;
+                        let mut mesh = MeshConfig::default();
+                        mesh.steering.enabled = true;
+                        let mut ctx = test_ctx(CtxMode::Tools, mesh);
+                        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                        let trust = started.runtime.trust();
+                        let (dest, tia) =
+                            known_peer(&started.runtime, ctx.app.mesh.as_ref(), "Tia");
+                        trust
+                            .grant_steering(&tia, Some(3), SystemTime::now())
+                            .unwrap();
+
+                        let _script = prompt_script::install(&[true]);
+                        let out =
+                            out_of(&mut ctx, ".mesh steering grant user Tia --max-per-hour 5")
+                                .await
+                                .unwrap();
+                        assert!(
+                            out.contains(" It replaces the grant Tia holds now, made "),
+                            "{out}"
+                        );
+                        assert!(out.contains(", bound 3 per hour."), "{out}");
+                        assert!(
+                            out.ends_with(&format!(
+                                "Granted Tia steering, bound 5 per hour; it replaces the grant they held. .mesh steering revoke user {tia} takes it back. (model: not steering-capable ())"
+                            )),
+                            "{out}"
+                        );
+                        let held = reopened(&trust).steering_grant(&tia);
+                        assert_eq!(held.as_ref().map(|grant| grant.max_per_hour), Some(Some(5)));
+
+                        ctx.session = Some(Session::default());
+                        for line in [
+                            format!(".mesh steering exclude session {dest}"),
+                            format!(".mesh steering include session {dest}"),
+                            format!(".mesh steering exclude session {dest} --this-session"),
+                            format!(".mesh steering include session {dest}"),
+                            ".mesh steering list".to_string(),
+                        ] {
+                            out_of(&mut ctx, &line).await.unwrap();
+                            assert_eq!(reopened(&trust).steering_grant(&tia), held, "{line}");
+                        }
+
+                        assert!(ctx.app.mesh.stop().await.unwrap());
+                        started.relay_handle.abort();
+                    });
+                }
+
+                /// The log reads the review store this instance writes, under the cache
+                /// dir and instance id the running node uses, and says none before then.
+                #[test]
+                #[serial]
+                fn the_log_lists_what_this_instances_review_store_holds() {
+                    use crate::mesh::steering::SteerHandle;
+                    use crate::mesh::steering::review::{
+                        AnsweredBy, Disposition, ReviewRecord, ReviewStore,
+                        STEER_REVIEW_RECORD_VERSION,
+                    };
+                    let _guard = TestConfigDirGuard::new("repl-mesh-steering-log");
+                    let _capture = capture::install();
+                    run_async(async {
+                        let started = started_runtime("repl-mesh-steering-log").await;
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                        let (dest, id) = known_peer(&started.runtime, ctx.app.mesh.as_ref(), "Tia");
+
+                        let empty = out_of(&mut ctx, ".mesh steering log").await.unwrap();
+                        assert_eq!(empty, "Steers settled in the last seven days:\n  none");
+
+                        let now = SystemTime::now();
+                        ReviewStore::new(
+                            started.runtime.cache_dir(),
+                            &started.runtime.current_instance_id(),
+                        )
+                        .record(
+                            ReviewRecord {
+                                version: STEER_REVIEW_RECORD_VERSION,
+                                handle: SteerHandle::mint(&id, &dest, "m-1").unwrap(),
+                                title: "Rename the flag".into(),
+                                question: "Should `--fast` become `--quick`?".into(),
+                                answered_by: AnsweredBy::Model,
+                                disposition: Disposition::Answered,
+                                answer: "Yes, it is renamed.".into(),
+                                answered_at: rfc3339_utc(now),
+                                delivered_to: None,
+                            },
+                            now,
+                        )
+                        .unwrap();
+
+                        let out = out_of(&mut ctx, ".mesh steering log").await.unwrap();
+                        assert!(
+                            out.contains(&format!(
+                                "  user ID {id}  session address {dest}  settled "
+                            )),
+                            "{out}"
+                        );
+                        assert!(out.contains("\n    \"Rename the flag\"\n"), "{out}");
+                        assert!(
+                            out.ends_with("\n    answered by your model: Yes, it is renamed."),
+                            "{out}"
+                        );
+
+                        assert!(ctx.app.mesh.stop().await.unwrap());
+                        started.relay_handle.abort();
+                    });
+                }
+
+                /// Revoking, blocking and forgetting a user take their steering records
+                /// with them, and both the dry run or warning and the result name them; a
+                /// user holding nothing but steering records still has them to revoke.
+                #[test]
+                #[serial]
+                fn revoke_block_and_forget_of_a_user_name_the_steering_records_that_go() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-steering-sweeps");
+                    let _capture = capture::install();
+                    run_async(async {
+                        let started = started_runtime("repl-mesh-steering-sweeps").await;
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                        let trust = started.runtime.trust();
+                        let steered = |name: &str| {
+                            let (dest, id) =
+                                known_peer(&started.runtime, ctx.app.mesh.as_ref(), name);
+                            trust.grant_steering(&id, None, SystemTime::now()).unwrap();
+                            assert!(trust.exclude_destination(&id, &dest).unwrap());
+                            (dest, id)
+                        };
+                        let (tia_dest, tia) = steered("Tia");
+                        let (_, vic) = steered("Vic");
+                        let (_, wes) = steered("Wes");
+                        trust
+                            .untrust_destination(ctx.app.mesh.as_ref(), &tia_dest, false)
+                            .unwrap();
+                        let item = "\n  their steering grant and 1 session-address exclusion\n";
+
+                        let dry = out_of(&mut ctx, &format!(".mesh access revoke user {tia}"))
+                            .await
+                            .unwrap();
+                        assert!(dry.contains(item), "{dry}");
+                        let done = out_of(
+                            &mut ctx,
+                            &format!(
+                                ".mesh access revoke user {tia} --confirm revoke-{}",
+                                short(&tia)
+                            ),
+                        )
+                        .await
+                        .unwrap();
+                        assert!(
+                            done.starts_with("Revoked Tia: no session of theirs was trusted. Their steering grant and 1 session-address exclusion are gone too. "),
+                            "{done}"
+                        );
+                        assert_eq!(trust.steering_grant(&tia), None);
+
+                        let out = out_of(&mut ctx, &format!(".mesh access block user {vic} --yes"))
+                            .await
+                            .unwrap();
+                        assert!(
+                            out.contains(
+                                " Their steering grant and 1 session-address exclusion go too.\n"
+                            ),
+                            "{out}"
+                        );
+                        assert!(
+                            out.contains("Blocked Vic: every session of theirs is refused. Their steering grant and 1 session-address exclusion are gone too. .mesh access unblock user "),
+                            "{out}"
+                        );
+                        assert_eq!(trust.steering_grant(&vic), None);
+
+                        let dry = out_of(&mut ctx, &format!(".mesh access forget user {wes}"))
+                            .await
+                            .unwrap();
+                        assert!(dry.contains(item), "{dry}");
+                        let done = out_of(
+                            &mut ctx,
+                            &format!(
+                                ".mesh access forget user {wes} --confirm forget-{}",
+                                short(&wes)
+                            ),
+                        )
+                        .await
+                        .unwrap();
+                        assert!(done.contains(item.trim_end()), "{done}");
+                        assert_eq!(trust.steering_grant(&wes), None);
+
+                        assert!(ctx.app.mesh.stop().await.unwrap());
+                        started.relay_handle.abort();
+                    });
+                }
+            }
         }
 
         mod memory_verb {
@@ -47249,10 +48336,16 @@ mod tests {
                     EnvoyTurn {
                         role: EnvoyRole::User,
                         text: "where were we?".into(),
+                        answered_by: None,
+                        correlation: None,
+                        interim: false,
                     },
                     EnvoyTurn {
                         role: EnvoyRole::Assistant,
                         text: "the build".into(),
+                        answered_by: None,
+                        correlation: None,
+                        interim: false,
                     },
                 ];
                 let first = EnvoySessions::open(cache_dir, "inst-a", &enabled()).unwrap();
@@ -48577,6 +49670,9 @@ mod tests {
                             vec![EnvoyTurn {
                                 role: EnvoyRole::User,
                                 text: "behind the link".into(),
+                                answered_by: None,
+                                correlation: None,
+                                interim: false,
                             }],
                             now,
                         )

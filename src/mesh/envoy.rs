@@ -6,6 +6,7 @@
 
 use crate::mesh::limits::{PeerRefusal, Reservation};
 use crate::mesh::message::PeerMessage;
+pub(crate) use crate::mesh::node::{CloseError, ClosedQuestion, Closer};
 use crate::mesh::request::short;
 use crate::utils::untrusted_content::wrap;
 #[cfg(test)]
@@ -46,9 +47,10 @@ pub(crate) trait EnvoySink: Send + Sync {
     fn has_room(&self) -> bool {
         true
     }
-    /// A human answer for an escalated question that a run may still be holding on.
-    /// `true` when a live run consumed it; otherwise the caller sends it to the peer.
-    fn answer(&self, id: &str, text: &str) -> bool;
+    /// A human answer `text` for the question `closed` already took out of the store.
+    /// A live run holding that question takes the token and sends the answer under it;
+    /// `Err` hands the token back untouched, and the caller sends.
+    fn answer_closed(&self, closed: ClosedQuestion, text: &str) -> Result<(), ClosedQuestion>;
     /// Whether a live run is holding on the human's answer to `id`. Consumes nothing:
     /// an answer that cannot go through the run (one carrying a file) is refused while
     /// the hold stands, so the run's own lapsed reply never follows it to the peer.

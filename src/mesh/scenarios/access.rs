@@ -731,10 +731,16 @@ async fn forget_of_an_identity_leaves_no_record_in_any_store() {
                 EnvoyTurn {
                     role: EnvoyRole::User,
                     text: "where were we?".to_string(),
+                    answered_by: None,
+                    correlation: None,
+                    interim: false,
                 },
                 EnvoyTurn {
                     role: EnvoyRole::Assistant,
                     text: "the build".to_string(),
+                    answered_by: None,
+                    correlation: None,
+                    interim: false,
                 },
             ],
             SystemTime::now(),
@@ -777,6 +783,7 @@ async fn forget_of_an_identity_leaves_no_record_in_any_store() {
             denies: vec![other_instance.clone()],
             blocked: false,
             names: false,
+            delegations: Default::default(),
         }
     );
     assert_eq!(knocks, 1);
@@ -2811,7 +2818,9 @@ async fn a_no_access_refusal_of_an_access_request_never_falls_back_to_the_propag
 /// by the peer, and a fresh id from the same peer is still `pending` afterwards.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_access_id_colliding_with_any_open_record_is_duplicate_on_the_wire_without_a_warn() {
-    use crate::mesh::pending::{INBOUND_RECORD_VERSION, InboundKind, InboundRecord};
+    use crate::mesh::pending::{
+        EscalationClass, INBOUND_RECORD_VERSION, InboundKind, InboundRecord,
+    };
 
     install_log_collector();
     let pair = NodePair::start_with("usage-probe-access-collide", |_| {}, trusting_b).await;
@@ -2840,6 +2849,8 @@ async fn an_access_id_colliding_with_any_open_record_is_duplicate_on_the_wire_wi
                 paths: Vec::new(),
                 reason: String::new(),
                 session_thread: String::new(),
+                class: EscalationClass::Unclassified,
+                steer: None,
             },
             now,
         )
@@ -2859,6 +2870,8 @@ async fn an_access_id_colliding_with_any_open_record_is_duplicate_on_the_wire_wi
                 paths: vec!["docs/theirs.md".to_string()],
                 reason: "theirs".to_string(),
                 session_thread: String::new(),
+                class: EscalationClass::Unclassified,
+                steer: None,
             },
             now,
         )
