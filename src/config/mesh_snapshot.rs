@@ -134,7 +134,7 @@ fn mesh_progress_point_at(ctx: &RequestContext, now: Instant) {
 mod tests {
     use super::*;
     use crate::client::{Model, ModelData};
-    use crate::config::{AppState, Session, WorkingMode};
+    use crate::config::{AppState, Session, SteeringSource, WorkingMode};
     use crate::mesh::MeshSlot;
     use crate::mesh::brief::Digest;
     use std::collections::BTreeSet;
@@ -370,6 +370,42 @@ mod tests {
             snap.steering.session_exclusions,
             BTreeSet::from(["ab".repeat(16)])
         );
+    }
+
+    #[test]
+    fn the_published_steering_view_carries_the_model_facts() {
+        let ctx = capable_ctx(WorkingMode::Repl);
+        let snap = ctx.mesh_snapshot(TurnState::idle_now());
+        assert!(snap.steering.model_can_steer);
+        assert_eq!(snap.steering.model, "openai:with-fc");
+        assert_eq!(snap.steering.model, ctx.current_model().id());
+
+        let mut ctx = capable_ctx(WorkingMode::Repl);
+        ctx.role_like_mut().unwrap().set_model(model(false));
+        let snap = ctx.mesh_snapshot(TurnState::idle_now());
+        assert!(!snap.steering.model_can_steer);
+        assert_eq!(snap.steering.model, "openai:without-fc");
+
+        let mut ctx = capable_ctx(WorkingMode::Repl);
+        ctx.update_app_config(|app| app.function_calling_support = false);
+        let snap = ctx.mesh_snapshot(TurnState::idle_now());
+        assert!(!snap.steering.model_can_steer);
+    }
+
+    #[test]
+    fn the_autonomous_source_follows_a_session_change() {
+        let mut ctx = capable_ctx(WorkingMode::Repl);
+        let snap = ctx.mesh_snapshot(TurnState::idle_now());
+        assert_eq!(snap.steering.autonomous_source, SteeringSource::Config);
+
+        assert!(
+            ctx.update_session_steering(|steering| steering.autonomous = Some(true))
+                .unwrap()
+        );
+        let snap = ctx.mesh_snapshot(TurnState::idle_now());
+
+        assert_eq!(snap.steering.autonomous_source, SteeringSource::Session);
+        assert!(snap.steering.autonomous);
     }
 
     /// Spawns a thread that takes and holds the context write lock, the way the REPL does

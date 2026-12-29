@@ -140,6 +140,7 @@ pub(crate) struct MeshView {
     /// pattern. A walk of the share root, so the load never fills it; each
     /// rule's pane asks for its own.
     pub(crate) share_matches: HashMap<String, Result<ShareMatches, String>>,
+    /// Who may steer this session and what came of their steers.
     pub(crate) steering: Steering,
 }
 
@@ -195,10 +196,12 @@ pub(crate) struct Steering {
     pub(crate) settled_refusal: Option<String>,
 }
 
+/// A user's steering grant, as the trust store records it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GrantFacts {
     /// `6 per hour (your default)` and the like, in `.mesh steering list`'s words.
     pub(crate) bound_text: String,
+    /// When the grant was written; the view works out its age as it draws.
     pub(crate) granted_at: SystemTime,
 }
 
@@ -755,7 +758,7 @@ fn read_steering(
         })
         .collect();
     let reviewed = ReviewStore::new(runtime.cache_dir(), &runtime.current_instance_id()).list(now);
-    let (settled, settled_refusal) = settled_from(reviewed, now);
+    let (settled, settled_refusal) = settled_from(reviewed);
     Steering {
         enabled: config.mesh.steering.enabled,
         session,
@@ -766,30 +769,30 @@ fn read_steering(
     }
 }
 
-/// Stored times passed the store's own check on the way in, so `now` stands in only
-/// for a time that cannot be read.
-fn settled_from(
-    reviewed: anyhow::Result<Vec<ReviewRecord>>,
-    now: SystemTime,
-) -> (Vec<SteerReview>, Option<String>) {
+/// A record whose `answered_at` cannot be read is left out rather than shown with a
+/// made-up time; `ReviewStore` already refuses such records on write and read, so the
+/// skip is defensive.
+fn settled_from(reviewed: anyhow::Result<Vec<ReviewRecord>>) -> (Vec<SteerReview>, Option<String>) {
     let records = match reviewed {
         Ok(records) => records,
         Err(err) => return (Vec::new(), Some(format!("{err:#}"))),
     };
     let rows = records
         .into_iter()
-        .map(|record| SteerReview {
-            from: SessionId::new(record.handle.destination()),
-            user: UserId::new(record.handle.identity()),
-            settled: record.settled_text(),
-            settled_at: parse_rfc3339(&record.answered_at).unwrap_or(now),
-            answered_by: record.answered_by,
-            text: if record.title.is_empty() {
-                record.question
-            } else {
-                record.title
-            },
-            answer: record.answer,
+        .filter_map(|record| {
+            Some(SteerReview {
+                from: SessionId::new(record.handle.destination()),
+                user: UserId::new(record.handle.identity()),
+                settled: record.settled_text(),
+                settled_at: parse_rfc3339(&record.answered_at)?,
+                answered_by: record.answered_by,
+                text: if record.title.is_empty() {
+                    record.question
+                } else {
+                    record.title
+                },
+                answer: record.answer,
+            })
         })
         .collect();
     (rows, None)
@@ -1566,6 +1569,38 @@ mod tests {
         let (pinned, refusal) = pins_of(Err(anyhow::anyhow!("unreadable")), &people);
         assert!(pinned.is_empty());
         assert!(refusal.is_some());
+    }
+
+    #[test]
+    fn a_review_record_with_an_unreadable_time_is_left_out() {
+        use crate::mesh::rfc3339_utc;
+        use crate::mesh::steering::SteerHandle;
+        use crate::mesh::steering::review::{Disposition, STEER_REVIEW_RECORD_VERSION};
+
+        let record = |correlation_id: &str, answered_at: String| ReviewRecord {
+            version: STEER_REVIEW_RECORD_VERSION,
+            handle: SteerHandle::mint(&hash("ee"), &hash("07"), correlation_id).unwrap(),
+            title: String::new(),
+            question: format!("Question {correlation_id}?"),
+            answered_by: AnsweredBy::Model,
+            disposition: Disposition::Answered,
+            answer: "Yes.".to_string(),
+            answered_at,
+            delivered_to: None,
+        };
+        let reviewed = vec![
+            record("s-good", rfc3339_utc(at(1_700_000_000))),
+            record("s-bad", "not a time".to_string()),
+        ];
+
+        let (rows, refusal) = settled_from(Ok(reviewed));
+
+        assert_eq!(refusal, None);
+        let [row] = rows.as_slice() else {
+            panic!("{rows:?}");
+        };
+        assert_eq!(row.text, "Question s-good?");
+        assert_eq!(row.settled_at, at(1_700_000_000));
     }
 
     #[test]

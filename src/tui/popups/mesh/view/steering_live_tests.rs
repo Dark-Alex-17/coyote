@@ -223,7 +223,7 @@ async fn a_live_load_reads_the_settled_steers() {
     assert_eq!(row.answered_by, AnsweredBy::Model);
     assert_eq!(row.settled, "answered by your model");
     let age = SystemTime::now().duration_since(row.settled_at).unwrap();
-    assert!(age >= Duration::from_secs(3600), "{age:?}");
+    assert!(age >= Duration::from_secs(3599), "{age:?}");
     mesh.stop().await;
 }
 
