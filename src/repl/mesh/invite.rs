@@ -2,6 +2,7 @@ use super::*;
 
 use crate::mesh::invite::{AcceptOutcome, AcceptRefusal, InviteCode, ReplyCode, accept_reply};
 use crate::mesh::invites::{InviteRecord, InviteScope, InviteStore, NewInvite};
+use crate::mesh::span_text_nearest;
 
 pub(super) const INVITE_MAX_USES: u32 = 100;
 pub(super) const INVITE_MAX_LIFETIME: Duration = Duration::from_secs(30 * 86_400);
@@ -133,7 +134,7 @@ pub(super) fn list_text(records: &[InviteRecord], now: SystemTime) -> NoticeText
             .expires
             .time()
             .and_then(|expires| expires.duration_since(now).ok())
-            .map(|left| format!("in {}", span_text(left)))
+            .map(|left| format!("in {}", span_text_nearest(left)))
             .unwrap_or_else(|| "unknown".to_string());
         let made = record
             .created
@@ -276,6 +277,14 @@ fn invite_store(ctx: &RequestContext) -> InviteStore {
         .map(|runtime| runtime.cache_dir().to_path_buf())
         .unwrap_or_else(|| MeshPaths::from_env().cache_dir);
     InviteStore::new(&cache_dir)
+}
+
+/// How many invites are open now, for the `.mesh on --fresh` preview; a store that
+/// cannot be read counts as none, since the preview only points at `.mesh invite list`.
+pub(super) fn open_invite_count(ctx: &RequestContext) -> usize {
+    invite_store(ctx)
+        .list(SystemTime::now())
+        .map_or(0, |records| records.len())
 }
 
 #[cfg(test)]
@@ -445,5 +454,13 @@ mod tests {
     #[test]
     fn list_text_of_no_invites_says_how_to_make_one() {
         assert_eq!(list_text(&[], t_epoch(0)).plain(), NO_OPEN_INVITES);
+    }
+
+    #[test]
+    fn list_text_rounds_the_time_left_to_the_nearest_unit() {
+        let now = t_epoch(1_000 + 86_400 - (2 * 3_600 - 1));
+        let text = list_text(&[record(None, InviteScope::Session, 1)], now).plain();
+        assert!(text.contains("in 2h"), "{text}");
+        assert!(!text.contains("in 1h"), "{text}");
     }
 }

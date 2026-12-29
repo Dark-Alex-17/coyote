@@ -12,15 +12,15 @@ use std::time::Duration;
 fn the_status_lan_line_counts_hosts_and_is_left_out_without_a_count() {
     assert_eq!(
         render_lan_line(Some(0)).as_deref(),
-        Some("sessions on this network: 0")
+        Some("other machines on this network: 0")
     );
     assert_eq!(
         render_lan_line(Some(1)).as_deref(),
-        Some("sessions on this network: 1")
+        Some("other machines on this network: 1")
     );
     assert_eq!(
         render_lan_line(Some(12)).as_deref(),
-        Some("sessions on this network: 12")
+        Some("other machines on this network: 12")
     );
     assert_eq!(render_lan_line(None), None);
 }
@@ -123,13 +123,35 @@ fn the_confirmation_names_the_local_rnsd_it_joins_through() {
     );
 }
 
+/// The fresh id row counts the invites still open, which name the old address, and
+/// keeps to its plain sentence when there are none.
+#[test]
+fn the_fresh_id_preview_row_counts_the_invites_still_open() {
+    let config = MeshConfig::default();
+    let row = |text: &str| {
+        text.lines()
+            .find(|line| line.starts_with("  fresh id: "))
+            .map(str::to_string)
+    };
+    let plain = "  fresh id: this session gets a new mesh id and address; whoever trusted the old address must trust the new one, and invite codes made before it name the old address";
+    assert_eq!(
+        row(&render_on_preview(&config, "work", Some(0), None)).as_deref(),
+        Some(plain)
+    );
+    assert_eq!(
+        row(&render_on_preview(&config, "work", Some(2), None)),
+        Some(format!("{plain} (2 still open: `.mesh invite list`)"))
+    );
+    assert_eq!(row(&render_on_preview(&config, "work", None, None)), None);
+}
+
 #[test]
 fn on_preview_names_what_leaves_to_whom_and_the_off_command() {
     let config = MeshConfig {
         display_name: Some("Ann".into()),
         ..MeshConfig::default()
     };
-    let text = render_on_preview(&config, "work", false, None);
+    let text = render_on_preview(&config, "work", None, None);
     assert!(text.contains("session 'work'"), "{text}");
     assert!(text.contains("config.yaml is not changed"), "{text}");
     assert!(text.contains("online notice:"), "{text}");
@@ -166,7 +188,7 @@ fn on_preview_names_what_leaves_to_whom_and_the_off_command() {
         announce: false,
         ..MeshConfig::default()
     };
-    let text = render_on_preview(&quiet, "work", true, None);
+    let text = render_on_preview(&quiet, "work", Some(0), None);
     assert!(text.contains("online notice: nothing until"), "{text}");
     assert!(
         text.contains(
@@ -184,7 +206,7 @@ fn on_preview_names_what_leaves_to_whom_and_the_off_command() {
         propagation_sync_interval_secs: 0,
         ..MeshConfig::default()
     };
-    let text = render_on_preview(&manual, "work", false, None);
+    let text = render_on_preview(&manual, "work", None, None);
     assert!(
         text.contains(
             "\n  mailbox sync: off (propagation_sync_interval_secs: 0); .mesh messaging sync runs one\n"
@@ -195,7 +217,7 @@ fn on_preview_names_what_leaves_to_whom_and_the_off_command() {
         announce: false,
         ..manual
     };
-    let text = render_on_preview(&quiet_and_manual, "work", false, None);
+    let text = render_on_preview(&quiet_and_manual, "work", None, None);
     assert!(
         text.contains("mailbox sync: off (`announce` is false)"),
         "`announce` is false is the reason given when both are off: {text}"
@@ -208,7 +230,7 @@ fn on_preview_brief_row_follows_the_brief_mode() {
         brief: MeshBrief::Manual,
         ..MeshConfig::default()
     };
-    let text = render_on_preview(&manual, "work", false, None);
+    let text = render_on_preview(&manual, "work", None, None);
     assert!(
         text.contains(
             "\n  status card: this session's objective, state, repo and todo, served to trusted sessions on request\n  brief: what your envoy answers trusted sessions from (the card, your note and the todo list); it is never sent as such\n"
@@ -221,7 +243,7 @@ fn on_preview_brief_row_follows_the_brief_mode() {
         brief: MeshBrief::Off,
         ..MeshConfig::default()
     };
-    let text = render_on_preview(&off, "work", false, None);
+    let text = render_on_preview(&off, "work", None, None);
     assert!(
         text.contains(
             "\n  status card: this session's objective, state, repo and todo, served to trusted sessions on request\n  brief: none (brief mode is off): your envoy answers other sessions with nothing about this session behind it; sessions that ask still get the status card; .mesh envoy brief auto or .mesh envoy brief manual turns it on\n"

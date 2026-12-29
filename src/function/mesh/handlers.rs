@@ -1,4 +1,5 @@
 use super::*;
+use crate::mesh::doctor::reply_code_waiting_tail;
 use crate::mesh::pending::SentBy;
 
 /// Command hints in the result's top-level prose (`message`, `next_action`) are written
@@ -419,6 +420,7 @@ pub(super) async fn handle_send(
     }
     let known = runtime.identity_at(&destination);
     let thread = sent_thread(&out);
+    let warning = reply_code_warning(runtime, &naming, known.as_deref(), &destination);
     let (sent, identity) = slot
         .send_tracked(
             runtime,
@@ -483,10 +485,30 @@ pub(super) async fn handle_send(
                 };
                 result["departed"] = departed_result(&who, departed, held, SystemTime::now());
             }
+            if let Some(warning) = warning {
+                result["warning"] = json!(warning);
+            }
             Ok(result)
         }
         Err(err) => Ok(named_send_error(&err, &naming, identity.as_deref())),
     }
+}
+
+/// The warning a send, an ask or a failed fetch to `destination` carries while that
+/// session still holds this session's reply code; a send or ask reads it before the
+/// call, a fetch after it.
+fn reply_code_warning(
+    runtime: &MeshRuntime,
+    naming: &Naming,
+    identity: Option<&str>,
+    destination: &str,
+) -> Option<String> {
+    runtime.pending_connect(destination)?;
+    Some(format!(
+        "{}{}",
+        naming.local(identity, destination),
+        reply_code_waiting_tail()
+    ))
 }
 
 /// A `to` or `peer` that is not a full session address names no session the call could
@@ -541,6 +563,7 @@ pub(super) async fn handle_ask(
     };
     let identity = runtime.identity_at(&destination);
     let naming = Naming::of_runtime(runtime);
+    let warning = reply_code_warning(runtime, &naming, identity.as_deref(), &destination);
 
     let now = SystemTime::now();
     let thread = out.thread.clone().unwrap_or_else(|| out.id.clone());
@@ -585,6 +608,12 @@ pub(super) async fn handle_ask(
             let who = naming.local(identity.as_deref(), &destination);
             result["departed"] = departed_result(&who, departed, Held::Message, SystemTime::now());
         }
+        // A reply clears the reply code, and proves they heard this session.
+        if let Some(warning) = warning.filter(|_| runtime.pending_connect(&destination).is_some())
+            && result.is_object()
+        {
+            result["warning"] = json!(warning);
+        }
         return Ok(result);
     }
     let mut result = json!({
@@ -603,6 +632,9 @@ pub(super) async fn handle_ask(
     if let Some(departed) = outcome.departed {
         let who = naming.local(identity.as_deref(), &destination);
         result["departed"] = departed_result(&who, departed, Held::Message, SystemTime::now());
+    }
+    if let Some(warning) = warning {
+        result["warning"] = json!(warning);
     }
     Ok(result)
 }
@@ -1236,31 +1268,43 @@ pub(super) async fn handle_fetch(runtime: &MeshRuntime, args: &Value) -> Result<
         naming.name(&mut result, identity.as_deref(), &destination);
         return Ok(result);
     }
-    let route = match resolved_destination(runtime, &destination, first_contact).await {
-        Ok(route) => route,
-        Err(refusal) => return Ok(refusal),
-    };
-    let outcome = runtime.fetch_file(route, path, if_sha256).await;
-    let peer = &record.destination_hash;
-    if let Err(err) = &outcome {
-        debug!(
-            "Mesh tool fetch from {} failed: {}",
-            short(peer),
-            redact_hashes(&err.log_text())
-        );
+    let (mut result, failed) =
+        match resolved_destination(runtime, &destination, first_contact).await {
+            Err(refusal) => (refusal, true),
+            Ok(route) => {
+                let outcome = runtime.fetch_file(route, path, if_sha256).await;
+                let failed = outcome.is_err();
+                let peer = &record.destination_hash;
+                if let Err(err) = &outcome {
+                    debug!(
+                        "Mesh tool fetch from {} failed: {}",
+                        short(peer),
+                        redact_hashes(&err.log_text())
+                    );
+                }
+                let reason = match outcome {
+                    Ok(Fetched::NotShared) => not_shared_reason(
+                        runtime.memory(),
+                        peer,
+                        &record.identity_hash,
+                        path,
+                        SystemTime::now(),
+                    ),
+                    _ => NotSharedReason::Unknown,
+                };
+                let mut result = fetch_result(peer, &who, path, outcome, &reason).await;
+                naming.name(&mut result, identity.as_deref(), peer);
+                (result, failed)
+            }
+        };
+    // Only a fetch that found no route or failed warns; one that came back has already
+    // cleared the row.
+    if failed
+        && let Some(warning) =
+            reply_code_warning(runtime, &naming, identity.as_deref(), &destination)
+    {
+        result["warning"] = json!(warning);
     }
-    let reason = match outcome {
-        Ok(Fetched::NotShared) => not_shared_reason(
-            runtime.memory(),
-            peer,
-            &record.identity_hash,
-            path,
-            SystemTime::now(),
-        ),
-        _ => NotSharedReason::Unknown,
-    };
-    let mut result = fetch_result(peer, &who, path, outcome, &reason).await;
-    naming.name(&mut result, identity.as_deref(), peer);
     Ok(result)
 }
 

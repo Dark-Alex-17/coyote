@@ -4,7 +4,6 @@
 
 use crate::mesh::hex_lower;
 use crate::mesh::invites::{InviteScope, InviteStore, Redeemed};
-use crate::mesh::message::own_session_refusal;
 use crate::mesh::trust::{
     LiveMesh, MESH_OFF, TrustChange, TrustOptions, TrustOutcome, TrustStore, row_derives,
 };
@@ -67,6 +66,8 @@ impl CodeKind {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum CodeError {
+    /// Too short to be a code, with no `mesh-` prefix to show it was meant as one.
+    NotACode,
     TooShort,
     TooLong,
     BadCharacter(char),
@@ -81,6 +82,10 @@ pub(crate) enum CodeError {
 impl fmt::Display for CodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::NotACode => write!(
+                f,
+                "This is not an invite or reply code. Codes start with `mesh-`; check that you copied all of it."
+            ),
             Self::TooShort => write!(
                 f,
                 "This code is cut off. Check that you copied all of it, or ask for it to be sent again."
@@ -109,6 +114,10 @@ impl fmt::Display for CodeError {
 }
 
 impl std::error::Error for CodeError {}
+
+/// The refusal of `.mesh connect` with an invite code this session made.
+pub(crate) const OWN_INVITE_CODE: &str =
+    "This is your own invite code: the person you are inviting runs `.mesh connect` with it.";
 
 fn gf_mul(mut a: u8, mut b: u8) -> u8 {
     let mut product = 0;
@@ -226,8 +235,9 @@ fn is_unprefixed_code(chars: &[char]) -> bool {
 /// The prefix is settled before the length is counted, so a prefixed code that is cut
 /// short is reported as cut off. `mesh` followed by a separator is always the prefix.
 /// Four leading symbols spelling MESH without a separator are the prefix unless the
-/// symbols already form a whole code whose checksum matches either kind.
-fn code_symbols(text: &str) -> Vec<char> {
+/// symbols already form a whole code whose checksum matches either kind. The flag says
+/// whether a prefix was taken off.
+fn code_symbols(text: &str) -> (bool, Vec<char>) {
     let is_separator = |c: char| c.is_ascii_whitespace() || c == '-';
     let symbols =
         |text: &str| -> Vec<char> { text.chars().filter(|&c| !is_separator(c)).collect() };
@@ -236,7 +246,7 @@ fn code_symbols(text: &str) -> Vec<char> {
         .get(..PREFIX.len())
         .is_some_and(|head| head.eq_ignore_ascii_case(PREFIX));
     if spells_prefix && text[PREFIX.len()..].starts_with(is_separator) {
-        return symbols(&text[PREFIX.len()..]);
+        return (true, symbols(&text[PREFIX.len()..]));
     }
     let mut chars = symbols(text);
     let starts_with_prefix = chars.len() >= PREFIX.len()
@@ -244,23 +254,23 @@ fn code_symbols(text: &str) -> Vec<char> {
             .iter()
             .zip(PREFIX.chars())
             .all(|(c, p)| c.eq_ignore_ascii_case(&p));
-    if starts_with_prefix && !is_unprefixed_code(&chars) {
+    let prefixed = starts_with_prefix && !is_unprefixed_code(&chars);
+    if prefixed {
         chars.drain(..PREFIX.len());
     }
-    chars
+    (prefixed, chars)
 }
 
 fn decode(kind: CodeKind, text: &str) -> Result<([u8; ADDRESS_LEN], [u8; TOKEN_LEN]), CodeError> {
-    let values = code_symbols(text)
+    let (prefixed, symbols) = code_symbols(text);
+    let values = symbols
         .iter()
         .map(|&c| symbol_value(c).ok_or(CodeError::BadCharacter(c)))
         .collect::<Result<Vec<u8>, _>>()?;
-    let code = <[u8; CODE_SYMBOLS]>::try_from(values).map_err(|values| {
-        if values.len() < CODE_SYMBOLS {
-            CodeError::TooShort
-        } else {
-            CodeError::TooLong
-        }
+    let code = <[u8; CODE_SYMBOLS]>::try_from(values).map_err(|values| match values.len() {
+        len if len >= CODE_SYMBOLS => CodeError::TooLong,
+        _ if prefixed => CodeError::TooShort,
+        _ => CodeError::NotACode,
     })?;
     let (data, sent) = split(&code);
     if sent != checksum(kind, &data) {
@@ -493,7 +503,7 @@ pub(crate) fn connect(
 ) -> Result<ConnectOutcome> {
     let destination_hash = hex_lower(invite.session_address());
     if invite.session_address() == own_session {
-        bail!(own_session_refusal(&destination_hash));
+        bail!(OWN_INVITE_CODE);
     }
     let trusted = match scope {
         InviteScope::Session => ConnectTrust::Session(trust.trust_destination(
@@ -693,14 +703,20 @@ mod tests {
                 let symbols = bare(&code);
                 for len in 0..CODE_SYMBOLS {
                     let text: String = symbols[..len].iter().collect();
-                    assert_eq!(decode(kind, &text), Err(CodeError::TooShort), "{text}");
+                    assert_eq!(decode(kind, &text), Err(CodeError::NotACode), "{text}");
+                    let prefixed = format!("mesh-{text}");
+                    assert_eq!(
+                        decode(kind, &prefixed),
+                        Err(CodeError::TooShort),
+                        "{prefixed}"
+                    );
                 }
                 for position in 0..CODE_SYMBOLS {
                     let mut dropped = symbols.clone();
                     dropped.remove(position);
                     let text: String = dropped.iter().collect();
                     let prefixed = format!("mesh-{text}");
-                    assert_eq!(decode(kind, &text), Err(CodeError::TooShort), "{text}");
+                    assert_eq!(decode(kind, &text), Err(CodeError::NotACode), "{text}");
                     assert_eq!(
                         decode(kind, &prefixed),
                         Err(CodeError::TooShort),
@@ -711,6 +727,28 @@ mod tests {
                 let doubled = format!("mesh-{code}");
                 assert_eq!(decode(kind, &doubled), Err(CodeError::TooLong));
             }
+        }
+    }
+
+    /// Short text with no `mesh-` prefix reads as no code at all; with the prefix it is a
+    /// code cut off.
+    #[test]
+    fn short_text_without_the_prefix_is_not_a_code_and_with_it_is_cut_off() {
+        for text in ["hello", "abc 123", "0400-20G3"] {
+            let err = InviteCode::decode(text).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "This is not an invite or reply code. Codes start with `mesh-`; check that you copied all of it.",
+                "{text}"
+            );
+        }
+        for text in ["mesh-0400-20G3", "MESH-0400", "mesh 0400", "Mesh0400"] {
+            let err = InviteCode::decode(text).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "This code is cut off. Check that you copied all of it, or ask for it to be sent again.",
+                "{text}"
+            );
         }
     }
 
@@ -1306,7 +1344,7 @@ mod tests {
 
             assert_eq!(
                 err.to_string(),
-                own_session_refusal(&hex_lower(&OWN_SESSION)),
+                "This is your own invite code: the person you are inviting runs `.mesh connect` with it.",
                 "{scope:?}"
             );
             assert!(fx.trust.records().is_empty(), "{scope:?}");

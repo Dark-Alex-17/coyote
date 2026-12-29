@@ -505,7 +505,11 @@ pub(crate) fn diagnose_person(facts: &PersonFacts) -> DoctorReport {
         last_seen(facts.row.as_ref()),
         coyote_version(facts.row.as_ref()),
         reachable(facts.path_known),
-        last_connection(facts.last_failure, incompatible),
+        last_connection(
+            facts.last_failure,
+            incompatible,
+            facts.awaiting_reply.is_some(),
+        ),
         refused_you(facts.refused_us, last_refused),
     ];
     if facts.awaiting_reply.is_some() {
@@ -655,8 +659,13 @@ fn reachable(path_known: bool) -> Check {
 const LAST_CONNECTION: &str = "last connection";
 
 /// `incompatible` leaves a version refusal without a step of its own: the version check
-/// already says which side has to update.
-fn last_connection(failure: Option<FailureFacts>, incompatible: bool) -> Check {
+/// already says which side has to update. `awaiting_reply` explains an unanswered
+/// request: they cannot hear you until they accept your reply code.
+fn last_connection(
+    failure: Option<FailureFacts>,
+    incompatible: bool,
+    awaiting_reply: bool,
+) -> Check {
     let Some(FailureFacts { kind, ago }) = failure else {
         return ok(
             LAST_CONNECTION,
@@ -667,7 +676,11 @@ fn last_connection(failure: Option<FailureFacts>, incompatible: bool) -> Check {
     let (detail, next_step) = match kind {
         FailedContact::NoAnswer => (
             format!("no answer came back to the last request, {ago}"),
-            Some("try again in a minute"),
+            Some(if awaiting_reply {
+                REPLY_CODE_AGAIN
+            } else {
+                "try again in a minute"
+            }),
         ),
         FailedContact::NoConnection => (
             format!("no connection to them came up for the last request, {ago}"),
@@ -721,15 +734,26 @@ fn refused_you(refused_us: bool, last_refused: bool) -> Check {
     }
 }
 
+/// How to get a reply code to a session that has not accepted it: doctor's step, and the
+/// end of the warning a send, an unanswered ask or a failed fetch to that session carries.
+pub(crate) const REPLY_CODE_AGAIN: &str =
+    "Send them the reply code again: `.mesh connect <code>` with their invite code shows it again.";
+
+/// What follows the session's name in the warning a send, an unanswered ask or a failed
+/// fetch to a session still holding your reply code carries.
+pub(crate) fn reply_code_waiting_tail() -> String {
+    format!(
+        " has not accepted your reply code yet, so they cannot hear you and this will not reach them. {REPLY_CODE_AGAIN}"
+    )
+}
+
 fn awaiting_reply() -> Check {
     Check {
         status: CheckStatus::Warn,
         what: "reply code",
         detail: "waiting for them to accept your reply code; it clears once you message or check on them"
             .to_string(),
-        next_step: Some(
-            "Send them the reply code again: `.mesh connect <code>` with their invite code shows it again.",
-        ),
+        next_step: Some(REPLY_CODE_AGAIN),
     }
 }
 
@@ -1662,6 +1686,39 @@ mod tests {
             report.checks.iter().all(|check| check.what != "reply code"),
             "{report:?}"
         );
+    }
+
+    #[test]
+    fn an_unanswered_request_while_a_reply_code_waits_says_to_send_the_code_again() {
+        let reply_step = "Send them the reply code again: `.mesh connect <code>` with their invite code shows it again.";
+        let waiting = person_check(
+            PersonFacts {
+                last_failure: failed(FailedContact::NoAnswer),
+                awaiting_reply: Some(Duration::from_secs(5 * 60)),
+                ..reachable_person()
+            },
+            LAST_CONNECTION,
+        );
+        assert_eq!(waiting.next_step, Some(reply_step));
+
+        let not_waiting = person_check(
+            PersonFacts {
+                last_failure: failed(FailedContact::NoAnswer),
+                ..reachable_person()
+            },
+            LAST_CONNECTION,
+        );
+        assert_eq!(not_waiting.next_step, Some("try again in a minute"));
+
+        let refused_while_waiting = person_check(
+            PersonFacts {
+                last_failure: failed(FailedContact::Refused),
+                awaiting_reply: Some(Duration::from_secs(5 * 60)),
+                ..reachable_person()
+            },
+            LAST_CONNECTION,
+        );
+        assert_eq!(refused_while_waiting.next_step, Some(ASK_FOR_TRUST));
     }
 
     #[test]

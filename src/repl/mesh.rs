@@ -3947,7 +3947,7 @@ impl QuestionRow {
             when_label: ASKED_LABEL,
             when: record.received_at.time(),
             id: record.id.clone(),
-            body: String::new(),
+            body: record.reason.clone(),
             envoy_question: String::new(),
             extra: vec![("", plural(record.paths.len(), "path", "paths"))],
             expires_in: time_left(&record.received_at, now),
@@ -5030,7 +5030,7 @@ mod tests {
         let access = access_row("acc-1");
         assert_eq!(access.state, "access request");
         assert_eq!(access.when_label, "asked");
-        assert_eq!(access.body, "");
+        assert_eq!(access.body, "need the struct");
         assert_eq!(access.envoy_question, "");
         assert_eq!(access.extra, [("", "2 paths".to_string())]);
         assert_eq!(access.expires_in, left);
@@ -10173,7 +10173,7 @@ mod tests {
                                 requests[2].question,
                                 format!(
                                     "Ask {} for 2 path(s): docs/a.md, docs/b c.md?",
-                                    short(&destination)
+                                    runtime.who_at(&destination)
                                 )
                             );
 
@@ -12429,7 +12429,7 @@ mod tests {
                         .find(|line| line.contains("for Bob"))
                         .unwrap_or_else(|| panic!("{list}"));
                     assert!(
-                        row.contains("one session") && row.contains("in 23h"),
+                        row.contains("one session") && row.contains("in 1d"),
                         "{list}"
                     );
 
@@ -15842,9 +15842,8 @@ mod tests {
             /// The refusal names `.mesh files grant <id>` and `.mesh files refuse <id>` and comes before
             /// any "Sending" notice, so nothing goes on the wire and the request stays filed
             /// for the human to decide. `.mesh files requests` lists the access row apart from the
-            /// questions, with its path count and the two verbs, and never a path or the
-            /// reason (peer text goes to no model and, on this surface, to no screen
-            /// either). The question rows still answer.
+            /// questions, with its reason quoted as a question body is, its path count and
+            /// the two verbs, and never a path. The question rows still answer.
             #[test]
             #[serial]
             fn answer_refuses_an_access_id_and_pending_lists_it_without_paths() {
@@ -15879,7 +15878,7 @@ mod tests {
                                     "secret/probe-leak-plan.md".to_string(),
                                     "src/probe-leak-x.rs".to_string(),
                                 ],
-                                reason: "probe-leak-reason".to_string(),
+                                reason: "need the struct".to_string(),
                                 session_thread: String::new(),
                             },
                             now,
@@ -15887,13 +15886,13 @@ mod tests {
                         .unwrap();
 
                     // Only an access row: both question sections read `none`, the access
-                    // entry is the only one, and nothing peer-supplied but the id shows.
+                    // entry is the only one, and no path shows.
                     pending_out(&mut ctx, ".").await.unwrap();
                     let text = stdout_lines().join("\n");
                     let out: Vec<&str> = text.lines().collect();
                     assert!(
                         !text.contains("probe-leak"),
-                        "a path or the reason leaked into `.mesh files requests`: {text}"
+                        "a path leaked into `.mesh files requests`: {text}"
                     );
                     let access_title = out
                         .iter()
@@ -15919,6 +15918,7 @@ mod tests {
                     assert_eq!(
                         &out[access_title + 2..],
                         [
+                            "     \"need the struct\"",
                             "     2 paths",
                             "`.mesh files help` says what access requests and grants mean.",
                             "Asked by your sessions: none",
@@ -16196,6 +16196,136 @@ mod tests {
                         assert!(err.contains("could not be reached"), "{err}");
                         assert!(err.contains("A fetch runs live or not at all"), "{err}");
                         assert!(!err.contains(&destination), "{err}");
+
+                        assert!(ctx.app.mesh.stop().await.unwrap());
+                        started.relay_handle.abort();
+                    });
+                }
+
+                /// A `.mesh files fetch` that gets no route never reaches the session, so
+                /// a reply code still waiting for it is warned of beside the refusal; with
+                /// none waiting the refusal comes alone.
+                #[test]
+                #[serial]
+                fn fetch_no_answer_warns_only_while_the_reply_code_waits() {
+                    use crate::mesh::connects::{
+                        CONNECT_RECORD_VERSION, ConnectRecord, ConnectStore,
+                    };
+
+                    let _guard = TestConfigDirGuard::new("repl-mesh-fetch-no-route-pending");
+                    let _capture = capture::install();
+                    run_async(async {
+                        let started = started_runtime("repl-mesh-fetch-no-route-pending").await;
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                        let runtime = started.runtime.clone();
+                        let now = SystemTime::now();
+                        let (destination, identity) = heard_peer(&runtime, "Tia", now);
+                        runtime
+                            .trust()
+                            .trust_destination(
+                                ctx.app.mesh.as_ref(),
+                                &destination,
+                                TrustOptions::default(),
+                                now,
+                            )
+                            .unwrap();
+                        let line = format!(".mesh files fetch {destination} docs/a.md");
+                        let warning = format!(
+                            "{} has not accepted your reply code yet, so they cannot hear you and this will not reach them. Send them the reply code again: `.mesh connect <code>` with their invite code shows it again.",
+                            with_hash(&runtime.who_at(&destination).to_string(), &destination)
+                        );
+
+                        let err = refusal(&mut ctx, &line).await;
+                        assert!(err.contains("could not be reached"), "{err}");
+                        assert!(!stderr_lines().contains(&warning), "{:?}", stderr_lines());
+
+                        ConnectStore::new(runtime.cache_dir())
+                            .record(ConnectRecord {
+                                version: CONNECT_RECORD_VERSION,
+                                destination: destination.clone(),
+                                identity: Some(identity),
+                                scope: InviteScope::Session,
+                                created: Rfc3339::at(SystemTime::now()),
+                            })
+                            .unwrap();
+                        let err = refusal(&mut ctx, &line).await;
+                        assert!(err.contains("could not be reached"), "{err}");
+                        let warned = stderr_lines()
+                            .into_iter()
+                            .filter(|shown| *shown == warning)
+                            .count();
+                        assert_eq!(warned, 1, "{:?}", stderr_lines());
+
+                        assert!(ctx.app.mesh.stop().await.unwrap());
+                        started.relay_handle.abort();
+                    });
+                }
+
+                /// A spent one-time attachment is refused from this node's own records
+                /// before any route is asked for, so it says nothing of a reply code still
+                /// waiting and leaves that row in place.
+                #[test]
+                #[serial]
+                fn a_spent_attachment_refusal_never_warns_about_the_reply_code() {
+                    use crate::mesh::connects::{
+                        CONNECT_RECORD_VERSION, ConnectRecord, ConnectStore,
+                    };
+
+                    let _guard = TestConfigDirGuard::new("repl-mesh-fetch-spent-pending");
+                    let _capture = capture::install();
+                    run_async(async {
+                        let started = started_runtime("repl-mesh-fetch-spent-pending").await;
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                        let runtime = started.runtime.clone();
+                        let now = SystemTime::now();
+                        let (destination, identity) = heard_peer(&runtime, "Tia", now);
+                        runtime
+                            .trust()
+                            .trust_destination(
+                                ctx.app.mesh.as_ref(),
+                                &destination,
+                                TrustOptions::default(),
+                                now,
+                            )
+                            .unwrap();
+                        let memory = runtime.memory();
+                        memory.remember_reference(&destination, &identity, "m-1", "docs/a.md");
+                        memory.mark_fetched(
+                            &destination,
+                            "docs/a.md",
+                            &PathBuf::from("/nonexistent/coyote-inbox/docs/a.md"),
+                        );
+                        let store = ConnectStore::new(runtime.cache_dir());
+                        store
+                            .record(ConnectRecord {
+                                version: CONNECT_RECORD_VERSION,
+                                destination: destination.clone(),
+                                identity: Some(identity),
+                                scope: InviteScope::Session,
+                                created: Rfc3339::at(SystemTime::now()),
+                            })
+                            .unwrap();
+
+                        let line = format!(".mesh files fetch {destination} docs/a.md");
+                        let err = refusal(&mut ctx, &line).await;
+                        assert!(err.contains("was a one-time attachment from"), "{err}");
+                        assert!(
+                            !stderr_lines()
+                                .iter()
+                                .any(|shown| shown.contains("has not accepted your reply code yet")),
+                            "{:?}",
+                            stderr_lines()
+                        );
+                        let rows = store.list().unwrap();
+                        assert_eq!(
+                            rows.iter()
+                                .filter(|row| row.destination == destination)
+                                .count(),
+                            1,
+                            "a local refusal spent the row: {rows:?}"
+                        );
 
                         assert!(ctx.app.mesh.stop().await.unwrap());
                         started.relay_handle.abort();
@@ -16490,12 +16620,14 @@ mod tests {
             /// wait at once with the verb's own interrupted line, the same way it ends the
             /// request that would have followed: no refusal, no error, and the user never
             /// sits out the full path-request bound. All four verbs that link to one peer
-            /// behave alike.
+            /// behave alike, and none warns of a reply code still waiting, which stays on
+            /// record.
             #[test]
             #[serial]
             fn ctrl_c_during_the_route_wait_ends_status_knock_fetch_and_request_without_a_refusal()
             {
                 use crate::mesh::PATH_REQUEST_TIMEOUT;
+                use crate::mesh::connects::{CONNECT_RECORD_VERSION, ConnectRecord, ConnectStore};
                 use crate::mesh::hex_lower;
                 use crate::mesh::session_destination_name;
                 use crate::mesh::test_support::PeerSighting;
@@ -16533,6 +16665,16 @@ mod tests {
                         .runtime
                         .trust()
                         .trust_destination(slot, &trusted, TrustOptions::default(), now)
+                        .unwrap();
+                    let store = ConnectStore::new(started.runtime.cache_dir());
+                    store
+                        .record(ConnectRecord {
+                            version: CONNECT_RECORD_VERSION,
+                            destination: trusted.clone(),
+                            identity: Some(announced.desc.identity.address_hash.to_hex_string()),
+                            scope: InviteScope::Session,
+                            created: Rfc3339::at(now),
+                        })
                         .unwrap();
 
                     let press_after = Duration::from_millis(600);
@@ -16601,7 +16743,17 @@ mod tests {
                                 .any(|shown| shown.contains("could not be reached")),
                             "{line}: an interrupted wait is not reported as a refusal: {err:?}"
                         );
+                        assert!(
+                            !err.iter()
+                                .any(|shown| shown.contains("has not accepted your reply code yet")),
+                            "{line}: an interrupt is not a failure to warn on: {err:?}"
+                        );
                     }
+                    let rows = store.list().unwrap();
+                    assert!(
+                        rows.iter().any(|row| row.destination == trusted),
+                        "an interrupt spent the row: {rows:?}"
+                    );
                     assert!(
                         ctx.app.mesh.correlations().list().is_empty(),
                         "a request interrupted before its route opens no correlation: {:?}",
@@ -17264,7 +17416,7 @@ mod tests {
 
                     let out = out_of(&mut ctx, ".mesh access requests").await.unwrap();
 
-                    assert!(out.contains("3 requests."), "{out}");
+                    assert!(out.contains("2 requests."), "{out}");
                     assert!(out.contains("Trusted "), "{out}");
                     assert_eq!(prompt_script::prompts_asked(), 2);
                     let requests = prompt_script::requests();
@@ -28841,6 +28993,15 @@ mod tests {
                 format!("Sending your answer to {} over the mesh...", fx.who())
             }
 
+            /// `out` without the one progress line a link that failed over its held path adds
+            /// between the result's blank line and the result, `who` naming the session as
+            /// that line does; the request still went out once, which each caller checks.
+            fn settled(out: &str, who: &str) -> String {
+                let retry = format!("\n\n{}\n", crate::mesh::stale_route_sentence(who));
+                assert!(out.matches(&retry).count() <= 1, "{out}");
+                out.replacen(&retry, "\n\n", 1)
+            }
+
             mod share_verbs {
                 use super::*;
                 use crate::mesh::shares::{RawEntry, ShareLocations};
@@ -31665,7 +31826,7 @@ mod tests {
                  {
                     let config = MeshConfig::default();
                     let clause = |shared: Option<MatchCount>| {
-                        render_on_preview(&config, "work", false, shared)
+                        render_on_preview(&config, "work", None, shared)
                             .lines()
                             .find(|line| line.starts_with("  files:"))
                             .map(str::to_string)
@@ -33956,7 +34117,7 @@ mod tests {
                             "a.md, b.md, main.rs once each; sub/c.md denied"
                         );
                         let config = MeshConfig::default();
-                        let preview = render_on_preview(&config, "work", false, Some(count));
+                        let preview = render_on_preview(&config, "work", None, Some(count));
                         let clause = preview
                             .lines()
                             .find(|line| line.starts_with("  files:"))
@@ -36505,7 +36666,7 @@ mod tests {
                                 refusal(&mut fx.ctx, ".mesh files request maki-laptop x").await;
 
                             assert!(
-                                err.starts_with(&format!("Ask {} for 1 path(s): x? ", fx.dest())),
+                                err.starts_with(&format!("Ask {} for 1 path(s): x? ", fx.who())),
                                 "{err}"
                             );
                             assert_nothing_asked(&fx, &access);
@@ -36531,7 +36692,7 @@ mod tests {
                                 err,
                                 format!(
                                     "Ask {} for 1 path(s): a.md? Standard input is not a terminal, so there is no prompt to answer; pass --yes to confirm.",
-                                    fx.dest()
+                                    fx.who()
                                 )
                             );
                             assert_nothing_asked(&fx, &access);
@@ -36569,8 +36730,8 @@ mod tests {
                             assert_eq!(
                                 *asked.lock(),
                                 [
-                                    format!("Ask {} for 2 path(s): a.md, b.md?", fx.dest()),
-                                    format!("Ask {} for 1 path(s): a.md?", fx.dest()),
+                                    format!("Ask {} for 2 path(s): a.md, b.md?", fx.who()),
+                                    format!("Ask {} for 1 path(s): a.md?", fx.who()),
                                 ]
                             );
                             assert_nothing_asked(&fx, &access);
@@ -36788,7 +36949,11 @@ mod tests {
                             .await;
 
                             assert!(outcome.is_ok(), "{outcome:?}");
-                            let out = stdout_lines()[before..].to_vec();
+                            let out: Vec<String> =
+                                settled(&stdout_lines()[before..].join("\n"), &fx.who())
+                                    .split('\n')
+                                    .map(str::to_string)
+                                    .collect();
                             let asking = index_of(
                                 &out,
                                 &format!("Asking {} for 1 path(s); Ctrl-C cancels...", fx.dest()),
@@ -36903,6 +37068,7 @@ mod tests {
                             .map(|path| (path.path.as_str(), path.uses))
                             .collect();
                         assert_eq!(uses, [("src/x.rs", 1), ("docs/y.md", 1)]);
+                        let out = settled(&out, &fx.who());
                         let lines: Vec<&str> = out.lines().collect();
                         assert_eq!(
                             lines,
@@ -37023,8 +37189,9 @@ mod tests {
                 }
 
                 /// Picking Grant once in the requests walk does what `.mesh files grant <id>`
-                /// does and prints the same lines after the listing; the question and its
-                /// help carry the request and what each answer does.
+                /// does; the paths and reason come before the question rather than again
+                /// after Grant, and the question and its help carry the request and what
+                /// each answer does.
                 #[test]
                 #[serial]
                 fn requests_walk_grant_once_grants_as_the_typed_verb_does() {
@@ -37051,8 +37218,10 @@ mod tests {
                             .collect();
                         assert_eq!(uses, [("src/x.rs", 1), ("docs/y.md", 1)]);
                         assert!(out.starts_with("Access requests (1)"), "{out}");
+                        let out = settled(&out, &fx.who());
                         let tail = [
                             "Paths asked for: `src/x.rs`, `docs/y.md`.".to_string(),
+                            "Reason: \"need it\"".to_string(),
                             sending(&fx),
                             String::new(),
                             format!(
@@ -37127,6 +37296,7 @@ mod tests {
 
                         let out = out_of(&mut fx.ctx, ".mesh files requests").await.unwrap();
 
+                        let out = settled(&out, &fx.who());
                         let identity = fx.stub.identity_hex();
                         let tail = [
                             format!(
@@ -37177,6 +37347,7 @@ mod tests {
 
                         let out = out_of(&mut fx.ctx, ".mesh files requests").await.unwrap();
 
+                        let out = settled(&out, &fx.who());
                         let tail = [
                             sending(&fx),
                             String::new(),
@@ -37324,6 +37495,7 @@ mod tests {
                             .await
                             .unwrap();
 
+                        let out = settled(&out, &fx.who());
                         let identity = fx.stub.identity_hex();
                         let lines: Vec<&str> = out.lines().collect();
                         assert_eq!(
@@ -37632,6 +37804,7 @@ mod tests {
                         assert_eq!(fx.pending_ids(), ["a-1"]);
 
                         let out = out_of(&mut fx.ctx, ".mesh files refuse a-1").await.unwrap();
+                        let out = settled(&out, &fx.who());
                         let lines: Vec<&str> = out.lines().collect();
                         assert_eq!(
                             lines,
@@ -37757,6 +37930,7 @@ mod tests {
 
                         let out = out_of(&mut fx.ctx, ".mesh files refuse a-1").await.unwrap();
 
+                        let out = settled(&out, &fx.who());
                         let lines: Vec<&str> = out.lines().collect();
                         assert_eq!(
                             lines,
@@ -37948,6 +38122,7 @@ mod tests {
                         let out = out_of(&mut fx.ctx, ".mesh files grant a-1 --standing")
                             .await
                             .unwrap();
+                        let out = settled(&out, &fx.who());
                         let lines: Vec<&str> = out.lines().collect();
                         assert_eq!(lines.len(), 4, "{out}");
                         assert!(
@@ -39220,6 +39395,7 @@ mod tests {
 
                         let out = out_of(&mut fx.ctx, ".mesh envoy dismiss p1").await.unwrap();
 
+                        let out = settled(&out, &fx.who());
                         let lines: Vec<&str> = out.lines().collect();
                         assert!(lines[0].starts_with(&header_head), "{out}");
                         assert!(lines[0].ends_with(" . id p1 . expires in 6d"), "{out}");
@@ -39456,6 +39632,7 @@ mod tests {
                         let out = out_of(&mut fx.ctx, ".mesh envoy dismiss --all --yes")
                             .await
                             .unwrap();
+                        let out = settled(&out, &fx.who());
 
                         assert_eq!(
                             with_ages_zeroed(&out),
@@ -39673,6 +39850,7 @@ mod tests {
                             .await
                             .unwrap();
 
+                        let out = settled(&out, &fx.who());
                         let lines = with_ages_zeroed(&out);
                         assert_eq!(lines.len(), 6, "{out}");
                         assert_eq!(lines[0], format!("  p1 . Stub / {dest8} . asked 0s ago"));
@@ -39934,6 +40112,7 @@ mod tests {
                             .await
                             .unwrap();
 
+                        let out = settled(&out, &fx.who());
                         let lines = with_ages_zeroed(&out);
                         assert_eq!(lines.len(), 8, "{out}");
                         assert_eq!(
@@ -40531,6 +40710,7 @@ mod tests {
                         let out = out_of(&mut fx.ctx, ".mesh envoy dismiss --all")
                             .await
                             .unwrap();
+                        let out = settled(&out, &fx.who());
                         assert_eq!(
                             with_ages_zeroed(&out),
                             [
@@ -40593,6 +40773,7 @@ mod tests {
                         let out = out_of(&mut fx.ctx, ".mesh envoy dismiss --all")
                             .await
                             .unwrap();
+                        let out = settled(&out, &fx.who());
                         let lines = with_ages_zeroed(&out);
                         assert_eq!(lines.len(), 6, "{out}");
                         assert_eq!(
@@ -40954,6 +41135,7 @@ mod tests {
                         let out = out_of(&mut fx.ctx, ".mesh envoy dismiss --all --yes")
                             .await
                             .unwrap();
+                        let out = settled(&out, &fx.who());
                         assert_eq!(
                             with_ages_zeroed(&out),
                             [
@@ -41381,6 +41563,7 @@ mod tests {
                             .await
                             .unwrap();
 
+                        let out = settled(&out, &fx.who());
                         let lines = with_ages_zeroed(&out);
                         assert_eq!(lines.len(), 6, "{out}");
                         assert_eq!(
@@ -41776,6 +41959,7 @@ mod tests {
                         let out = out_of(&mut fx.ctx, ".mesh envoy dismiss --all")
                             .await
                             .unwrap();
+                        let out = settled(&out, &fx.who());
                         assert_eq!(
                             with_ages_zeroed(&out),
                             [
@@ -42047,6 +42231,7 @@ mod tests {
                         )
                         .await
                         .unwrap();
+                        let out = settled(&out, &fx.who());
 
                         let seen = fx.stub.seen();
                         assert_eq!(seen.len(), 2, "the follow-up went out: {seen:?}");
@@ -42937,6 +43122,7 @@ mod tests {
                         )
                         .await
                         .unwrap();
+                        let out = settled(&out, &fx.who());
 
                         let seen = fx.stub.seen();
                         assert_eq!(seen.len(), 1, "{seen:?}");
@@ -43125,6 +43311,7 @@ mod tests {
                         .await
                         .unwrap();
 
+                        let out = settled(&out, &fx.who());
                         let lines = after_question_block(&out, "p1", true);
                         assert_eq!(
                             lines,
@@ -43407,6 +43594,7 @@ mod tests {
                             out.lines().any(|line| line == "  which one?"),
                             "the peer's question is the body: {out}"
                         );
+                        let out = settled(&out, &fx.who());
                         assert_eq!(
                             after_question_block(&out, "p1", true),
                             [
@@ -43437,6 +43625,7 @@ mod tests {
                             .await
                             .unwrap();
                         assert_eq!(prompt_script::prompts_asked(), 0);
+                        let out = settled(&out, &fx.who());
                         assert_eq!(
                             after_question_block(&out, "p2", true),
                             [sending(&fx), String::new(), "Answered p2.".to_string()],
@@ -43859,6 +44048,7 @@ mod tests {
                         .await
                         .unwrap();
 
+                        let out = settled(&out, &fx.who());
                         let lines = after_question_block(&out, "p1", true);
                         assert_eq!(
                             lines,
@@ -44925,6 +45115,7 @@ mod tests {
                         )
                         .await
                         .unwrap();
+                        let out = settled(&out, &who);
 
                         let lines: Vec<&str> = out.lines().collect();
                         assert_eq!(
@@ -44954,8 +45145,10 @@ mod tests {
                             ],
                             "{out}"
                         );
+                        let heard = fx.heard();
+                        assert_eq!(heard.len(), 1, "{heard:?}");
                         assert_eq!(
-                            field(&fx.heard()[0], "prefix").and_then(Value::as_str),
+                            field(&heard[0], "prefix").and_then(Value::as_str),
                             Some("docs/")
                         );
 
@@ -45149,6 +45342,7 @@ mod tests {
                             .join(fx.stub.destination_hex().to_lowercase())
                             .join("docs")
                             .join("a.md");
+                        let out = settled(&out, &fx.named());
                         let lines: Vec<&str> = out.lines().collect();
                         assert_eq!(
                             lines,
@@ -45176,6 +45370,206 @@ mod tests {
                     });
                 }
 
+                /// A fetch that comes back proves the session heard this one, so a reply
+                /// code still on record brings no warning that it cannot.
+                #[test]
+                #[serial]
+                fn an_answered_fetch_never_warns_about_the_reply_code() {
+                    use crate::mesh::connects::{
+                        CONNECT_RECORD_VERSION, ConnectRecord, ConnectStore,
+                    };
+
+                    let _guard = TestConfigDirGuard::new("repl-mesh-fetch-pending");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install(&[]);
+                    run_async(async {
+                        let mut fx = FetchFixture::new("repl-mesh-fetch-pending", true).await;
+                        let to = fx.stub.destination_hex();
+                        let line = format!(".mesh files fetch {to} docs/a.md");
+                        ConnectStore::new(fx.started.runtime.cache_dir())
+                            .record(ConnectRecord {
+                                version: CONNECT_RECORD_VERSION,
+                                destination: to.clone(),
+                                identity: Some(fx.stub.identity_hex()),
+                                scope: InviteScope::Session,
+                                created: Rfc3339::at(SystemTime::now()),
+                            })
+                            .unwrap();
+                        fx.queue("ok", ok_reply(b"# a\n"));
+                        out_of(&mut fx.ctx, &line).await.unwrap();
+                        assert!(stderr_lines().is_empty(), "{:?}", stderr_lines());
+                        fx.stop().await;
+                    });
+                }
+
+                /// An answered "not shared" is a refusal the session heard, so a reply
+                /// code on record is cleared by it and never warned of.
+                #[test]
+                #[serial]
+                fn an_answered_not_shared_fetch_never_warns_about_the_reply_code() {
+                    use crate::mesh::connects::{
+                        CONNECT_RECORD_VERSION, ConnectRecord, ConnectStore,
+                    };
+
+                    let _guard = TestConfigDirGuard::new("repl-mesh-fetch-not-shared-pending");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install(&[]);
+                    run_async(async {
+                        let mut fx =
+                            FetchFixture::new("repl-mesh-fetch-not-shared-pending", true).await;
+                        let to = fx.stub.destination_hex();
+                        let line = format!(".mesh files fetch {to} docs/a.md");
+                        let store = ConnectStore::new(fx.started.runtime.cache_dir());
+                        store
+                            .record(ConnectRecord {
+                                version: CONNECT_RECORD_VERSION,
+                                destination: to.clone(),
+                                identity: Some(fx.stub.identity_hex()),
+                                scope: InviteScope::Session,
+                                created: Rfc3339::at(SystemTime::now()),
+                            })
+                            .unwrap();
+                        fx.queue("not_shared", vec![]);
+                        let err = refusal(&mut fx.ctx, &line).await;
+                        assert!(err.contains("did not serve `docs/a.md`"), "{err}");
+                        assert!(stderr_lines().is_empty(), "{:?}", stderr_lines());
+                        let rows = store.list().unwrap();
+                        assert!(
+                            rows.iter().all(|row| row.destination != to),
+                            "the answer left the row: {rows:?}"
+                        );
+                        fx.stop().await;
+                    });
+                }
+
+                /// Holds every `/fetch` unanswered, so only an interrupt ends the wait.
+                struct SilentFetch;
+
+                #[async_trait::async_trait]
+                impl crate::mesh::test_support::Handler for SilentFetch {
+                    async fn handle(
+                        &self,
+                        _request: crate::mesh::test_support::AdmittedRequest,
+                    ) -> crate::mesh::test_support::Reply {
+                        std::future::pending().await
+                    }
+                }
+
+                /// Ctrl-C pressed while the open link waits for the fetch's answer ends it
+                /// with the interrupted line; that is not a failure, so a reply code still
+                /// waiting is neither warned of nor spent.
+                #[test]
+                #[serial]
+                fn ctrl_c_during_the_fetch_never_warns_about_the_reply_code() {
+                    use crate::mesh::connects::{
+                        CONNECT_RECORD_VERSION, ConnectRecord, ConnectStore,
+                    };
+                    use crate::utils::create_abort_signal;
+
+                    let _guard = TestConfigDirGuard::new("repl-mesh-fetch-ctrl-c-pending");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install(&[]);
+                    run_async(async {
+                        let mut fx =
+                            FetchFixture::new("repl-mesh-fetch-ctrl-c-pending", false).await;
+                        fx.stub.serve(FETCH_PATH, Arc::new(SilentFetch));
+                        let to = fx.stub.destination_hex();
+                        let store = ConnectStore::new(fx.started.runtime.cache_dir());
+                        store
+                            .record(ConnectRecord {
+                                version: CONNECT_RECORD_VERSION,
+                                destination: to.clone(),
+                                identity: Some(fx.stub.identity_hex()),
+                                scope: InviteScope::Session,
+                                created: Rfc3339::at(SystemTime::now()),
+                            })
+                            .unwrap();
+                        let fetching = fx.fetching("docs/a.md");
+                        let signal = create_abort_signal();
+                        let pressed = signal.clone();
+                        tokio::spawn(async move {
+                            while !stdout_lines().contains(&fetching) {
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                            }
+                            pressed.set_ctrlc();
+                        });
+                        let line = format!(".mesh files fetch {to} docs/a.md");
+                        let outcome = Box::pin(run_repl_command(&mut fx.ctx, signal, &line)).await;
+                        assert!(outcome.is_ok(), "{outcome:?}");
+                        assert!(
+                            stdout_lines().iter().any(|shown| shown
+                                == "Fetch of `docs/a.md` interrupted; nothing was staged."),
+                            "{:?}",
+                            stdout_lines()
+                        );
+                        assert!(stderr_lines().is_empty(), "{:?}", stderr_lines());
+                        let rows = store.list().unwrap();
+                        assert!(
+                            rows.iter().any(|row| row.destination == to),
+                            "an interrupt spent the row: {rows:?}"
+                        );
+                        fx.stop().await;
+                    });
+                }
+
+                /// Refuses every `/fetch`, so the fetch fails.
+                struct RefusedFetch;
+
+                #[async_trait::async_trait]
+                impl crate::mesh::test_support::Handler for RefusedFetch {
+                    async fn handle(
+                        &self,
+                        _request: crate::mesh::test_support::AdmittedRequest,
+                    ) -> crate::mesh::test_support::Reply {
+                        crate::mesh::test_support::Reply::Code(
+                            crate::mesh::test_support::RefusalCode::InvalidData,
+                        )
+                    }
+                }
+
+                /// A fetch the session refused leaves the reply code on record, so the
+                /// error comes with the warning that the session cannot hear this one;
+                /// with no reply code waiting the same error comes alone.
+                #[test]
+                #[serial]
+                fn a_refused_fetch_warns_only_while_the_reply_code_waits() {
+                    use crate::mesh::connects::{
+                        CONNECT_RECORD_VERSION, ConnectRecord, ConnectStore,
+                    };
+
+                    let _guard = TestConfigDirGuard::new("repl-mesh-fetch-refused-pending");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install(&[]);
+                    run_async(async {
+                        let mut fx =
+                            FetchFixture::new("repl-mesh-fetch-refused-pending", false).await;
+                        fx.stub.serve(FETCH_PATH, Arc::new(RefusedFetch));
+                        let to = fx.stub.destination_hex();
+                        let line = format!(".mesh files fetch {to} docs/a.md");
+                        out_of(&mut fx.ctx, &line).await.unwrap_err();
+                        assert!(stderr_lines().is_empty(), "{:?}", stderr_lines());
+
+                        ConnectStore::new(fx.started.runtime.cache_dir())
+                            .record(ConnectRecord {
+                                version: CONNECT_RECORD_VERSION,
+                                destination: to.clone(),
+                                identity: Some(fx.stub.identity_hex()),
+                                scope: InviteScope::Session,
+                                created: Rfc3339::at(SystemTime::now()),
+                            })
+                            .unwrap();
+                        out_of(&mut fx.ctx, &line).await.unwrap_err();
+                        assert_eq!(
+                            stderr_lines(),
+                            [format!(
+                                "{} has not accepted your reply code yet, so they cannot hear you and this will not reach them. Send them the reply code again: `.mesh connect <code>` with their invite code shows it again.",
+                                with_hash(&fx.named(), &to)
+                            )]
+                        );
+                        fx.stop().await;
+                    });
+                }
+
                 #[test]
                 #[serial]
                 fn fetch_with_the_held_sha256_sends_it_and_reports_the_copy_unchanged() {
@@ -45197,6 +45591,7 @@ mod tests {
 
                         let out = out_of(&mut fx.ctx, &line).await.unwrap();
 
+                        let out = settled(&out, &fx.named());
                         let lines: Vec<&str> = out.lines().collect();
                         assert_eq!(
                             lines,
@@ -45261,8 +45656,12 @@ mod tests {
 
                         assert_eq!(fx.heard().len(), 3);
                         assert!(!fx.inbox_root().exists());
+                        let printed = settled(
+                            &format!("{}\n", stdout_lines()[printed..].join("\n")),
+                            &fx.named(),
+                        );
                         assert_eq!(
-                            stdout_lines()[printed..],
+                            printed.lines().collect::<Vec<_>>(),
                             [fx.fetching("docs/a.md"), String::new()]
                                 .iter()
                                 .cycle()

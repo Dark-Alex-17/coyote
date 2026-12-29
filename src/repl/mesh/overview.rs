@@ -36,10 +36,14 @@ fn render_overview(overview: &Overview) -> Vec<String> {
                 }
             }
             if let Some(connection) = &overview.connection {
-                lines.push(format!(
-                    "connection: {} ({}) {}",
-                    connection.label, connection.endpoint, connection.state
-                ));
+                lines.push(if connection.label.contains(&connection.endpoint) {
+                    format!("connection: {} {}", connection.label, connection.state)
+                } else {
+                    format!(
+                        "connection: {} ({}) {}",
+                        connection.label, connection.endpoint, connection.state
+                    )
+                });
             }
             let lan_sessions = overview
                 .connection
@@ -47,7 +51,7 @@ fn render_overview(overview: &Overview) -> Vec<String> {
                 .and_then(|connection| connection.lan_sessions);
             let pending = overview.pending_requests;
             lines.push(format!(
-                "sessions on this network: {}",
+                "other machines on this network: {}",
                 count_text(lan_sessions)
             ));
             if let Some(wider) = &overview.wider {
@@ -157,7 +161,7 @@ mod tests {
                 "session address: cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
                 "name: Ada",
                 "connection: local (127.0.0.1:37428) connected",
-                "sessions on this network: 3",
+                "other machines on this network: 3",
                 "wider network: connected through 'A'",
                 "trusted sessions seen online: 2",
                 "unread messages: 4",
@@ -201,7 +205,7 @@ mod tests {
                 "user ID: abababababababababababababababab",
                 "session address: cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
                 "connection: local (127.0.0.1:37428) not running, retrying: nothing answered",
-                "sessions on this network: not known",
+                "other machines on this network: not known",
                 "wider network: not known",
                 "trusted sessions seen online: 2",
                 "unread messages: 4",
@@ -221,11 +225,25 @@ mod tests {
             "{lines:?}"
         );
         assert!(
-            lines.contains(&"sessions on this network: not known".to_string()),
+            lines.contains(&"other machines on this network: not known".to_string()),
             "{lines:?}"
         );
         assert!(
             lines.contains(&"Nothing is waiting on you.".to_string()),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_connection_whose_label_names_its_endpoint_names_it_once() {
+        let mut overview = on();
+        overview.connection = Some(Connection {
+            label: "mesh service at 127.0.0.1:37428".to_string(),
+            ..overview.connection.unwrap()
+        });
+        let lines = render_overview(&overview);
+        assert!(
+            lines.contains(&"connection: mesh service at 127.0.0.1:37428 connected".to_string()),
             "{lines:?}"
         );
     }

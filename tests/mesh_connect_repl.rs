@@ -747,8 +747,10 @@ fn a_code_naming_this_session_is_refused() {
             !out.contains("type to filter"),
             "asked the scope first: {out}"
         );
-        assert!(out.contains(&own[..8]), "{line}: {out}");
-        assert!(out.contains("own"), "{line}: {out}");
+        assert!(
+            out.contains("This is your own invite code: the person you are inviting runs `.mesh connect` with it."),
+            "{line}: {out}"
+        );
         assert_refused_quietly(&out, &probe, None);
     }
     assert!(!trust_file(&probe).contains(&own), "{}", trust_file(&probe));
@@ -1028,23 +1030,19 @@ fn an_unheard_session_you_blocked_is_refused_without_a_lookup() {
     let looking = format!("Looking for {}", &inviter.session[..8]);
 
     for scope in ["--session", "--user", ""] {
-        let started = Instant::now();
         let out = run_until(
             &mut session,
             &format!(".mesh connect {} {scope}", inviter.code()),
             &format!("({MENU_READY}|{OUTCOME})"),
         );
         assert!(!out.contains(MENU_READY), "{scope}: asked the scope: {out}");
+        // The lookup prints its `Looking for` line before its first await, so the line's
+        // absence proves nothing waited on the relay; wall time would mostly measure pty echo.
         assert!(
             !out.contains(&looking),
             "{scope}: looked up a blocked session: {out}"
         );
         assert!(out.contains("You blocked this session"), "{scope}: {out}");
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "{scope}: the refusal waited {:?}: {out}",
-            started.elapsed()
-        );
         assert_refused_quietly(&out, &probe, Some(&inviter));
     }
     assert_eq!(

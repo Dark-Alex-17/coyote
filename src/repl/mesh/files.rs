@@ -97,10 +97,9 @@ pub(crate) async fn request_confirm(
         return Ok(None);
     };
     let valid = valid_request(args)?;
+    let who = session_who(app, &contact.runtime.trust(), &args.destination);
     Ok(Some(PendingRequest {
-        confirm: Confirm::YesNo(
-            NoticeText::default().peer(request_question(&args.destination, &valid)),
-        ),
+        confirm: Confirm::YesNo(NoticeText::default().peer(request_question(&who, &valid))),
         contact,
         valid,
         reason: args.reason.clone().unwrap_or_default(),
@@ -183,10 +182,9 @@ fn valid_request(args: &FilesRequestArgs) -> Result<ValidAccess> {
     }
 }
 
-fn request_question(destination: &str, valid: &ValidAccess) -> String {
+fn request_question(who: &Who, valid: &ValidAccess) -> String {
     format!(
-        "Ask {} for {} path(s): {}?",
-        short(destination),
+        "Ask {who} for {} path(s): {}?",
         valid.paths.len(),
         valid.paths.join(", ")
     )
@@ -444,87 +442,98 @@ pub(crate) async fn fetch_core(
             ),
         ));
     }
-    let route = match route_to(&runtime, &destination, asked, abort_signal).await {
-        Ok(route) => route,
-        Err(Unrouted::NoAnswer) => {
-            let text = format!(
-                "{}{} {FETCH_UNREACHABLE_TAIL}",
-                unreachable_head(&destination),
-                left_mesh_hint(Some(&record), SystemTime::now())
-            );
-            let lead = format!("Session {destination}");
-            let refusal = session_led(&text, &lead, "", &who, &destination);
-            return Err(refusal.unwrap_or_else(|| anyhow!(text)));
-        }
-        Err(Unrouted::Interrupted) => {
-            return Ok(path_outcome(format!(
-                "Fetch of `{shown}` interrupted; nothing was staged."
-            )));
-        }
-    };
-    out_path_text(&format!(
-        "{FETCH_PROGRESS_LEAD}{shown}{FETCH_PROGRESS_FROM}{named}{FETCH_PROGRESS_WAIT}{}{FETCH_PROGRESS_TAIL}",
-        FILE_FETCH_REQUEST_TIMEOUT.as_secs()
-    ));
-    result_follows();
-    let outcome = tokio::select! {
-        outcome = runtime.fetch_file(route, &path, if_sha256) => outcome,
-        _ = wait_user_interrupt(Some(abort_signal)) => {
-            return Ok(path_outcome(format!("Fetch of `{shown}` interrupted; nothing was staged.")));
-        }
-    };
-    let text = match outcome {
-        Ok(Fetched::Staged {
-            path: staged,
-            size,
-            sha256,
-        }) => staged_text(&shown, &named, size, &sha256, &staged),
-        Ok(Fetched::NotModified { .. }) => NoticeText::default().peer(format!(
-            "That session's copy of `{shown}` still has the sha256 you hold; nothing was fetched."
-        )),
-        Ok(Fetched::NotShared) => {
-            let reason = not_shared_reason(
-                runtime.memory(),
-                &destination,
-                &record.identity_hash,
-                &path,
-                SystemTime::now(),
-            );
-            return Err(QuotingError::wrap(not_shared_refusal(
-                &named, peer, &shown, &path, &reason,
-            )));
-        }
-        Ok(Fetched::InvalidPath { rule }) => {
-            return Err(invalid_path_refusal(peer, &shown, &rule));
-        }
-        Ok(Fetched::TooLarge { limit }) => {
-            return Err(too_large_refusal(&named, &shown, limit));
-        }
-        Err(FileShareError::NotServed) => {
-            return Err(QuotingError::wrap(not_shared_sentence(
-                &named,
-                peer,
-                &shown,
-                &path,
-                &NotSharedReason::PeerWithoutFetch,
-            )));
-        }
-        // A reply this Coyote could not read is a fragment that names the fault and
-        // nothing else; the other arms already carry a whole sentence of their own.
-        Err(
-            err @ (FileShareError::Malformed(_)
-            | FileShareError::Oversize { .. }
-            | FileShareError::Corrupt
-            | FileShareError::UnknownStatus),
-        ) => {
-            return Err(undelivered_refusal(&named, peer, &shown, &path, &err));
-        }
-        Err(FileShareError::Transport(RequestError::LinkDropped)) => {
-            return Err(fetch_link_dropped_failure(&named, &session, &shown, &path));
-        }
-        Err(err) => return Err(quoted_fetch_failure(err, &who)),
-    };
-    Ok(text_outcome(text))
+    let fetched: Result<CoreOutcome> = async {
+        let route = match route_to(&runtime, &destination, asked, abort_signal).await {
+            Ok(route) => route,
+            Err(Unrouted::NoAnswer) => {
+                let text = format!(
+                    "{}{} {FETCH_UNREACHABLE_TAIL}",
+                    unreachable_head(&destination),
+                    left_mesh_hint(Some(&record), SystemTime::now())
+                );
+                let lead = format!("Session {destination}");
+                let refusal = session_led(&text, &lead, "", &who, &destination);
+                return Err(refusal.unwrap_or_else(|| anyhow!(text)));
+            }
+            Err(Unrouted::Interrupted) => {
+                return Ok(path_outcome(format!(
+                    "Fetch of `{shown}` interrupted; nothing was staged."
+                )));
+            }
+        };
+        out_path_text(&format!(
+            "{FETCH_PROGRESS_LEAD}{shown}{FETCH_PROGRESS_FROM}{named}{FETCH_PROGRESS_WAIT}{}{FETCH_PROGRESS_TAIL}",
+            FILE_FETCH_REQUEST_TIMEOUT.as_secs()
+        ));
+        result_follows();
+        let outcome = tokio::select! {
+            outcome = runtime.fetch_file(route, &path, if_sha256) => outcome,
+            _ = wait_user_interrupt(Some(abort_signal)) => {
+                return Ok(path_outcome(format!("Fetch of `{shown}` interrupted; nothing was staged.")));
+            }
+        };
+        let text = match outcome {
+            Ok(Fetched::Staged {
+                path: staged,
+                size,
+                sha256,
+            }) => staged_text(&shown, &named, size, &sha256, &staged),
+            Ok(Fetched::NotModified { .. }) => NoticeText::default().peer(format!(
+                "That session's copy of `{shown}` still has the sha256 you hold; nothing was fetched."
+            )),
+            Ok(Fetched::NotShared) => {
+                let reason = not_shared_reason(
+                    runtime.memory(),
+                    &destination,
+                    &record.identity_hash,
+                    &path,
+                    SystemTime::now(),
+                );
+                return Err(QuotingError::wrap(not_shared_refusal(
+                    &named, peer, &shown, &path, &reason,
+                )));
+            }
+            Ok(Fetched::InvalidPath { rule }) => {
+                return Err(invalid_path_refusal(peer, &shown, &rule));
+            }
+            Ok(Fetched::TooLarge { limit }) => {
+                return Err(too_large_refusal(&named, &shown, limit));
+            }
+            Err(FileShareError::NotServed) => {
+                return Err(QuotingError::wrap(not_shared_sentence(
+                    &named,
+                    peer,
+                    &shown,
+                    &path,
+                    &NotSharedReason::PeerWithoutFetch,
+                )));
+            }
+            // A reply this Coyote could not read is a fragment that names the fault and
+            // nothing else; the other arms already carry a whole sentence of their own.
+            Err(
+                err @ (FileShareError::Malformed(_)
+                | FileShareError::Oversize { .. }
+                | FileShareError::Corrupt
+                | FileShareError::UnknownStatus),
+            ) => {
+                return Err(undelivered_refusal(&named, peer, &shown, &path, &err));
+            }
+            Err(FileShareError::Transport(RequestError::LinkDropped)) => {
+                return Err(fetch_link_dropped_failure(&named, &session, &shown, &path));
+            }
+            Err(err) => return Err(quoted_fetch_failure(err, &who)),
+        };
+        Ok(text_outcome(text))
+    }
+    .await;
+    // A failure leaves as an `Err` with no outcome to carry the warning, so it prints here.
+    // An answer clears the row, so only a fetch that got none can still find one.
+    if fetched.is_err()
+        && let Some(warning) = reply_code_waiting_warning(&runtime, &destination, &who)
+    {
+        MeshOutput.warn(warning);
+    }
+    fetched
 }
 
 /// `.mesh files fetch` typed with no session: the session is picked and the path typed,
@@ -1842,6 +1851,14 @@ async fn walk_requests(
     for record in records {
         let who = namer.who(Some(&record.peer_identity), &record.peer_destination);
         let question = access_request_question(&who, record, now);
+        // A menu on the terminal shows no help, and the listing names no paths, so the
+        // two lines that say what is asked come first. The full-screen dialog shows them
+        // in its help.
+        if !crate::tui::active() {
+            for line in request_lines(record) {
+                out_path_text(&line);
+            }
+        }
         let pick = Pick {
             group: "files",
             verb: "requests",
@@ -1861,12 +1878,23 @@ async fn walk_requests(
         };
         match choice.as_str() {
             REQUEST_GRANT_ONCE => {
-                warn_then_say_outcome(grant_request(&ctx.app, runtime, record, None, None).await?);
+                warn_then_say_outcome(
+                    grant_request(&ctx.app, runtime, record, None, None, PathsShown::Already)
+                        .await?,
+                );
             }
             REQUEST_GRANT_STANDING => {
                 let standing = Some(WriteScope::Auto);
                 warn_then_say_outcome(
-                    grant_request(&ctx.app, runtime, record, standing, None).await?,
+                    grant_request(
+                        &ctx.app,
+                        runtime,
+                        record,
+                        standing,
+                        None,
+                        PathsShown::Already,
+                    )
+                    .await?,
                 );
             }
             REQUEST_REFUSE => warn_then_say_outcome(refuse_request(&ctx.app, record).await?),
@@ -1893,13 +1921,8 @@ fn access_request_question(who: &Who, record: &InboundRecord, now: SystemTime) -
 fn request_help(ctx: &RequestContext, record: &InboundRecord) -> Result<String> {
     let (_, set) = share_set_of(&ctx.app)?;
     let share_file = ShareTarget::of(&set, WriteScope::Auto).written_to();
-    let reason = match peer_line(Some(&record.reason), ACCESS_REASON_MAX_CHARS) {
-        Some(reason) => format!("Reason: \"{reason}\""),
-        None => "No reason.".to_string(),
-    };
-    Ok([
-        format!("Paths asked for: {}.", listed_paths(&record.paths)),
-        reason,
+    let mut lines = request_lines(record).to_vec();
+    lines.extend([
         format!(
             "Grant once lets them fetch each path once in the next {} minutes.",
             DEFAULT_GRANT_TTL.as_secs() / 60
@@ -1910,8 +1933,21 @@ fn request_help(ctx: &RequestContext, record: &InboundRecord) -> Result<String> 
         ),
         "Refuse tells them no, and nothing is shared.".to_string(),
         "Skip leaves it listed; Esc stops asking.".to_string(),
-    ]
-    .join("\n"))
+    ]);
+    Ok(lines.join("\n"))
+}
+
+/// What an access request asks for: the paths, then the reason or that it gave none.
+fn request_lines(record: &InboundRecord) -> [String; 2] {
+    let reason = match peer_line(Some(&record.reason), ACCESS_REASON_MAX_CHARS) {
+        Some(reason) => format!("Reason: \"{reason}\""),
+        None => "No reason.".to_string(),
+    };
+    [paths_asked_line(&record.paths), reason]
+}
+
+fn paths_asked_line(paths: &[String]) -> String {
+    format!("Paths asked for: {}.", listed_paths(paths))
 }
 
 /// `.mesh files grant <id>`: lets the peer behind an access request read what it asked for,
@@ -1984,17 +2020,35 @@ pub(crate) async fn grant_core(
     app.mesh.sweep_expired_pending(now);
     let record = open_access_request_of(app, &args.id, now)?;
     let standing = args.standing.then_some(args.scope);
-    grant_request(app, &runtime, &record, standing, args.ttl).await
+    grant_request(
+        app,
+        &runtime,
+        &record,
+        standing,
+        args.ttl,
+        PathsShown::NotYet,
+    )
+    .await
+}
+
+/// Whether the paths of the request being granted were already shown, as the walk shows
+/// them before it asks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PathsShown {
+    Already,
+    NotYet,
 }
 
 /// What `.mesh files grant` does once the request is found: `standing` names the share
-/// file an allow rule goes to, and `ttl` bounds a one-off grant otherwise.
+/// file an allow rule goes to, and `ttl` bounds a one-off grant otherwise. A one-off
+/// grant names the paths first unless `shown` says they were named already.
 async fn grant_request(
     app: &AppState,
     runtime: &MeshRuntime,
     record: &InboundRecord,
     standing: Option<WriteScope>,
     ttl: Option<Duration>,
+    shown: PathsShown,
 ) -> Result<CoreOutcome> {
     let id = &record.id;
     refuse_unservable(app, runtime, id, record)?;
@@ -2014,10 +2068,9 @@ async fn grant_request(
             }
         }
         None => {
-            out_path_text(&format!(
-                "Paths asked for: {}.",
-                listed_paths(&record.paths)
-            ));
+            if shown == PathsShown::NotYet {
+                out_path_text(&paths_asked_line(&record.paths));
+            }
             GrantKind::OneOff { ttl }
         }
     };

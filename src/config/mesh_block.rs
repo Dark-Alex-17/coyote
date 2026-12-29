@@ -70,6 +70,16 @@ pub(crate) fn write(path: &Path, original: &str, block: &serde_json::Value) -> R
     Ok(config.mesh)
 }
 
+/// Refuses a `mesh:` mapping laid out in a way [`rewrite`] cannot replace, with the
+/// refusal [`write`] would give, so a caller can refuse before asking anything.
+pub(crate) fn check_editable(text: &str) -> Result<()> {
+    let doc = config_edit::parse(text)?;
+    if let Some(Value::Mapping(_)) = doc.as_value().get(MESH_FIELD) {
+        block_span(&doc)?;
+    }
+    Ok(())
+}
+
 /// The byte range of the `mesh:` mapping's content and the column it starts
 /// at. `set_value` is not used for this replacement because it drops a
 /// comment line that follows the block.
@@ -292,6 +302,18 @@ clients:
             "the `mesh:` block in config.yaml is written as a flow mapping `{...}`; \
              rewrite it as an indented block and try again"
         );
+    }
+
+    #[test]
+    fn the_editable_check_refuses_what_a_write_would_refuse_and_nothing_else() {
+        let flow = "save: true\nmesh: {enabled: true}\n";
+        assert_eq!(
+            check_editable(flow).unwrap_err().to_string(),
+            rewrite(flow, &new_block()).unwrap_err().to_string()
+        );
+        for src in ["save: true\nmesh:\n  enabled: true\n", "save: true\n"] {
+            check_editable(src).unwrap_or_else(|err| panic!("{src:?}: {err}"));
+        }
     }
 
     #[test]

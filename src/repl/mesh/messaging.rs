@@ -1,5 +1,6 @@
 use super::*;
 use crate::config::AppState;
+use crate::mesh::doctor::reply_code_waiting_tail;
 use crate::mesh::message::{HumanView, InboxEntry};
 use crate::utils::create_abort_signal;
 use futures_util::FutureExt;
@@ -1635,6 +1636,23 @@ pub(crate) async fn prepare_message(
     Ok(Some((confirm, message)))
 }
 
+/// The warning for a send or a failed fetch to the session at `destination`, named `name`,
+/// while it still holds this session's reply code and so cannot hear it; `None` with no
+/// reply code waiting. A send reads it before it goes, as an answer from the session
+/// clears it.
+pub(super) fn reply_code_waiting_warning(
+    runtime: &MeshRuntime,
+    destination: &str,
+    name: &str,
+) -> Option<NoticeText> {
+    runtime.pending_connect(destination)?;
+    Some(
+        NoticeText::default()
+            .peer(with_hash(name, destination))
+            .frame(reply_code_waiting_tail()),
+    )
+}
+
 pub(crate) async fn message_core(
     cx: &CoreCx<'_>,
     message: MessageToSend<'_>,
@@ -1661,6 +1679,9 @@ pub(crate) async fn message_core(
     )?;
     let who = runtime.who_at(destination);
     let name = who.to_string();
+    let warnings = reply_code_waiting_warning(&runtime, destination, &name)
+        .into_iter()
+        .collect();
     let (sent, ()) = cx
         .app
         .mesh
@@ -1685,13 +1706,10 @@ pub(crate) async fn message_core(
         Ok(outcome) => outcome,
         Err(err) => return Err(message_send_failure(err, &name, destination, target)),
     };
-    Ok(core_text(sent_line(
-        &outcome,
-        destination,
-        &name,
-        &who.user,
-        SystemTime::now(),
-    )))
+    Ok(CoreOutcome {
+        text: sent_line(&outcome, destination, &name, &who.user, SystemTime::now()),
+        warnings,
+    })
 }
 
 /// The line `.mesh messaging send` ends with: where the message went, or, for a peer that had

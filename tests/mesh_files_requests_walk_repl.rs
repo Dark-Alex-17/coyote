@@ -171,9 +171,21 @@ impl Node {
     fn run(&mut self, line: &str, secs: u64) -> String {
         let prompt = self.prompt();
         self.run_until(line, secs, |text| {
-            text.find(line)
+            // The editor redraws the line on every keystroke, so only the last copy is the
+            // submitted one.
+            text.rfind(line)
                 .is_some_and(|at| text[at + line.len()..].contains(&prompt))
         })
+    }
+
+    /// This session's full address, as `.mesh` shows it.
+    fn address(&mut self) -> String {
+        let overview = self.run(".mesh", 10);
+        let line = overview
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("session address: "))
+            .unwrap_or_else(|| panic!("no session address: {overview}"));
+        line.trim().to_string()
     }
 
     fn pick(&mut self, downs: usize) {
@@ -227,22 +239,20 @@ fn pair() -> (Relay, Node, Node) {
     let relay = relay();
     let mut owner = Node::start("alice", relay.port);
     let mut asker = Node::start("bob", relay.port);
-    let (owner_addr, asker_addr) = (owner.addr8.clone(), asker.addr8.clone());
+    let (owner_addr, asker_addr) = (owner.address(), asker.address());
     for (from, to) in [(&mut owner, asker_addr), (&mut asker, owner_addr)] {
-        let mut people = String::new();
-        for _ in 0..20 {
-            people = from.run(".mesh people list", 10);
-            if people.contains(&to) {
+        // A node that joined after the relay's last announce rebroadcast does not hear the
+        // other one for an hour; trusting by full address sends a path request instead,
+        // which the relay answers from its table.
+        let mut trusted = String::new();
+        for _ in 0..6 {
+            trusted = from.run(&format!(".mesh access trust session {to} --yes"), 30);
+            if trusted.contains("Trusted ") {
                 break;
             }
+            assert!(trusted.contains("did not answer within"), "{trusted}");
             thread::sleep(Duration::from_secs(2));
         }
-        assert!(
-            people.contains(&to),
-            "{} never heard {to}: {people}",
-            from.name
-        );
-        let trusted = from.run(&format!(".mesh access trust session {to} --yes"), 20);
         assert!(trusted.contains("Trusted "), "{trusted}");
     }
     // The project the owner shares from.
@@ -315,6 +325,14 @@ fn once_standing_and_refuse_decide_in_place_with_their_share_file_effects() {
         .unwrap_or_else(|| panic!("no question: {walk}"));
     let question = &walk[question_at..];
     assert!(question.contains("for 1 path ("), "{question}");
+    let before_menu = &walk[..question_at];
+    let paths_at = before_menu
+        .find("Paths asked for: `src/once.rs`.")
+        .unwrap_or_else(|| panic!("the paths are not shown before the menu: {walk}"));
+    let reason_at = before_menu
+        .find("Reason: \"need it\"")
+        .unwrap_or_else(|| panic!("the reason is not shown before the menu: {walk}"));
+    assert!(paths_at < reason_at, "{walk}");
     for option in OPTIONS {
         assert!(
             question.contains(option),
@@ -325,6 +343,10 @@ fn once_standing_and_refuse_decide_in_place_with_their_share_file_effects() {
     let asker_user8 = question["Access request from ".len()..][..8].to_string();
     owner.pick(0);
     let decided = owner.settle(30);
+    assert!(
+        !decided.contains("Paths asked for:"),
+        "the paths are shown again after Grant: {decided}"
+    );
     assert!(
         decided.contains(&format!("Granted {id}: 1 path for {}", asker.addr8))
             && decided.contains("each fetchable once"),
@@ -449,6 +471,91 @@ fn skip_then_esc_keep_every_request_and_decide_nothing() {
         "{heard}"
     );
     assert!(owner.shares().is_empty(), "{:?}", owner.shares());
+
+    owner.exit();
+    asker.exit();
+}
+
+/// The request verb confirms naming the session `<user> / <session>` and the paths, and
+/// a decline sends nothing. The owner's listing quotes each request's reason and never
+/// its paths; the walk prints `Reason: "<reason>"` or `No reason.` before each question.
+#[test]
+fn the_listing_quotes_the_reason_and_the_walk_says_no_reason_before_asking() {
+    let (_relay, mut owner, mut asker) = pair();
+
+    let confirm = asker.run_until(
+        &format!(".mesh files request {} src/skip.rs", owner.addr8),
+        30,
+        |t| t.contains("path(s): src/skip.rs?"),
+    );
+    let question = confirm
+        .lines()
+        .rev()
+        .find(|l| l.contains("Ask "))
+        .unwrap_or_else(|| panic!("no confirm question: {confirm}"));
+    let named = question.split_once("Ask ").and_then(|(_, rest)| {
+        rest.strip_suffix(" for 1 path(s): src/skip.rs?")
+            .or_else(|| rest.split(" for 1 path(s): src/skip.rs?").next())
+    });
+    let who = named.unwrap_or_else(|| panic!("{question}"));
+    assert!(
+        who.contains(" / ") && who != owner.addr8,
+        "the question does not name <user> / <session>: {question}"
+    );
+    asker.session.send("n\r").unwrap();
+    let declined = asker.settle(5);
+    assert!(declined.contains("Nothing was sent."), "{declined}");
+
+    let with_reason = ask(&mut asker, &owner, "src/skip.rs");
+    filed(&mut owner, &with_reason);
+    let out = asker.run(
+        &format!(".mesh files request {} src/esc.rs --yes", owner.addr8),
+        60,
+    );
+    let without_reason = out
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("request ") && line.contains(": pending"))
+        .unwrap_or_else(|| panic!("the request was not filed: {out}"))
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .to_string();
+    filed(&mut owner, &without_reason);
+
+    let walk = open_walk(&mut owner);
+    let listing_end = walk
+        .find("`.mesh files help` says")
+        .unwrap_or_else(|| panic!("no listing footer: {walk}"));
+    let listing = &walk[..listing_end];
+    assert!(listing.contains("Access requests (2)"), "{walk}");
+    assert!(
+        listing.lines().any(|l| l.trim() == "\"need it\""),
+        "the listing does not quote the reason: {listing}"
+    );
+    assert!(
+        !listing.contains("src/skip.rs") && !listing.contains("src/esc.rs"),
+        "the listing shows the paths: {listing}"
+    );
+    owner.pick(3);
+    let next = read_until(&mut owner.session, 30, |t| t.contains(MENU_READY));
+    let both = format!("{walk}\n{next}");
+    let before_menus: String = [&walk[..], &next[..]]
+        .iter()
+        .map(|chunk| chunk.split(MENU_READY).next().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        before_menus.contains("Reason: \"need it\"") && before_menus.contains("No reason."),
+        "the walk does not give each reason before its question: {both}"
+    );
+    assert!(
+        before_menus.contains("Paths asked for: `src/skip.rs`.")
+            && before_menus.contains("Paths asked for: `src/esc.rs`."),
+        "the walk does not give each request's paths before its question: {both}"
+    );
+    owner.session.send("\x1b").unwrap();
+    owner.settle(5);
 
     owner.exit();
     asker.exit();

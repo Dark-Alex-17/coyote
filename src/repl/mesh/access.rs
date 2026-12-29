@@ -1,6 +1,6 @@
 use super::*;
 use crate::mesh::connects::{CONNECT_RECORD_VERSION, ConnectRecord, ConnectStore};
-use crate::mesh::invite::{self, ConnectTrust, InviteCode};
+use crate::mesh::invite::{self, ConnectTrust, InviteCode, OWN_INVITE_CODE};
 use crate::mesh::invites::InviteScope;
 
 use crate::config::AppState;
@@ -519,7 +519,9 @@ pub(super) async fn connect(
     let invite = InviteCode::decode(&code)?;
     let runtime = live(ctx)?;
     let destination = hex_lower(invite.session_address());
-    refuse_own_session(&runtime, &destination)?;
+    if runtime.is_own_destination(&destination) {
+        bail!(OWN_INVITE_CODE);
+    }
     let store = trust_store(&ctx.app)?;
     if session_blocked(&store, &destination) {
         let who = session_who(&ctx.app, &store, &destination);
@@ -1907,8 +1909,9 @@ fn superseded_line(old: &BindingConflict, identity_grants_all: bool) -> String {
     )
 }
 
-/// The cached requests to be trusted, each row naming the session `<user> / <session>`
-/// with the hashes last, then one line per user whose requests the rate limit dropped
+/// The cached requests to be trusted, one row per session as the walk asks about them,
+/// showing its newest request and naming the session `<user> / <session>` with the
+/// hashes last, then one line per user whose requests the rate limit dropped
 /// within the last refill interval; a user whose every request was dropped is listed
 /// under the empty-list sentence rather than hidden by it. The gate remembers at most
 /// `KNOCK_DROPS_REMEMBERED` drops per user, so a count at that cap reads `N+`. Each
@@ -1928,8 +1931,9 @@ pub(super) fn render_knocks(
             "No requests to be trusted. A session that asks you to trust it appears here.",
         ));
     } else {
+        let sessions = knock_sessions(records);
         let mut table = mesh_table(&KNOCKS_TABLE_HEADER);
-        for knock in records {
+        for (knock, _) in &sessions {
             let age = knock
                 .received_at
                 .time()
@@ -1950,7 +1954,7 @@ pub(super) fn render_knocks(
         lines.push(NoticeText::default().peer(table.to_string()));
         lines.push(NoticeText::from(format!(
             "{}. Names and intros are those sessions' own text; .mesh access trust session <who> trusts one.",
-            plural(records.len(), "request", "requests")
+            plural(sessions.len(), "request", "requests")
         )));
     }
     for drop in dropped {

@@ -17,12 +17,14 @@ pub(super) async fn doctor(ctx: &RequestContext, rest: Option<&str>) -> Result<(
     let runtime = ctx.app.mesh.get();
     // With the mesh off no session can be checked, and its own report says how to join.
     let (Some(runtime), Some(who)) = (runtime.as_deref(), who) else {
-        let enabled = ctx.mesh_enabled_in_config && ctx.app.config.mesh.enabled;
         let wider = match runtime {
             Some(_) => Some(network::wider_network_now(&ctx.app.config.mesh.rnsd).await),
             None => None,
         };
-        let report = diagnose(&local_facts(runtime.as_deref(), enabled, wider).await);
+        // The config file decides whether the mesh is set to start, even after `.mesh off`
+        // turned it off for this session.
+        let report =
+            diagnose(&local_facts(runtime.as_deref(), ctx.mesh_enabled_in_config, wider).await);
         MeshOutput.say(render_report(
             NoticeText::from(LOCAL_HEADING),
             &report,

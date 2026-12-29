@@ -13816,8 +13816,8 @@ mod mesh_docs {
         let repl = production_source("src/repl/mesh.rs");
         let lan_count = production_source("src/mesh/lan_count.rs");
         for literal in [
-            "\"sessions on this network: 1\"",
-            "\"sessions on this network: {hosts}\"",
+            "\"other machines on this network: 1\"",
+            "\"other machines on this network: {hosts}\"",
         ] {
             assert!(
                 repl.contains(literal),
@@ -13855,7 +13855,7 @@ mod mesh_docs {
         for needle in [
             "`/etc/reticulum`, then `~/.config/reticulum`, then `~/.reticulum`",
             "its `rpc_key` or the key the mesh service derives from its own key file",
-            "`.mesh status` shows it as `sessions on this network: N`",
+            "`.mesh status` shows it as `other machines on this network: N`",
             "Coyote never raises this on its own: a session doing its own work alone sees nothing.",
             "`.mesh people list` with nobody in it or a name that resolves to nobody",
             "when it knows other sessions, that is any row in its table of sessions seen within the last three hourly heartbeats",
@@ -13872,8 +13872,7 @@ mod mesh_docs {
             );
         }
         let status = folded_section(&read(wiki.join("Mesh-Commands.md")), "### `.mesh status`");
-        let needle =
-            "one more line follows, `sessions on this network: N` (`sessions on this network: 1`)";
+        let needle = "one more line follows, `other machines on this network: N` (`other machines on this network: 1`)";
         assert!(
             status.contains(needle),
             "Mesh-Commands.md's `.mesh status` section does not say {needle:?}"

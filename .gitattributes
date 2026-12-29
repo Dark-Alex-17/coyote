@@ -78,12 +78,14 @@ tests/mesh_envoy_prune_repl.rs comment-hygiene
 tests/mesh_files_requests_walk_repl.rs comment-hygiene
 tests/mesh_first_run_repl.rs comment-hygiene
 tests/mesh_invite_repl.rs comment-hygiene
+tests/mesh_live_pass_fixes_repl.rs comment-hygiene
 tests/mesh_network_find_repl.rs comment-hygiene
 tests/mesh_network_list_repl.rs comment-hygiene
 tests/mesh_overview_repl.rs comment-hygiene
 tests/mesh_relay_script.rs comment-hygiene
 tests/mesh_relay_task.rs comment-hygiene
 tests/mesh_relay_windows_probe.rs comment-hygiene
+tests/mesh_send_reply_code_repl.rs comment-hygiene
 tests/mesh_setup_repl.rs comment-hygiene
 tests/mesh_who_picker_messaging_repl.rs comment-hygiene
 tests/mesh_who_picker_repl.rs comment-hygiene
