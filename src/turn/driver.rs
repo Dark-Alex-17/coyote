@@ -436,6 +436,10 @@ impl TurnDriver<'_> {
 
         let mut input = input;
         loop {
+            // Every request of the turn passes here: its first, each tool round's, and
+            // the inputs a checkpoint or the guardrail make afresh.
+            ctx.apply_steering(&mut input);
+            ctx.apply_envoy_note(&mut input);
             let (output, tool_results) = (self.runner)(&input, ctx, abort_signal.clone()).await?;
             ctx.commit_steer_handoffs(&input);
             ctx.after_chat_completion(app.as_ref(), &input, &output, &tool_results)?;
@@ -2082,5 +2086,250 @@ mod tests {
             .tool_results;
         let notifications = &results.last().unwrap().output["system_notifications"];
         assert_eq!(notifications[0]["text"], probe);
+    }
+
+    /// A headless turn on a top-level one-shot context over a live node that a
+    /// trusted peer, granted steering, may steer.
+    #[cfg(unix)]
+    mod steering {
+        use super::*;
+        use crate::config::publish_mesh_snapshot;
+        use crate::mesh::MeshSlot;
+        use crate::mesh::Rfc3339;
+        use crate::mesh::message::Disposition;
+        use crate::mesh::pending::{InboundRecord, SteerProposal};
+        use crate::mesh::snapshot::TurnState;
+        use crate::mesh::steering::{SteerHandle, answer};
+        use crate::mesh::test_support::envoy_model::function_calling_model;
+        use crate::mesh::test_support::{PeerStub, StartedRuntime, started_runtime_on_with};
+        use crate::mesh::trust::TrustOptions;
+        use crate::testing::AtomicFlagGuard;
+        use crate::utils::{ACP_SERVER, HEADLESS};
+        use rns_transport::iface::tcp_server::TcpServer;
+        use std::time::SystemTime;
+
+        struct HeadlessSteering {
+            ctx: RequestContext,
+            peer: PeerStub,
+            started: StartedRuntime,
+        }
+
+        impl HeadlessSteering {
+            async fn start(tag: &str) -> Self {
+                let peer =
+                    PeerStub::listen(&format!("{tag}-peer"), TcpServer::DEFAULT_CLIENT_MTU).await;
+                let started = started_runtime_on_with(tag, peer.port(), |config| {
+                    config.steering.enabled = true;
+                })
+                .await;
+                let runtime = started.runtime.clone();
+                let mut ctx = silent_ctx();
+                ctx.model = function_calling_model();
+                ctx.tool_scope.functions.append_mesh_functions();
+                ctx.app.mesh.install(runtime.clone()).unwrap();
+                peer.trust(&runtime.current_destination_hash(), runtime.fingerprint());
+                peer.announce(Some("Peer")).await;
+                let to = peer.destination_hex();
+                peer.wait_to_be_filed(&runtime.peers(), &to).await;
+                runtime
+                    .trust()
+                    .trust_destination(
+                        ctx.app.mesh.as_ref(),
+                        &to,
+                        TrustOptions::default(),
+                        SystemTime::now(),
+                    )
+                    .unwrap();
+                peer.wait_until_reachable(&runtime).await;
+                runtime
+                    .trust()
+                    .grant_steering(&peer.identity_hex(), None, SystemTime::now())
+                    .unwrap();
+                publish_mesh_snapshot(&ctx, TurnState::idle_now());
+                Self { ctx, peer, started }
+            }
+
+            fn filer(&self) -> SteerFiler {
+                SteerFiler {
+                    identity: self.peer.identity_hex(),
+                    destination: self.peer.destination_hex(),
+                }
+            }
+
+            async fn stop(self) {
+                assert!(self.ctx.app.mesh.stop().await.unwrap());
+                self.peer.stop().await;
+                self.started.relay_handle.abort();
+            }
+        }
+
+        /// Files steers from the peer, from inside a runner that only has the context.
+        #[derive(Clone)]
+        struct SteerFiler {
+            identity: String,
+            destination: String,
+        }
+
+        impl SteerFiler {
+            fn handle(&self, id: &str) -> SteerHandle {
+                SteerHandle::mint(&self.identity, &self.destination, id).unwrap()
+            }
+
+            fn file(&self, mesh: &MeshSlot, id: &str, content: &str) {
+                let now = SystemTime::now();
+                let record = InboundRecord {
+                    received_at: Rfc3339::at(now),
+                    ..InboundRecord::steer_fixture(&self.identity, &self.destination, id)
+                        .with_proposal(SteerProposal {
+                            title: Some(format!("Title of {id}")),
+                            content: content.to_string(),
+                            fields: None,
+                            parts: Vec::new(),
+                            files_withheld: 0,
+                        })
+                };
+                mesh.inbound_store().unwrap().upsert(record, now).unwrap();
+            }
+        }
+
+        /// The steer entries on the newest tool round's notifications.
+        fn delivered_steers(input: &Input) -> Vec<String> {
+            let output = &last_result(input).output;
+            output["system_notifications"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|note| note["event"] == "steer")
+                .map(|note| note["text"].as_str().unwrap().to_string())
+                .collect()
+        }
+
+        async fn drive_headless(
+            ctx: &mut RequestContext,
+            runner: &mut CompletionRunner<'_>,
+        ) -> TurnOutcome {
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                drive(ctx, TurnMode::Headless, "hi", runner),
+            )
+            .await
+            .expect("the headless turn did not finish within 10s")
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_steer_filed_mid_turn_is_handed_at_the_next_round_and_answered() {
+            let mut session = HeadlessSteering::start("driver-headless-steer").await;
+            let filer = session.filer();
+            let handle = filer.handle("s1");
+            let answered = handle.clone();
+            let tool = answer::declaration().name;
+            let calls = Arc::new(AtomicUsize::new(0));
+            let seen = Arc::clone(&calls);
+            let mut runner = completion_runner(move |input, ctx, _abort| {
+                match seen.fetch_add(1, Ordering::SeqCst) + 1 {
+                    1 => {
+                        filer.file(&ctx.app.mesh, "s1", "headless-steer-probe");
+                        tool_round(ctx, "")
+                    }
+                    2 => {
+                        assert!(input.declared_function_names().contains(&tool));
+                        let steers = delivered_steers(input);
+                        assert_eq!(steers.len(), 1, "{steers:?}");
+                        assert!(steers[0].contains("headless-steer-probe"), "{}", steers[0]);
+                        let call = ToolCall::new(
+                            tool.clone(),
+                            json!({"steer": answered.to_string(), "answer": "yes"}),
+                            Some("id-2".to_string()),
+                        );
+                        boxed_completion(async move {
+                            let results = eval_tool_calls(ctx, vec![call]).await?;
+                            assert_eq!(results[0].output["status"], "replied", "{:?}", results[0]);
+                            Ok((String::new(), results))
+                        })
+                    }
+                    _ => boxed_completion(async { Ok(("done".to_string(), vec![])) }),
+                }
+            });
+
+            let outcome = drive_headless(&mut session.ctx, &mut runner).await;
+
+            assert_eq!(outcome, TurnOutcome::Completed);
+            assert_eq!(calls.load(Ordering::SeqCst), 3);
+            assert!(session.ctx.steers_handed.lock().contains(&handle));
+            let replies: Vec<_> = session
+                .peer
+                .seen()
+                .into_iter()
+                .filter(|body| body.in_reply_to.as_deref() == Some("s1"))
+                .collect();
+            assert_eq!(replies.len(), 1, "{replies:?}");
+            assert_eq!(replies[0].disposition, Some(Disposition::Answered));
+            session.stop().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_steer_filed_after_the_last_request_stays_open_and_unhanded() {
+            let mut session = HeadlessSteering::start("driver-headless-late-steer").await;
+            let filer = session.filer();
+            let handle = filer.handle("s1");
+            let calls = Arc::new(AtomicUsize::new(0));
+            let seen = Arc::clone(&calls);
+            let mut runner = completion_runner(move |_input, ctx, _abort| {
+                seen.fetch_add(1, Ordering::SeqCst);
+                filer.file(&ctx.app.mesh, "s1", "late-steer-probe");
+                boxed_completion(async { Ok(("done".to_string(), vec![])) })
+            });
+
+            let outcome = drive_headless(&mut session.ctx, &mut runner).await;
+
+            assert_eq!(outcome, TurnOutcome::Completed);
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            let unhanded: Vec<SteerHandle> = session
+                .ctx
+                .unhanded_steers(SystemTime::now())
+                .into_iter()
+                .map(|steer| steer.handle)
+                .collect();
+            assert_eq!(unhanded, vec![handle.clone()]);
+            assert!(!session.ctx.steers_handed.lock().contains(&handle));
+            session.stop().await;
+        }
+
+        /// Runs a two-round headless turn on `session` that files a steer under `id`
+        /// in its first round, and returns the steer text the second request carried.
+        async fn handed_mid_turn(session: &mut HeadlessSteering, id: &'static str) -> String {
+            let filer = session.filer();
+            let carried = Arc::new(Mutex::new(Vec::new()));
+            let kept = Arc::clone(&carried);
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut runner = completion_runner(move |input, ctx, _abort| {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    filer.file(&ctx.app.mesh, id, &format!("{id}-probe"));
+                    return tool_round(ctx, "");
+                }
+                *kept.lock() = delivered_steers(input);
+                boxed_completion(async { Ok(("done".to_string(), vec![])) })
+            });
+
+            drive_headless(&mut session.ctx, &mut runner).await;
+
+            let steers = carried.lock().clone();
+            assert_eq!(steers.len(), 1, "{steers:?}");
+            assert!(steers[0].contains(&format!("{id}-probe")), "{}", steers[0]);
+            steers[0].clone()
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn a_steer_handed_in_a_one_shot_run_never_names_the_user_tools() {
+            let _acp = AtomicFlagGuard::set(&ACP_SERVER, false);
+            let mut session = HeadlessSteering::start("driver-headless-user-tools").await;
+            for (headless, id) in [(false, "s1"), (true, "s2")] {
+                let _headless = AtomicFlagGuard::set(&HEADLESS, headless);
+                let text = handed_mid_turn(&mut session, id).await;
+                assert!(!text.contains("user__"), "headless {headless}: {text}");
+            }
+            session.stop().await;
+        }
     }
 }

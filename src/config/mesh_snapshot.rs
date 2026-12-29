@@ -34,7 +34,7 @@ impl RequestContext {
             steering: SteeringView {
                 switch_on: self.steering_switch(),
                 capable: self.steering_capable(),
-                autonomous: self.autonomous_turns().0,
+                autonomous: self.runs_autonomous_turns(),
                 session_exclusions: self.session_exclusions(),
             },
             captured_at: SystemTime::now(),
@@ -54,18 +54,16 @@ impl RequestContext {
             && (!self.macro_flag || self.macro_non_isolated)
     }
 
-    /// Whether a steer could be handed to this session's model: an interactive top-level
-    /// session whose model calls functions and whose active catalogue declares the mesh
-    /// tools. ACP and headless runs, envoy runs and children are never capable.
+    /// Whether a steer could be handed to this session's model: a top-level session of
+    /// any mode whose model calls functions and whose active catalogue declares the mesh
+    /// tools. Only a join declares those, so this holds only while the session's node is
+    /// up. Envoy runs and children are never capable.
     pub(crate) fn steering_capable(&self) -> bool {
         let functions = match self.agent.as_ref() {
             Some(agent) => agent.functions(),
             None => &self.tool_scope.functions,
         };
-        self.working_mode.is_repl()
-            && self.owns_mesh_session()
-            && self.model_can_steer()
-            && functions.has_mesh_functions()
+        self.owns_mesh_session() && self.model_can_steer() && functions.has_mesh_functions()
     }
 
     /// The model half of `steering_capable`: function calling is on and the current model
@@ -290,12 +288,11 @@ mod tests {
     #[test]
     fn steering_capable_needs_every_condition() {
         assert!(capable_ctx(WorkingMode::Repl).steering_capable());
+        // A headless or ACP run is a top-level session too.
+        assert!(capable_ctx(WorkingMode::Cmd).steering_capable());
 
         type Change = fn(&mut RequestContext);
-        let cases: [(&str, Change); 7] = [
-            ("a headless or ACP run", |ctx| {
-                ctx.working_mode = WorkingMode::Cmd
-            }),
+        let cases: [(&str, Change); 6] = [
             ("an envoy run", |ctx| {
                 ctx.current_depth = 1;
                 ctx.self_agent_id = Some("envoy-1".into());
@@ -323,10 +320,19 @@ mod tests {
     }
 
     #[test]
-    fn a_cmd_mode_context_publishes_steering_incapable() {
-        let ctx = capable_ctx(WorkingMode::Cmd);
+    fn a_top_level_cmd_context_with_mesh_tools_publishes_capable_but_not_autonomous() {
+        let mut ctx = capable_ctx(WorkingMode::Cmd);
+        ctx.update_app_config(|app| app.mesh.steering.autonomous_turns = true);
         publish_mesh_snapshot(&ctx, TurnState::idle_now());
-        assert!(!ctx.app.mesh.snapshot().unwrap().steering.capable);
+        let snap = ctx.app.mesh.snapshot().unwrap();
+        assert!(snap.steering.capable);
+        assert!(!snap.steering.autonomous);
+
+        ctx.working_mode = WorkingMode::Repl;
+        publish_mesh_snapshot(&ctx, TurnState::idle_now());
+        let snap = ctx.app.mesh.snapshot().unwrap();
+        assert!(snap.steering.capable);
+        assert!(snap.steering.autonomous);
     }
 
     #[test]
