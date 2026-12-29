@@ -36,7 +36,7 @@ fn render_overview(overview: &Overview) -> Vec<String> {
                 }
             }
             if let Some(connection) = &overview.connection {
-                lines.push(if connection.label == connection.endpoint {
+                lines.push(if connection.label.contains(&connection.endpoint) {
                     format!("connection: {} {}", connection.label, connection.state)
                 } else {
                     format!(
@@ -235,15 +235,15 @@ mod tests {
     }
 
     #[test]
-    fn a_connection_labelled_by_its_endpoint_names_it_once() {
+    fn a_connection_whose_label_names_its_endpoint_names_it_once() {
         let mut overview = on();
         overview.connection = Some(Connection {
-            label: "127.0.0.1:37428".to_string(),
+            label: "mesh service at 127.0.0.1:37428".to_string(),
             ..overview.connection.unwrap()
         });
         let lines = render_overview(&overview);
         assert!(
-            lines.contains(&"connection: 127.0.0.1:37428 connected".to_string()),
+            lines.contains(&"connection: mesh service at 127.0.0.1:37428 connected".to_string()),
             "{lines:?}"
         );
     }
