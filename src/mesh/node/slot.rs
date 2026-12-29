@@ -1749,6 +1749,11 @@ impl MeshSlot {
                 let answered = self.correlations.answer(id, reply);
                 if let Some(outcome) = answered {
                     message.thread = thread;
+                    if outcome == Answered::TaskResult
+                        && message.disposition() == Disposition::Refused
+                    {
+                        message.retry_after = None;
+                    }
                     if !matches!(outcome, Answered::Escalated | Answered::Accepted)
                         && let Some(runtime) = self.get()
                     {

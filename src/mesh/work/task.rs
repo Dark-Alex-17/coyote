@@ -473,7 +473,8 @@ impl TerminalOutcome {
     }
 
     /// The refusal the reply tells the peer, `None` for an answer or a failure. A plain
-    /// refusal has no wait that cures it, so its wait is the capacity one.
+    /// refusal has no wait that cures it: it carries the capacity wait for local callers,
+    /// and `refusal_reply` leaves any wait off its reply.
     pub(crate) fn peer_refusal(&self) -> Option<PeerRefusal> {
         match *self {
             Self::Answered {} | Self::Failed(_) => None,
