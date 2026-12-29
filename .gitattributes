@@ -78,6 +78,7 @@ tests/mesh_envoy_prune_repl.rs comment-hygiene
 tests/mesh_files_requests_walk_repl.rs comment-hygiene
 tests/mesh_first_run_repl.rs comment-hygiene
 tests/mesh_invite_repl.rs comment-hygiene
+tests/mesh_live_pass_fixes_repl.rs comment-hygiene
 tests/mesh_network_find_repl.rs comment-hygiene
 tests/mesh_network_list_repl.rs comment-hygiene
 tests/mesh_overview_repl.rs comment-hygiene

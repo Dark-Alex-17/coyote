@@ -475,3 +475,88 @@ fn skip_then_esc_keep_every_request_and_decide_nothing() {
     owner.exit();
     asker.exit();
 }
+
+/// The request verb confirms naming the session `<user> / <session>` and the paths, and
+/// a decline sends nothing. The owner's listing quotes each request's reason and never
+/// its paths; the walk prints `Reason: "<reason>"` or `No reason.` before each question.
+#[test]
+fn the_listing_quotes_the_reason_and_the_walk_says_no_reason_before_asking() {
+    let (_relay, mut owner, mut asker) = pair();
+
+    let confirm = asker.run_until(
+        &format!(".mesh files request {} src/skip.rs", owner.addr8),
+        30,
+        |t| t.contains("path(s): src/skip.rs?"),
+    );
+    let question = confirm
+        .lines()
+        .rev()
+        .find(|l| l.contains("Ask "))
+        .unwrap_or_else(|| panic!("no confirm question: {confirm}"));
+    let named = question.split_once("Ask ").and_then(|(_, rest)| {
+        rest.strip_suffix(" for 1 path(s): src/skip.rs?")
+            .or_else(|| rest.split(" for 1 path(s): src/skip.rs?").next())
+    });
+    let who = named.unwrap_or_else(|| panic!("{question}"));
+    assert!(
+        who.contains(" / ") && who != owner.addr8,
+        "the question does not name <user> / <session>: {question}"
+    );
+    asker.session.send("n\r").unwrap();
+    let declined = asker.settle(5);
+    assert!(declined.contains("Nothing was sent."), "{declined}");
+
+    let with_reason = ask(&mut asker, &owner, "src/skip.rs");
+    filed(&mut owner, &with_reason);
+    let out = asker.run(
+        &format!(".mesh files request {} src/esc.rs --yes", owner.addr8),
+        60,
+    );
+    let without_reason = out
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("request ") && line.contains(": pending"))
+        .unwrap_or_else(|| panic!("the request was not filed: {out}"))
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .to_string();
+    filed(&mut owner, &without_reason);
+
+    let walk = open_walk(&mut owner);
+    let listing_end = walk
+        .find("`.mesh files help` says")
+        .unwrap_or_else(|| panic!("no listing footer: {walk}"));
+    let listing = &walk[..listing_end];
+    assert!(listing.contains("Access requests (2)"), "{walk}");
+    assert!(
+        listing.lines().any(|l| l.trim() == "\"need it\""),
+        "the listing does not quote the reason: {listing}"
+    );
+    assert!(
+        !listing.contains("src/skip.rs") && !listing.contains("src/esc.rs"),
+        "the listing shows the paths: {listing}"
+    );
+    owner.pick(3);
+    let next = read_until(&mut owner.session, 30, |t| t.contains(MENU_READY));
+    let both = format!("{walk}\n{next}");
+    let before_menus: String = [&walk[..], &next[..]]
+        .iter()
+        .map(|chunk| chunk.split(MENU_READY).next().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        before_menus.contains("Reason: \"need it\"") && before_menus.contains("No reason."),
+        "the walk does not give each reason before its question: {both}"
+    );
+    assert!(
+        before_menus.contains("Paths asked for: `src/skip.rs`.")
+            && before_menus.contains("Paths asked for: `src/esc.rs`."),
+        "the walk does not give each request's paths before its question: {both}"
+    );
+    owner.session.send("\x1b").unwrap();
+    owner.settle(5);
+
+    owner.exit();
+    asker.exit();
+}
