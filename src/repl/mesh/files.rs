@@ -471,6 +471,13 @@ pub(crate) async fn fetch_core(
             return Ok(path_outcome(format!("Fetch of `{shown}` interrupted; nothing was staged.")));
         }
     };
+    // Any answer proves the session heard this one, so only a fetch that failed warns. A
+    // failure leaves as an `Err` with no outcome to carry the warning, so it prints here.
+    if outcome.is_err()
+        && let Some(warning) = reply_code_waiting_warning(&runtime, &destination, &who)
+    {
+        MeshOutput.warn(warning);
+    }
     let text = match outcome {
         Ok(Fetched::Staged {
             path: staged,

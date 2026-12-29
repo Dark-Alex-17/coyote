@@ -28842,10 +28842,10 @@ mod tests {
             }
 
             /// `out` without the one progress line a link that failed over its held path adds
-            /// between the result's blank line and the result; the send still happened once,
-            /// which `heard()` checks.
-            fn settled(out: &str, fx: &PeerFixture) -> String {
-                let retry = format!("\n\n{}\n", crate::mesh::stale_route_sentence(&fx.who()));
+            /// between the result's blank line and the result, `who` naming the session as
+            /// that line does; the request still went out once, which each caller checks.
+            fn settled(out: &str, who: &str) -> String {
+                let retry = format!("\n\n{}\n", crate::mesh::stale_route_sentence(who));
                 assert!(out.matches(&retry).count() <= 1, "{out}");
                 out.replacen(&retry, "\n\n", 1)
             }
@@ -36797,7 +36797,11 @@ mod tests {
                             .await;
 
                             assert!(outcome.is_ok(), "{outcome:?}");
-                            let out = stdout_lines()[before..].to_vec();
+                            let out: Vec<String> =
+                                settled(&stdout_lines()[before..].join("\n"), &fx.who())
+                                    .split('\n')
+                                    .map(str::to_string)
+                                    .collect();
                             let asking = index_of(
                                 &out,
                                 &format!("Asking {} for 1 path(s); Ctrl-C cancels...", fx.dest()),
@@ -36912,7 +36916,7 @@ mod tests {
                             .map(|path| (path.path.as_str(), path.uses))
                             .collect();
                         assert_eq!(uses, [("src/x.rs", 1), ("docs/y.md", 1)]);
-                        let out = settled(&out, &fx);
+                        let out = settled(&out, &fx.who());
                         let lines: Vec<&str> = out.lines().collect();
                         assert_eq!(
                             lines,
@@ -37062,7 +37066,7 @@ mod tests {
                             .collect();
                         assert_eq!(uses, [("src/x.rs", 1), ("docs/y.md", 1)]);
                         assert!(out.starts_with("Access requests (1)"), "{out}");
-                        let out = settled(&out, &fx);
+                        let out = settled(&out, &fx.who());
                         let tail = [
                             "Paths asked for: `src/x.rs`, `docs/y.md`.".to_string(),
                             "Reason: \"need it\"".to_string(),
@@ -37140,7 +37144,7 @@ mod tests {
 
                         let out = out_of(&mut fx.ctx, ".mesh files requests").await.unwrap();
 
-                        let out = settled(&out, &fx);
+                        let out = settled(&out, &fx.who());
                         let identity = fx.stub.identity_hex();
                         let tail = [
                             format!(
@@ -37191,7 +37195,7 @@ mod tests {
 
                         let out = out_of(&mut fx.ctx, ".mesh files requests").await.unwrap();
 
-                        let out = settled(&out, &fx);
+                        let out = settled(&out, &fx.who());
                         let tail = [
                             sending(&fx),
                             String::new(),
@@ -37339,7 +37343,7 @@ mod tests {
                             .await
                             .unwrap();
 
-                        let out = settled(&out, &fx);
+                        let out = settled(&out, &fx.who());
                         let identity = fx.stub.identity_hex();
                         let lines: Vec<&str> = out.lines().collect();
                         assert_eq!(
@@ -37648,7 +37652,7 @@ mod tests {
                         assert_eq!(fx.pending_ids(), ["a-1"]);
 
                         let out = out_of(&mut fx.ctx, ".mesh files refuse a-1").await.unwrap();
-                        let out = settled(&out, &fx);
+                        let out = settled(&out, &fx.who());
                         let lines: Vec<&str> = out.lines().collect();
                         assert_eq!(
                             lines,
@@ -37774,7 +37778,7 @@ mod tests {
 
                         let out = out_of(&mut fx.ctx, ".mesh files refuse a-1").await.unwrap();
 
-                        let out = settled(&out, &fx);
+                        let out = settled(&out, &fx.who());
                         let lines: Vec<&str> = out.lines().collect();
                         assert_eq!(
                             lines,
@@ -37966,7 +37970,7 @@ mod tests {
                         let out = out_of(&mut fx.ctx, ".mesh files grant a-1 --standing")
                             .await
                             .unwrap();
-                        let out = settled(&out, &fx);
+                        let out = settled(&out, &fx.who());
                         let lines: Vec<&str> = out.lines().collect();
                         assert_eq!(lines.len(), 4, "{out}");
                         assert!(
@@ -39239,6 +39243,7 @@ mod tests {
 
                         let out = out_of(&mut fx.ctx, ".mesh envoy dismiss p1").await.unwrap();
 
+                        let out = settled(&out, &fx.who());
                         let lines: Vec<&str> = out.lines().collect();
                         assert!(lines[0].starts_with(&header_head), "{out}");
                         assert!(lines[0].ends_with(" . id p1 . expires in 6d"), "{out}");
@@ -39475,6 +39480,7 @@ mod tests {
                         let out = out_of(&mut fx.ctx, ".mesh envoy dismiss --all --yes")
                             .await
                             .unwrap();
+                        let out = settled(&out, &fx.who());
 
                         assert_eq!(
                             with_ages_zeroed(&out),
@@ -39692,6 +39698,7 @@ mod tests {
                             .await
                             .unwrap();
 
+                        let out = settled(&out, &fx.who());
                         let lines = with_ages_zeroed(&out);
                         assert_eq!(lines.len(), 6, "{out}");
                         assert_eq!(lines[0], format!("  p1 . Stub / {dest8} . asked 0s ago"));
@@ -39953,6 +39960,7 @@ mod tests {
                             .await
                             .unwrap();
 
+                        let out = settled(&out, &fx.who());
                         let lines = with_ages_zeroed(&out);
                         assert_eq!(lines.len(), 8, "{out}");
                         assert_eq!(
@@ -40550,6 +40558,7 @@ mod tests {
                         let out = out_of(&mut fx.ctx, ".mesh envoy dismiss --all")
                             .await
                             .unwrap();
+                        let out = settled(&out, &fx.who());
                         assert_eq!(
                             with_ages_zeroed(&out),
                             [
@@ -40612,6 +40621,7 @@ mod tests {
                         let out = out_of(&mut fx.ctx, ".mesh envoy dismiss --all")
                             .await
                             .unwrap();
+                        let out = settled(&out, &fx.who());
                         let lines = with_ages_zeroed(&out);
                         assert_eq!(lines.len(), 6, "{out}");
                         assert_eq!(
@@ -40973,6 +40983,7 @@ mod tests {
                         let out = out_of(&mut fx.ctx, ".mesh envoy dismiss --all --yes")
                             .await
                             .unwrap();
+                        let out = settled(&out, &fx.who());
                         assert_eq!(
                             with_ages_zeroed(&out),
                             [
@@ -41400,6 +41411,7 @@ mod tests {
                             .await
                             .unwrap();
 
+                        let out = settled(&out, &fx.who());
                         let lines = with_ages_zeroed(&out);
                         assert_eq!(lines.len(), 6, "{out}");
                         assert_eq!(
@@ -41795,6 +41807,7 @@ mod tests {
                         let out = out_of(&mut fx.ctx, ".mesh envoy dismiss --all")
                             .await
                             .unwrap();
+                        let out = settled(&out, &fx.who());
                         assert_eq!(
                             with_ages_zeroed(&out),
                             [
@@ -42066,6 +42079,7 @@ mod tests {
                         )
                         .await
                         .unwrap();
+                        let out = settled(&out, &fx.who());
 
                         let seen = fx.stub.seen();
                         assert_eq!(seen.len(), 2, "the follow-up went out: {seen:?}");
@@ -42956,6 +42970,7 @@ mod tests {
                         )
                         .await
                         .unwrap();
+                        let out = settled(&out, &fx.who());
 
                         let seen = fx.stub.seen();
                         assert_eq!(seen.len(), 1, "{seen:?}");
@@ -43144,7 +43159,7 @@ mod tests {
                         .await
                         .unwrap();
 
-                        let out = settled(&out, &fx);
+                        let out = settled(&out, &fx.who());
                         let lines = after_question_block(&out, "p1", true);
                         assert_eq!(
                             lines,
@@ -43427,7 +43442,7 @@ mod tests {
                             out.lines().any(|line| line == "  which one?"),
                             "the peer's question is the body: {out}"
                         );
-                        let out = settled(&out, &fx);
+                        let out = settled(&out, &fx.who());
                         assert_eq!(
                             after_question_block(&out, "p1", true),
                             [
@@ -43458,7 +43473,7 @@ mod tests {
                             .await
                             .unwrap();
                         assert_eq!(prompt_script::prompts_asked(), 0);
-                        let out = settled(&out, &fx);
+                        let out = settled(&out, &fx.who());
                         assert_eq!(
                             after_question_block(&out, "p2", true),
                             [sending(&fx), String::new(), "Answered p2.".to_string()],
@@ -43881,7 +43896,7 @@ mod tests {
                         .await
                         .unwrap();
 
-                        let out = settled(&out, &fx);
+                        let out = settled(&out, &fx.who());
                         let lines = after_question_block(&out, "p1", true);
                         assert_eq!(
                             lines,
@@ -44948,6 +44963,7 @@ mod tests {
                         )
                         .await
                         .unwrap();
+                        let out = settled(&out, &who);
 
                         let lines: Vec<&str> = out.lines().collect();
                         assert_eq!(
@@ -45172,6 +45188,7 @@ mod tests {
                             .join(fx.stub.destination_hex().to_lowercase())
                             .join("docs")
                             .join("a.md");
+                        let out = settled(&out, &fx.named());
                         let lines: Vec<&str> = out.lines().collect();
                         assert_eq!(
                             lines,
@@ -45231,6 +45248,65 @@ mod tests {
                     });
                 }
 
+                /// Refuses every `/fetch`, so the fetch fails with the session never
+                /// having answered it.
+                struct RefusedFetch;
+
+                #[async_trait::async_trait]
+                impl crate::mesh::test_support::Handler for RefusedFetch {
+                    async fn handle(
+                        &self,
+                        _request: crate::mesh::test_support::AdmittedRequest,
+                    ) -> crate::mesh::test_support::Reply {
+                        crate::mesh::test_support::Reply::Code(
+                            crate::mesh::test_support::RefusalCode::InvalidData,
+                        )
+                    }
+                }
+
+                /// A fetch the session refused leaves the reply code on record, so the
+                /// error comes with the warning that the session cannot hear this one;
+                /// with no reply code waiting the same error comes alone.
+                #[test]
+                #[serial]
+                fn a_refused_fetch_warns_only_while_the_reply_code_waits() {
+                    use crate::mesh::connects::{
+                        CONNECT_RECORD_VERSION, ConnectRecord, ConnectStore,
+                    };
+
+                    let _guard = TestConfigDirGuard::new("repl-mesh-fetch-refused-pending");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install(&[]);
+                    run_async(async {
+                        let mut fx =
+                            FetchFixture::new("repl-mesh-fetch-refused-pending", false).await;
+                        fx.stub.serve(FETCH_PATH, Arc::new(RefusedFetch));
+                        let to = fx.stub.destination_hex();
+                        let line = format!(".mesh files fetch {to} docs/a.md");
+                        out_of(&mut fx.ctx, &line).await.unwrap_err();
+                        assert!(stderr_lines().is_empty(), "{:?}", stderr_lines());
+
+                        ConnectStore::new(fx.started.runtime.cache_dir())
+                            .record(ConnectRecord {
+                                version: CONNECT_RECORD_VERSION,
+                                destination: to.clone(),
+                                identity: Some(fx.stub.identity_hex()),
+                                scope: InviteScope::Session,
+                                created: Rfc3339::at(SystemTime::now()),
+                            })
+                            .unwrap();
+                        out_of(&mut fx.ctx, &line).await.unwrap_err();
+                        assert_eq!(
+                            stderr_lines(),
+                            [format!(
+                                "{} has not accepted your reply code yet, so they cannot hear you and this will not reach them. Send them the reply code again: `.mesh connect <code>` with their invite code shows it again.",
+                                with_hash(&fx.named(), &to)
+                            )]
+                        );
+                        fx.stop().await;
+                    });
+                }
+
                 #[test]
                 #[serial]
                 fn fetch_with_the_held_sha256_sends_it_and_reports_the_copy_unchanged() {
@@ -45252,6 +45328,7 @@ mod tests {
 
                         let out = out_of(&mut fx.ctx, &line).await.unwrap();
 
+                        let out = settled(&out, &fx.named());
                         let lines: Vec<&str> = out.lines().collect();
                         assert_eq!(
                             lines,
@@ -45316,8 +45393,12 @@ mod tests {
 
                         assert_eq!(fx.heard().len(), 3);
                         assert!(!fx.inbox_root().exists());
+                        let printed = settled(
+                            &format!("{}\n", stdout_lines()[printed..].join("\n")),
+                            &fx.named(),
+                        );
                         assert_eq!(
-                            stdout_lines()[printed..],
+                            printed.lines().collect::<Vec<_>>(),
                             [fx.fetching("docs/a.md"), String::new()]
                                 .iter()
                                 .cycle()

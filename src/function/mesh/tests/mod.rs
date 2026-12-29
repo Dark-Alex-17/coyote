@@ -9474,66 +9474,201 @@ mod with_a_node {
         }
     }
 
-    /// A send or an ask to a session still holding this one's reply code warns the model
-    /// that it cannot hear this session; with no reply code waiting there is no warning. A
-    /// fetch that comes back proves the session heard this one, so it never warns.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[serial]
-    async fn send_and_ask_warn_while_the_reply_code_waits_and_an_answered_fetch_does_not() {
-        use crate::mesh::Rfc3339;
+    mod reply_code_warning {
+        use super::*;
         use crate::mesh::connects::{CONNECT_RECORD_VERSION, ConnectRecord, ConnectStore};
         use crate::mesh::invites::InviteScope;
 
-        let mut live = trusted_stub("mesh-tool-reply-code-waits").await;
-        live.stub.serve(FETCH_PATH, shared_fetch());
-        let to = live.to.clone();
-        let calls = [
-            ("send", json!({"to": to, "message": "hello"})),
-            ("ask", json!({"to": to, "message": "what now?"})),
-            ("fetch", json!({"peer": to, "path": SHARED_PATH})),
-        ];
-        for (tool, args) in &calls {
-            let result = handle_mesh_tool(
-                &mut live.ctx,
-                &format!("{MESH_FUNCTION_PREFIX}{tool}"),
-                args,
-            )
-            .await
-            .unwrap();
-            assert!(result.get("warning").is_none(), "{tool}: {result}");
-        }
-
-        let who = live.started.runtime.who_at(&to);
-        let warning = format!(
-            "{who} has not accepted your reply code yet, so they cannot hear you and this will not reach them. Send them the reply code again: `.mesh connect <code>` with their invite code shows it again."
-        );
-        for (tool, args) in &calls {
-            // The stub answers each call, which spends the row, so each call gets its own.
+        /// Files the stub's session as still holding this session's reply code. Any answer
+        /// from the stub spends the row, so each call that should see it files it again.
+        fn hold_reply_code(live: &TrustedStub) {
             ConnectStore::new(live.started.runtime.cache_dir())
                 .record(ConnectRecord {
                     version: CONNECT_RECORD_VERSION,
-                    destination: to.clone(),
+                    destination: live.to.clone(),
                     identity: Some(live.stub.identity_hex()),
                     scope: InviteScope::Session,
                     created: Rfc3339::at(SystemTime::now()),
                 })
                 .unwrap();
-            let result = handle_mesh_tool(
+        }
+
+        fn waiting_warning(live: &TrustedStub) -> String {
+            format!(
+                "{} has not accepted your reply code yet, so they cannot hear you and this will not reach them. Send them the reply code again: `.mesh connect <code>` with their invite code shows it again.",
+                live.started.runtime.who_at(&live.to)
+            )
+        }
+
+        async fn call(live: &mut TrustedStub, tool: &str, args: &Value) -> Value {
+            handle_mesh_tool(
                 &mut live.ctx,
                 &format!("{MESH_FUNCTION_PREFIX}{tool}"),
                 args,
             )
             .await
-            .unwrap();
-            if *tool == "fetch" {
-                assert!(result.get("warning").is_none(), "{tool}: {result}");
-            } else {
-                assert_eq!(result["warning"], warning.as_str(), "{tool}: {result}");
+            .unwrap()
+        }
+
+        async fn stop(live: TrustedStub) {
+            assert!(live.ctx.app.mesh.stop().await.unwrap());
+            live.stub.stop().await;
+        }
+
+        /// Refuses every `/fetch`, so the fetch fails with the stub never having answered it.
+        struct RefusedFetch;
+
+        #[async_trait]
+        impl Handler for RefusedFetch {
+            async fn handle(&self, _request: AdmittedRequest) -> Reply {
+                Reply::Code(RefusalCode::InvalidData)
             }
         }
 
-        assert!(live.ctx.app.mesh.stop().await.unwrap());
-        live.stub.stop().await;
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn send_ask_and_fetch_carry_no_warning_with_no_reply_code_waiting() {
+            let mut live = trusted_stub("mesh-tool-reply-code-none").await;
+            live.stub.serve(FETCH_PATH, shared_fetch());
+            let to = live.to.clone();
+            for (tool, args) in [
+                ("send", json!({"to": to, "message": "hello"})),
+                ("ask", json!({"to": to, "message": "what now?"})),
+                ("fetch", json!({"peer": to, "path": SHARED_PATH})),
+            ] {
+                let result = call(&mut live, tool, &args).await;
+                assert!(result.get("warning").is_none(), "{tool}: {result}");
+            }
+            stop(live).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn send_and_an_unwaited_ask_warn_while_the_reply_code_waits() {
+            let mut live = trusted_stub("mesh-tool-reply-code-send-ask").await;
+            let to = live.to.clone();
+            let warning = waiting_warning(&live);
+            for (tool, args) in [
+                ("send", json!({"to": to, "message": "hello"})),
+                ("ask", json!({"to": to, "message": "what now?"})),
+            ] {
+                hold_reply_code(&live);
+                let result = call(&mut live, tool, &args).await;
+                assert_eq!(result["warning"], warning.as_str(), "{tool}: {result}");
+            }
+            stop(live).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn an_answered_fetch_does_not_warn_though_the_reply_code_waited() {
+            let mut live = trusted_stub("mesh-tool-reply-code-fetch-answered").await;
+            live.stub.serve(FETCH_PATH, shared_fetch());
+            hold_reply_code(&live);
+            let args = json!({"peer": live.to, "path": SHARED_PATH});
+            let result = call(&mut live, "fetch", &args).await;
+            assert_eq!(result["status"], "staged", "{result}");
+            assert!(result.get("warning").is_none(), "{result}");
+            stop(live).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn a_refused_fetch_warns_while_the_reply_code_still_waits() {
+            let mut live = trusted_stub("mesh-tool-reply-code-fetch-refused").await;
+            live.stub.serve(FETCH_PATH, Arc::new(RefusedFetch));
+            hold_reply_code(&live);
+            let args = json!({"peer": live.to, "path": SHARED_PATH});
+            let result = call(&mut live, "fetch", &args).await;
+            assert_eq!(result["status"], "error", "{result}");
+            assert_eq!(
+                result["warning"],
+                waiting_warning(&live).as_str(),
+                "{result}"
+            );
+            stop(live).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn a_refused_fetch_does_not_warn_with_no_reply_code_waiting() {
+            let mut live = trusted_stub("mesh-tool-reply-code-fetch-refused-none").await;
+            live.stub.serve(FETCH_PATH, Arc::new(RefusedFetch));
+            let args = json!({"peer": live.to, "path": SHARED_PATH});
+            let result = call(&mut live, "fetch", &args).await;
+            assert_eq!(result["status"], "error", "{result}");
+            assert!(result.get("warning").is_none(), "{result}");
+            stop(live).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn an_ask_waited_on_and_answered_does_not_warn() {
+            let mut live = trusted_stub("mesh-tool-reply-code-ask-answered").await;
+            hold_reply_code(&live);
+            let args =
+                json!({"to": live.to, "message": "what now?", "wait": true, "timeout_secs": 30});
+            let slot = Arc::clone(&live.ctx.app.mesh);
+            let (to, identity) = (live.to.clone(), live.stub.identity_hex());
+            let stub = &live.stub;
+            let answer = async {
+                let asked = loop {
+                    if let Some(body) = stub.seen().pop() {
+                        break body.id;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                };
+                slot.deliver_peer(PeerMessage::new(RawPeerMessage {
+                    source_identity: identity,
+                    source_destination: to,
+                    ..raw_message(PeerKind::Reply, "r1", Some(&asked))
+                }));
+            };
+            let ask = format!("{MESH_FUNCTION_PREFIX}ask");
+            let (result, ()) = tokio::join!(handle_mesh_tool(&mut live.ctx, &ask, &args), answer);
+            let result = result.unwrap();
+            assert_eq!(result["status"], "replied", "{result}");
+            assert!(result.get("warning").is_none(), "{result}");
+            stop(live).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn an_ask_waited_on_that_times_out_warns_while_the_reply_code_still_waits() {
+            let mut live = trusted_stub("mesh-tool-reply-code-ask-timeout").await;
+            hold_reply_code(&live);
+            let args =
+                json!({"to": live.to, "message": "what now?", "wait": true, "timeout_secs": 3});
+            let runtime = &live.started.runtime;
+            let to = live.to.clone();
+            let identity = live.stub.identity_hex();
+            // The ask's acknowledgement spends the row; filing it again once it is gone
+            // stands in for a session that still holds the reply code when the wait ends.
+            let refiled = async {
+                while runtime.pending_connect(&to).is_some() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                ConnectStore::new(runtime.cache_dir())
+                    .record(ConnectRecord {
+                        version: CONNECT_RECORD_VERSION,
+                        destination: to.clone(),
+                        identity: Some(identity),
+                        scope: InviteScope::Session,
+                        created: Rfc3339::at(SystemTime::now()),
+                    })
+                    .unwrap();
+            };
+            let ask = format!("{MESH_FUNCTION_PREFIX}ask");
+            let (result, ()) = tokio::join!(handle_mesh_tool(&mut live.ctx, &ask, &args), refiled);
+            let result = result.unwrap();
+            assert_eq!(result["status"], "pending", "{result}");
+            assert_eq!(
+                result["warning"],
+                waiting_warning(&live).as_str(),
+                "{result}"
+            );
+            stop(live).await;
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

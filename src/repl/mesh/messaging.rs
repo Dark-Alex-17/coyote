@@ -1636,10 +1636,11 @@ pub(crate) async fn prepare_message(
     Ok(Some((confirm, message)))
 }
 
-/// The warning for a send to the session at `destination`, named `name`, while it still
-/// holds this session's reply code and so cannot hear it; `None` with no reply code
-/// waiting. Read before the send, which an answer from the session clears.
-fn reply_code_waiting_warning(
+/// The warning for a send or a failed fetch to the session at `destination`, named `name`,
+/// while it still holds this session's reply code and so cannot hear it; `None` with no
+/// reply code waiting. A send reads it before it goes, as an answer from the session
+/// clears it.
+pub(super) fn reply_code_waiting_warning(
     runtime: &MeshRuntime,
     destination: &str,
     name: &str,

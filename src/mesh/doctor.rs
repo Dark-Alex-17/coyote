@@ -735,12 +735,12 @@ fn refused_you(refused_us: bool, last_refused: bool) -> Check {
 }
 
 /// How to get a reply code to a session that has not accepted it: doctor's step, and the
-/// end of the warning a send or unanswered ask to that session carries.
+/// end of the warning a send, an unanswered ask or a failed fetch to that session carries.
 pub(crate) const REPLY_CODE_AGAIN: &str =
     "Send them the reply code again: `.mesh connect <code>` with their invite code shows it again.";
 
-/// What follows the session's name in the warning a send or unanswered ask to a session
-/// still holding your reply code carries.
+/// What follows the session's name in the warning a send, an unanswered ask or a failed
+/// fetch to a session still holding your reply code carries.
 pub(crate) fn reply_code_waiting_tail() -> String {
     format!(
         " has not accepted your reply code yet, so they cannot hear you and this will not reach them. {REPLY_CODE_AGAIN}"

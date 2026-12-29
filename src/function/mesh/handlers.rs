@@ -494,8 +494,9 @@ pub(super) async fn handle_send(
     }
 }
 
-/// The warning a send or ask to `destination` carries while that session still holds
-/// this session's reply code, read before the call, which an answer clears.
+/// The warning a send, an ask or an unanswered fetch to `destination` carries while that
+/// session still holds this session's reply code; a send or ask reads it before the call,
+/// which an answer clears, and a fetch after it.
 fn reply_code_warning(
     runtime: &MeshRuntime,
     naming: &Naming,
@@ -1272,6 +1273,7 @@ pub(super) async fn handle_fetch(runtime: &MeshRuntime, args: &Value) -> Result<
         Err(refusal) => return Ok(refusal),
     };
     let outcome = runtime.fetch_file(route, path, if_sha256).await;
+    let failed = outcome.is_err();
     let peer = &record.destination_hash;
     if let Err(err) = &outcome {
         debug!(
@@ -1292,6 +1294,13 @@ pub(super) async fn handle_fetch(runtime: &MeshRuntime, args: &Value) -> Result<
     };
     let mut result = fetch_result(peer, &who, path, outcome, &reason).await;
     naming.name(&mut result, identity.as_deref(), peer);
+    // Any answer proves the session heard this one, so only a fetch that got none warns.
+    if failed
+        && let Some(warning) =
+            reply_code_warning(runtime, &naming, identity.as_deref(), &destination)
+    {
+        result["warning"] = json!(warning);
+    }
     Ok(result)
 }
 
