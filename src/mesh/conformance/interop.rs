@@ -24,6 +24,7 @@ use crate::mesh::node::{
 use crate::mesh::notify::{NotificationSink, RenderedNotification};
 use crate::mesh::propagation_nodes::PROPAGATION_NODE_TABLE_FILE;
 use crate::mesh::request::{FETCH_PATH, MESSAGE_PATH};
+use crate::mesh::test_support::sbx::SbxEnv;
 use crate::mesh::test_support::{
     Compatibility, OriginName, TempDir, TrustList, disable_ingress_control, mesh_paths,
     rnsd_config, snapshot_fixture, wait_past_the_second_of, wait_until,
@@ -2367,14 +2368,13 @@ fn short_reply(reply: &Value) -> String {
 }
 
 const WORKER_UP_LINE: &str = "Worker node up as ";
-/// The profile the worker offers: `sandbox: false`, collecting what its run leaves under
-/// `out/`.
+/// The profile the worker offers: boxed, collecting what its run leaves under `out/`.
 const WORKER_PROFILE: &str = "open";
 /// A worker start, which grinds the announce stamp of the node it starts.
 const WORKER_START_TIMEOUT: Duration = Duration::from_secs(90);
-/// A task's whole round on the worker: the runs daemon started, the run, its outputs
-/// published and the reply sent.
-const TASK_ANSWER_TIMEOUT: Duration = Duration::from_secs(120);
+/// A task's whole round on the worker: its box built from the dev kit, the runs daemon
+/// started, the run, its outputs published and the reply sent.
+const TASK_ANSWER_TIMEOUT: Duration = Duration::from_secs(900);
 /// How long the reference keeps listening after the terminal reply: many times the
 /// worker's one-second scheduler tick, which is also when it sends any reply it owes.
 const TERMINAL_REPLY_SETTLE: Duration = Duration::from_secs(12);
@@ -2407,8 +2407,9 @@ fn built_coyote() -> PathBuf {
 }
 
 /// A real `coyote --worker` joined to the reference's relay port, granting work to one
-/// requester identity. Its runs go to a stand-in child (`COYOTE_RUNS_CHILD_EXE`) that
-/// copies `artifact` to `out/` in the run's session dir and leaves an `answered` outcome.
+/// requester identity. The worker prepares each session's real box, then its runs go to
+/// a stand-in child (`COYOTE_RUNS_CHILD_EXE`) in place of the launch stage, which copies
+/// `artifact` to `out/` in the run's session dir and leaves an `answered` outcome.
 struct WorkerProcess {
     child: Child,
     lines: Receiver<String>,
@@ -2418,7 +2419,13 @@ struct WorkerProcess {
 }
 
 impl WorkerProcess {
-    fn spawn(relay_port: u16, requester_identity: &str, artifact: &[u8], answer: &str) -> Self {
+    fn spawn(
+        sbx: &SbxEnv,
+        relay_port: u16,
+        requester_identity: &str,
+        artifact: &[u8],
+        answer: &str,
+    ) -> Self {
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = TempDir::new("interop-worker");
@@ -2452,7 +2459,7 @@ impl WorkerProcess {
                  mesh:\n\
                  \x20 announce: true\n\
                  \x20 rnsd: {{port: {relay_port}}}\n\
-                 \x20 worker: {{enabled: true, profiles: [{{name: {WORKER_PROFILE}, macro: [hi], sandbox: false, outputs: ['out/**']}}]}}\n",
+                 \x20 worker: {{enabled: true, profiles: [{{name: {WORKER_PROFILE}, macro: [hi], outputs: ['out/**']}}]}}\n",
                 vault = vault_pass.display(),
             ),
         )
@@ -2504,6 +2511,7 @@ impl WorkerProcess {
                 command.env_remove(key);
             }
         }
+        sbx.apply(&mut command);
         let mut child = command
             .arg("--worker")
             .env("COYOTE_CONFIG_DIR", &config)
@@ -2705,7 +2713,8 @@ fn peer_body<'a>(heard: &'a Value, worker_identity: &str) -> &'a Value {
 /// The worker is a separate `coyote --worker` process with a work grant for the
 /// reference's identity, so every frame the reference hears crossed the wire between
 /// the two implementations. Its run leaves one file past the inline cap, so the
-/// artifact goes as a reference part the reference then fetches under its grant.
+/// artifact goes as a reference part the reference then fetches under its grant. The
+/// worker's profile is boxed, so the test also skips without sbx and a dev kit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs COYOTE_MESH_INTEROP=1 and scripts/mesh-interop/setup.sh"] // owned by the Mesh Interop CI job (ci.yaml)
 async fn a_reference_task_to_a_worker_is_accepted_then_answered_once_with_a_fetchable_artifact() {
@@ -2714,9 +2723,13 @@ async fn a_reference_task_to_a_worker_is_accepted_then_answered_once_with_a_fetc
     let Some(mut reference) = Reference::spawn().await else {
         return;
     };
+    let Some(sbx) = SbxEnv::detect("interop-worker") else {
+        return;
+    };
     let mut artifact = vec![0u8; usize::try_from(DEFAULT_INLINE_MAX_BYTES).unwrap() + 4096];
     RngCore::fill_bytes(&mut OsRng, &mut artifact);
     let mut worker = WorkerProcess::spawn(
+        &sbx,
         reference.ready.relay_port,
         &reference.ready.identity_hash,
         &artifact,

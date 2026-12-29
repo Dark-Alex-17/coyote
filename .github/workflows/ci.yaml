@@ -7,6 +7,7 @@ on:
   push:
     branches:
     - main
+  workflow_dispatch:
 
 defaults:
   run:
@@ -139,22 +140,33 @@ jobs:
   # Creating the namespaces needs root (CAP_NET_ADMIN and CAP_SYS_ADMIN), which the ubuntu
   # runners provide through passwordless sudo; the tests themselves stay unprivileged and
   # enter the namespaces with `sudo -n ip netns exec`.
+  # The worker round trip runs its profile in a real sbx box, so sbx is installed and
+  # signed in and a dev kit is built from the debug binary. A run without the Docker
+  # secrets (a pull request from a fork) gets none of that, and that one test skips.
   mesh-interop:
     name: Mesh Interop
 
     runs-on: ubuntu-latest
 
-    timeout-minutes: 60
+    timeout-minutes: 75
 
     env:
       RUSTFLAGS: --deny warnings
       COYOTE_MESH_INTEROP_DIR: ${{ github.workspace }}/.mesh-interop
+      SBX_SECRETS: ${{ secrets.DOCKER_USERNAME != '' && secrets.DOCKER_PASSWORD != '' }}
 
     steps:
     - uses: actions/checkout@v4
 
     - name: Start The Clock
       run: echo "start=$(date +%s)" >> "$GITHUB_ENV"
+
+    - name: No Docker Secrets
+      if: env.SBX_SECRETS != 'true'
+      run: |
+        msg="No DOCKER_USERNAME and DOCKER_PASSWORD secrets, so sbx is not signed in and the boxed worker round trip skips."
+        echo "$msg"
+        echo "$msg" >> "$GITHUB_STEP_SUMMARY"
 
     - name: Install Rust Toolchain Components
       uses: dtolnay/rust-toolchain@stable
@@ -177,11 +189,58 @@ jobs:
     - name: Prepare The Reference
       run: scripts/mesh-interop/setup.sh
 
+    - name: KVM Permissions
+      if: env.SBX_SECRETS == 'true'
+      run: |
+        echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+        sudo udevadm control --reload-rules
+        sudo udevadm trigger --name-match=kvm
+        ls -l /dev/kvm
+
+    - name: Install sbx
+      if: env.SBX_SECRETS == 'true'
+      run: |
+        curl -fsSL https://get.docker.com -o /tmp/get-docker.sh
+        sudo REPO_ONLY=1 sh /tmp/get-docker.sh
+        sudo apt-get install -y docker-sbx
+        sbx version
+        sbx policy init balanced
+
+    - name: Sign In To sbx
+      if: env.SBX_SECRETS == 'true'
+      env:
+        DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+        DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+      run: printf '%s' "$DOCKER_PASSWORD" | sbx login --username "$DOCKER_USERNAME" --password-stdin
+
+    # The box runs the same debug binary the tests start on the host, so both ends speak
+    # the same run protocol. The kit and the requirement reach the conformance step
+    # through GITHUB_ENV, so a run without the secrets sets neither.
+    - name: Build The Dev Kit
+      if: env.SBX_SECRETS == 'true'
+      run: |
+        cargo build --locked --bin coyote
+        kit="$PWD/target/sbx-dev-kit/kit/coyote"
+        mkdir -p "$kit"
+        objcopy --strip-debug target/debug/coyote "$kit/coyote"
+        cp assets/sbx-kit/coyote/coyote.yaml assets/sbx-kit/coyote/coyote.dockerfile "$kit/"
+        echo 'COPY --chmod=0755 coyote /home/agent/.cargo/bin/coyote' >> "$kit/coyote.dockerfile"
+        echo "COYOTE_SANDBOX_KIT=$kit" >> "$GITHUB_ENV"
+        echo "COYOTE_TEST_REQUIRE_SBX=1" >> "$GITHUB_ENV"
+
     - name: Create The Network Namespaces
       run: sudo scripts/mesh-netns/setup.sh
 
     - name: Conformance Including Interop
       run: COYOTE_MESH_INTEROP=1 cargo test --all mesh::conformance -- --include-ignored
+
+    - name: sbx Diagnostics
+      if: failure() && env.SBX_SECRETS == 'true'
+      run: |
+        sbx ls || true
+        for f in ~/.local/state/sandboxes/sandboxes/sandboxd/daemon.log ~/.local/state/sandboxes/sandboxes/sandboxd/daemon-stderr.log; do
+          echo "=== $f"; grep -E '"level":"(WARN|ERROR)"' "$f" 2>/dev/null | tail -40 | cut -c1-600
+        done
 
     - name: Remove The Network Namespaces
       if: always()
@@ -198,18 +257,23 @@ jobs:
 
   # Informational for the same reasons as the interop job above: outside the required
   # `All` matrix until it proves stable, and deliberately NOT `continue-on-error`. The
-  # worker suite drives real binaries over a real rnsd, which `All` does not install, so
-  # there it skips; here rnsd is installed at the version the Dockerfile pins and
-  # COYOTE_TEST_REQUIRE_RNSD turns a missing rnsd into a failure instead of a skip.
+  # worker suite drives real binaries over a real rnsd and runs every worker's profiles
+  # in real sbx boxes, neither of which `All` installs, so there it skips. Here rnsd is
+  # installed at the version the Dockerfile pins, sbx is installed and signed in, a dev
+  # kit is built from the debug binary, and COYOTE_TEST_REQUIRE_RNSD and
+  # COYOTE_TEST_REQUIRE_SBX turn a missing rnsd or sbx into a failure instead of a skip.
+  # A run without the Docker secrets (a pull request from a fork) cannot sign in to sbx,
+  # so it says why and runs nothing.
   worker-e2e:
     name: Worker E2E
 
     runs-on: ubuntu-latest
 
-    timeout-minutes: 45
+    timeout-minutes: 75
 
     env:
       RUSTFLAGS: --deny warnings
+      SBX_SECRETS: ${{ secrets.DOCKER_USERNAME != '' && secrets.DOCKER_PASSWORD != '' }}
 
     steps:
     - uses: actions/checkout@v4
@@ -217,26 +281,84 @@ jobs:
     - name: Start The Clock
       run: echo "start=$(date +%s)" >> "$GITHUB_ENV"
 
+    - name: No Docker Secrets
+      if: env.SBX_SECRETS != 'true'
+      run: |
+        msg="No DOCKER_USERNAME and DOCKER_PASSWORD secrets, so sbx cannot sign in and the worker suite was skipped."
+        echo "$msg"
+        echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+
     - name: Install Rust Toolchain Components
+      if: env.SBX_SECRETS == 'true'
       uses: dtolnay/rust-toolchain@stable
 
     - uses: Swatinem/rust-cache@v2
+      if: env.SBX_SECRETS == 'true'
       with:
         cache-on-failure: true
 
     - uses: actions/setup-python@v5
+      if: env.SBX_SECRETS == 'true'
       with:
         python-version: '3.12'
 
     - name: Install rnsd
+      if: env.SBX_SECRETS == 'true'
       run: |
         python -m pip install rns==1.6.2
         rnsd --version
 
+    - name: KVM Permissions
+      if: env.SBX_SECRETS == 'true'
+      run: |
+        echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+        sudo udevadm control --reload-rules
+        sudo udevadm trigger --name-match=kvm
+        ls -l /dev/kvm
+
+    - name: Install sbx
+      if: env.SBX_SECRETS == 'true'
+      run: |
+        curl -fsSL https://get.docker.com -o /tmp/get-docker.sh
+        sudo REPO_ONLY=1 sh /tmp/get-docker.sh
+        sudo apt-get install -y docker-sbx
+        sbx version
+        sbx policy init balanced
+
+    - name: Sign In To sbx
+      if: env.SBX_SECRETS == 'true'
+      env:
+        DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+        DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+      run: printf '%s' "$DOCKER_PASSWORD" | sbx login --username "$DOCKER_USERNAME" --password-stdin
+
+    # The box runs the same debug binary the suite starts on the host, so both ends speak
+    # the same run protocol.
+    - name: Build The Dev Kit
+      if: env.SBX_SECRETS == 'true'
+      run: |
+        cargo build --locked --bin coyote
+        kit="$PWD/target/sbx-dev-kit/kit/coyote"
+        mkdir -p "$kit"
+        objcopy --strip-debug target/debug/coyote "$kit/coyote"
+        cp assets/sbx-kit/coyote/coyote.yaml assets/sbx-kit/coyote/coyote.dockerfile "$kit/"
+        echo 'COPY --chmod=0755 coyote /home/agent/.cargo/bin/coyote' >> "$kit/coyote.dockerfile"
+
     - name: Worker Task E2E
+      if: env.SBX_SECRETS == 'true'
       run: cargo test --test worker_task_e2e
       env:
         COYOTE_TEST_REQUIRE_RNSD: '1'
+        COYOTE_TEST_REQUIRE_SBX: '1'
+        COYOTE_SANDBOX_KIT: ${{ github.workspace }}/target/sbx-dev-kit/kit/coyote
+
+    - name: sbx Diagnostics
+      if: failure() && env.SBX_SECRETS == 'true'
+      run: |
+        sbx ls || true
+        for f in ~/.local/state/sandboxes/sandboxes/sandboxd/daemon.log ~/.local/state/sandboxes/sandboxes/sandboxd/daemon-stderr.log; do
+          echo "=== $f"; grep -E '"level":"(WARN|ERROR)"' "$f" 2>/dev/null | tail -40 | cut -c1-600
+        done
 
     - name: Record Wall-Clock
       if: always()

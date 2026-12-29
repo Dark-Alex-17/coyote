@@ -454,6 +454,8 @@ mod signals {
     use std::process::{Child, ExitStatus};
     use std::sync::mpsc;
 
+    use crate::support::sbx::SbxEnv;
+
     const UP_TIMEOUT: Duration = Duration::from_secs(60);
     const EXIT_TIMEOUT: Duration = Duration::from_secs(30);
     const UP_LINE: &str = "Worker node up as ";
@@ -578,16 +580,17 @@ mod signals {
     }
 
     #[test]
-    fn unsandboxed_profiles_start_with_no_sbx_on_path() {
-        let sandbox = Sandbox::new("unsandboxed");
+    fn a_sandboxed_profile_starts_with_the_real_sbx() {
+        let Some(sbx) = SbxEnv::detect("real-sbx") else {
+            return;
+        };
+        let sandbox = Sandbox::new("real-sbx");
         sandbox.write_config(
             silent_relay(),
-            "{enabled: true, profiles: [{name: open, macro: [hi], sandbox: false}]}",
+            "{enabled: true, profiles: [{name: open, macro: [hi]}]}",
         );
-        let empty = sandbox.root.join("empty-bin");
-        fs::create_dir_all(&empty).unwrap();
 
-        let running = Running::spawn(sandbox.worker(&[]).env("PATH", &empty));
+        let running = Running::spawn(sbx.apply(&mut sandbox.worker(&[])));
 
         let (status, seen, _) = running.stop(libc::SIGTERM);
         assert_eq!(status.code(), Some(0), "{seen:#?}");

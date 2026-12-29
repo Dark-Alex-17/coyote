@@ -183,6 +183,17 @@ sbx exec coyote-dev coyote --worker-run=probe --worker-task probe --worker-local
 Tests and sandboxed worker profiles that need the in-box `--worker-run` run against this dev kit until the release CI
 publishes an image that carries it.
 
+The tests that start a worker run its profiles in real boxes, so they need `sbx` signed in and a dev kit. With both in
+place, run them like this:
+
+```shell
+COYOTE_SANDBOX_KIT="$PWD/target/sbx-dev-kit/kit/coyote" COYOTE_TEST_REQUIRE_SBX=1 cargo test --test worker_task_e2e
+```
+
+Without `sbx`, a signed-in daemon or `COYOTE_SANDBOX_KIT`, those tests print why and skip; `COYOTE_TEST_REQUIRE_SBX`
+turns the skip into a failure. The first boxed test builds the box image from the kit, which takes a few minutes, and
+each test removes the boxes it created when it ends.
+
 ### Recording the docs media
 The TUI and REPL screenshots and gifs in the wiki and the README hero image are recorded by one script:
 

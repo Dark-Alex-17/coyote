@@ -6,7 +6,7 @@
       "enabled": true,
       "default_profile": "notes",
       "profiles": [
-        {"name": "notes", "sandbox": false, "macro": ["Draft the release notes for the next version in notes.md."], "outputs": ["notes.md"]}
+        {"name": "notes", "macro": ["Draft the release notes for the next version in notes.md."], "outputs": ["notes.md"]}
       ]
     }
   },

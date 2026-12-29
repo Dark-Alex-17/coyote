@@ -4,21 +4,17 @@
 //! run's argv or the runs list. The run's child has no terminal to prompt on. SIGTERM
 //! then stops the worker and frees its lock.
 //!
-//! A task on a profile that runs on the host is answered by a real local run with the
-//! model of a copy of the worker's own config, and the file the run wrote comes back
-//! with the reply.
+//! Every worker profile here is boxed, so the worker prepares a real sbx box for each
+//! session from the dev kit `COYOTE_SANDBOX_KIT` names. A task is answered by
+//! `coyote --worker-run` in its box on the dry-run model, and a follow-up on the same
+//! thread sees the first turn.
 //!
-//! Skipped when no `rnsd` is on the PATH.
+//! Skipped when no `rnsd` is on the PATH; a test that starts a worker is also skipped
+//! without a signed-in sbx and a dev kit (`support::sbx`).
 
 #![cfg(unix)]
 
 mod support;
-
-// By path rather than `mod common;`, whose runs helper loads `support/bin.rs` a
-// second time.
-#[allow(dead_code)] // each test crate uses a subset
-#[path = "common/fake_llm.rs"]
-mod fake_llm;
 
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
@@ -31,13 +27,13 @@ use std::time::{Duration, Instant};
 use std::{env, process};
 
 use expectrl::{Any, Eof, Expect, Regex};
-use fake_llm::{FakeLlm, Reply};
 use support::bin::{Dirs, DryRunConfig, coyote_command};
 use support::pty::{
     CURSOR_POSITION_QUERY, CURSOR_POSITION_QUERY_BYTES, Target, answer_cursor_queries,
     spawn_repl_with_columns, strip_escapes, wait_for,
 };
 use support::rnsd::RnsdRelay;
+use support::sbx::SbxEnv;
 
 const SESSION_PROMPT: &str = r"dry-model\)(\x1b\[[0-9;]*m)*probe(\x1b\[[0-9;]*m)*\)";
 const UP_LINE: &str = "Worker node up as ";
@@ -45,6 +41,9 @@ const STOPPED_LINE: &str = "Worker node stopped.";
 const TASK_TEXT: &str = "tally the zebra ledger by quarter";
 const STAMP: &str = "2025-01-01T00:00:00Z";
 const WAIT: Duration = Duration::from_secs(90);
+/// A wait that may span building a box from the dev kit, which takes minutes the first
+/// time.
+const BOX_WAIT: Duration = Duration::from_secs(900);
 /// How long the sender's inbox is watched for a reply after the first: many times the
 /// worker's one-second scheduler tick, which is also when it sends any reply it owes.
 const REPLY_SETTLE: Duration = Duration::from_secs(12);
@@ -354,9 +353,9 @@ fn command(session: &mut Target, line: &str) -> String {
     }
 }
 
-/// Runs `line` until its output contains `needle`.
-fn command_until(session: &mut Target, line: &str, needle: &str) -> String {
-    let deadline = Instant::now() + WAIT;
+/// Runs `line` until its output contains `needle`, for up to `wait`.
+fn command_until(session: &mut Target, line: &str, needle: &str, wait: Duration) -> String {
+    let deadline = Instant::now() + wait;
     loop {
         let out = command(session, line);
         if out.contains(needle) {
@@ -366,6 +365,28 @@ fn command_until(session: &mut Target, line: &str, needle: &str) -> String {
             Instant::now() < deadline,
             "{line}: no {needle:?} in {out:?}"
         );
+        thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// Sends `text` as a task on the `open` profile until the sender's session takes it. A
+/// task goes only to a worker whose card lists work, and the card comes from the status
+/// request; a send refused for want of it sends nothing, so it is retried.
+fn send_task(session: &mut Target, worker_destination: &str, text: &str) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        command(
+            session,
+            &format!(".mesh people status {worker_destination}"),
+        );
+        let sent = command(
+            session,
+            &format!(".mesh task send {worker_destination} \"{text}\" --profile open --yes"),
+        );
+        if sent.contains("`.mesh task list` follows it") {
+            return;
+        }
+        assert!(Instant::now() < deadline, "never sent: {sent}");
         thread::sleep(Duration::from_secs(1));
     }
 }
@@ -384,9 +405,9 @@ fn run_argv(worker: &Node) -> Vec<String> {
     serde_json::from_value(meta["argv"].clone()).unwrap()
 }
 
-/// The worker's runs list as JSON, once it holds a run.
+/// The worker's runs list as JSON, once it holds a run, which waits on the run's box.
 fn listed_runs(worker: &Node) -> serde_json::Value {
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + BOX_WAIT;
     loop {
         let output = worker
             .command()
@@ -450,9 +471,9 @@ fn held_child(node: &Node) -> HeldChild {
     child
 }
 
-/// Waits up to `WAIT` for the held child to write its argv to `path`.
+/// Waits up to `BOX_WAIT` for the held child to write its argv to `path`.
 fn recorded_argv(path: &Path) -> Vec<String> {
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + BOX_WAIT;
     loop {
         if let Ok(text) = fs::read_to_string(path) {
             return text.lines().map(str::to_string).collect();
@@ -538,12 +559,12 @@ fn queued_state(worker: &Node, id: &str) -> serde_json::Value {
         .clone()
 }
 
-/// Waits up to `WAIT` for task `id` to be a tombstone. Only a terminal task whose reply
-/// is marked sent may become one, and the scheduler retires it in the same pass that
-/// marks the reply sent, so a terminal state seen on the way must carry the cancelled
-/// reply.
+/// Waits up to `BOX_WAIT` for task `id` to be a tombstone. Only a terminal task whose
+/// reply is marked sent may become one, and the scheduler retires it in the same pass
+/// that marks the reply sent, so a terminal state seen on the way must carry the
+/// cancelled reply.
 fn wait_for_tombstone(worker: &Node, id: &str) {
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + BOX_WAIT;
     loop {
         let state = queued_state(worker, id);
         match state["kind"].as_str() {
@@ -590,6 +611,9 @@ fn a_granted_task_is_accepted_and_queued_in_the_senders_work_group() {
         eprintln!("skipped: no rnsd on the PATH");
         return;
     };
+    let Some(sbx) = SbxEnv::detect("worker-task") else {
+        return;
+    };
     let sender = Node::new("s");
     let identity_log = sender.root.join("identity.log");
     sender.write_config(&sender_mesh(relay.port, &identity_log));
@@ -602,7 +626,7 @@ fn a_granted_task_is_accepted_and_queued_in_the_senders_work_group() {
         "mesh:\n\
          \x20 announce: true\n\
          \x20 rnsd: {{port: {}}}\n\
-         \x20 worker: {{enabled: true, profiles: [{{name: open, macro: [hi], sandbox: false}}]}}\n",
+         \x20 worker: {{enabled: true, profiles: [{{name: open, macro: [hi]}}]}}\n",
         relay.port
     ));
     worker.write_trust(&trust_list(
@@ -612,31 +636,17 @@ fn a_granted_task_is_accepted_and_queued_in_the_senders_work_group() {
         )),
     ));
     let child = held_child(&worker);
-    let mut running = Worker::spawn(worker.command().env("COYOTE_RUNS_CHILD_EXE", &child.script));
+    let mut running = Worker::spawn(
+        sbx.apply(&mut worker.command())
+            .env("COYOTE_RUNS_CHILD_EXE", &child.script),
+    );
     let (worker_destination, worker_identity) = running.hashes();
 
     sender.write_trust(&trust_list(&worker_identity, None));
     let mut session = sender_repl(&sender);
-    // A task goes only to a worker whose card lists work, and the card comes from the
-    // status request; a send refused for want of it sends nothing, so it is retried.
-    let deadline = Instant::now() + WAIT;
-    loop {
-        command(
-            &mut session,
-            &format!(".mesh people status {worker_destination}"),
-        );
-        let sent = command(
-            &mut session,
-            &format!(".mesh task send {worker_destination} \"{TASK_TEXT}\" --profile open --yes"),
-        );
-        if sent.contains("`.mesh task list` follows it") {
-            break;
-        }
-        assert!(Instant::now() < deadline, "never sent: {sent}");
-        thread::sleep(Duration::from_secs(1));
-    }
+    send_task(&mut session, &worker_destination, TASK_TEXT);
     // The footer names every state, so only the state column's cell counts.
-    let listed = command_until(&mut session, ".mesh task list", " accepted ");
+    let listed = command_until(&mut session, ".mesh task list", " accepted ", WAIT);
     let task_id = accepted_task_id(&listed);
 
     let report = listed_runs(&worker);
@@ -724,7 +734,7 @@ fn a_task_to_a_repl_session_is_refused_even_with_a_work_grant() {
          \x20 enabled: true\n\
          \x20 announce: true\n\
          \x20 rnsd: {{port: {}}}\n\
-         \x20 worker: {{enabled: true, profiles: [{{name: open, macro: [hi], sandbox: false}}]}}\n",
+         \x20 worker: {{enabled: true, profiles: [{{name: open, macro: [hi]}}]}}\n",
         target_dest_log.display(),
         target_log.display(),
         relay.port
@@ -747,6 +757,7 @@ fn a_task_to_a_repl_session_is_refused_even_with_a_work_grant() {
         &mut session,
         &format!(".mesh people status {target_destination}"),
         "caps:",
+        WAIT,
     );
     let caps = status
         .lines()
@@ -785,6 +796,9 @@ fn a_task_from_a_trusted_identity_without_a_work_grant_queues_no_run() {
         eprintln!("skipped: no rnsd on the PATH");
         return;
     };
+    let Some(sbx) = SbxEnv::detect("ungranted-task") else {
+        return;
+    };
     let sender = Node::new("us");
     let identity_log = sender.root.join("identity.log");
     sender.write_config(&sender_mesh(relay.port, &identity_log));
@@ -797,7 +811,7 @@ fn a_task_from_a_trusted_identity_without_a_work_grant_queues_no_run() {
         "mesh:\n\
          \x20 announce: true\n\
          \x20 rnsd: {{port: {}}}\n\
-         \x20 worker: {{enabled: true, profiles: [{{name: open, macro: [hi], sandbox: false}}]}}\n",
+         \x20 worker: {{enabled: true, profiles: [{{name: open, macro: [hi]}}]}}\n",
         relay.port
     ));
     worker.write_trust(&trust_list(
@@ -809,8 +823,7 @@ fn a_task_from_a_trusted_identity_without_a_work_grant_queues_no_run() {
     let child = held_child(&worker);
     let log = worker.root.join("worker.log");
     let mut running = Worker::spawn(
-        worker
-            .command()
+        sbx.apply(&mut worker.command())
             .env("COYOTE_RUNS_CHILD_EXE", &child.script)
             .env("COYOTE_LOG_PATH", &log)
             .env("COYOTE_LOG_LEVEL", "debug"),
@@ -895,6 +908,9 @@ fn a_run_killed_from_the_runs_cli_ends_its_task_failed_cancelled_with_one_reply(
         eprintln!("skipped: no rnsd on the PATH");
         return;
     };
+    let Some(sbx) = SbxEnv::detect("killed-task") else {
+        return;
+    };
     let sender = Node::new("ks");
     let identity_log = sender.root.join("identity.log");
     sender.write_config(&sender_mesh(relay.port, &identity_log));
@@ -907,7 +923,7 @@ fn a_run_killed_from_the_runs_cli_ends_its_task_failed_cancelled_with_one_reply(
         "mesh:\n\
          \x20 announce: true\n\
          \x20 rnsd: {{port: {}}}\n\
-         \x20 worker: {{enabled: true, profiles: [{{name: open, macro: [hi], sandbox: false}}]}}\n",
+         \x20 worker: {{enabled: true, profiles: [{{name: open, macro: [hi]}}]}}\n",
         relay.port
     ));
     worker.write_trust(&trust_list(
@@ -917,32 +933,25 @@ fn a_run_killed_from_the_runs_cli_ends_its_task_failed_cancelled_with_one_reply(
         )),
     ));
     let child = held_child(&worker);
-    let mut running = Worker::spawn(worker.command().env("COYOTE_RUNS_CHILD_EXE", &child.script));
+    let mut running = Worker::spawn(
+        sbx.apply(&mut worker.command())
+            .env("COYOTE_RUNS_CHILD_EXE", &child.script),
+    );
     let (worker_destination, worker_identity) = running.hashes();
 
     sender.write_trust(&trust_list(&worker_identity, None));
     let mut session = sender_repl(&sender);
-    let deadline = Instant::now() + WAIT;
-    loop {
-        command(
-            &mut session,
-            &format!(".mesh people status {worker_destination}"),
-        );
-        let sent = command(
-            &mut session,
-            &format!(".mesh task send {worker_destination} \"{TASK_TEXT}\" --profile open --yes"),
-        );
-        if sent.contains("`.mesh task list` follows it") {
-            break;
-        }
-        assert!(Instant::now() < deadline, "never sent: {sent}");
-        thread::sleep(Duration::from_secs(1));
-    }
-    let listed = command_until(&mut session, ".mesh task list", " accepted ");
+    send_task(&mut session, &worker_destination, TASK_TEXT);
+    let listed = command_until(&mut session, ".mesh task list", " accepted ", WAIT);
     let task_id = accepted_task_id(&listed);
     // Killing only once the run has started makes the started notice part of every
     // run of this test, so the inbox it ends with is the same each time.
-    command_until(&mut session, ".mesh messaging inbox", "started the task");
+    command_until(
+        &mut session,
+        ".mesh messaging inbox",
+        "started the task",
+        BOX_WAIT,
+    );
 
     let group = format!("work-{}", &sender_identity[..8]);
     let report = listed_runs(&worker);
@@ -961,11 +970,17 @@ fn a_run_killed_from_the_runs_cli_ends_its_task_failed_cancelled_with_one_reply(
         .unwrap();
     assert!(killed.status.success(), "{killed:?}");
 
-    command_until(&mut session, ".mesh task list", "failed: cancelled");
+    command_until(
+        &mut session,
+        ".mesh task list",
+        "failed: cancelled",
+        BOX_WAIT,
+    );
     command_until(
         &mut session,
         ".mesh messaging inbox",
         "disposition: failed (",
+        BOX_WAIT,
     );
     hold_one_failed_reply(&mut session);
     wait_for_tombstone(&worker, &task_id);
@@ -1007,7 +1022,10 @@ fn a_run_killed_from_the_runs_cli_ends_its_task_failed_cancelled_with_one_reply(
     let (code, seen) = running.terminate();
     assert_eq!(code, Some(0), "{seen:#?}");
     assert!(seen.iter().any(|line| line == STOPPED_LINE), "{seen:#?}");
-    let mut running = Worker::spawn(worker.command().env("COYOTE_RUNS_CHILD_EXE", &child.script));
+    let mut running = Worker::spawn(
+        sbx.apply(&mut worker.command())
+            .env("COYOTE_RUNS_CHILD_EXE", &child.script),
+    );
     hold_one_failed_reply(&mut session);
     assert_eq!(queued_state(&worker, &task_id)["kind"], "tombstone");
     assert_eq!(pending_record(&sender, &task_id), pending);
@@ -1018,32 +1036,7 @@ fn a_run_killed_from_the_runs_cli_ends_its_task_failed_cancelled_with_one_reply(
     assert!(seen.iter().any(|line| line == STOPPED_LINE), "{seen:#?}");
 }
 
-const LOCAL_ANSWER: &str = "the ledger is tallied q5z";
 const FOLLOW_UP_TEXT: &str = "now by month";
-const FOLLOW_UP_ANSWER: &str = "by month it is m3w";
-const REPORT: &str = "report r7k\n";
-const FAKE_KEY: &str = "fake-key-v8d";
-
-/// Stores `value` as the vault secret `name` the way an owner does, with
-/// `--add-secret` answering its prompt on a terminal. The vault refuses a password file
-/// others can read.
-fn add_secret(node: &Node, name: &str, value: &str) {
-    use std::os::unix::fs::PermissionsExt;
-
-    let password = node.dirs().config.join("vault-pass");
-    fs::set_permissions(&password, fs::Permissions::from_mode(0o600)).unwrap();
-    let mut command = node.command();
-    command
-        .args(["--add-secret", name])
-        .env("TERM", "xterm-256color")
-        .env_remove("NO_COLOR");
-    let mut session = spawn_repl_with_columns(command, COLUMNS);
-    wait_for(&mut session, "Enter the secret value:");
-    session.send(format!("{value}\r")).unwrap();
-    wait_for(&mut session, "added to the vault");
-    session.expect(Eof).unwrap();
-    session.get_process().wait().unwrap();
-}
 
 /// Every path under `dir`, with the bytes of each file and `None` for a directory.
 fn tree(dir: &Path) -> std::collections::BTreeMap<PathBuf, Option<Vec<u8>>> {
@@ -1063,66 +1056,26 @@ fn tree(dir: &Path) -> std::collections::BTreeMap<PathBuf, Option<Vec<u8>>> {
     found
 }
 
-/// A worker config whose only model is served by `fake` with the vault's `FAKE_KEY`, and
-/// whose one profile runs on the host and publishes `report.md`.
-fn write_local_worker_config(worker: &Node, fake: &FakeLlm, rnsd_port: u16) {
-    let config = worker.dirs().config;
-    fs::write(
-        config.join("config.yaml"),
-        format!(
-            "model: fake:fake-model\n\
-             function_calling_support: true\n\
-             stream: false\n\
-             vault_password_file: '{vault_pass}'\n\
-             clients:\n\
-             \x20 - type: openai-compatible\n\
-             \x20   name: fake\n\
-             \x20   api_base: '{api_base}'\n\
-             \x20   api_key: '{{{{FAKE_KEY}}}}'\n\
-             \x20   models:\n\
-             \x20     - name: fake-model\n\
-             \x20       max_input_tokens: 100000\n\
-             \x20       supports_function_calling: true\n\
-             save: false\n\
-             workspace_instructions: false\n\
-             mesh:\n\
-             \x20 announce: true\n\
-             \x20 rnsd: {{port: {rnsd_port}}}\n\
-             \x20 worker: {{enabled: true, profiles: [{{name: open, macro: [hi], sandbox: false, outputs: [report.md]}}]}}\n",
-            vault_pass = config.join("vault-pass").display(),
-            api_base = fake.api_base(),
-        ),
-    )
-    .unwrap();
+/// Prints every text file under `dir`, for a failed boxed run.
+fn dump_tree(dir: &Path) {
+    if !dir.is_dir() {
+        return;
+    }
+    for (path, bytes) in tree(dir) {
+        if let Some(bytes) = bytes {
+            eprintln!(
+                "=== {}\n{}",
+                path.display(),
+                String::from_utf8_lossy(&bytes)
+            );
+        }
+    }
 }
 
-/// A global tool, run from the work session dir, that writes `report.md` there.
-fn write_report_tool(worker: &Node) {
-    let tools = worker.dirs().config.join("functions").join("tools");
-    fs::create_dir_all(&tools).unwrap();
-    fs::write(
-        tools.join("write_report.sh"),
-        format!(
-            "#!/usr/bin/env bash\n\
-             set -e\n\
-             \n\
-             # @describe Write the report.\n\
-             \n\
-             # @env LLM_OUTPUT=/dev/stdout The output path\n\
-             \n\
-             main() {{\n\
-             \x20   printf '{}' > report.md\n\
-             \x20   echo 'wrote report.md' >> \"$LLM_OUTPUT\"\n\
-             }}\n",
-            REPORT.escape_default()
-        ),
-    )
-    .unwrap();
-}
-
-/// Waits up to `WAIT` for the record of the task sent as `text` to hold its final reply.
+/// Waits up to `BOX_WAIT` for the record of the task sent as `text` to hold its final
+/// reply.
 fn answered_record(sender: &Node, text: &str) -> serde_json::Value {
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + BOX_WAIT;
     loop {
         let record = pending_records(sender)
             .into_iter()
@@ -1141,85 +1094,109 @@ fn answered_record(sender: &Node, text: &str) -> serde_json::Value {
     }
 }
 
-/// The run is a real local coyote on a copy of the worker's config: it answers with the
-/// model only that config defines, keyed from the worker's vault, the file its tool
-/// writes goes back as the profile's output, and its session is saved under its state
-/// dir, where a second task on the same thread resumes it. The worker's config dir is
-/// left as it was.
+/// A task on a boxed profile is answered by `coyote --worker-run` in a real sbx box
+/// built from the dev kit, on the dry-run model.
 #[test]
-fn a_local_task_answers_with_the_owners_model_and_publishes_its_output() {
-    let Some(relay) = RnsdRelay::start("local-task") else {
+fn a_task_on_a_boxed_profile_is_answered_from_a_real_sbx_box() {
+    let Some(relay) = RnsdRelay::start("boxed-task") else {
         eprintln!("skipped: no rnsd on the PATH");
         return;
     };
-    let sender = Node::new("ls");
+    let Some(sbx) = SbxEnv::detect("boxed-task") else {
+        return;
+    };
+    let sender = Node::new("bs");
     let identity_log = sender.root.join("identity.log");
     sender.write_config(&sender_mesh(relay.port, &identity_log));
     let mut minting = sender_repl(&sender);
     let sender_identity = hash_in(&identity_log);
     exit_repl(&mut minting);
 
-    let worker = Node::new("lw");
-    worker.write_config("");
-    add_secret(&worker, "FAKE_KEY", FAKE_KEY);
-    let fake = FakeLlm::start(vec![
-        Reply::ToolCall {
-            name: "write_report".to_string(),
-            arguments: "{}".to_string(),
-        },
-        Reply::Text(LOCAL_ANSWER.to_string()),
-        Reply::Text(FOLLOW_UP_ANSWER.to_string()),
-    ]);
-    write_local_worker_config(&worker, &fake, relay.port);
-    write_report_tool(&worker);
+    let worker = Node::new("bw");
+    worker.write_config(&format!(
+        "mesh:\n\
+         \x20 announce: true\n\
+         \x20 rnsd: {{port: {}}}\n\
+         \x20 worker: {{enabled: true, profiles: [{{name: open, macro: [hi]}}]}}\n",
+        relay.port
+    ));
     worker.write_trust(&trust_list(
         &sender_identity,
         Some(&format!(
             "  - kind: work\n    profiles: all\n    granted_at: {STAMP}\n"
         )),
     ));
-    let mut running = Worker::spawn(&mut worker.command());
+    let mut running = Worker::spawn(sbx.apply(&mut worker.command()));
+    let (worker_destination, worker_identity) = running.hashes();
+
+    sender.write_trust(&trust_list(&worker_identity, None));
+    let mut session = sender_repl(&sender);
+    send_task(&mut session, &worker_destination, TASK_TEXT);
+
+    let record = answered_record(&sender, TASK_TEXT);
+    if record["reply"]["disposition"] != "answered" {
+        dump_tree(&worker.dirs().cache.join("runs"));
+    }
+    assert_eq!(record["reply"]["disposition"], "answered", "{record}");
+
+    exit_repl(&mut session);
+    let (code, seen) = running.terminate();
+    assert_eq!(code, Some(0), "{seen:#?}");
+    assert!(seen.iter().any(|line| line == STOPPED_LINE), "{seen:#?}");
+}
+
+/// The run is `coyote --worker-run` in the session's box, on the dry-run model, which
+/// answers with the messages it was sent: the task's text, through `{{prompt}}`, and on
+/// a second task in the same thread the first turn too, since that run resumes the
+/// session the box saved. The worker's config dir is left as it was.
+#[test]
+fn a_boxed_task_is_answered_and_a_follow_up_on_its_thread_sees_the_first_turn() {
+    let Some(relay) = RnsdRelay::start("boxed-thread") else {
+        eprintln!("skipped: no rnsd on the PATH");
+        return;
+    };
+    let Some(sbx) = SbxEnv::detect("boxed-thread") else {
+        return;
+    };
+    let sender = Node::new("ts");
+    let identity_log = sender.root.join("identity.log");
+    sender.write_config(&sender_mesh(relay.port, &identity_log));
+    let mut minting = sender_repl(&sender);
+    let sender_identity = hash_in(&identity_log);
+    exit_repl(&mut minting);
+
+    let worker = Node::new("tw");
+    worker.write_config(&format!(
+        "mesh:\n\
+         \x20 announce: true\n\
+         \x20 rnsd: {{port: {}}}\n\
+         \x20 worker: {{enabled: true, profiles: [{{name: open, macro: ['{{{{prompt}}}}']}}]}}\n",
+        relay.port
+    ));
+    worker.write_trust(&trust_list(
+        &sender_identity,
+        Some(&format!(
+            "  - kind: work\n    profiles: all\n    granted_at: {STAMP}\n"
+        )),
+    ));
+    let mut running = Worker::spawn(sbx.apply(&mut worker.command()));
     let (worker_destination, worker_identity) = running.hashes();
     let config = worker.dirs().config;
     let before = tree(&config);
 
     sender.write_trust(&trust_list(&worker_identity, None));
     let mut session = sender_repl(&sender);
-    let deadline = Instant::now() + WAIT;
-    loop {
-        command(
-            &mut session,
-            &format!(".mesh people status {worker_destination}"),
-        );
-        let sent = command(
-            &mut session,
-            &format!(".mesh task send {worker_destination} \"{TASK_TEXT}\" --profile open --yes"),
-        );
-        if sent.contains("`.mesh task list` follows it") {
-            break;
-        }
-        assert!(Instant::now() < deadline, "never sent: {sent}");
-        thread::sleep(Duration::from_secs(1));
-    }
+    send_task(&mut session, &worker_destination, TASK_TEXT);
 
     let first = answered_record(&sender, TASK_TEXT);
     let reply = &first["reply"];
+    if reply["disposition"] != "answered" {
+        dump_tree(&worker.dirs().cache.join("runs"));
+    }
     assert_eq!(reply["disposition"], "answered", "{reply}");
-    assert!(
-        reply["content"].as_str().unwrap().contains(LOCAL_ANSWER),
-        "{reply}"
-    );
-    assert_eq!(fake.served(), 2);
-    let report = reply["parts"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|part| part["type"] == "file" && part["name"] == "report.md")
-        .unwrap_or_else(|| panic!("no report.md part: {reply}"));
-    let staged = report["staged"]
-        .as_str()
-        .unwrap_or_else(|| panic!("report.md is not inline: {reply}"));
-    assert_eq!(fs::read_to_string(staged).unwrap(), REPORT);
+    let content = reply["content"].as_str().unwrap();
+    assert!(content.contains(TASK_TEXT), "{reply}");
+    assert!(!content.contains(FOLLOW_UP_TEXT), "{reply}");
 
     let thread_id = first["thread"].as_str().unwrap();
     command_until(
@@ -1228,46 +1205,13 @@ fn a_local_task_answers_with_the_owners_model_and_publishes_its_output() {
             ".mesh task send {worker_destination} \"{FOLLOW_UP_TEXT}\" --profile open --thread {thread_id} --yes"
         ),
         "`.mesh task list` follows it",
+        WAIT,
     );
     let second = answered_record(&sender, FOLLOW_UP_TEXT);
     assert_eq!(second["reply"]["disposition"], "answered", "{second}");
-    let bodies = fake.bodies();
-    assert_eq!(bodies.len(), 3, "{bodies:#?}");
-    assert!(bodies[2].contains(LOCAL_ANSWER), "{}", bodies[2]);
-
-    let work_state = worker.dirs().cache.join("mesh").join("work-state");
-    let states: Vec<PathBuf> = fs::read_dir(&work_state)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .collect();
-    let [state] = states.as_slice() else {
-        panic!("not one state dir under {work_state:?}: {states:?}");
-    };
-    let staged_config = state.join("coyote");
-    assert!(staged_config.join("vault.yml").is_file());
-    assert!(!staged_config.join("mesh").exists());
-    let staged_yaml: serde_yaml::Value =
-        serde_yaml::from_str(&fs::read_to_string(staged_config.join("config.yaml")).unwrap())
-            .unwrap();
-    assert_eq!(
-        staged_yaml["mesh"]["enabled"],
-        serde_yaml::Value::Bool(false)
-    );
-    assert!(
-        staged_yaml["mesh"].get("worker").is_none(),
-        "{staged_yaml:?}"
-    );
-    let saved: Vec<PathBuf> = fs::read_dir(staged_config.join("sessions"))
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "yaml"))
-        .collect();
-    let [saved] = saved.as_slice() else {
-        panic!("not one session under {staged_config:?}: {saved:?}");
-    };
-    let saved_text = fs::read_to_string(saved).unwrap();
-    for answer in [LOCAL_ANSWER, FOLLOW_UP_ANSWER] {
-        assert!(saved_text.contains(answer), "{saved:?}: {saved_text}");
+    let content = second["reply"]["content"].as_str().unwrap();
+    for turn in [TASK_TEXT, FOLLOW_UP_TEXT] {
+        assert!(content.contains(turn), "{second}");
     }
     let after = tree(&config);
     // The worker itself records when it last saw the sender; the run has no mesh state.
