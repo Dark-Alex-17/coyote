@@ -106,6 +106,11 @@ fn write_graph_agent(dir: &Path, name: &str) {
 /// Runs `--acp-server` with `args` over `dir`, feeds it the whole exchange
 /// and closes stdin, which ends the read loop and the process.
 fn run_acp(dir: &Path, args: &[&str]) -> Output {
+    run_acp_exchange(dir, args, EXCHANGE)
+}
+
+/// [`run_acp`] with a caller-chosen exchange of newline-terminated requests.
+fn run_acp_exchange(dir: &Path, args: &[&str], exchange: &str) -> Output {
     let home = dir.join("home");
     let mut command = Command::new(env!("CARGO_BIN_EXE_coyote"));
     for (key, _) in env::vars_os() {
@@ -134,7 +139,7 @@ fn run_acp(dir: &Path, args: &[&str]) -> Output {
     let stdout = drain(child.stdout.take().unwrap());
     let stderr = drain(child.stderr.take().unwrap());
     let mut stdin = child.stdin.take().unwrap();
-    stdin.write_all(EXCHANGE.as_bytes()).unwrap();
+    stdin.write_all(exchange.as_bytes()).unwrap();
     drop(stdin);
 
     let deadline = Instant::now() + RUN_DEADLINE;
@@ -247,4 +252,157 @@ fn a_prompt_to_a_graph_agent_returns_the_graph_reply_and_only_json_rpc() {
         transcript(&output)
     );
     assert_eq!(fake.served(), 1, "{}", transcript(&output));
+}
+
+/// Every file under `dir` whose path runs through a `sessions` directory.
+fn session_files(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        let Ok(entries) = fs::read_dir(&next) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.components().any(|c| c.as_os_str() == "sessions") {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn a_prompt_never_saves_the_session_even_when_saving_is_configured() {
+    let dir = fresh_config_dir("nosave");
+    let fake = FakeLlm::start(vec![Reply::Text("reply".into())]);
+    write_config(&dir.0, &fake);
+    let config = dir.0.join("config.yaml");
+    let yaml = fs::read_to_string(&config)
+        .unwrap()
+        .replace("save_session: false", "save_session: true");
+    fs::write(&config, yaml).unwrap();
+
+    let output = run_acp(&dir.0, &[]);
+
+    let result = prompt_result(&output);
+    assert_eq!(result["stopReason"], "end_turn", "{}", transcript(&output));
+    assert_eq!(
+        session_files(&dir.0),
+        Vec::<PathBuf>::new(),
+        "{}",
+        transcript(&output)
+    );
+}
+
+#[test]
+fn two_prompts_in_one_session_each_end_their_turn_and_carry_history() {
+    let dir = fresh_config_dir("two");
+    let fake = FakeLlm::start(vec![
+        Reply::Text("first reply".into()),
+        Reply::Text("second reply".into()),
+    ]);
+    write_config(&dir.0, &fake);
+    let exchange = concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"name":"test","version":"0.1.0"}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":2,"method":"session/new","params":{}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"prompt":[{"type":"text","text":"one"}]}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"prompt":[{"type":"text","text":"two"}]}}"#,
+        "\n",
+    );
+
+    let output = run_acp_exchange(&dir.0, &[], exchange);
+
+    assert!(output.status.success(), "{}", transcript(&output));
+    let lines = json_rpc_lines(&output);
+    let ids: Vec<&Value> = lines.iter().map(|line| &line["id"]).collect();
+    assert_eq!(ids, [1, 2, 3, 4], "{}", transcript(&output));
+    for (line, expected) in lines[2..].iter().zip(["first reply", "second reply"]) {
+        assert_eq!(
+            line["result"]["stopReason"],
+            "end_turn",
+            "{}",
+            transcript(&output)
+        );
+        assert_eq!(
+            line["result"]["output"],
+            expected,
+            "{}",
+            transcript(&output)
+        );
+    }
+    let bodies = fake.bodies();
+    assert_eq!(bodies.len(), 2, "{}", transcript(&output));
+    assert!(
+        bodies[1].contains("first reply"),
+        "the second request carries the first turn: {}",
+        bodies[1]
+    );
+}
+
+/// Unix only: the tool is a bash script.
+#[cfg(unix)]
+#[test]
+fn a_prompt_whose_model_calls_a_tool_loops_to_the_final_reply() {
+    let dir = fresh_config_dir("tool");
+    let fake = FakeLlm::start(vec![
+        Reply::ToolCall {
+            name: "fixture_echo".into(),
+            arguments: r#"{"text":"ping"}"#.into(),
+        },
+        Reply::Text("after the tool".into()),
+    ]);
+    write_config(&dir.0, &fake);
+    let tools = dir.0.join("functions").join("tools");
+    fs::create_dir_all(&tools).unwrap();
+    fs::write(
+        tools.join("fixture_echo.sh"),
+        "#!/usr/bin/env bash\nset -e\n\n# @describe Echo a line.\n# @option --text! The text\n\n\
+         # @env LLM_OUTPUT=/dev/stdout The output path\n\n\
+         main() {\n    echo \"echoed $argc_text\" >> \"$LLM_OUTPUT\"\n}\n",
+    )
+    .unwrap();
+
+    let output = run_acp(&dir.0, &[]);
+
+    let result = prompt_result(&output);
+    assert_eq!(result["stopReason"], "end_turn", "{}", transcript(&output));
+    assert_eq!(
+        result["output"],
+        "after the tool",
+        "{}",
+        transcript(&output)
+    );
+    let bodies = fake.bodies();
+    assert_eq!(bodies.len(), 2, "{}", transcript(&output));
+    assert!(
+        bodies[1].contains("echoed ping"),
+        "the follow-up request carries the tool result: {}",
+        bodies[1]
+    );
+}
+
+#[test]
+fn a_prompt_whose_model_is_unreachable_answers_in_json_rpc_only() {
+    let dir = fresh_config_dir("down");
+    let fake = FakeLlm::start(vec![]);
+    write_config(&dir.0, &fake);
+    drop(fake);
+
+    let output = run_acp(&dir.0, &[]);
+
+    assert!(output.status.success(), "{}", transcript(&output));
+    let lines = json_rpc_lines(&output);
+    let ids: Vec<&Value> = lines.iter().map(|line| &line["id"]).collect();
+    assert_eq!(ids, [1, 2, 3], "{}", transcript(&output));
+    assert!(
+        lines[2].get("error").is_some() || lines[2]["result"]["stopReason"] != "end_turn",
+        "a failed model call must not read as a clean end_turn: {}",
+        transcript(&output)
+    );
 }
