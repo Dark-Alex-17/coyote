@@ -352,6 +352,13 @@ jobs:
         COYOTE_TEST_REQUIRE_SBX: '1'
         COYOTE_SANDBOX_KIT: ${{ github.workspace }}/target/sbx-dev-kit/kit/coyote
 
+    - name: Worker Run Launch In A Box
+      if: env.SBX_SECRETS == 'true'
+      run: cargo test --locked --test worker_run_binary
+      env:
+        COYOTE_TEST_REQUIRE_SBX: '1'
+        COYOTE_SANDBOX_KIT: ${{ github.workspace }}/target/sbx-dev-kit/kit/coyote
+
     - name: sbx Diagnostics
       if: failure() && env.SBX_SECRETS == 'true'
       run: |

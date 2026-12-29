@@ -2,7 +2,8 @@
 //! version and touches no state, a malformed worker-run argv fails before clap, the flag
 //! stays out of help and completion, a queued invocation may not carry it, the exec
 //! stage runs a plan read from stdin into an outcome file with nothing on stdout, and
-//! the launch stage runs it and leaves its outcome and the run's usage.
+//! the launch stage runs it in a real worker box and leaves its outcome and the run's
+//! usage.
 
 mod support;
 
@@ -23,6 +24,7 @@ use std::{env, process, thread};
 use fake_llm::{FakeLlm, Reply};
 use serde_json::{Value, json};
 use support::bin::{Dirs, DryRunConfig, coyote_command};
+use support::sbx::{BOX_CONFIG_DIR, SbxEnv};
 
 const BOX: &str = "coyote-work-0123456789abcdef01234567";
 const SESSION: &str = "work-0123456789abcdef01234567";
@@ -37,8 +39,8 @@ const EXEC_ARGS: [&str; 5] = [
 /// Hooks are fire-and-forget, so a loaded host can land the hook's file after the run
 /// has exited.
 const HOOK_DEADLINE: Duration = Duration::from_secs(30);
-/// Long enough for a debug build on a loaded host to run a plan against a local model,
-/// short enough that a run stuck on a prompt fails the test.
+/// Long enough for a debug build on a loaded host to run a plan in a box on the dry-run
+/// model, short enough that a run stuck on a prompt fails the test.
 const LAUNCH_DEADLINE: Duration = Duration::from_secs(120);
 
 struct Sandbox {
@@ -948,13 +950,13 @@ fn worker_run_exec_children_inherit_no_approval_variables() {
     }
 }
 
-fn launch_plan(expires_at_secs: Option<u64>) -> Vec<u8> {
+fn launch_plan(expires_at_secs: Option<u64>) -> Value {
     let mut plan = plan(json!([{ "kind": "prompt", "text": "Review the diff r4d." }]));
     plan["expires_at_secs"] = json!(expires_at_secs);
-    serde_json::to_vec(&plan).unwrap()
+    plan
 }
 
-fn launch_args(state: &Path) -> Vec<String> {
+fn launch_args(box_name: &str) -> [&str; 8] {
     [
         "--headless",
         "--runs-child-of",
@@ -962,51 +964,29 @@ fn launch_args(state: &Path) -> Vec<String> {
         "--worker-run=launch",
         "--worker-task",
         TASK,
-        "--worker-local",
+        "--worker-box",
+        box_name,
     ]
-    .into_iter()
-    .map(str::to_string)
-    .chain([state.to_str().unwrap().to_string()])
-    .collect()
 }
 
-/// Copies the sandbox's config dir to the run's config dir under `state`, where the worker
-/// stages the owner's config before every local run; these tests have no worker.
-fn stage_config(sandbox: &Sandbox, state: &Path) -> PathBuf {
-    let staged = state.join("coyote");
-    copy_tree(&sandbox.dirs().config, &staged);
-    staged
+/// A box on the `work` dir, created as the worker creates one, with the dry-run config
+/// as its own.
+fn dry_run_box(sandbox: &Sandbox, sbx: &SbxEnv) -> String {
+    let config = DryRunConfig::default().render();
+    sbx.create_box(&sandbox.root.join("work"), Some(&config))
 }
 
-fn copy_tree(from: &Path, to: &Path) {
-    fs::create_dir_all(to).unwrap();
-    for entry in fs::read_dir(from).unwrap() {
-        let path = entry.unwrap().path();
-        let dest = to.join(path.file_name().unwrap());
-        if path.is_dir() {
-            copy_tree(&path, &dest);
-        } else {
-            fs::copy(&path, &dest).unwrap();
-        }
-    }
-}
-
-/// The local inner stage is this binary, run with the config staged under the state dir,
-/// so the dry-run config there answers the plan's prompt.
+/// The inner stage is the kit's coyote in the box, so the dry-run config the box was
+/// given answers the plan's prompt, and the usage it reports lands in the host run record.
 #[test]
-fn worker_run_launch_runs_the_local_exec_stage_and_records_its_outcome_and_usage() {
+fn worker_run_launch_runs_the_exec_stage_in_its_box_and_records_its_outcome_and_usage() {
     let sandbox = Sandbox::new("launch");
-    let session = sandbox.root.join("session");
-    let state = sandbox.root.join("state");
-    for dir in [&session, &state] {
-        fs::create_dir_all(dir).unwrap();
-    }
-    dry_run_config(&sandbox);
-    let staged = stage_config(&sandbox, &state);
-    let args = launch_args(&state);
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let Some(sbx) = SbxEnv::detect("launch") else {
+        return;
+    };
+    let box_name = dry_run_box(&sandbox, &sbx);
 
-    let output = sandbox.run_in(&session, &args, &[], &launch_plan(None));
+    let output = launch(&sandbox, &sbx, &box_name, &launch_plan(None));
 
     assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
     assert_eq!(text(&output.stdout), "answered\n", "{}", describe(&output));
@@ -1015,19 +995,11 @@ fn worker_run_launch_runs_the_local_exec_stage_and_records_its_outcome_and_usage
         "{}",
         describe(&output)
     );
-    let outcome = outcome(&session, &output);
+    let outcome = outcome(&sandbox.root.join("work"), &output);
     assert_eq!(outcome["status"], "answered", "{outcome}");
     assert!(
         outcome["content"].as_str().unwrap().contains("r4d"),
         "{outcome}"
-    );
-    assert!(
-        staged
-            .join("sessions")
-            .join(format!("{SESSION}.yaml"))
-            .is_file(),
-        "{}",
-        describe(&output)
     );
     let usage_file = sandbox
         .dirs()
@@ -1041,13 +1013,14 @@ fn worker_run_launch_runs_the_local_exec_stage_and_records_its_outcome_and_usage
     assert_eq!(usage["tool_calls"], 0, "{usage}");
 }
 
-/// Runs the launch stage of a local run in the `work` dir, with `state` as its state dir
-/// and `plan` on stdin. A run still going after `LAUNCH_DEADLINE`, one waiting on a
-/// prompt, is killed and fails the test.
-fn launch_local(sandbox: &Sandbox, state: &Path, plan: &Value) -> Output {
-    let mut child = sandbox
-        .command()
-        .args(launch_args(state))
+/// Runs the launch stage of a run in the box `box_name` from the `work` dir, the box's
+/// workspace, with `plan` on stdin. A run still going after `LAUNCH_DEADLINE`, one
+/// waiting on a prompt, is killed and fails the test.
+fn launch(sandbox: &Sandbox, sbx: &SbxEnv, box_name: &str, plan: &Value) -> Output {
+    let mut command = sandbox.command();
+    let mut child = sbx
+        .apply(&mut command)
+        .args(launch_args(box_name))
         .current_dir(sandbox.root.join("work"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1109,41 +1082,47 @@ fn assert_tree_unchanged(dir: &Path, before: &BTreeMap<PathBuf, Option<Vec<u8>>>
     );
 }
 
+/// The second run resumes the session the box saved. A dry run saves no messages, so the
+/// resume shows as the saved session counting the model calls of both runs. The launch
+/// stage's own config dir is left as it was.
 #[test]
-fn worker_run_launch_resumes_its_session_under_the_state_dir_and_leaves_the_owner_config_as_it_was()
-{
+fn worker_run_launch_resumes_its_session_in_the_box_and_leaves_the_owner_config_as_it_was() {
     let sandbox = Sandbox::new("launch-resume");
+    let Some(sbx) = SbxEnv::detect("launch-resume") else {
+        return;
+    };
+    dry_run_config(&sandbox);
     let config = sandbox.dirs().config;
-    let state = sandbox.root.join("state");
-    fs::create_dir_all(&state).unwrap();
-    let fake = FakeLlm::start(vec![
-        Reply::Text("noted p4q".to_string()),
-        Reply::Text("recalled".to_string()),
-    ]);
-    write_fake_config(&config, &fake, &sandbox.root.join("route"));
-    let staged = stage_config(&sandbox, &state);
     let before = tree(&config);
+    let box_name = dry_run_box(&sandbox, &sbx);
 
-    let first = launch_local(
+    let first = launch(
         &sandbox,
-        &state,
+        &sbx,
+        &box_name,
         &plan(json!([{ "kind": "prompt", "text": "remember m2n" }])),
     );
     assert_eq!(text(&first.stdout), "answered\n", "{}", describe(&first));
-    let second = launch_local(
+    let second = launch(
         &sandbox,
-        &state,
+        &sbx,
+        &box_name,
         &plan(json!([{ "kind": "prompt", "text": "what did I say?" }])),
     );
 
     assert_eq!(text(&second.stdout), "answered\n", "{}", describe(&second));
-    let outcome = outcome(&sandbox.root.join("work"), &second);
-    assert_eq!(outcome["content"], "recalled", "{outcome}");
-    let body = &fake.bodies()[1];
-    assert!(body.contains("remember m2n"), "{body}");
-    assert!(body.contains("noted p4q"), "{body}");
-    let saved = staged.join("sessions").join(format!("{SESSION}.yaml"));
-    assert!(saved.is_file(), "{}", describe(&second));
+    let saved = sbx.sh(
+        &box_name,
+        &format!("cat {BOX_CONFIG_DIR}/sessions/{SESSION}.yaml"),
+    );
+    assert!(saved.status.success(), "{}", describe(&saved));
+    let session: serde_yaml::Value = serde_yaml::from_slice(&saved.stdout).unwrap();
+    assert_eq!(
+        session["usage_by_model"]["dryrun:dry-model"]["calls"].as_u64(),
+        Some(2),
+        "{}",
+        text(&saved.stdout)
+    );
     assert_tree_unchanged(&config, &before, &second);
 }
 
@@ -1165,23 +1144,25 @@ fn assert_failed_without_setup(sandbox: &Sandbox, output: &Output, reason: &str)
     );
 }
 
-/// With no staged config the run fails naming the missing file, and never asks to set
+/// In a box with no config the run fails naming the missing file, and never asks to set
 /// one up, even though the launch stage's own config dir has one.
 #[test]
 fn worker_run_launch_without_a_staged_config_fails_rather_than_start_the_setup() {
     let sandbox = Sandbox::new("launch-unstaged");
-    let state = sandbox.root.join("state");
-    fs::create_dir_all(&state).unwrap();
+    let Some(sbx) = SbxEnv::detect("launch-unstaged") else {
+        return;
+    };
     dry_run_config(&sandbox);
+    let box_name = sbx.create_box(&sandbox.root.join("work"), None);
 
-    let output = launch_local(
+    let output = launch(
         &sandbox,
-        &state,
+        &sbx,
+        &box_name,
         &plan(json!([{ "kind": "prompt", "text": "hi" }])),
     );
 
-    let missing = state.join("coyote").join("config.yaml");
-    let reason = format!("no config file at {}", missing.display());
+    let reason = format!("no config file at {BOX_CONFIG_DIR}/config.yaml");
     assert_failed_without_setup(&sandbox, &output, &reason);
 }
 
@@ -1189,42 +1170,47 @@ fn worker_run_launch_without_a_staged_config_fails_rather_than_start_the_setup()
 #[cfg(unix)]
 #[test]
 fn worker_run_launch_with_an_unreadable_staged_config_fails() {
-    use std::os::unix::fs::PermissionsExt;
-
     let sandbox = Sandbox::new("launch-unreadable");
-    let state = sandbox.root.join("state");
-    fs::create_dir_all(&state).unwrap();
-    dry_run_config(&sandbox);
-    let config = stage_config(&sandbox, &state).join("config.yaml");
-    fs::set_permissions(&config, fs::Permissions::from_mode(0o000)).unwrap();
-    let readable = fs::read(&config).is_ok();
+    let Some(sbx) = SbxEnv::detect("launch-unreadable") else {
+        return;
+    };
+    let box_name = dry_run_box(&sandbox, &sbx);
+    let config = format!("{BOX_CONFIG_DIR}/config.yaml");
+    let chmod = sbx.sh(&box_name, &format!("sudo chmod 000 {config}"));
+    assert!(chmod.status.success(), "{}", describe(&chmod));
+    let readable = sbx
+        .sh(&box_name, &format!("test -r {config}"))
+        .status
+        .success();
 
-    let output = launch_local(
+    let output = launch(
         &sandbox,
-        &state,
+        &sbx,
+        &box_name,
         &plan(json!([{ "kind": "prompt", "text": "hi" }])),
     );
 
     if readable {
         assert_eq!(text(&output.stdout), "answered\n", "{}", describe(&output));
     } else {
-        let reason = format!("Failed to load config at '{}'", config.display());
+        let reason = format!("Failed to load config at '{config}'");
         assert_failed_without_setup(&sandbox, &output, &reason);
     }
 }
 
+/// An expired plan is settled before the box is reached, so this needs no box.
 #[test]
 fn worker_run_launch_of_an_expired_plan_prints_expired_and_exits_zero() {
     let sandbox = Sandbox::new("launch-expired");
     let session = sandbox.root.join("session");
-    let state = sandbox.root.join("state");
-    for dir in [&session, &state] {
-        fs::create_dir_all(dir).unwrap();
-    }
-    let args = launch_args(&state);
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    fs::create_dir_all(&session).unwrap();
 
-    let output = sandbox.run_in(&session, &args, &[], &launch_plan(Some(1)));
+    let output = sandbox.run_in(
+        &session,
+        &launch_args(BOX),
+        &[],
+        launch_plan(Some(1)).to_string().as_bytes(),
+    );
 
     assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
     assert_eq!(text(&output.stdout), "expired\n", "{}", describe(&output));
@@ -1234,7 +1220,6 @@ fn worker_run_launch_of_an_expired_plan_prints_expired_and_exits_zero() {
         describe(&output)
     );
     assert_eq!(outcome(&session, &output)["status"], "expired");
-    assert_eq!(entries(&state), Vec::<PathBuf>::new());
 }
 
 #[test]

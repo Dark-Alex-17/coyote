@@ -1,17 +1,24 @@
-//! The real `sbx` for the tests that start a worker on a boxed profile.
+//! The real `sbx` for the tests that start a worker on a boxed profile or run a worker
+//! run in a box.
 
 use std::env;
 use std::ffi::OsString;
 use std::fs;
 use std::iter;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Set in a CI lane that installs sbx, signs in and builds a dev kit, so a missing sbx
 /// or kit fails its tests instead of skipping them.
 const REQUIRE_SBX_ENV: &str = "COYOTE_TEST_REQUIRE_SBX";
 const KIT_ENV: &str = "COYOTE_SANDBOX_KIT";
 const BOX_PREFIX: &str = "coyote-work-";
+/// Where a worker box's coyote reads its config: the kit sets `COYOTE_CONFIG_DIR` to it.
+pub const BOX_CONFIG_DIR: &str = "/home/agent/.config/coyote";
+
+static NEXT_BOX: AtomicU16 = AtomicU16::new(0);
 
 /// A signed-in sbx and the dev kit `COYOTE_SANDBOX_KIT` names. The tests point a
 /// child's HOME, TMPDIR and XDG dirs at throwaway dirs, but sbx keeps its login and
@@ -88,6 +95,65 @@ impl SbxEnv {
                 .unwrap();
         command.env("PATH", path).env(KIT_ENV, &self.kit)
     }
+
+    fn command(&self) -> Command {
+        wrapped_sbx(&self.dir)
+    }
+
+    /// Creates a worker box from the kit on `workspace`, as the worker does, and returns
+    /// its name. With `config`, that text becomes the box's config.yaml, owned by the
+    /// in-box user; without it the box has no config at all.
+    pub fn create_box(&self, workspace: &Path, config: Option<&str>) -> String {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64;
+        let name = format!(
+            "{BOX_PREFIX}{:04x}{:04x}{nanos:016x}",
+            std::process::id() as u16,
+            NEXT_BOX.fetch_add(1, Ordering::Relaxed)
+        );
+        // `sbx exec -w` only accepts the workspace spelled as `sbx create` was given it,
+        // and the launch stage passes its canonical cwd.
+        let workspace = fs::canonicalize(workspace).unwrap();
+        let mut create = self.command();
+        create
+            .args(["create", "--name", &name])
+            .arg(&self.kit)
+            .arg(&workspace);
+        run_ok(&mut create);
+        if let Some(config) = config {
+            let staged = self.dir.join(&name);
+            fs::create_dir(&staged).unwrap();
+            let file = staged.join("config.yaml");
+            fs::write(&file, config).unwrap();
+            run_ok(&mut self.sh_command(
+                &name,
+                &format!("sudo mkdir -p {BOX_CONFIG_DIR} && sudo chown agent:agent {BOX_CONFIG_DIR}"),
+            ));
+            let mut copy = self.command();
+            copy.arg("cp")
+                .arg(&file)
+                .arg(format!("{name}:{BOX_CONFIG_DIR}/"));
+            run_ok(&mut copy);
+            run_ok(&mut self.sh_command(
+                &name,
+                &format!("sudo chown -R agent:agent {BOX_CONFIG_DIR}"),
+            ));
+        }
+        name
+    }
+
+    /// Runs `script` with `sh -c` in the box `name`, as the in-box user.
+    pub fn sh(&self, name: &str, script: &str) -> Output {
+        self.sh_command(name, script).output().unwrap()
+    }
+
+    fn sh_command(&self, name: &str, script: &str) -> Command {
+        let mut command = self.command();
+        command.args(["exec", name, "sh", "-c", script]);
+        command
+    }
 }
 
 impl Drop for SbxEnv {
@@ -119,6 +185,17 @@ fn wrapped_sbx(dir: &Path) -> Command {
     let mut command = Command::new(dir.join("sbx"));
     command.stdin(Stdio::null());
     command
+}
+
+fn run_ok(command: &mut Command) {
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{command:?} exited with {}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 /// The worker boxes `sbx ls` lists, whose first column is the name.

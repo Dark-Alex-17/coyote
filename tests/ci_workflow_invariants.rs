@@ -533,9 +533,10 @@ fn kit_step(steps: &[Value], name: &str) -> usize {
     kit
 }
 
-/// The worker suite starts every worker on a boxed profile, so with the secrets the job
-/// builds the kit and runs the suite with `COYOTE_TEST_REQUIRE_SBX` set and the kit
-/// named; without them it runs nothing.
+/// The worker suite starts every worker on a boxed profile and the worker-run suite
+/// launches its runs in a box, so with the secrets the job builds the kit and runs each
+/// suite with `COYOTE_TEST_REQUIRE_SBX` set and the kit named; without them it runs
+/// nothing.
 #[test]
 fn the_worker_e2e_job_runs_the_suite_on_a_signed_in_sbx() {
     let Some(ci) = workflow("ci.yaml") else {
@@ -543,27 +544,29 @@ fn the_worker_e2e_job_runs_the_suite_on_a_signed_in_sbx() {
     };
     let steps = sbx_job(&ci, "worker-e2e");
     let kit = kit_step(steps, "worker-e2e");
-    let suite = only_position(steps, "running the worker suite", |step| {
-        run(step).contains("cargo test") && run(step).contains("--test worker_task_e2e")
-    });
-    assert!(kit < suite, "the dev kit is built before the suite runs");
-    assert!(
-        needs_sbx_secrets(&steps[suite]),
-        "without the secrets the suite would only skip, so it does not run"
-    );
-    let env = &steps[suite]["env"];
-    assert_eq!(
-        env["COYOTE_TEST_REQUIRE_SBX"].as_str(),
-        Some("1"),
-        "without COYOTE_TEST_REQUIRE_SBX the suite skips silently when sbx is missing"
-    );
-    assert!(
-        env["COYOTE_SANDBOX_KIT"]
-            .as_str()
-            .is_some_and(|kit| kit.ends_with("target/sbx-dev-kit/kit/coyote")),
-        "the suite is pointed at the dev kit the job built: {:?}",
-        env["COYOTE_SANDBOX_KIT"]
-    );
+    for test in ["worker_task_e2e", "worker_run_binary"] {
+        let suite = only_position(steps, &format!("running {test}"), |step| {
+            run(step).contains("cargo test") && run(step).contains(&format!("--test {test}"))
+        });
+        assert!(kit < suite, "the dev kit is built before {test} runs");
+        assert!(
+            needs_sbx_secrets(&steps[suite]),
+            "without the secrets {test} would only skip, so it does not run"
+        );
+        let env = &steps[suite]["env"];
+        assert_eq!(
+            env["COYOTE_TEST_REQUIRE_SBX"].as_str(),
+            Some("1"),
+            "without COYOTE_TEST_REQUIRE_SBX {test} skips silently when sbx is missing"
+        );
+        assert!(
+            env["COYOTE_SANDBOX_KIT"]
+                .as_str()
+                .is_some_and(|kit| kit.ends_with("target/sbx-dev-kit/kit/coyote")),
+            "{test} is pointed at the dev kit the job built: {:?}",
+            env["COYOTE_SANDBOX_KIT"]
+        );
+    }
 }
 
 /// The interop suite runs with or without the secrets; only with them does the kit step
