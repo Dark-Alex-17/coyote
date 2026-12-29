@@ -1,4 +1,4 @@
-//! Taking a join that ran away from the context back into it.
+//! Settling a background mesh join into the request context.
 
 use super::mesh_snapshot::refresh_mesh_snapshot;
 use super::{Input, RequestContext};

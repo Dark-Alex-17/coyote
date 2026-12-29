@@ -178,7 +178,7 @@ impl JoinPlan {
 
     /// Starts the node under `paths` instead of the config and cache dirs of the
     /// environment.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn with_paths(mut self, paths: MeshPaths) -> Self {
         self.paths = paths;
         self
