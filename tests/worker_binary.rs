@@ -316,6 +316,23 @@ fn a_profile_with_a_sandbox_key_refuses_naming_the_profile() {
 }
 
 #[test]
+fn a_profile_with_a_sandbox_key_of_any_value_refuses() {
+    for value in ["null", "~", "'no'", "0", "{}", "[]"] {
+        let sandbox = Sandbox::new("sandbox-key-any");
+        sandbox.write_config(
+            UNUSED_RNSD_PORT,
+            &format!("{{enabled: true, profiles: [{{name: odd, macro: [hi], sandbox: {value}}}]}}"),
+        );
+
+        let (output, stderr) = refused(&mut sandbox.worker(&[]));
+
+        assert_refused_before_the_node(&sandbox, &output, &stderr);
+        assert!(stderr.contains("profiles[odd]"), "{value}: {stderr}");
+        assert!(stderr.contains("sandbox"), "{value}: {stderr}");
+    }
+}
+
+#[test]
 fn a_refused_worker_does_not_prompt_even_with_stdin_open() {
     let sandbox = Sandbox::new("no-prompt");
     sandbox.write_config(UNUSED_RNSD_PORT, "{enabled: false}");
