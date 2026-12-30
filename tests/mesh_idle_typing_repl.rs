@@ -217,8 +217,28 @@ fn wait_until(node: &mut Node, what: &str, mut done: impl FnMut() -> bool) -> St
     shown
 }
 
-#[test]
-fn keys_typed_while_the_envoy_answers_a_message_all_reach_the_submitted_line() {
+/// Two joined, mutually trusted sessions where alice has sent bob a message and bob's
+/// envoy is waiting on its model, which answers only once `gate` exists.
+struct EnvoyInFlight {
+    fake: FakeLlm,
+    _relay: Relay,
+    sender: Node,
+    receiver: Node,
+    gate_dir: std::path::PathBuf,
+    gate: std::path::PathBuf,
+    screen: String,
+}
+
+impl EnvoyInFlight {
+    fn finish(mut self) {
+        self.receiver.settle(Duration::from_secs(2));
+        self.receiver.exit();
+        self.sender.exit();
+        let _ = fs::remove_dir_all(&self.gate_dir);
+    }
+}
+
+fn envoy_in_flight() -> EnvoyInFlight {
     let gate_dir = support::pty::fresh_dir("coyote-mesh-idle-typing", "gate");
     let gate = gate_dir.join("envoy.gate");
     let mut replies = vec![Reply::After {
@@ -264,13 +284,39 @@ fn keys_typed_while_the_envoy_answers_a_message_all_reach_the_submitted_line() {
         60,
     );
     assert!(sent.contains("Sent "), "the send did not go out: {sent}");
-    let mut screen = wait_until(&mut receiver, "the envoy never asked its model", || {
+    let screen = wait_until(&mut receiver, "the envoy never asked its model", || {
         fake.served() > asked_before
     });
+    EnvoyInFlight {
+        fake,
+        _relay: relay,
+        sender,
+        receiver,
+        gate_dir,
+        gate,
+        screen,
+    }
+}
+
+/// The last user message in a chat request body.
+fn last_user_message(body: &str) -> &str {
+    body.rsplit(r#""role":"user""#).next().unwrap_or(body)
+}
+
+#[test]
+fn keys_typed_while_the_envoy_answers_a_message_all_reach_the_submitted_line() {
+    let mut scene = envoy_in_flight();
+    let EnvoyInFlight {
+        fake,
+        receiver,
+        gate,
+        screen,
+        ..
+    } = &mut scene;
 
     let held = "typed at the prompt while the envoy thinks about the message t5q";
     screen.push_str(&receiver.type_slowly(held));
-    fs::write(&gate, "").unwrap();
+    fs::write(gate, "").unwrap();
     let after = " and while its lines print b3z";
     screen.push_str(&receiver.type_slowly(after));
     screen.push_str(&receiver.settle(Duration::from_secs(3)));
@@ -278,7 +324,7 @@ fn keys_typed_while_the_envoy_answers_a_message_all_reach_the_submitted_line() {
     receiver.session.send("\r").unwrap();
 
     screen.push_str(&wait_until(
-        &mut receiver,
+        receiver,
         "the typed line never reached the model",
         || fake.served() > asked_at_submit,
     ));
@@ -288,14 +334,56 @@ fn keys_typed_while_the_envoy_answers_a_message_all_reach_the_submitted_line() {
     assert!(
         submitted.contains(&line),
         "the submitted line lost keys; wanted {line:?} in:\n{}\n--- screen\n{screen}",
-        submitted
-            .rsplit(r#""role":"user""#)
-            .next()
-            .unwrap_or(submitted),
+        last_user_message(submitted),
     );
 
-    receiver.settle(Duration::from_secs(2));
-    receiver.exit();
-    sender.exit();
-    let _ = fs::remove_dir_all(&gate_dir);
+    scene.finish();
+}
+
+/// Ctrl-C at the prompt stays with the line editor while the envoy works: it drops
+/// only the draft, the REPL prints its exit hint and keeps going, and every key typed
+/// after it reaches the next submitted line.
+#[test]
+fn ctrl_c_at_the_prompt_while_the_envoy_works_drops_only_the_draft() {
+    let mut scene = envoy_in_flight();
+    let EnvoyInFlight {
+        fake,
+        receiver,
+        gate,
+        screen,
+        ..
+    } = &mut scene;
+
+    screen.push_str(&receiver.type_slowly("a draft the user abandons k4w"));
+    receiver.session.send("\x03").unwrap();
+    let hint = read_until(&mut receiver.session, Duration::from_secs(10), |text| {
+        text.contains("To exit, press Ctrl+D")
+    });
+    screen.push_str(&hint);
+    assert!(
+        hint.contains("To exit, press Ctrl+D"),
+        "Ctrl-C at the prompt never reached the line editor:\n{screen}"
+    );
+
+    let line = "the line typed after ctrl-c while the envoy still works m2v";
+    screen.push_str(&receiver.type_slowly(line));
+    fs::write(gate, "").unwrap();
+    screen.push_str(&receiver.settle(Duration::from_secs(3)));
+    let asked_at_submit = fake.served();
+    receiver.session.send("\r").unwrap();
+
+    screen.push_str(&wait_until(
+        receiver,
+        "the line typed after Ctrl-C never reached the model",
+        || fake.served() > asked_at_submit,
+    ));
+    let bodies = fake.bodies();
+    let submitted = last_user_message(&bodies[asked_at_submit]);
+    assert!(
+        submitted.contains(line) && !submitted.contains("k4w"),
+        "wanted {line:?} submitted without the dropped draft, in:\n{submitted}\n\
+         --- screen\n{screen}"
+    );
+
+    scene.finish();
 }
