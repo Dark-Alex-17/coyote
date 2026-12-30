@@ -182,6 +182,34 @@ mod tests {
         assert!(look.ready);
     }
 
+    /// A moved epoch and an ended turn each ask the slot again even behind a closed
+    /// gate, so a draft never hides a change from the next look.
+    #[test]
+    fn a_closed_gate_still_looks_once_the_epoch_moves_or_a_turn_ends() {
+        let (_tmp, store, ctx) = idle_context("steer-watch-closed-gate");
+        let mut watch = SteerWatch::default();
+        let now = SystemTime::now();
+        assert!(
+            watch.look(&ctx, false, now).is_some(),
+            "the first look asks"
+        );
+        assert!(watch.look(&ctx, false, now).is_none(), "nothing moved");
+
+        store.bump_epoch();
+        assert!(
+            watch.look(&ctx, false, now).is_some(),
+            "the moved epoch asks again behind a closed gate"
+        );
+        assert!(watch.look(&ctx, false, now).is_none());
+
+        watch.turn_ended();
+        assert!(
+            watch.look(&ctx, false, now).is_some(),
+            "the ended turn asks again behind a closed gate"
+        );
+        assert!(watch.look(&ctx, false, now).is_none());
+    }
+
     /// Flipping autonomous turns on moves no epoch, yet an idle loop waiting on `moved`
     /// wakes within one poll and looks again.
     #[tokio::test(start_paused = true)]
