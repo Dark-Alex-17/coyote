@@ -6,6 +6,7 @@ use crate::mesh::text::display_text;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// A message's whole `fields` value: the map that holds `work`.
 pub(crate) type Fields = Value;
@@ -251,6 +252,12 @@ impl CancelNotice {
 /// expires once `now` is later than the deadline, not at it.
 pub(crate) fn is_expired(expires_at_secs: Option<u64>, now: u64) -> bool {
     expires_at_secs.is_some_and(|deadline| now > deadline)
+}
+
+/// `time` as whole Unix seconds, 0 for a time before the epoch.
+pub(crate) fn unix_secs(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
 }
 
 fn is_false(value: &bool) -> bool {
