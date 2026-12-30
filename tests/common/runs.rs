@@ -18,6 +18,8 @@ use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, Signal,
 // `mod support;`.
 #[path = "../support/bin.rs"]
 mod bin;
+#[cfg(unix)]
+pub mod mesh;
 
 use bin::{Dirs, isolate};
 
