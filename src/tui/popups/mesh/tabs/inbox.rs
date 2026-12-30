@@ -6,7 +6,7 @@ use super::super::dialogs::{answer, compose};
 use super::super::glyphs;
 use super::super::tree::{Item, RowKey, Tone, printable};
 use super::super::view::{
-    MeshView, MessageKind, Received, Request, RequestKey, RequestKind, SessionId,
+    MeshView, MessageKind, Received, Request, RequestKey, RequestKind, SessionId, SteerProgress,
 };
 use super::{Enter, Rows, TabSpec, requests};
 use crate::repl::mesh::{
@@ -224,7 +224,9 @@ async fn clear(cx: &CoreCx<'_>) -> Result<CoreOutcome> {
     .await
 }
 
-/// What reached the user, then what waits on them.
+/// What reached the user, then what waits on them. A steer the user's model
+/// holds is not waiting on the user, so its row is accent and says how far
+/// the model got instead.
 fn items(view: &MeshView) -> Vec<Item> {
     view.received
         .iter()
@@ -242,8 +244,37 @@ fn items(view: &MeshView) -> Vec<Item> {
                 .then_some(("envoy replied", Tone::Envoy)),
             model_unread: received.model_unread,
         })
-        .chain(requests::items(view))
+        .chain(requests::items(view).into_iter().map(|item| {
+            let progress = match &item.key {
+                RowKey::Request(key) => view
+                    .request(key)
+                    .and_then(|request| model_holds(view, request)),
+                _ => None,
+            };
+            match progress {
+                Some(progress) => Item {
+                    tone: Tone::Kind,
+                    tag: Some((progress.text(), Tone::Delegated)),
+                    ..item
+                },
+                None => item,
+            }
+        }))
         .collect()
+}
+
+/// How far the user's model has got with `request`, a steer it was handed.
+/// With steering off the steer falls back to the user like any question.
+fn model_holds(view: &MeshView, request: &Request) -> Option<SteerProgress> {
+    let steering = view.steering.enabled && view.steering.session.switch_on;
+    request.steer.filter(|_| steering)
+}
+
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
 }
 
 /// A received message, or a question the user's envoy passed on, with who
@@ -345,34 +376,62 @@ fn question_pane(
     if let RequestKey::Inbound(id) = &request.key {
         facts = facts.field("Question", printable(id.as_str()));
     }
-    let facts = facts.field_styled(
-        "Waiting",
-        format!("{} was told you will answer", sender.user),
-        tone(Tone::Attention),
-    );
+    const TOLD: &str = "was told you will answer";
+    let (headline, title_style, facts, steering, closing) = match model_holds(view, request) {
+        Some(progress) => {
+            let progress = capitalized(progress.text());
+            // Outside the facts, which a short pane leaves out: who holds the
+            // steer is the one thing the pane must still say there.
+            let steering = Section::new("").field_line(
+                "Steering",
+                Line::from(vec![
+                    Span::styled(progress.clone(), tone(Tone::Kind)),
+                    Span::styled(format!("{SEPARATOR}not answered yet"), tone(Tone::Faded)),
+                ]),
+            );
+            (
+                progress,
+                tone(Tone::Kind).add_modifier(Modifier::BOLD),
+                facts.field(sender.user.clone(), TOLD),
+                Some(steering),
+                format!(
+                    "{} may steer you, so this went to your model, which may answer it or \
+                     leave it for you; you are told either way. Answering it yourself first \
+                     closes it.",
+                    sender.user
+                ),
+            )
+        }
+        None => (
+            "Envoy needs you".to_string(),
+            tone(Tone::Attention),
+            facts.field_styled(
+                "Waiting",
+                format!("{} {TOLD}", sender.user),
+                tone(Tone::Attention),
+            ),
+            None,
+            "Nothing more is sent until you answer or dismiss it.".to_string(),
+        ),
+    };
     let said = envoy_said(
         sender.said("asked:", text, tone),
         "Your envoy could not decide this from your brief.",
         &format!("It told {} that you will answer.", sender.user),
         tone,
     );
-    let said = note(
-        said.line(Line::default()),
-        "Nothing more is sent until you answer or dismiss it.",
-        tone,
-    );
-    DetailPane::new(format!(
-        "{} Envoy needs you",
-        glyphs::request(&request.kind)
-    ))
-    .ruled()
-    .title_style(tone(Tone::Attention))
-    .status(Span::styled(ago(request.at, now), tone(Tone::Faded)))
-    .footer(QUESTION_FOOTER)
-    .section(sender.from(tone))
-    .section(facts)
-    .section(sender.details())
-    .section(said)
+    let said = note(said.line(Line::default()), &closing, tone);
+    let mut pane = DetailPane::new(format!("{} {headline}", glyphs::request(&request.kind)))
+        .ruled()
+        .title_style(title_style)
+        .status(Span::styled(ago(request.at, now), tone(Tone::Faded)))
+        .footer(QUESTION_FOOTER)
+        .section(sender.from(tone))
+        .section(facts);
+    if let Some(steering) = steering {
+        pane = pane.section(steering);
+    }
+    pane.section(sender.details()).section(said)
 }
 
 /// The session a message came from and its user, named as they can be shown.
@@ -625,6 +684,37 @@ mod tests {
         }
     }
 
+    /// An open steer as it shows beside the list, and on its own on an
+    /// 80x24 screen, where Enter gives it the room.
+    #[test]
+    fn the_steer_snapshots() {
+        for (width, height) in [(120, 36), (160, 48)] {
+            let mut harness = open_on(width, height, fixtures::steer_view());
+            select(state_of(&mut harness), &needs_you());
+            insta::assert_snapshot!(format!("inbox_steer_{width}x{height}"), harness.draw());
+            if width == 120 {
+                insta::assert_snapshot!(
+                    "inbox_steer_tokens_120x36",
+                    token_screen(&mut harness, 120, 36)
+                );
+            }
+        }
+
+        let mut harness = open_on(80, 24, fixtures::steer_view());
+        select(state_of(&mut harness), &needs_you());
+        press(&mut harness, KeyCode::Enter);
+        let screen = harness.draw();
+        for essential in [
+            "? Handed to your model",
+            "Steering",
+            "a answer",
+            "x dismiss",
+        ] {
+            assert!(screen.contains(essential), "{essential}: {screen}");
+        }
+        insta::assert_snapshot!("inbox_steer_80x24", screen);
+    }
+
     /// The pane `key` opens on `view`, drawn as wide as beside the list on
     /// a 120-column screen, in a theme that tells the tones apart.
     fn drawn(view: &MeshView, key: &RowKey) -> Buffer {
@@ -786,6 +876,111 @@ mod tests {
                 .any(|(row, voice)| *voice && row.contains("Maki")),
             "{said:#?}"
         );
+    }
+
+    fn steer_row(view: &MeshView) -> Item {
+        items(view)
+            .into_iter()
+            .find(|item| item.key == needs_you())
+            .expect("the steer has a row")
+    }
+
+    /// The fixture's steer with steering turned off one way or another, or
+    /// with the model no longer holding it.
+    fn fallen_back() -> [MeshView; 3] {
+        let mut disabled = fixtures::steer_view();
+        disabled.steering.enabled = false;
+        let mut switched_off = fixtures::steer_view();
+        switched_off.steering.session.switch_on = false;
+        let mut left = fixtures::steer_view();
+        for request in &mut left.requests {
+            request.steer = None;
+        }
+        [disabled, switched_off, left]
+    }
+
+    #[test]
+    fn a_steer_the_model_holds_is_an_accent_row_tagged_with_its_progress() {
+        let row = steer_row(&fixtures::steer_view());
+        assert_eq!(row.tone, Tone::Kind);
+        assert_eq!(row.tag, Some(("handed to your model", Tone::Delegated)));
+
+        let theme = Theme::fallback(false);
+        let attention = tone_style(Tone::Attention, &theme);
+        assert_ne!(tone_style(row.tone, &theme), attention);
+        assert_ne!(tone_style(Tone::Delegated, &theme), attention);
+    }
+
+    #[test]
+    fn a_steer_that_falls_back_to_the_user_needs_them_again() {
+        for view in fallen_back() {
+            let row = steer_row(&view);
+            assert_eq!(row.tone, Tone::Attention);
+            assert_eq!(row.tag, Some(("needs you", Tone::Attention)));
+        }
+    }
+
+    #[test]
+    fn a_steer_the_model_holds_says_so_in_the_pane() {
+        let theme = Theme::fallback(false);
+        let buf = drawn(&fixtures::steer_view(), &needs_you());
+        let rows = rows(&buf);
+        assert!(rows[0].starts_with("? Handed to your model"), "{rows:#?}");
+        let title = buf
+            .content()
+            .iter()
+            .find(|cell| cell.symbol() == "H")
+            .unwrap();
+        assert_eq!(Some(title.fg), tone_style(Tone::Kind, &theme).fg);
+        assert_ne!(Some(title.fg), tone_style(Tone::Attention, &theme).fg);
+        assert_eq!(
+            row_starting(&rows, "Steering"),
+            format!("Steering   Handed to your model{SEPARATOR}not answered yet")
+        );
+        assert!(row_starting(&rows, "Maki").contains("was told you will answer"));
+        assert!(
+            !rows.iter().any(|row| row.starts_with("Waiting")),
+            "{rows:#?}"
+        );
+        let text = rows.join(" ");
+        assert!(text.contains("Maki may steer you"), "{rows:#?}");
+        assert!(text.contains("Answering it yourself"), "{rows:#?}");
+        assert!(!text.contains("Nothing more is sent"), "{rows:#?}");
+    }
+
+    #[test]
+    fn a_steer_that_falls_back_to_the_user_keeps_the_question_pane() {
+        let plain = rows(&drawn(&fixtures::view(), &needs_you()));
+        for view in fallen_back() {
+            assert_eq!(rows(&drawn(&view, &needs_you())), plain);
+        }
+    }
+
+    #[test]
+    fn a_steers_peer_text_never_reaches_the_row_or_pane_unescaped() {
+        let mut view = fixtures::steer_view();
+        for request in &mut view.requests {
+            if let RequestKind::Question {
+                text,
+                envoy_question,
+            } = &mut request.kind
+            {
+                text.push_str(INJECTED);
+                envoy_question.push_str(INJECTED);
+            }
+        }
+        let row = steer_row(&view);
+        assert_eq!(row.tone, Tone::Kind);
+        assert!(!row.text.chars().any(char::is_control), "{:?}", row.text);
+        let buf = drawn(&view, &needs_you());
+        assert!(rows(&buf)[0].starts_with("? Handed"));
+        for cell in buf.content() {
+            assert!(
+                !cell.symbol().chars().any(char::is_control),
+                "{:?}",
+                rows(&buf)
+            );
+        }
     }
 
     #[test]
