@@ -1,6 +1,7 @@
 use crate::mesh::Rfc3339;
 use crate::mesh::connects::{CONNECT_RECORD_VERSION, ConnectRecord, ConnectStore};
 use crate::mesh::invites::InviteScope;
+use crate::mesh::message::{OutboundPeer, PeerKind, PeerVia};
 use crate::mesh::people::listing::{PeerRow, listing};
 use crate::mesh::request::{RefusalCode, Reply, RequestError, STATUS_PATH};
 use crate::mesh::test_support::network::*;
@@ -80,6 +81,36 @@ async fn only_an_answer_from_the_inviter_ends_the_wait_on_a_reply_code() {
         )
         .await
         .unwrap();
+    assert!(store.list().unwrap().is_empty());
+    assert_eq!(pair.node_a.pending_connect(&b_hex), None);
+    assert!(!b_awaits_reply(&pair, &b_hex));
+    pair.responder.stop().await;
+}
+
+/// A message node B takes over a link is an answer from B like any other, so it ends the
+/// wait on node A's reply code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_direct_message_send_ends_the_wait_on_a_reply_code() {
+    let pair = NodePair::start_with("pending-connect-direct-send", |_| {}, trusting_b).await;
+    pair.introduce_b_to_a().await;
+    let b_hex = pair.responder.desc.address_hash.to_hex_string();
+    let store = ConnectStore::new(pair.node_a.cache_dir());
+    store
+        .record(ConnectRecord {
+            version: CONNECT_RECORD_VERSION,
+            destination: b_hex.clone(),
+            identity: Some(pair.responder.desc.identity.address_hash.to_hex_string()),
+            scope: InviteScope::Session,
+            created: Rfc3339::at(SystemTime::now()),
+        })
+        .unwrap();
+    assert!(b_awaits_reply(&pair, &b_hex));
+
+    pair.recorder_b.queue(Script::Acknowledge);
+    let message = OutboundPeer::new(PeerKind::Message, "hello", None, None, None).unwrap();
+    let sent = pair.node_a.send_peer(&b_hex, &message).await.unwrap();
+
+    assert_eq!(sent.via, PeerVia::Direct);
     assert!(store.list().unwrap().is_empty());
     assert_eq!(pair.node_a.pending_connect(&b_hex), None);
     assert!(!b_awaits_reply(&pair, &b_hex));

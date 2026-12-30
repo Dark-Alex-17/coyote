@@ -1,7 +1,9 @@
 use super::*;
 use crate::mesh::doctor::reply_code_waiting_tail;
+use crate::mesh::message::PeerVia;
 use crate::mesh::pending::SentBy;
 use crate::mesh::steering::answer;
+use crate::repl::mesh::reply_code_failure_tail;
 
 /// Command hints in the result's top-level prose (`message`, `next_action`) are written
 /// in the session's prefix; nested values carry peer content and are never touched. Of
@@ -437,7 +439,6 @@ pub(super) async fn handle_send(
     }
     let known = runtime.identity_at(&destination);
     let thread = sent_thread(&out);
-    let warning = reply_code_warning(runtime, &naming, known.as_deref(), &destination);
     let (sent, identity) = slot
         .send_tracked(
             runtime,
@@ -502,30 +503,82 @@ pub(super) async fn handle_send(
                 };
                 result["departed"] = departed_result(&who, departed, held, SystemTime::now());
             }
-            if let Some(warning) = warning {
+            if let Some(warning) = held_reply_code_warning(
+                runtime,
+                &naming,
+                identity.as_deref(),
+                &destination,
+                outcome.via,
+            ) {
                 result["warning"] = json!(warning);
             }
             Ok(result)
         }
-        Err(err) => Ok(named_send_error(&err, &naming, identity.as_deref())),
+        Err(err) => Ok(failed_send_result(
+            runtime,
+            &err,
+            &naming,
+            identity.as_deref(),
+            &destination,
+        )),
     }
 }
 
 /// The warning a send, an ask or a failed fetch to `destination` carries while that
-/// session still holds this session's reply code; a send or ask reads it before the
-/// call, a fetch after it.
+/// session still holds this session's reply code, `tail` saying what follows from that.
+/// Each reads it after the call, since an answer from the session clears it.
 fn reply_code_warning(
     runtime: &MeshRuntime,
     naming: &Naming,
     identity: Option<&str>,
     destination: &str,
+    tail: String,
 ) -> Option<String> {
     runtime.pending_connect(destination)?;
-    Some(format!(
-        "{}{}",
-        naming.local(identity, destination),
-        reply_code_waiting_tail()
-    ))
+    Some(format!("{}{tail}", naming.local(identity, destination)))
+}
+
+/// The warning a send or an unwaited ask that went `via` carries: none for a delivery
+/// over a link, which was the session answering.
+fn held_reply_code_warning(
+    runtime: &MeshRuntime,
+    naming: &Naming,
+    identity: Option<&str>,
+    destination: &str,
+    via: PeerVia,
+) -> Option<String> {
+    match via {
+        PeerVia::Direct => None,
+        PeerVia::StoreAndForward => reply_code_warning(
+            runtime,
+            naming,
+            identity,
+            destination,
+            reply_code_waiting_tail(),
+        ),
+    }
+}
+
+/// The result of a send or an ask that failed with `err`, with the reply code note when
+/// the session still holds this one's reply code.
+fn failed_send_result(
+    runtime: &MeshRuntime,
+    err: &SendError,
+    naming: &Naming,
+    identity: Option<&str>,
+    destination: &str,
+) -> Value {
+    let mut result = named_send_error(err, naming, identity);
+    if let Some(warning) = reply_code_warning(
+        runtime,
+        naming,
+        identity,
+        destination,
+        reply_code_failure_tail(err),
+    ) {
+        result["warning"] = json!(warning);
+    }
+    result
 }
 
 /// A `to` or `peer` that is not a full session address names no session the call could
@@ -580,7 +633,6 @@ pub(super) async fn handle_ask(
     };
     let identity = runtime.identity_at(&destination);
     let naming = Naming::of_runtime(runtime);
-    let warning = reply_code_warning(runtime, &naming, identity.as_deref(), &destination);
 
     let now = SystemTime::now();
     let thread = out.thread.clone().unwrap_or_else(|| out.id.clone());
@@ -611,7 +663,15 @@ pub(super) async fn handle_ask(
         .await?;
     let outcome = match sent {
         Ok(outcome) => outcome,
-        Err(err) => return Ok(named_send_error(&err, &naming, identity.as_deref())),
+        Err(err) => {
+            return Ok(failed_send_result(
+                runtime,
+                &err,
+                &naming,
+                identity.as_deref(),
+                &destination,
+            ));
+        }
     };
 
     // A peer that said it left answers nothing until it is back, so the wait would only run
@@ -626,8 +686,14 @@ pub(super) async fn handle_ask(
             result["departed"] = departed_result(&who, departed, Held::Message, SystemTime::now());
         }
         // A reply clears the reply code, and proves they heard this session.
-        if let Some(warning) = warning.filter(|_| runtime.pending_connect(&destination).is_some())
-            && result.is_object()
+        if result.is_object()
+            && let Some(warning) = reply_code_warning(
+                runtime,
+                &naming,
+                identity.as_deref(),
+                &destination,
+                reply_code_waiting_tail(),
+            )
         {
             result["warning"] = json!(warning);
         }
@@ -650,7 +716,13 @@ pub(super) async fn handle_ask(
         let who = naming.local(identity.as_deref(), &destination);
         result["departed"] = departed_result(&who, departed, Held::Message, SystemTime::now());
     }
-    if let Some(warning) = warning {
+    if let Some(warning) = held_reply_code_warning(
+        runtime,
+        &naming,
+        identity.as_deref(),
+        &destination,
+        outcome.via,
+    ) {
         result["warning"] = json!(warning);
     }
     Ok(result)
@@ -1317,8 +1389,13 @@ pub(super) async fn handle_fetch(runtime: &MeshRuntime, args: &Value) -> Result<
     // Only a fetch that found no route or failed warns; one that came back has already
     // cleared the row.
     if failed
-        && let Some(warning) =
-            reply_code_warning(runtime, &naming, identity.as_deref(), &destination)
+        && let Some(warning) = reply_code_warning(
+            runtime,
+            &naming,
+            identity.as_deref(),
+            &destination,
+            reply_code_waiting_tail(),
+        )
     {
         result["warning"] = json!(warning);
     }

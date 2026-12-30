@@ -252,11 +252,16 @@ async fn send_request(
         }
     };
     let d8 = short(destination);
-    MeshOutput.say(format!(
-        "{ASKING_LEAD}{}{REQUEST_PROGRESS_FOR}{}{REQUEST_PROGRESS_TAIL}",
-        short(destination),
-        valid.paths.len()
-    ));
+    let who = session_who(app, &runtime.trust(), destination).to_string();
+    MeshOutput.say(
+        NoticeText::default()
+            .frame(ASKING_LEAD)
+            .peer(who.as_str())
+            .frame(format!(
+                "{REQUEST_PROGRESS_FOR}{}{REQUEST_PROGRESS_TAIL}",
+                valid.paths.len()
+            )),
+    );
     result_follows();
     // The send runs as its own task so a late interrupt ends only the wait: the request
     // may already be with the peer, and the task still settles an inline answer (a grant
@@ -295,6 +300,7 @@ async fn send_request(
         Ok(outcome) => Ok(path_outcome(request_outcome_line(
             &outcome,
             destination,
+            &who,
             &valid.paths,
             live_prefix(),
         ))),
@@ -311,11 +317,13 @@ pub(crate) const REQUEST_PROGRESS_TAIL: &str = " path(s); Ctrl-C cancels...";
 pub(crate) const REQUEST_UNREACHABLE_TAIL: &str =
     "Try again in a minute; nothing was sent. `.mesh people list` shows when it was last heard.";
 
-/// The line `.mesh files request` ends with. A grant names a path, so the line is printed
+/// The line `.mesh files request` ends with, led by `who`, the session's `<user> /
+/// <session>` label. A grant names a path and `who` is peer text, so the line is printed
 /// byte for byte and its hints are rendered in `prefix` here.
 fn request_outcome_line(
     outcome: &AccessRequestOutcome,
     destination: &str,
+    who: &str,
     paths: &[String],
     prefix: CommandPrefix,
 ) -> String {
@@ -325,13 +333,13 @@ fn request_outcome_line(
         .render_hints("(the decision arrives as an idle line; .mesh messaging inbox lists it)");
     match &outcome.status {
         AccessOutcome::Pending => match (outcome.via, outcome.departed) {
-            (PeerVia::Direct, _) => format!("request {id8} to {d8}: pending {decision_arrives}"),
+            (PeerVia::Direct, _) => format!("request {id8} to {who}: pending {decision_arrives}"),
             (PeerVia::StoreAndForward, Some(departed)) => format!(
-                "request {id8} to {d8}: pending; {} {decision_arrives}",
+                "request {id8} to {who}: pending; {} {decision_arrives}",
                 held_sentence(d8, departed, SystemTime::now())
             ),
             (PeerVia::StoreAndForward, None) => format!(
-                "request {id8} to {d8}: pending; no answer over the connection, so a mailbox server holds it until {d8} fetches it {decision_arrives}"
+                "request {id8} to {who}: pending; no answer over the connection, so a mailbox server holds it until {d8} fetches it {decision_arrives}"
             ),
         },
         AccessOutcome::Granted { expires } => {
@@ -345,13 +353,13 @@ fn request_outcome_line(
                 0 | 1 => String::new(),
                 n => format!(", then the same for the other {} path(s).", n - 1),
             };
-            format!("request {id8} to {d8}: {until}: {fetch} {d8} {first}{others}")
+            format!("request {id8} to {who}: {until}: {fetch} {d8} {first}{others}")
         }
         AccessOutcome::Refused(AccessRefusal::Duplicate) => format!(
-            "request {id8} to {d8}: refused: this request is already waiting with {d8}; wait for its decision (it arrives as an idle line)."
+            "request {id8} to {who}: refused: this request is already waiting with {d8}; wait for its decision (it arrives as an idle line)."
         ),
         AccessOutcome::Refused(AccessRefusal::TooManyPending) => format!(
-            "request {id8} to {d8}: refused: {d8} holds as many of your requests as it allows; wait for a decision on one, then ask again."
+            "request {id8} to {who}: refused: {d8} holds as many of your requests as it allows; wait for a decision on one, then ask again."
         ),
     }
 }
@@ -529,7 +537,12 @@ pub(crate) async fn fetch_core(
     // A failure leaves as an `Err` with no outcome to carry the warning, so it prints here.
     // An answer clears the row, so only a fetch that got none can still find one.
     if fetched.is_err()
-        && let Some(warning) = reply_code_waiting_warning(&runtime, &destination, &who)
+        && let Some(warning) = reply_code_waiting_warning(
+            &runtime,
+            &destination,
+            &who,
+            crate::mesh::doctor::reply_code_waiting_tail(),
+        )
     {
         MeshOutput.warn(warning);
     }

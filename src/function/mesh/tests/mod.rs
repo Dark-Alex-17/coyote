@@ -9558,20 +9558,63 @@ mod with_a_node {
             stop(live).await;
         }
 
+        /// A send or an unwaited ask delivered over a link was the session answering, so
+        /// it ends the wait on the reply code and carries no warning about it.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         #[serial]
-        async fn send_and_an_unwaited_ask_warn_while_the_reply_code_waits() {
+        async fn a_direct_send_and_unwaited_ask_clear_the_reply_code_without_a_warning() {
             let mut live = trusted_stub("mesh-tool-reply-code-send-ask").await;
             let to = live.to.clone();
-            let warning = waiting_warning(&live);
             for (tool, args) in [
                 ("send", json!({"to": to, "message": "hello"})),
                 ("ask", json!({"to": to, "message": "what now?"})),
             ] {
                 hold_reply_code(&live);
                 let result = call(&mut live, tool, &args).await;
+                assert_eq!(result["via"], "direct", "{tool}: {result}");
+                assert!(result.get("warning").is_none(), "{tool}: {result}");
+                assert!(
+                    live.started.runtime.pending_connect(&to).is_none(),
+                    "{tool}: the delivery left the row"
+                );
+            }
+            stop(live).await;
+        }
+
+        /// A session still holding the reply code turns a send or an ask down, so the
+        /// error carries the note saying why and how to send the code again.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn a_refused_send_and_ask_warn_while_the_reply_code_waits() {
+            let mut live = trusted_stub("mesh-tool-reply-code-send-ask-refused").await;
+            live.stub.know_identity(live.started.runtime.fingerprint());
+            let to = live.to.clone();
+            let warning = format!(
+                "{} has not accepted your reply code yet, so they turn down what you send. Send them the reply code again: `.mesh connect <code>` with their invite code shows it again.",
+                live.started.runtime.who_at(&to)
+            );
+            for (tool, args) in [
+                ("send", json!({"to": to, "message": "hello"})),
+                ("ask", json!({"to": to, "message": "what now?"})),
+            ] {
+                hold_reply_code(&live);
+                let result = call(&mut live, tool, &args).await;
+                assert_eq!(result["status"], "error", "{tool}: {result}");
                 assert_eq!(result["warning"], warning.as_str(), "{tool}: {result}");
             }
+            stop(live).await;
+        }
+
+        /// A refused send with no reply code waiting says nothing of one.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn a_refused_send_does_not_warn_with_no_reply_code_waiting() {
+            let mut live = trusted_stub("mesh-tool-reply-code-send-refused-none").await;
+            live.stub.know_identity(live.started.runtime.fingerprint());
+            let args = json!({"to": live.to, "message": "hello"});
+            let result = call(&mut live, "send", &args).await;
+            assert_eq!(result["status"], "error", "{result}");
+            assert!(result.get("warning").is_none(), "{result}");
             stop(live).await;
         }
 

@@ -598,14 +598,28 @@ mod live {
         fx.stop().await;
     }
 
-    /// A session still holding this one's reply code cannot hear it, so the send warns,
-    /// and still goes out; with no reply code waiting there is no warning.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[serial]
-    async fn message_core_warns_while_the_reply_code_waits_and_sends_anyway() {
+    /// Files the row that says the session at `destination` still holds this one's reply
+    /// code.
+    fn file_reply_code(runtime: &MeshRuntime, destination: &str, identity: &str) {
         use crate::mesh::connects::{CONNECT_RECORD_VERSION, ConnectRecord, ConnectStore};
         use crate::mesh::invites::InviteScope;
 
+        ConnectStore::new(runtime.cache_dir())
+            .record(ConnectRecord {
+                version: CONNECT_RECORD_VERSION,
+                destination: destination.to_string(),
+                identity: Some(identity.to_string()),
+                scope: InviteScope::Session,
+                created: Rfc3339::at(SystemTime::now()),
+            })
+            .unwrap();
+    }
+
+    /// A message delivered over a link is the session answering, so it ends the wait on
+    /// the reply code and carries no warning about it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn message_core_delivered_directly_clears_the_reply_code_without_a_warning() {
         let _guard = TestConfigDirGuard::new("messaging-core-send-pending");
         let fx = Stubbed::new("messaging-core-send-pending").await;
         let to = fx.stub.destination_hex();
@@ -616,7 +630,7 @@ mod live {
             abort: &abort,
             prompter: &crate::prompt::ScriptedPrompter::refusing(),
         };
-        let message = || MessageToSend {
+        let message = MessageToSend {
             target: &to,
             destination: &to,
             identity: &identity,
@@ -624,34 +638,105 @@ mod live {
             text: "hello",
             attachment: None,
         };
+        file_reply_code(&fx.started.runtime, &to, &identity);
 
-        let (_, outcome) = capture_core(message_core(&cx, message(), Consent::Yes)).await;
-        assert!(outcome.unwrap().warnings.is_empty());
+        let (printed, outcome) = capture_core(message_core(&cx, message, Consent::Yes)).await;
 
-        ConnectStore::new(fx.started.runtime.cache_dir())
-            .record(ConnectRecord {
-                version: CONNECT_RECORD_VERSION,
-                destination: to.clone(),
-                identity: Some(identity.clone()),
-                scope: InviteScope::Session,
-                created: Rfc3339::at(SystemTime::now()),
-            })
-            .unwrap();
-        let (_, outcome) = capture_core(message_core(&cx, message(), Consent::Yes)).await;
+        assert_eq!(printed, "");
         let warnings: Vec<String> = outcome
             .unwrap()
             .warnings
             .iter()
             .map(NoticeText::plain)
             .collect();
-        let who = crate::mesh::people::with_hash(&fx.started.runtime.who_at(&to).to_string(), &to);
-        assert_eq!(
-            warnings,
-            [format!(
-                "{who} has not accepted your reply code yet, so they cannot hear you and this will not reach them. Send them the reply code again: `.mesh connect <code>` with their invite code shows it again."
-            )]
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(fx.started.runtime.pending_connect(&to).is_none());
+        assert_eq!(fx.stub.seen().len(), 1);
+        fx.stop().await;
+    }
+
+    /// A session still holding this one's reply code turns the message down, so the error
+    /// ends on a line saying why and how to send the code again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn message_core_refused_while_the_reply_code_waits_trails_the_refusal_note() {
+        let _guard = TestConfigDirGuard::new("messaging-core-send-refused-pending");
+        let fx = Stubbed::new("messaging-core-send-refused-pending").await;
+        let runtime = fx.started.runtime.clone();
+        fx.stub.know_identity(runtime.fingerprint());
+        let to = fx.stub.destination_hex();
+        let identity = fx.stub.identity_hex();
+        let abort = create_abort_signal();
+        let cx = CoreCx {
+            app: &fx.app,
+            abort: &abort,
+            prompter: &crate::prompt::ScriptedPrompter::refusing(),
+        };
+        let message = MessageToSend {
+            target: &to,
+            destination: &to,
+            identity: &identity,
+            first_contact: false,
+            text: "hello",
+            attachment: None,
+        };
+        file_reply_code(&runtime, &to, &identity);
+
+        let (printed, outcome) = capture_core(message_core(&cx, message, Consent::Yes)).await;
+
+        assert_eq!(printed, "");
+        let text = outcome
+            .err()
+            .expect("the session turned it down")
+            .to_string();
+        let who = crate::mesh::people::with_hash(&runtime.who_at(&to).to_string(), &to);
+        assert!(
+            text.ends_with(&format!(
+                "\n{who} has not accepted your reply code yet, so they turn down what you send. Send them the reply code again: `.mesh connect <code>` with their invite code shows it again."
+            )),
+            "{text}"
         );
-        assert_eq!(fx.stub.seen().len(), 2, "the message still goes out");
+        assert!(runtime.pending_connect(&to).is_some());
+        fx.stop().await;
+    }
+
+    /// A send that fails for any other reason while the reply code waits ends on the
+    /// waiting note instead.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn message_core_failing_while_the_reply_code_waits_trails_the_waiting_note() {
+        let _guard = TestConfigDirGuard::new("messaging-core-send-failed-pending");
+        let fx = Stubbed::new("messaging-core-send-failed-pending").await;
+        let runtime = fx.started.runtime.clone();
+        let to = "ab".repeat(16);
+        let identity = "cd".repeat(16);
+        let abort = create_abort_signal();
+        let cx = CoreCx {
+            app: &fx.app,
+            abort: &abort,
+            prompter: &crate::prompt::ScriptedPrompter::refusing(),
+        };
+        let message = MessageToSend {
+            target: &to,
+            destination: &to,
+            identity: &identity,
+            first_contact: false,
+            text: "hello",
+            attachment: None,
+        };
+        file_reply_code(&runtime, &to, &identity);
+
+        let (printed, outcome) = capture_core(message_core(&cx, message, Consent::Yes)).await;
+
+        assert_eq!(printed, "");
+        let text = outcome.err().expect("the send fails").to_string();
+        let who = crate::mesh::people::with_hash(&fx.started.runtime.who_at(&to).to_string(), &to);
+        assert!(
+            text.ends_with(&format!(
+                "\n{who} has not accepted your reply code yet, so they cannot hear you and this will not reach them. Send them the reply code again: `.mesh connect <code>` with their invite code shows it again."
+            )),
+            "{text}"
+        );
         fx.stop().await;
     }
 

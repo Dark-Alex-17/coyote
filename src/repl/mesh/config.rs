@@ -157,6 +157,7 @@ pub(crate) async fn turn_on_core(
     if let Some(id) = trial.mesh_instance_id() {
         session.set_mesh_instance_id(id.to_string());
     }
+    ctx.save_session_for_mesh_id();
     ctx.app.mesh.install(Arc::clone(&runtime))?;
     ctx.set_mesh_enabled_for_session(true);
     let app = Arc::clone(&ctx.app.config);
