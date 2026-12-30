@@ -4,12 +4,33 @@ use crate::repl::mesh::tests::{table_footer, table_rows};
 use std::path::PathBuf;
 use std::time::Duration;
 
+/// The request's question names the session `<user> / <session>`, as the trust
+/// confirmation does, with the paths in the order typed.
+#[test]
+fn the_request_question_names_the_user_and_session() {
+    let valid = validate_access(
+        "id",
+        vec!["docs/a.md".to_string(), "docs/b.md".to_string()],
+        "",
+    )
+    .unwrap();
+    let who = Who {
+        user: "Ann".to_string(),
+        session: "laptop".to_string(),
+    };
+    assert_eq!(
+        request_question(&who, &valid),
+        "Ask Ann / laptop for 2 path(s): docs/a.md, docs/b.md?"
+    );
+}
+
 mod request_outcome {
     use super::*;
     use crate::mesh::message::Departure;
 
     const ID: &str = "0123456789abcdef0123456789abcdef";
     const DEST: &str = "fedcba9876543210fedcba9876543210";
+    const WHO: &str = "Carol / 6b80e7ab";
 
     fn line(status: AccessOutcome, via: PeerVia, paths: &[&str], prefix: CommandPrefix) -> String {
         let outcome = AccessRequestOutcome {
@@ -19,7 +40,7 @@ mod request_outcome {
             departed: None,
         };
         let paths: Vec<String> = paths.iter().map(|path| path.to_string()).collect();
-        request_outcome_line(&outcome, DEST, &paths, prefix)
+        request_outcome_line(&outcome, DEST, WHO, &paths, prefix)
     }
 
     #[test]
@@ -31,7 +52,7 @@ mod request_outcome {
                 &["docs/a.md"],
                 CommandPrefix::Dot
             ),
-            "request 01234567 to fedcba98: pending (the decision arrives as an idle line; .mesh messaging inbox lists it)"
+            "request 01234567 to Carol / 6b80e7ab: pending (the decision arrives as an idle line; .mesh messaging inbox lists it)"
         );
         assert_eq!(
             line(
@@ -40,7 +61,7 @@ mod request_outcome {
                 &["docs/a.md"],
                 CommandPrefix::Dot
             ),
-            "request 01234567 to fedcba98: pending; no answer over the connection, so a mailbox server holds it until fedcba98 fetches it (the decision arrives as an idle line; .mesh messaging inbox lists it)"
+            "request 01234567 to Carol / 6b80e7ab: pending; no answer over the connection, so a mailbox server holds it until fedcba98 fetches it (the decision arrives as an idle line; .mesh messaging inbox lists it)"
         );
     }
 
@@ -59,10 +80,11 @@ mod request_outcome {
             request_outcome_line(
                 &held(Departure::Left(now - Duration::from_secs(2 * 3600))),
                 DEST,
+                WHO,
                 &["docs/a.md".to_string()],
                 CommandPrefix::Dot
             ),
-            "request 01234567 to fedcba98: pending; fedcba98 left 2h ago; held at the mailbox server, delivered to any of fedcba98's sessions when one syncs (the decision arrives as an idle line; .mesh messaging inbox lists it)"
+            "request 01234567 to Carol / 6b80e7ab: pending; fedcba98 left 2h ago; held at the mailbox server, delivered to any of fedcba98's sessions when one syncs (the decision arrives as an idle line; .mesh messaging inbox lists it)"
         );
         assert_eq!(
             request_outcome_line(
@@ -70,10 +92,11 @@ mod request_outcome {
                     last_seen: now - Duration::from_secs(3 * 60)
                 }),
                 DEST,
+                WHO,
                 &["docs/a.md".to_string()],
                 CommandPrefix::Slash
             ),
-            "request 01234567 to fedcba98: pending; fedcba98 has no route (its last connection failed and it has not been seen since, and a relay that restarted cannot reach it until it is seen again; last seen 3m ago); held at the mailbox server, delivered to any of fedcba98's sessions when one syncs (the decision arrives as an idle line; /mesh messaging inbox lists it)"
+            "request 01234567 to Carol / 6b80e7ab: pending; fedcba98 has no route (its last connection failed and it has not been seen since, and a relay that restarted cannot reach it until it is seen again; last seen 3m ago); held at the mailbox server, delivered to any of fedcba98's sessions when one syncs (the decision arrives as an idle line; /mesh messaging inbox lists it)"
         );
     }
 
@@ -200,7 +223,7 @@ mod request_outcome {
                 CommandPrefix::Dot
             ),
             format!(
-                "request 01234567 to fedcba98: granted until {until}: .mesh files fetch fedcba98 docs/a.md"
+                "request 01234567 to Carol / 6b80e7ab: granted until {until}: .mesh files fetch fedcba98 docs/a.md"
             )
         );
         assert_eq!(
@@ -211,7 +234,7 @@ mod request_outcome {
                 CommandPrefix::Dot
             ),
             format!(
-                "request 01234567 to fedcba98: granted until {until}: .mesh files fetch fedcba98 docs/a.md, then the same for the other 2 path(s)."
+                "request 01234567 to Carol / 6b80e7ab: granted until {until}: .mesh files fetch fedcba98 docs/a.md, then the same for the other 2 path(s)."
             )
         );
         for unreadable in [f64::NAN, -1.0, f64::INFINITY] {
@@ -224,7 +247,7 @@ mod request_outcome {
                     &["docs/a.md", "docs/b.md"],
                     CommandPrefix::Dot
                 ),
-                "request 01234567 to fedcba98: granted, until a time you cannot read: .mesh files fetch fedcba98 docs/a.md, then the same for the other 1 path(s).",
+                "request 01234567 to Carol / 6b80e7ab: granted, until a time you cannot read: .mesh files fetch fedcba98 docs/a.md, then the same for the other 1 path(s).",
                 "{unreadable}"
             );
         }
@@ -241,7 +264,7 @@ mod request_outcome {
                 &[".vault"],
                 CommandPrefix::Slash
             ),
-            "request 01234567 to fedcba98: granted, until a time you cannot read: /mesh files fetch fedcba98 .vault"
+            "request 01234567 to Carol / 6b80e7ab: granted, until a time you cannot read: /mesh files fetch fedcba98 .vault"
         );
         assert_eq!(
             line(
@@ -250,7 +273,7 @@ mod request_outcome {
                 &[".vault"],
                 CommandPrefix::Slash
             ),
-            "request 01234567 to fedcba98: pending (the decision arrives as an idle line; /mesh messaging inbox lists it)"
+            "request 01234567 to Carol / 6b80e7ab: pending (the decision arrives as an idle line; /mesh messaging inbox lists it)"
         );
     }
 
@@ -263,7 +286,7 @@ mod request_outcome {
                 &["docs/a.md"],
                 CommandPrefix::Dot
             ),
-            "request 01234567 to fedcba98: refused: this request is already waiting with fedcba98; wait for its decision (it arrives as an idle line)."
+            "request 01234567 to Carol / 6b80e7ab: refused: this request is already waiting with fedcba98; wait for its decision (it arrives as an idle line)."
         );
         assert_eq!(
             line(
@@ -272,7 +295,7 @@ mod request_outcome {
                 &["docs/a.md"],
                 CommandPrefix::Dot
             ),
-            "request 01234567 to fedcba98: refused: fedcba98 holds as many of your requests as it allows; wait for a decision on one, then ask again."
+            "request 01234567 to Carol / 6b80e7ab: refused: fedcba98 holds as many of your requests as it allows; wait for a decision on one, then ask again."
         );
     }
 }

@@ -1,3 +1,4 @@
+use super::agents::wait_ids_arg;
 use super::{FunctionDeclaration, JsonSchema};
 use crate::config::{Agent, CommandPrefix, RequestContext, TEMP_SESSION_NAME};
 use crate::mesh::access::{
@@ -20,7 +21,8 @@ use crate::mesh::message::{
     RecipientReport, Route, SendError, collect_next_action, left_mesh_hint, unreachable_head,
 };
 use crate::mesh::pending::{
-    CorrelationKind, DEFAULT_COLLECT_TIMEOUT, PENDING_TTL, PendingState, WaitOutcome,
+    Correlation, CorrelationKind, DEFAULT_COLLECT_TIMEOUT, PENDING_TTL, PendingState, Readiness,
+    WaitOutcome, wait_any_settled,
 };
 use crate::mesh::people::{Namer, Who, YOU};
 use crate::mesh::request::short;

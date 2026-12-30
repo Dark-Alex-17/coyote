@@ -367,6 +367,8 @@ pub(crate) struct MeshRuntime {
     /// `rekey` moves it to the fork's id and destination and `shutdown` removes it.
     instance_row: parking_lot::Mutex<InstanceRow>,
     pub(super) peers: Arc<PeerTable>,
+    pub(super) last_failures: LastFailures,
+    pending_connects: crate::mesh::connects::PendingConnects,
     propagation_nodes: Arc<PropagationNodeTable>,
     pub(super) configured_propagation_nodes: Arc<ConfiguredPropagationNodes>,
     pub(super) trust: Arc<TrustStore>,
@@ -600,6 +602,7 @@ impl MeshRuntime {
             KnockCache::new(&paths.cache_dir, config.knock_retention_hours),
             options.hooks.clone(),
         ));
+        let pending_connects = crate::mesh::connects::PendingConnects::load(&paths.cache_dir);
         let rnsd_lan = Some(RnsdLanReader::new(
             options.rnsd.clone(),
             config.rnsd.instance(),
@@ -651,6 +654,8 @@ impl MeshRuntime {
             }),
             instance_row: parking_lot::Mutex::new(instance_row),
             peers,
+            last_failures: LastFailures::default(),
+            pending_connects,
             propagation_nodes,
             configured_propagation_nodes: Arc::new(ConfiguredPropagationNodes::new(
                 config.propagation_node_addresses(),
@@ -1041,6 +1046,27 @@ impl MeshRuntime {
         &self.card_cadence
     }
 
+    /// How the last direct request to `destination` in this run failed; `None` when none
+    /// has, or the latest was answered.
+    pub(crate) fn last_failure(&self, destination: &str) -> Option<LastFailure> {
+        self.last_failures.get(destination)
+    }
+
+    /// The invite of session `destination` you replied to with `.mesh connect` and whose
+    /// inviter has not accepted the reply code yet, as far as this node can tell: the
+    /// row clears once that session answers a request.
+    pub(crate) fn pending_connect(
+        &self,
+        destination: &str,
+    ) -> Option<crate::mesh::connects::ConnectRecord> {
+        self.pending_connects.get(destination)
+    }
+
+    /// Every `pending_connect`, by session.
+    pub(crate) fn pending_connects(&self) -> HashMap<String, crate::mesh::connects::ConnectRecord> {
+        self.pending_connects.all()
+    }
+
     /// Where a file fetched from a peer is staged: under the directory
     /// `mesh.fetch.inbox_dir` resolved to at node start when set, else under the cache
     /// dir, keyed by the instance this node speaks for right now.
@@ -1245,6 +1271,12 @@ impl MeshRuntime {
     /// The reader of the local rnsd's interface stats: the upstream watch reads through it.
     pub(crate) fn rnsd_reader(&self) -> Option<&RnsdLanReader> {
         self.rnsd_lan.as_ref()
+    }
+
+    /// The latest reading that reached the local rnsd, with no call; `None` with no reader
+    /// or before any read has reached it.
+    pub(crate) fn rnsd_reading_seen(&self) -> Option<RnsdReading> {
+        self.rnsd_reader()?.reading_seen()
     }
 
     /// The reader as everything that judges by rnsd's state takes it (routes, the LAN row,
@@ -1547,6 +1579,12 @@ impl MeshRuntime {
         self.knock_gate.cache().prune(now)
     }
 
+    /// Drops the cached knocks of session `destination` of `identity`, returning how many
+    /// went. Unlike `forget_knocks_from`, the identity's rate-limit state stays.
+    pub(crate) fn remove_knocks(&self, identity: &str, destination: &str) -> anyhow::Result<usize> {
+        self.knock_gate.cache().remove(identity, destination)
+    }
+
     /// Where peer messages fetched from a propagation node land. Held weakly: the slot
     /// owns the runtime.
     pub(crate) fn attach_peer_surface(&self, surface: Weak<dyn PeerSurface>) {
@@ -1844,8 +1882,15 @@ impl MeshRuntime {
             () = self.cancel.cancelled() => Err(RequestError::Shutdown),
             outcome = request => outcome,
         };
+        let now = SystemTime::now();
         note_version_refusal(&self.peers, &dest_hex, path, sent, &outcome);
-        note_recently_seen(&self.peers, &dest_hex, outcome, SystemTime::now())
+        self.last_failures.note(&dest_hex, &outcome, now);
+        // Only an answer ends the wait on a reply code: a refusal or silence says
+        // nothing about whether the inviter accepted it.
+        if outcome.is_ok() {
+            self.pending_connects.on_answered(&dest_hex);
+        }
+        note_recently_seen(&self.peers, &dest_hex, outcome, now)
     }
 
     /// `body` in the envelope naming the instance this node speaks for right now, read per
@@ -2582,5 +2627,35 @@ mod no_answer_tests {
 
         assert_eq!(err, KnockError::NoPropagationNode);
         assert!(slot.stop().await.unwrap());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod rnsd_reading_tests {
+    use super::*;
+    use crate::mesh::test_support::{FakeRnsd, TempDir, TestNode, loopback_relay};
+
+    /// A node outside a slot makes no read of its own, so the reading stays unknown until
+    /// one is asked for, and then it is that read's reading.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_reading_seen_is_none_until_a_read_reaches_the_local_rnsd() {
+        let (addr, relay, _) = loopback_relay().await;
+        let rnsd = FakeRnsd::holding(Vec::new()).await;
+        let rnsd_dir = TempDir::new("runtime-reading-seen-rnsd");
+        let node = TestNode::new("runtime-reading-seen")
+            .rnsd_port(addr.port())
+            .options(NodeOptions {
+                rnsd: rnsd.locator(&rnsd_dir),
+                ..NodeOptions::default()
+            })
+            .start()
+            .await;
+
+        assert_eq!(node.runtime.rnsd_reading_seen(), None);
+        let reading = node.runtime.lan_reading(ReadEffort::Patient).await;
+        assert_eq!(node.runtime.rnsd_reading_seen(), Some(reading));
+
+        node.runtime.shutdown().await.unwrap();
+        relay.abort();
     }
 }

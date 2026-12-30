@@ -27,6 +27,11 @@ pub(super) struct TabSpec {
     pub(super) rows: Rows,
     /// The frame's hint row while the list has the keys.
     pub(super) hints: HintLadder<'static>,
+    /// The frame's hint row for the highlighted row while the list has the
+    /// keys, in place of `hints`.
+    pub(super) row_hints: fn(&Target<'_>) -> Option<HintLadder<'static>>,
+    /// The tab a key on the highlighted row switches to.
+    pub(super) shows: fn(&Target<'_>, char) -> Option<Tab>,
     /// The reading pane for the highlighted row, its pieces coloured by the
     /// style the area gives each `Tone`; `None` shows the row's text alone.
     pub(super) detail: fn(&Target<'_>, &dyn Fn(Tone) -> Style) -> Option<DetailPane>,
@@ -102,6 +107,8 @@ impl TabSpec {
             only_with_items: false,
         },
         hints: ON_HINTS,
+        row_hints: |_| None,
+        shows: |_, _| None,
         detail: |_, _| None,
         detail_key: |_| None,
         on_enter: |_| None,

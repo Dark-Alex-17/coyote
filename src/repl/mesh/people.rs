@@ -1,4 +1,9 @@
 use super::*;
+#[cfg(test)]
+pub(super) use crate::mesh::people::listing::{HeardFacts, unheard_label, unheard_rows};
+pub(super) use crate::mesh::people::listing::{
+    KeyChangeMark, PeerRow, PeopleRow, grants_all, listing,
+};
 
 pub(super) const STATUS_REFUSAL_TAIL: &str = "Status is only requested from sessions you trust.";
 
@@ -21,56 +26,11 @@ async fn people_list_core(cx: &CoreCx<'_>) -> Result<CoreOutcome> {
     let runtime = live_runtime(cx.app)?;
     let mut records = runtime.listed_peers();
     records.sort_by_key(|peer| std::cmp::Reverse(peer.last_seen));
-    let sessions = runtime.registered_sessions();
     let namer = runtime.namer();
     let hashes: Vec<_> = records.iter().filter_map(listed_destination).collect();
     let routed = runtime.routed(&hashes).await;
     let now = SystemTime::now();
-    let trust = runtime.trust();
-    let facts: Vec<PeerFacts> = records
-        .iter()
-        .map(|peer| PeerFacts::of(&runtime, peer, &sessions, &trust, &routed))
-        .collect();
-    let heard: Vec<String> = records
-        .iter()
-        .map(|peer| peer.destination_hash.clone())
-        .collect();
-    let trust_records = trust.records();
-    let mut rows: Vec<PeerRow> = records
-        .iter()
-        .zip(facts)
-        .map(|(peer, facts)| {
-            let standing = trust.identity_standing(&peer.identity_hash);
-            let mark = key_change_mark(peer, &trust_records, standing_grants_all(standing));
-            let heard = HeardFacts {
-                no_route: !facts.reachable,
-                own_gone: facts.own_gone,
-                claimed_only: facts.claimed_only,
-                hops: facts.hops,
-            };
-            PeerRow::Heard(peer.clone(), facts.trust_label, mark, heard)
-        })
-        .collect();
-    let successors: Vec<(String, &PeerRecord)> = records
-        .iter()
-        .filter_map(|peer| {
-            let name_hash = decode_name_hash(&peer.name_hash)?;
-            Some(
-                trust
-                    .binding_conflicts(&peer.identity_hash, &name_hash)
-                    .into_iter()
-                    .map(move |conflict| (conflict.destination_hash, peer)),
-            )
-        })
-        .flatten()
-        .collect();
-    rows.extend(unheard_rows(
-        trust_records,
-        &heard,
-        &successors,
-        |record| unheard_label(&trust, record),
-        |identity| grants_all(&trust, identity),
-    ));
+    let rows = listing(&runtime, records, &routed);
     let prefix = live_prefix();
     if rows.is_empty()
         && let Some(note) = runtime.silent_lan_note_now(now).await
@@ -78,7 +38,7 @@ async fn people_list_core(cx: &CoreCx<'_>) -> Result<CoreOutcome> {
         // Nobody heard, no peer on disk and no relay: the empty list says why it may be.
         return Ok(outcome_of(note));
     }
-    Ok(outcome_of(render_peers(&rows, &namer, now, prefix)))
+    Ok(outcome_of(render_people(&rows, &namer, now, prefix)))
 }
 
 fn outcome_of(text: impl Into<NoticeText>) -> CoreOutcome {
@@ -86,37 +46,6 @@ fn outcome_of(text: impl Into<NoticeText>) -> CoreOutcome {
         text: text.into(),
         warnings: Vec::new(),
     }
-}
-
-/// The trust column for a record no heard peer announces from: the store's verdict for the
-/// identity it is bound to, so a stale record of a since-blocked identity reads
-/// `blocked (user)`.
-pub(super) fn unheard_label(trust: &TrustStore, record: &TrustRecord) -> &'static str {
-    let identity = record.identity.as_deref().unwrap_or_default();
-    trust_label(
-        trust.authorize(identity, &record.hash),
-        trust.identity_standing(identity),
-    )
-}
-
-fn key_change_mark(
-    peer: &PeerRecord,
-    trust_records: &[TrustRecord],
-    identity_grants_all: bool,
-) -> Option<KeyChangeMark> {
-    let record = trust_records
-        .iter()
-        .find(|record| record.hash == peer.destination_hash)?;
-    let change = record.key_changed.clone()?;
-    let new_destination = decode_name_hash(&peer.name_hash)
-        .zip(parse_hash(&change.seen_identity))
-        .map(|(name_hash, seen)| destination_address(&name_hash, &seen).to_hex_string());
-    Some(KeyChangeMark {
-        change,
-        new_destination,
-        denied: record.denied,
-        identity_grants_all,
-    })
 }
 
 /// What `.mesh people name` and `.mesh people info` act on: a user, or one session of
@@ -180,26 +109,36 @@ fn people_subject(
 const PEOPLE_NAME_NAMES_USERS: &str = "`.mesh people name` names a user; to label one of their sessions run `.mesh session name <user>/<session> \"label\"`.";
 
 /// The `<who> "name"` or `<who> --clear` a naming verb takes, as the one to name and the
-/// name, `None` for `--clear`. Bare, the verb's usage is printed and nothing is returned.
+/// name, `None` for `--clear`.
 fn naming_args(
-    rest: Option<&str>,
+    rest: &str,
     group: &str,
     verb: &str,
     takes: &str,
-) -> Result<Option<(String, Option<String>)>> {
+) -> Result<(String, Option<String>)> {
     let usage = || NoticeText::from(render_verb_help(group, verb)).render(live_prefix());
-    let Some(rest) = rest else {
-        out_path_text(&usage());
-        return Ok(None);
-    };
     let tokens = split_tokens(rest);
     let [who, value] = tokens.as_slice() else {
         bail!("{takes} {}", usage());
     };
-    Ok(Some((
-        who.clone(),
-        (value != "--clear").then(|| value.clone()),
-    )))
+    Ok((who.clone(), (value != "--clear").then(|| value.clone())))
+}
+
+/// The one to name, picked from `choices`, and the name, typed, for a naming verb typed
+/// bare. `None` once the usage is printed, or when either question is dismissed or the
+/// name left empty.
+fn picked_naming(
+    ctx: &RequestContext,
+    group: &str,
+    verb: &str,
+    pick: &str,
+    name: &str,
+    choices: impl FnOnce(&MeshRuntime) -> Vec<(String, String)>,
+) -> Result<Option<(String, Option<String>)>> {
+    let Some(who) = pick_missing(ctx, group, verb, pick, choices)? else {
+        return Ok(None);
+    };
+    Ok(typed_answer(ctx, group, verb, name)?.map(|name| (who, Some(name))))
 }
 
 /// `.mesh people name <user> "name"` gives a user the name you call them; `--clear` takes
@@ -207,13 +146,23 @@ fn naming_args(
 /// access decision reads it and nothing sent carries it. A session is refused: `.mesh
 /// session name` labels those.
 pub(super) fn people_name(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
-    let Some((who, alias)) = naming_args(
-        rest,
-        "people",
-        "name",
-        "`.mesh people name` takes who to name and one name; quote a name with spaces in it.",
-    )?
-    else {
+    let named = match rest {
+        None => picked_naming(
+            ctx,
+            "people",
+            "name",
+            "Name which user?",
+            "Name to call them:",
+            |runtime| user_choices(&runtime.namer(), &user_standings(runtime), |_| true),
+        )?,
+        Some(rest) => Some(naming_args(
+            rest,
+            "people",
+            "name",
+            "`.mesh people name` takes who to name and one name; quote a name with spaces in it.",
+        )?),
+    };
+    let Some((who, alias)) = named else {
         return Ok(());
     };
     if who.contains('/') {
@@ -260,13 +209,30 @@ fn people_name_apply(cx: &CoreCx<'_>, identity: &str, alias: Option<&str>) -> Re
 /// user's name; the label of one of your own sessions shows on every session of yours on
 /// this config dir, and goes on that session's status card.
 pub(super) fn session_name(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
-    let Some((who, alias)) = naming_args(
-        rest,
-        "",
-        "session",
-        "`.mesh session name` takes the session to label and one label; quote a label with spaces in it.",
-    )?
-    else {
+    let named = match rest {
+        None => picked_naming(
+            ctx,
+            "",
+            "session",
+            "Label which session?",
+            "Label for this session:",
+            |runtime| {
+                session_choices(
+                    &runtime.namer(),
+                    &session_standings(runtime),
+                    |session| session.last_seen.is_some(),
+                    SystemTime::now(),
+                )
+            },
+        )?,
+        Some(rest) => Some(naming_args(
+            rest,
+            "",
+            "session",
+            "`.mesh session name` takes the session to label and one label; quote a label with spaces in it.",
+        )?),
+    };
+    let Some((who, alias)) = named else {
         return Ok(());
     };
     let runtime = live(ctx)?;
@@ -415,11 +381,13 @@ fn render_user_detail(runtime: &MeshRuntime, identity: &str, now: SystemTime) ->
             .peer_row(destination)
             .map(|peer| format!("last seen {}", age_text(now, peer.last_seen)))
             .unwrap_or_else(|| "not seen this run".to_string());
-        lines.push(
-            NoticeText::from("  ")
-                .peer(namer.who(Some(identity), destination).to_string())
-                .frame(format!(" . {destination} . {trust} . {heard}")),
-        );
+        lines.push(user_session_line(
+            namer.who(Some(identity), destination).to_string(),
+            destination,
+            trust,
+            &heard,
+            runtime.pending_connect(destination).is_some(),
+        ));
     }
     lines.push(
         "A name a user advertised is their own text; `.mesh people info <user>/<session>` shows one session in full."
@@ -428,17 +396,35 @@ fn render_user_detail(runtime: &MeshRuntime, identity: &str, now: SystemTime) ->
     joined_text(lines, "\n")
 }
 
+/// One session's line under `.mesh people info <user>`.
+fn user_session_line(
+    who: String,
+    destination: &str,
+    trust: &str,
+    heard: &str,
+    awaiting_reply: bool,
+) -> NoticeText {
+    let mut tail = format!(" . {destination} . {trust} . {heard}");
+    if awaiting_reply {
+        tail.push_str(&format!(" . {AWAITING_REPLY}"));
+    }
+    NoticeText::from("  ").peer(who).frame(tail)
+}
+
 pub(super) async fn info(
     ctx: &RequestContext,
     abort_signal: &AbortSignal,
     rest: Option<&str>,
 ) -> Result<()> {
-    let Some(rest) = rest else {
-        MeshOutput.usage("people", "info");
-        return Ok(());
+    let token = match rest {
+        Some(rest) => rest.trim().to_string(),
+        None => match info_target(ctx)? {
+            Some(hash) => hash,
+            None => return Ok(()),
+        },
     };
+    let token = token.as_str();
     let runtime = live(ctx)?;
-    let token = rest.trim();
     let subject = if !token.contains('/')
         && let Ok(PeopleSubject::User(identity)) = people_subject(ctx, &runtime, token)
     {
@@ -529,6 +515,18 @@ pub(crate) async fn people_info_core(
         store.authorize(&identity, destination),
         store.identity_standing(&identity),
     );
+    let mut detail = peer_detail_lines(
+        destination,
+        peer.as_ref(),
+        hops,
+        successor,
+        &knock,
+        trust,
+        now,
+    );
+    if runtime.pending_connect(destination).is_some() {
+        detail = with_awaiting_reply(detail);
+    }
     let mut outcome = outcome_of(
         NoticeText::from("who: ")
             .peer(
@@ -536,15 +534,7 @@ pub(crate) async fn people_info_core(
                 runtime.who_at(destination).to_string(),
             )
             .frame("\n")
-            .then(render_peer_detail(
-                destination,
-                peer.as_ref(),
-                hops,
-                successor,
-                &knock,
-                trust,
-                now,
-            )),
+            .then(joined_text(detail, "\n")),
     );
     if matches!(knock, KnockLookup::Unreadable) {
         outcome.warnings.push(NoticeText::from(
@@ -552,6 +542,34 @@ pub(crate) async fn people_info_core(
         ));
     }
     Ok(outcome)
+}
+
+/// The lines of `.mesh people info <session>` with the wait on your reply code right
+/// after the `trust:` line.
+fn with_awaiting_reply(mut lines: Vec<NoticeText>) -> Vec<NoticeText> {
+    let at = lines
+        .iter()
+        .position(|line| line.plain().starts_with("trust: "))
+        .map_or(lines.len(), |at| at + 1);
+    lines.insert(at, AWAITING_REPLY.into());
+    lines
+}
+
+fn info_target(ctx: &RequestContext) -> Result<Option<String>> {
+    pick_missing(
+        ctx,
+        "people",
+        "info",
+        "Show which session or user?",
+        |runtime| {
+            info_choices(
+                &runtime.namer(),
+                &session_standings(runtime),
+                &user_standings(runtime),
+                SystemTime::now(),
+            )
+        },
+    )
 }
 
 /// Only a single unquoted word names a peer; anything `classify_status` reads as this
@@ -673,86 +691,35 @@ pub(super) fn quote_status_tail(token: &str) -> NoticeText {
         .frame("\"`.")
 }
 
-/// One `.mesh people list` line: a node heard on the mesh with its trust label and the key-change
-/// mark on its trust record; a denied destination nothing has announced from yet, listed
-/// so the deny (and any mark it carries) is visible; or a marked record whose destination
-/// has aged out of the peer table, listed so the mark outlives the row it was first shown on.
-pub(super) enum PeerRow {
-    Heard(PeerRecord, &'static str, Option<KeyChangeMark>, HeardFacts),
-    DenyOnly(TrustRecord, Option<KeyChangeMark>),
-    MarkedOnly(TrustRecord, &'static str, KeyChangeMark),
-}
-
-/// What you know about a heard row beyond its record: whether it has no route, as a row
-/// the transport holds no path to (from the cached path table alone), one that said it
-/// left (rendered as left instead) or one of your sessions that has ended reads; whether
-/// it is one of your own sessions that the instance registry keeps as ended; and the hop
-/// count of the path held to it, `None` when none is. Its user and session names come
-/// from the `Namer` the table is rendered with, under the row's identity only when the
-/// destination re-derives from it: `claimed_only` marks a row whose identity column is
-/// the peer's word alone, which then names no user.
-#[derive(Debug, Default, Clone)]
-pub(super) struct HeardFacts {
-    pub(super) no_route: bool,
-    pub(super) own_gone: bool,
-    pub(super) claimed_only: bool,
-    pub(super) hops: Option<u8>,
-}
-
 fn hops_cell(hops: Option<u8>) -> String {
     hops.map_or_else(|| "-".to_string(), |hops| hops.to_string())
 }
 
-/// A trust record's key-change mark with, when the peer table has heard it, the destination
-/// the same instance announces under the new identity, so the marker can name what to trust,
-/// whether the marked record is denied, so it says what stays with the old key, and whether
-/// the bound identity is granted every destination, so it names the verb that can take the
-/// old key away.
-pub(super) struct KeyChangeMark {
-    change: KeyChange,
-    new_destination: Option<String>,
-    denied: bool,
-    identity_grants_all: bool,
+/// `render_people` with no row waiting on your reply code.
+#[cfg(test)]
+pub(super) fn render_peers(
+    rows: &[PeerRow],
+    namer: &Namer,
+    now: SystemTime,
+    prefix: CommandPrefix,
+) -> NoticeText {
+    let rows: Vec<(&PeerRow, bool)> = rows.iter().map(|row| (row, false)).collect();
+    render_table(&rows, namer, now, prefix)
 }
 
-/// The rows for trust records no heard peer announces from, at most one per record: a
-/// denied destination, with its mark when it carries one, else a marked record labelled by
-/// `label_of`. `successors` pairs a superseded trusted destination with the peer now
-/// announcing the same instance under another identity; `grants_all` is the standing of
-/// the identity a marked record is bound to.
-pub(super) fn unheard_rows(
-    records: Vec<TrustRecord>,
-    heard: &[String],
-    successors: &[(String, &PeerRecord)],
-    label_of: impl Fn(&TrustRecord) -> &'static str,
-    grants_all: impl Fn(&str) -> bool,
-) -> Vec<PeerRow> {
-    records
-        .into_iter()
-        .filter(|record| !heard.contains(&record.hash))
-        .filter_map(|record| {
-            let mark = record.key_changed.clone().map(|change| {
-                let new_destination = successors
-                    .iter()
-                    .find(|(superseded, peer)| {
-                        *superseded == record.hash && peer.identity_hash == change.seen_identity
-                    })
-                    .map(|(_, peer)| peer.destination_hash.clone());
-                KeyChangeMark {
-                    change,
-                    new_destination,
-                    denied: record.denied,
-                    identity_grants_all: record.identity.as_deref().is_some_and(&grants_all),
-                }
-            });
-            if record.denied && record.tier == Tier::Destination {
-                return Some(PeerRow::DenyOnly(record, mark));
-            }
-            let mark = mark?;
-            let label = label_of(&record);
-            Some(PeerRow::MarkedOnly(record, label, mark))
-        })
-        .collect()
+/// `.mesh people list`, with each row's wait on your reply code as the last line of its
+/// `state` cell.
+fn render_people(
+    rows: &[PeopleRow],
+    namer: &Namer,
+    now: SystemTime,
+    prefix: CommandPrefix,
+) -> NoticeText {
+    let rows: Vec<(&PeerRow, bool)> = rows
+        .iter()
+        .map(|row| (&row.row, row.awaiting_reply.is_some()))
+        .collect();
+    render_table(&rows, namer, now, prefix)
 }
 
 /// The table is quoted as it stands, since its name cells hold names peers advertised and
@@ -761,8 +728,8 @@ pub(super) fn unheard_rows(
 /// are grouped by user: you first, then the users with a name in name order, then the
 /// rest; within a user the rows keep the order they came in (newest heard first). Every
 /// row reads `<user>`, `<session>` as `namer` names them, with both short hashes last.
-pub(super) fn render_peers(
-    rows: &[PeerRow],
+fn render_table(
+    rows: &[(&PeerRow, bool)],
     namer: &Namer,
     now: SystemTime,
     prefix: CommandPrefix,
@@ -773,9 +740,9 @@ pub(super) fn render_peers(
     }
     let heard: Vec<&PeerRecord> = rows
         .iter()
-        .filter_map(|row| match row {
+        .filter_map(|(row, _)| match row {
             PeerRow::Heard(peer, ..) => Some(peer),
-            PeerRow::DenyOnly(..) | PeerRow::MarkedOnly(..) => None,
+            PeerRow::DenyOnly(..) | PeerRow::MarkedOnly(..) | PeerRow::AwaitingOnly { .. } => None,
         })
         .collect();
     let mut table = mesh_table(&PEERS_TABLE_HEADER);
@@ -785,7 +752,7 @@ pub(super) fn render_peers(
     let mut key_changes = Vec::new();
     let mut built: Vec<(Option<String>, Who, [String; 5])> = Vec::with_capacity(rows.len());
     let no_route = prefix.render_hints(NO_ROUTE_STATE).into_owned();
-    for row in rows {
+    for &(row, awaiting_reply) in rows {
         let (identity, destination, cells) = match row {
             PeerRow::Heard(peer, trust, key_changed, facts) => {
                 let successor = peer.successor_in(heard.iter().copied(), now);
@@ -851,6 +818,21 @@ pub(super) fn render_peers(
                     ],
                 )
             }
+            PeerRow::AwaitingOnly {
+                destination,
+                identity,
+                trust,
+            } => (
+                identity.clone(),
+                destination,
+                [
+                    trust.to_string(),
+                    "-".to_string(),
+                    "-".to_string(),
+                    NOT_HEARD_STATE.to_string(),
+                    String::new(),
+                ],
+            ),
         };
         // A heard row's identity column is what the peer sent: it names the row only when
         // the destination re-derives from it, so a row cannot borrow another user's name.
@@ -872,6 +854,12 @@ pub(super) fn render_peers(
             identity.as_deref().map_or("-", short),
             short(destination)
         );
+        if awaiting_reply {
+            if !cells[3].is_empty() {
+                cells[3].push('\n');
+            }
+            cells[3].push_str(AWAITING_REPLY_STATE);
+        }
         built.push((proven, who, cells));
     }
     let mut first_seen: Vec<&str> = Vec::new();
@@ -1345,6 +1333,13 @@ pub(super) const ENDED_SESSION_MARK: &str = " (ended)";
 /// The `state` of a marked trust record no heard row announces from.
 pub(super) const NOT_HEARD_STATE: &str = "(not seen)";
 
+/// What `.mesh people info` says of a session whose invite you replied to with `.mesh
+/// connect` and that has not answered this node since.
+pub(super) const AWAITING_REPLY: &str = "waiting for them to accept your reply code";
+
+/// The last line of the `state` of such a session in `.mesh people list`.
+pub(super) const AWAITING_REPLY_STATE: &str = "(waiting for them to accept your reply code)";
+
 /// The standing of a deny-only record: a block with no heard peer to judge is the
 /// `DestinationDenied` verdict whatever the identity's standing.
 fn deny_only_label() -> &'static str {
@@ -1416,6 +1411,7 @@ pub(super) enum KnockLookup {
     Unreadable,
 }
 
+#[cfg(test)]
 pub(super) fn render_peer_detail(
     destination: &str,
     peer: Option<&PeerRecord>,
@@ -1425,6 +1421,21 @@ pub(super) fn render_peer_detail(
     trust: &str,
     now: SystemTime,
 ) -> NoticeText {
+    joined_text(
+        peer_detail_lines(destination, peer, hops, successor, knock, trust, now),
+        "\n",
+    )
+}
+
+fn peer_detail_lines(
+    destination: &str,
+    peer: Option<&PeerRecord>,
+    hops: Option<u8>,
+    successor: Option<&PeerRecord>,
+    knock: &KnockLookup,
+    trust: &str,
+    now: SystemTime,
+) -> Vec<NoticeText> {
     let mut lines = vec![NoticeText::from(format!("session address: {destination}"))];
     let name_row = |name: Option<&str>| NoticeText::from("name: ").peer(name_label(name));
     if let Some(peer) = peer {
@@ -1476,7 +1487,7 @@ pub(super) fn render_peer_detail(
         ),
     }
     lines.push("Names and intros are those sessions' own text.".into());
-    joined_text(lines, "\n")
+    lines
 }
 
 /// Every line that names a session `<user> / <session>` puts its short hash after the

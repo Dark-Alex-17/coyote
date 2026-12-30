@@ -56,6 +56,7 @@ pub(crate) enum MeRow {
     OnMesh,
     Card,
     Envoy,
+    Steering,
     Settings,
     Key,
 }

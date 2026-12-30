@@ -23,6 +23,7 @@ mod mcp_factory;
 mod mcp_tool_policy;
 pub(crate) mod memory;
 pub(crate) mod memory_migrate;
+pub(crate) mod mesh_block;
 pub(crate) mod mesh_config;
 pub(crate) mod mesh_digest;
 pub(crate) mod mesh_envoy;
@@ -37,6 +38,7 @@ mod rag_cache;
 pub(crate) mod remove_client;
 mod request_context;
 pub(crate) mod reserved_agents;
+pub(crate) mod rns_block;
 mod role;
 mod round_chains;
 mod run_stats;
@@ -1292,7 +1294,8 @@ pub async fn create_config_file(config_path: &Path) -> Result<()> {
 
     let config_data =
         render_config_template(&model, Some(&secrets), &clients_config, command_prefix)?;
-    write_config_file(config_path, &config_data)
+    write_config_file(config_path, &config_data)?;
+    crate::repl::mesh::first_run_offer(&prompter, config_path).await
 }
 
 #[expect(

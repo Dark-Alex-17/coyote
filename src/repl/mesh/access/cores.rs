@@ -116,16 +116,8 @@ pub(crate) async fn ask_core(
 }
 
 pub(crate) fn trust_session_confirm(app: &AppState, store: &TrustStore, destination: &str) -> Ask {
-    let refused = store.records().iter().any(|record| {
-        record.tier == Tier::Destination && record.hash == destination && record.denied
-    });
     let who = session_who(app, store, destination);
-    let mut preview = format!(
-        "This trusts {who}: that session can message you, ask your envoy and fetch the files you share."
-    );
-    if refused {
-        preview.push_str(" This also lifts the block on it.");
-    }
+    let preview = trust_session_disclosure(&who, session_blocked(store, destination));
     Ask {
         confirm: Confirm::YesNo(preview.into()),
         question: format!("Trust {who}?"),
@@ -152,17 +144,9 @@ pub(crate) async fn trust_session_core(
         Some(&outcome.destination_hash),
     );
     let namer = trust_namer(cx.app, &store);
-    let mut lines = vec![trusted_destination_line(&store, &namer, &outcome)];
-    if outcome.deny_lifted {
-        lines.push("The block on this session is lifted.".to_string());
-    }
-    lines.extend(
-        outcome
-            .superseded
-            .iter()
-            .map(|old| superseded_line(old, grants_all(&store, &old.bound_identity))),
-    );
-    Ok(said(lines.join("\n")))
+    Ok(said(
+        trusted_session_lines(&store, &namer, &outcome).join("\n"),
+    ))
 }
 
 pub(crate) fn trust_user_confirm(
@@ -261,12 +245,19 @@ pub(crate) async fn untrust_session_core(
     let namer = trust_namer(cx.app, &store);
     let outcome = store.untrust_destination(mesh, destination, false)?;
     reset_knock_surfacing(cx.app, &outcome.identity);
+    let warnings = forget_pending_connect(cx.app, destination)
+        .into_iter()
+        .collect();
     let who = namer.who(Some(&outcome.identity), destination);
-    Ok(said(format!(
-        "Revoked {who}: {} stays known and can ask again. {}",
-        who.user,
-        untrusted_tail(destination, outcome.deny_stays)
-    )))
+    Ok(CoreOutcome {
+        text: format!(
+            "Revoked {who}: {} stays known and can ask again. {}",
+            who.user,
+            untrusted_tail(destination, outcome.deny_stays)
+        )
+        .into(),
+        warnings,
+    })
 }
 
 fn revoke_token(identity: &str) -> String {
@@ -389,6 +380,9 @@ pub(crate) async fn untrust_user_core(
     let known_tail = revoke_known_tail(&namer, identity, user);
     let revoked = store.untrust_identity(mesh, identity, false)?;
     reset_knock_surfacing(cx.app, identity);
+    let warnings = forget_pending_connect(cx.app, identity)
+        .into_iter()
+        .collect();
     let what = match (revoked.was_granting, revoked.removed.len()) {
         (true, 0) => format!("the trust in every session of {theirs} is gone"),
         (true, n) => format!(
@@ -402,9 +396,13 @@ pub(crate) async fn untrust_user_core(
         ),
     };
     let steering = steering_records_line(their, &revoked.delegations, true);
-    Ok(said(format!(
-        "Revoked {user}: {what}.{steering} {known_tail} .mesh access trust user {identity} trusts them again."
-    )))
+    Ok(CoreOutcome {
+        text: format!(
+            "Revoked {user}: {what}.{steering} {known_tail} .mesh access trust user {identity} trusts them again."
+        )
+        .into(),
+        warnings,
+    })
 }
 
 fn nothing_stale(threshold_text: &str) -> String {
@@ -793,12 +791,7 @@ pub(crate) fn block_session_confirm(
             NOTHING_CHANGED.into(),
         ]));
     }
-    let user_clause = preview.identity.as_ref().map_or_else(String::new, |_| {
-        format!("; {} is otherwise unchanged", who.user)
-    });
-    let disclosure = format!(
-        "This blocks {who}: it is refused and its requests to be trusted are ignored, and any trust you gave it goes{user_clause}."
-    );
+    let disclosure = block_session_disclosure(&who, preview.identity.is_some());
     Ok(Confirmation::Needed(Ask {
         confirm: Confirm::YesNo(disclosure.into()),
         question: format!("Block {who}?"),
@@ -818,6 +811,9 @@ pub(crate) async fn block_session_core(
     if let Some(identity) = &outcome.identity {
         reset_knock_surfacing(cx.app, identity);
     }
+    let warnings = forget_pending_connect(cx.app, destination)
+        .into_iter()
+        .collect();
     let who = namer.who(outcome.identity.as_deref(), destination);
     let user_clause = outcome.identity.as_ref().map_or_else(String::new, |_| {
         format!(" ({} otherwise unchanged)", who.user)
@@ -828,7 +824,10 @@ pub(crate) async fn block_session_core(
     if outcome.record_removed {
         lines.push("The trust you gave it is gone.".to_string());
     }
-    Ok(said(lines.join("\n")))
+    Ok(CoreOutcome {
+        text: lines.join("\n").into(),
+        warnings,
+    })
 }
 
 /// A repeat block without a note settles with nothing to ask. The person's names stay;
@@ -917,6 +916,9 @@ pub(crate) async fn block_user_core(
     let blocked = store.block_identity(mesh, identity, note, SystemTime::now())?;
     let removed = &blocked.removed;
     reset_knock_surfacing(cx.app, identity);
+    let warnings = forget_pending_connect(cx.app, identity)
+        .into_iter()
+        .collect();
     let mut lines = vec![format!(
         "Blocked {user}: every session of {theirs} is refused.{} .mesh access unblock user {identity} lifts it.",
         steering_records_line(their, &blocked.delegations, true)
@@ -937,7 +939,10 @@ pub(crate) async fn block_user_core(
         memory,
         store.remembered_envoy_threads(identity),
     ));
-    Ok(said(lines.join("\n")))
+    Ok(CoreOutcome {
+        text: lines.join("\n").into(),
+        warnings,
+    })
 }
 
 pub(crate) fn unblock_session_confirm(

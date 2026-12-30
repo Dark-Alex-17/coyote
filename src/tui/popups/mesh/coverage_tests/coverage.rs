@@ -39,11 +39,14 @@ enum Place {
     Dialog(Modal),
 }
 
-const VERBS: [Verb; 47] = [
+const VERBS: [Verb; 57] = [
+    Verb::Setup,
     Verb::On,
     Verb::Off,
+    Verb::Connect,
     Verb::Status,
     Verb::Session,
+    Verb::Doctor,
     Verb::Help,
     Verb::PeopleList,
     Verb::PeopleName,
@@ -56,6 +59,13 @@ const VERBS: [Verb; 47] = [
     Verb::AccessForget,
     Verb::AccessRequests,
     Verb::AccessAsk,
+    Verb::InviteCreate,
+    Verb::InviteList,
+    Verb::InviteCancel,
+    Verb::InviteAccept,
+    Verb::NetworkFind,
+    Verb::NetworkList,
+    Verb::NetworkRemove,
     Verb::MessagingSend,
     Verb::MessagingBroadcast,
     Verb::MessagingInbox,
@@ -116,9 +126,22 @@ fn exclusion(verb: Verb) -> Option<Excluded> {
         | Verb::FilesUnshare
         | Verb::FilesGrant
         | Verb::FilesRefuse
-        | Verb::ConfigRotateIdentity => None,
+        | Verb::ConfigRotateIdentity
+        | Verb::SteeringOn
+        | Verb::SteeringOff
+        | Verb::SteeringAutonomous => None,
         Verb::On => Some(Excluded::OffPage),
         Verb::Session => Some(Excluded::NotOnScreen),
+        Verb::Setup
+        | Verb::Connect
+        | Verb::Doctor
+        | Verb::InviteCreate
+        | Verb::InviteList
+        | Verb::InviteCancel
+        | Verb::InviteAccept
+        | Verb::NetworkFind
+        | Verb::NetworkList
+        | Verb::NetworkRemove => Some(Excluded::NotOnScreen),
         Verb::Help => Some(Excluded::ReplOnly(
             "it lists the commands; the screen's ? lists the screen's keys",
         )),
@@ -134,14 +157,11 @@ fn exclusion(verb: Verb) -> Option<Excluded> {
         Verb::FilesFetch => Some(Excluded::NotOnScreen),
         Verb::ConfigShow => Some(Excluded::EnterOn(Tab::Me)),
         Verb::SteeringLog => Some(Excluded::ShownAs(Tab::Steers)),
+        Verb::SteeringList => Some(Excluded::ShownAs(Tab::Me)),
         Verb::SteeringGrant
         | Verb::SteeringRevoke
         | Verb::SteeringExclude
-        | Verb::SteeringInclude
-        | Verb::SteeringList
-        | Verb::SteeringOn
-        | Verb::SteeringOff
-        | Verb::SteeringAutonomous => Some(Excluded::NotOnScreen),
+        | Verb::SteeringInclude => Some(Excluded::NotOnScreen),
     }
 }
 
