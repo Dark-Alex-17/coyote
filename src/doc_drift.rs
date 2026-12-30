@@ -16,6 +16,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, UNIX_EPOCH};
 
+use clap::CommandFactory;
+
+use crate::cli::Cli;
 use crate::config::memory::{
     DEFAULT_MEMORY_DRILL_CAP, DEFAULT_MEMORY_FACTS_CAP, DEFAULT_MEMORY_RUN_STATE_TTL_DAYS,
 };
@@ -33,6 +36,7 @@ use crate::config::mesh_envoy::{
 use crate::config::paths::log_config;
 use crate::config::todo::TodoList;
 use crate::function::FunctionDeclaration;
+use crate::function::jobs::JOB_KILL_GRACE;
 use crate::function::mesh::{
     ALREADY_STAGED_AT_KEY, ALREADY_STAGED_PRESENT_KEY, ANSWERED_FROM_LOCAL_CLAIMS, EXPIRED_AT_KEY,
     LIST_PEER_CALL_LEAD, MESH_FUNCTION_PREFIX, MESSAGE_ID_KEY, NOT_SHARED_ALREADY_FETCHED,
@@ -56,11 +60,11 @@ use crate::mesh::knock::{
     KNOCK_IS_NOT_FIRST_CONTACT, KnockError,
 };
 use crate::mesh::message::{
-    Departure, Disposition, HELD_FOR_DEPARTED, HELD_FOR_DEPARTED_END, HELD_REPLY_FOR_DEPARTED,
-    INBOX_FULL_TEXT_POINTER, KNOCKS_FULL_TEXT_POINTER, KNOCKS_NOT_KEPT_NOTE, PEER_LINE_MAX_CHARS,
-    PEER_REQUEST_TIMEOUT, PENDING_FULL_TEXT_POINTER, SendError, answered_not_as_coyote,
-    held_sentence, own_session_refusal, unanswered_path_request, unreachable_cause,
-    unreachable_head,
+    Departure, Disposition, FAREWELL_BUDGET, HELD_FOR_DEPARTED, HELD_FOR_DEPARTED_END,
+    HELD_REPLY_FOR_DEPARTED, INBOX_FULL_TEXT_POINTER, KNOCKS_FULL_TEXT_POINTER,
+    KNOCKS_NOT_KEPT_NOTE, PEER_LINE_MAX_CHARS, PEER_REQUEST_TIMEOUT, PENDING_FULL_TEXT_POINTER,
+    SendError, answered_not_as_coyote, held_sentence, own_session_refusal, unanswered_path_request,
+    unreachable_cause, unreachable_head,
 };
 use crate::mesh::notify::mesh_notification;
 use crate::mesh::pending::{INBOUND_MAX_ENTRIES, PENDING_TTL, access_not_a_question};
@@ -3262,6 +3266,131 @@ fn the_mesh_and_trust_pages_describe_steering_as_the_code_runs_it() {
         &commands_needles,
     ));
     report("steering statements the pages do not make", &hits);
+}
+
+fn headless_sessions_section(wiki: &Path) -> String {
+    section(&wiki_page(wiki, "Mesh.md"), "## Headless sessions")
+        .expect("Mesh.md has a `## Headless sessions` section")
+}
+
+/// Mesh.md, Runs.md and Mesh-Deployment.md name the flag that keeps a run off the mesh,
+/// and Mesh.md gives the escape its help names, both read from the CLI declaration.
+#[test]
+fn the_pages_name_the_no_mesh_flag_and_its_escape_as_the_cli_help_does() {
+    let command = Cli::command();
+    let arg = command
+        .get_arguments()
+        .find(|arg| arg.get_id().as_str() == "no_mesh")
+        .expect("the CLI declares no_mesh");
+    let flag = format!("`--{}`", arg.get_long().expect("no_mesh is a long flag"));
+    let help = arg.get_help().expect("no_mesh has help text").to_string();
+    assert!(
+        help.contains("automatically"),
+        "the --no-mesh help no longer says it stops the automatic start: {help}"
+    );
+    let (_, escape) = help
+        .split_once("; ")
+        .unwrap_or_else(|| panic!("the --no-mesh help names no escape: {help}"));
+    let mesh_needles = [flag.clone(), escape.to_string()];
+    let flag_needles = [flag];
+    assert_phrase_fixture(&mesh_needles);
+    assert_phrase_fixture(&flag_needles);
+
+    let Some(wiki) = wiki_dir() else { return };
+    let mut hits = phrase_hits(
+        "Mesh.md's `## Headless sessions` section",
+        &headless_sessions_section(&wiki),
+        &mesh_needles,
+    );
+    for label in ["Runs.md", "Mesh-Deployment.md"] {
+        hits.extend(phrase_hits(label, &wiki_page(&wiki, label), &flag_needles));
+    }
+    report("--no-mesh statements missing", &hits);
+}
+
+/// The stop a headless run makes on its way out, in seconds read from the code: the
+/// whole stop a second under the runs daemon's kill grace, the farewell's own budget and
+/// the wait for a join still in flight at a normal end.
+#[test]
+fn the_mesh_page_states_the_headless_stop_budget_from_the_code() {
+    let path = "src/config/headless_mesh.rs";
+    let budget = source_reads::fn_body(path, "headless_stop_budget");
+    assert!(
+        budget.contains("job_kill_grace().saturating_sub(Duration::from_secs(1))"),
+        "headless_stop_budget is no longer a second under the kill grace:\n{budget}"
+    );
+    let grace = JOB_KILL_GRACE.as_secs();
+    let stop = grace - 1;
+    let farewell = FAREWELL_BUDGET.as_secs();
+    let join_wait = source_reads::const_secs(path, "END_OF_RUN_JOIN_WAIT");
+    let mesh_needles = [
+        format!(
+            "The whole stop takes at most {stop} s, a second under the {grace} s the runs daemon gives a stopped run before it kills it"
+        ),
+        format!("the farewell itself at most {farewell} s"),
+        format!("waits up to {join_wait} s for a join still in flight"),
+    ];
+    let runs_needles = [format!(
+        "within the {grace} seconds it gets before it is killed"
+    )];
+    assert_phrase_fixture(&mesh_needles);
+    assert_phrase_fixture(&runs_needles);
+
+    let Some(wiki) = wiki_dir() else { return };
+    let mut hits = phrase_hits(
+        "Mesh.md's `## Headless sessions` section",
+        &headless_sessions_section(&wiki),
+        &mesh_needles,
+    );
+    let label = "Runs.md";
+    hits.extend(phrase_hits(label, &wiki_page(&wiki, label), &runs_needles));
+    report(
+        "headless stop budget statements that differ from the code",
+        &hits,
+    );
+}
+
+/// The headless section quotes the line a join prints, which a headless run sends to
+/// stderr so its stdout stays the reply.
+#[test]
+fn the_headless_section_quotes_the_join_line_it_prints_on_stderr() {
+    let needles = [
+        joined_line_needle(),
+        "The join's lines go to stderr".to_string(),
+    ];
+    assert_phrase_fixture(&needles);
+
+    let Some(wiki) = wiki_dir() else { return };
+    report(
+        "headless join line statements missing",
+        &phrase_hits(
+            "Mesh.md's `## Headless sessions` section",
+            &headless_sessions_section(&wiki),
+            &needles,
+        ),
+    );
+}
+
+/// Runs.md and Mesh-Deployment.md's `## Headless runs` point at the section of Mesh.md
+/// that describes a headless node.
+#[test]
+fn the_runs_and_deployment_pages_link_to_the_headless_sessions_section() {
+    let needles = ["](Mesh#headless-sessions)".to_string()];
+    assert_phrase_fixture(&needles);
+
+    let Some(wiki) = wiki_dir() else { return };
+    headless_sessions_section(&wiki);
+    let label = "Mesh-Deployment.md";
+    let headless_runs = section(&wiki_page(&wiki, label), "## Headless runs")
+        .expect("Mesh-Deployment.md has a `## Headless runs` section");
+    let mut hits = phrase_hits(
+        &format!("{label}'s `## Headless runs`"),
+        &headless_runs,
+        &needles,
+    );
+    let label = "Runs.md";
+    hits.extend(phrase_hits(label, &wiki_page(&wiki, label), &needles));
+    report("links to Mesh#headless-sessions missing", &hits);
 }
 
 #[test]
@@ -10419,6 +10548,7 @@ mod mesh_docs {
                 "Joining with some interfaces down",
                 "Running without rnsd",
                 "Two sessions on one host",
+                "Headless runs",
                 "Relay gotchas",
                 "Propagation nodes",
                 "Identity portability",
