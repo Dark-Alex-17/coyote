@@ -264,7 +264,9 @@ pub(super) fn parse_task_send_args(rest: &str) -> Result<TaskSendArgs> {
         }
     }
     let mut positional = positional.into_iter();
-    let destination = positional.next().filter(|destination| !destination.is_empty());
+    let destination = positional
+        .next()
+        .filter(|destination| !destination.is_empty());
     let text = positional
         .next()
         .map(|text| text.trim().to_string())

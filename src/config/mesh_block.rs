@@ -56,7 +56,10 @@ pub(crate) fn write(path: &Path, original: &str, block: &serde_json::Value) -> R
 /// [`write`], then hands the new mesh settings to the running session.
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "no command edits mesh settings outside the worker block yet")
+    expect(
+        dead_code,
+        reason = "no command edits mesh settings outside the worker block yet"
+    )
 )]
 pub(crate) fn apply(
     ctx: &mut RequestContext,
@@ -73,7 +76,10 @@ pub(crate) fn apply(
 /// the running session, leaving its other mesh settings as they are.
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "no caller until a command edits the worker profiles")
+    expect(
+        dead_code,
+        reason = "no caller until a command edits the worker profiles"
+    )
 )]
 pub(crate) fn apply_worker(
     ctx: &mut RequestContext,

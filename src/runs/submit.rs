@@ -1128,7 +1128,11 @@ mod tests {
 
         assert_eq!(meta.env_base, EnvBase::Empty);
         assert_eq!(meta.env.literal_names, strings(&["MODE"]));
-        assert!(!serde_json::to_string(&meta).unwrap().contains("literal-value"));
+        assert!(
+            !serde_json::to_string(&meta)
+                .unwrap()
+                .contains("literal-value")
+        );
         assert_eq!(
             SubmitRequest::from_meta(&meta, None).env_base,
             EnvBase::Empty

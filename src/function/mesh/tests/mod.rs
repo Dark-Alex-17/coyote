@@ -8724,13 +8724,7 @@ mod with_a_node {
         let mut live = trusted_stub("mesh-tool-send-cancel").await;
         let send = format!("{MESH_FUNCTION_PREFIX}send");
         let to = live.to.clone();
-        hold_correlation(
-            &live,
-            "t-9",
-            &to,
-            CorrelationKind::Task,
-            PendingState::Open,
-        );
+        hold_correlation(&live, "t-9", &to, CorrelationKind::Task, PendingState::Open);
 
         let refused = handle_mesh_tool(
             &mut live.ctx,
