@@ -1884,7 +1884,7 @@ fn the_interop_record_names_the_pinned_mesh_crates() {
         "the verification record must say which CI job runs the Linux rows"
     );
     for needle in [
-        ", on macOS (the netns rows do not exist on this host; they and the\nLinux run of row 1 are covered by the `Mesh Interop` CI job)",
+        "in the project's offload gate sandbox (Linux), where the 11\nnetns rows are counted but the namespace tests skip without root.",
         "Rows 2 and 3 also run on all three legs of the CI matrix, and row 1 runs only in the Linux\n`Mesh Interop` job; none of those runs is part of this record.",
     ] {
         assert!(
@@ -2297,10 +2297,13 @@ fn the_interop_record_names_its_host_and_its_python_pins_match_the_harness() {
         .map(|(_, rest)| rest)
         .and_then(|rest| rest.split_once("\n## ").map(|(record, _)| record))
         .expect("scripts/mesh-interop/README.md has a `### Verification record` section");
-    let host = Regex::new(r"Last verified \d{4}-\d{2}-\d{2}, on (Linux|macOS|Windows)\b").unwrap();
+    let host = Regex::new(
+        r"Last verified \d{4}-\d{2}-\d{2}\b[\s\S]*Row 1 was taken on \d{4}-\d{2}-\d{2} in [^(]*\((Linux|macOS|Windows)\)",
+    )
+    .unwrap();
     assert!(
         host.is_match(record).unwrap(),
-        "the verification record must open with `Last verified <date>, on <Linux|macOS|Windows>`"
+        "the verification record must open with `Last verified <date>` and say `Row 1 was taken on <date> in <place> (<Linux|macOS|Windows>)`"
     );
     let rns = dockerfile_rns_version();
     assert!(
