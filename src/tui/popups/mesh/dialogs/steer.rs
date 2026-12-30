@@ -449,9 +449,13 @@ mod tests {
     }
 
     fn keeping_out_at(width: u16, height: u16) -> Harness {
-        let mut harness = on_contacts(width, height);
+        keeping_out_over(on_contacts(width, height), &review())
+    }
+
+    /// The keep-out choice open on the session `key` over `harness`.
+    fn keeping_out_over(mut harness: Harness, key: &RowKey) -> Harness {
         let state = state_of(&mut harness);
-        select(state, &review());
+        select(state, key);
         let key = state.selected_key();
         let open = keep_out(&state.view.as_ref().unwrap().target(key.as_ref()));
         state.show_modal(open, &CX);
@@ -477,7 +481,10 @@ mod tests {
 
     /// The job Enter runs on the keep-out option `index`.
     fn keep_out_job(index: usize) -> PopupJob {
-        let mut harness = keeping_out();
+        keep_out_job_over(keeping_out(), index)
+    }
+
+    fn keep_out_job_over(mut harness: Harness, index: usize) -> PopupJob {
         for _ in 0..index {
             press(&mut harness, KeyCode::Down);
         }
@@ -601,7 +608,9 @@ mod tests {
     /// reach the cores. Test nodes run on unix only.
     #[cfg(unix)]
     mod live {
-        use super::super::super::super::view::{TempDir, started_runtime};
+        use super::super::super::super::view::{
+            Announced, PeerSighting, TempDir, announced, started_runtime,
+        };
         use super::*;
         use crate::config::{RequestContext, Session, WorkingMode};
         use crate::prompt::ScriptedPrompter;
@@ -609,7 +618,9 @@ mod tests {
         use crate::testing::TestConfigDirGuard;
         use crate::utils::create_abort_signal;
         use serial_test::serial;
+        use std::collections::{BTreeMap, BTreeSet};
         use std::sync::Arc;
+        use std::time::SystemTime;
         use tokio::task::JoinHandle;
 
         /// Bea's identity as the grant screen spells it in full; the
@@ -940,6 +951,81 @@ mod tests {
                 let error = error.to_string();
                 assert!(error.contains(destination.as_str()), "{index}: {error}");
             }
+            node.stop().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn each_way_of_keeping_out_a_known_session_changes_only_its_own_list() {
+            let _guard = TestConfigDirGuard::new("steer-keep-out-known");
+            let node = Node::start("steer-keep-out-known").await;
+            let Announced {
+                destination_hash,
+                identity_hash,
+                name_hash,
+            } = announced("steer-keep-out-known");
+            let runtime = node.app.mesh.get().unwrap();
+            runtime.peers().observe(
+                PeerSighting {
+                    destination_hash: destination_hash.clone(),
+                    identity_hash: identity_hash.clone(),
+                    name_hash,
+                    public_key: None,
+                    display_name: None,
+                    protocol_version: 1,
+                },
+                SystemTime::now(),
+            );
+            let abort = create_abort_signal();
+            let prompter = ScriptedPrompter::refusing();
+            let cx = CoreCx {
+                app: &node.app,
+                abort: &abort,
+                prompter: &prompter,
+            };
+            trust_user_core(&cx, &identity_hash, Consent::Yes)
+                .await
+                .unwrap();
+            let session = SessionId::new(&destination_hash);
+            let job = |index| {
+                let mut view = fixtures::steer_view();
+                for shown in view
+                    .people
+                    .iter_mut()
+                    .flat_map(|person| &mut person.sessions)
+                {
+                    if shown.id == session_id("review") {
+                        shown.id = session.clone();
+                    }
+                }
+                let harness = on_contacts_over(WIDTH, HEIGHT, view);
+                let key = RowKey::Session(session.clone());
+                keep_out_job_over(keeping_out_over(harness, &key), index)
+            };
+            let trust = runtime.trust();
+
+            let PopupJob::Call(here) = job(THIS_SESSION) else {
+                panic!("this session only runs no call");
+            };
+            let mut ctx = RequestContext::new(Arc::clone(&node.app), WorkingMode::Repl);
+            ctx.session = Some(Session::default());
+            here(&mut ctx).await.unwrap();
+            assert_eq!(
+                ctx.session_exclusions(),
+                BTreeSet::from([destination_hash.clone()])
+            );
+            assert!(!trust.is_excluded(&identity_hash, &destination_hash));
+            assert!(trust.steering_records().exclusions.is_empty());
+
+            node.run(job(EVERYWHERE)).await.unwrap();
+            assert!(trust.is_excluded(&identity_hash, &destination_hash));
+            assert_eq!(
+                trust.steering_records().exclusions,
+                BTreeMap::from([(
+                    identity_hash.clone(),
+                    BTreeSet::from([destination_hash.clone()])
+                )])
+            );
             node.stop().await;
         }
     }

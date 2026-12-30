@@ -1294,7 +1294,7 @@ impl FormView<'_> {
             WellRow::Error(text) => {
                 let x = line
                     .x
-                    .saturating_add(self.state.well_label_width + 1)
+                    .saturating_add(self.state.well_label_width.saturating_add(1))
                     .min(line.right());
                 let room = usize::from(line.right() - x);
                 buf.set_stringn(x, line.y, text, room, self.error_style());
@@ -1356,10 +1356,13 @@ impl FormView<'_> {
     }
 
     /// The label, then the value in a well to the row's end, with a pick
-    /// field's faded words at the well's right.
+    /// field's faded words at the well's right. A text field's aside takes
+    /// its room from the value's, and is left out of a well too narrow for
+    /// both.
     fn draw_well_value(&self, field: usize, line: Rect, buf: &mut Buffer) {
         let label_width = self.state.well_label_width.min(line.width);
-        self.draw_well_label(field, Rect::new(line.x, line.y, label_width - 1, 1), buf);
+        let label = Rect::new(line.x, line.y, label_width.saturating_sub(1), 1);
+        self.draw_well_label(field, label, buf);
         let well = Rect::new(line.x + label_width, line.y, line.width - label_width, 1);
         if well.width < 2 {
             return;
@@ -1373,8 +1376,13 @@ impl FormView<'_> {
         let room = at.2;
         let right = match &entry.kind {
             Kind::Text { input, .. } | Kind::Lines(input) => {
-                self.draw_input(input, placeholder, focused, value, at, buf);
-                entry.aside.as_deref()
+                let aside = entry
+                    .aside
+                    .as_deref()
+                    .filter(|aside| aside.width() + 1 < room);
+                let room = room - aside.map_or(0, |aside| aside.width() + 1);
+                self.draw_input(input, placeholder, focused, value, (at.0, at.1, room), buf);
+                aside
             }
             Kind::Select { options, chosen } => {
                 let option = options.get(*chosen).map_or("", String::as_str);
@@ -1546,6 +1554,8 @@ impl FormDialog {
         self
     }
 
+    /// Opens the box with `warning`'s paragraphs, each wrapped after the
+    /// warning mark in the warning colour, which also colours the frame.
     pub(crate) fn set_warning(&mut self, warning: Vec<String>) {
         self.warning = warning;
     }
@@ -1605,8 +1615,11 @@ enum WellRow {
     Rule,
     /// A line of the warning, drawn after its mark.
     Warning(String),
+    /// The accent note: `lead` faded, then `text` in the accent.
     Accent {
+        /// Words that introduce the note, such as "Same as ".
         lead: String,
+        /// What the note stands for, cut to the row.
         text: String,
     },
     /// A field's label, and its value in a well beside it.
@@ -2887,6 +2900,50 @@ mod tests {
             warned_box(false).state.on_key(PopupKey::Enter),
             FormEvent::Taken
         );
+    }
+
+    #[test]
+    fn a_long_value_stops_short_of_its_aside() {
+        let mut dialog = warned_box(true);
+        type_text(&mut dialog.state, &"9".repeat(100));
+
+        let rows = rows_of(&draw_box(&dialog, 120, 36));
+
+        let field = rows
+            .iter()
+            .find(|row| row.contains("At most"))
+            .unwrap_or_else(|| panic!("{rows:#?}"));
+        let cells = field.chars().collect::<Vec<_>>();
+        assert_eq!(cells[87..99].iter().collect::<String>(), "0 = no limit");
+        assert_eq!(cells[86], ' ', "{rows:#?}");
+        let typed = cells[38..86].iter().collect::<String>();
+        assert_eq!(typed, format!("{}{CURSOR}", "9".repeat(47)), "{rows:#?}");
+    }
+
+    #[test]
+    fn an_aside_too_wide_for_its_well_is_left_out() {
+        let field = Field::text("At most", "5").aside("0 = no limit");
+        let state = FormState::new(vec![field]).well_label_width(16);
+        let dialog = FormDialog::new("Grant", "", state, &[&["Esc cancel"]]).width(32);
+
+        let rows = rows_of(&draw_box(&dialog, 120, 36));
+
+        assert!(rows.iter().any(|row| row.contains("At most")), "{rows:#?}");
+        assert!(!rows.iter().any(|row| row.contains("limit")), "{rows:#?}");
+    }
+
+    #[test]
+    fn a_box_draws_at_either_extreme_of_label_width() {
+        for width in [0, u16::MAX] {
+            let mut state =
+                FormState::new(vec![Field::text("At most", "5")]).well_label_width(width);
+            state.set_error("At most", Some("Too many".to_string()));
+            let dialog = FormDialog::new("Grant", "", state, &[&["Esc cancel"]]);
+
+            let rows = rows_of(&draw_box(&dialog, 80, 20));
+
+            assert!(rows.iter().any(|row| row.contains(" Grant ")), "{rows:#?}");
+        }
     }
 
     #[test]
