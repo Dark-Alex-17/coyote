@@ -1143,7 +1143,6 @@ fn no_mesh_holds_across_an_agent_session_and_its_exit() {
 
 /// A one-shot run (a prompt argument) under `mesh.enabled: true` with `--no-mesh` and a
 /// session answers on the dry-run model, exits 0 and starts no node.
-/// One-shot runs do not autostart yet, so this pins the outcome for when they do.
 #[test]
 fn a_one_shot_run_with_no_mesh_starts_no_node() {
     let relay = SilentRelay::start();

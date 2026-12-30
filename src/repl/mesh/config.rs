@@ -21,9 +21,8 @@ pub(super) async fn turn_on(ctx: &mut RequestContext, rest: Option<&str>) -> Res
 /// Whether this session should join on its own right now: config.yaml asked for it,
 /// nothing in this run said otherwise (`.mesh off` rewrites the in-memory `mesh.enabled`,
 /// and `.mesh on` restores it), no node is running, and this is a top-level session of
-/// any mode rather than an envoy run, a child, or a macro. `Repl::run` asks at start and
-/// `after_session_entered` asks behind every path that enters a session; the join itself
-/// then refuses without a session.
+/// any mode rather than an envoy run, a child, or a macro. The join itself refuses
+/// without a session.
 pub(crate) fn autostart_wanted(ctx: &RequestContext) -> bool {
     ctx.owns_mesh_session()
         && !ctx.macro_flag
