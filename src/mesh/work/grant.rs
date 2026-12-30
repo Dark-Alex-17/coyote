@@ -329,7 +329,7 @@ pub(crate) fn granted_profile_names(store: &TrustStore) -> Vec<(String, Vec<Stri
 }
 
 /// What a work grant is, shown to the owner at the moment of granting.
-pub(crate) const WORK_GRANT_WARNING: &str = "Their sessions, whatever model drives them and however it was prompted, will have their instructions run on this machine under the profiles this grant covers, inside whatever isolation those profiles give.";
+pub(crate) const WORK_GRANT_WARNING: &str = "Their sessions, whatever model drives them and however it was prompted, will have their instructions run on this machine under the profiles this grant covers, inside the sandbox each task runs in.";
 
 #[cfg(test)]
 mod tests {
