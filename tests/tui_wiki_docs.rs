@@ -834,7 +834,14 @@ fn tui_page_documents_the_mesh_screen() {
     let views = string_literals(&const_expr(&views_source, "VIEWS"));
     assert_eq!(
         views,
-        ["Received", "Sent", "Their files", "Downloaded", "My shares"]
+        [
+            "Received",
+            "Sent",
+            "Steers",
+            "Their files",
+            "Downloaded",
+            "My shares"
+        ]
     );
     let status = flat(&const_str(&mesh, "STATUS_HINT"));
     let join = const_str(&src(&["tui", "popups", "mesh", "off.rs"]), "JOIN");
@@ -879,7 +886,7 @@ fn tui_page_documents_the_mesh_screen() {
             "{PAGE} `{MESH_HEADING}` shows images/mesh/{image} under {sub:?}"
         );
     }
-    for (tab, shown) in [("Inbox", &views[..2]), ("Files", &views[2..])] {
+    for (tab, shown) in [("Inbox", &views[..3]), ("Files", &views[3..])] {
         let tab_part = flat(&section(PAGE, &part, &format!("## {tab}")));
         for view in shown {
             assert!(
