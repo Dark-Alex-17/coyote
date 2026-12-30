@@ -12,7 +12,6 @@ use crate::repl::mesh::{
     Ask, Confirmation, Consent, MESH_OFF, model_steering_hint_text, steering_exclude_core,
     steering_exclude_this_session, steering_grant_confirm, steering_grant_core,
 };
-use crate::tui::notices::cut;
 use crate::tui::popups::kit::actions::command_line;
 use crate::tui::popups::kit::detail::{Banner, BannerKind};
 use crate::tui::popups::kit::dialog::{Dialog, DialogOption};
@@ -62,10 +61,8 @@ const KEEP_OUT_HINTS: HintLadder = &[
 const GRANT_SHARE: u16 = 84;
 const NOTE_INDENT: u16 = 2;
 const KEEP_OUT_SHARE: u16 = 80;
-/// The most columns the keep-out title gives each name: a title is drawn
-/// on one row, and two names this long still leave the rest of it whole in
-/// the narrowest box.
-const TITLE_NAME_ROOM: usize = 24;
+/// The keep-out title, the session's name then its person's in the slots.
+const KEEP_OUT_TITLE: &str = "Keep {} ({}) out of steering";
 const AT_MOST: &str = "At most";
 /// The grant form's hidden field holding the user ID it grants steering to.
 const USER: &str = "User";
@@ -307,27 +304,25 @@ pub(in crate::tui::popups::mesh) fn keep_out(target: &Target<'_>) -> OpenModal {
                 danger: false,
             };
             let options = vec![option("every session of yours".to_string()), option(here)];
-            Dialog::new(
-                keep_out_title(&name, &user),
-                vec![lead],
-                options,
-                KEEP_OUT_HINTS,
-            )
-            .menu()
-            .radio()
-            .wrap_details()
-            .width_share(KEEP_OUT_SHARE)
-            .bold_span(name.clone())
-            .detail(
-                EVERYWHERE,
-                format!("now and after a restart; kept if {user}'s grant is taken back"),
-            )
-            .detail(
-                THIS_SESSION,
-                format!("saved with this session; your other sessions still take {name}'s steers"),
-            )
-            .option_note(EVERYWHERE, SAME_AS, exclude_line(&session.id, false))
-            .option_note(THIS_SESSION, SAME_AS, exclude_line(&session.id, true))
+            Dialog::new(KEEP_OUT_TITLE, vec![lead], options, KEEP_OUT_HINTS)
+                .menu()
+                .title_names(vec![name.clone(), user.clone()])
+                .radio()
+                .wrap_details()
+                .width_share(KEEP_OUT_SHARE)
+                .bold_span(name.clone())
+                .detail(
+                    EVERYWHERE,
+                    format!("now and after a restart; kept if {user}'s grant is taken back"),
+                )
+                .detail(
+                    THIS_SESSION,
+                    format!(
+                        "saved with this session; your other sessions still take {name}'s steers"
+                    ),
+                )
+                .option_note(EVERYWHERE, SAME_AS, exclude_line(&session.id, false))
+                .option_note(THIS_SESSION, SAME_AS, exclude_line(&session.id, true))
         }
         None => Dialog::new(
             Modal::KeepOut.title(),
@@ -342,14 +337,6 @@ pub(in crate::tui::popups::mesh) fn keep_out(target: &Target<'_>) -> OpenModal {
         on_yes: None,
         row: found.and(target.key.cloned()).map(Box::new),
     }
-}
-
-fn keep_out_title(session: &str, user: &str) -> String {
-    format!(
-        "Keep {} ({}) out of steering",
-        cut(session, TITLE_NAME_ROOM),
-        cut(user, TITLE_NAME_ROOM)
-    )
 }
 
 fn exclude_line(session: &SessionId, this_session: bool) -> String {
@@ -631,7 +618,7 @@ mod tests {
     }
 
     #[test]
-    fn long_names_leave_the_keep_out_title_line_and_details_whole_at_80x24() {
+    fn long_names_fill_the_keep_out_title_where_they_fit_and_leave_line_and_details_whole() {
         let session = "nightly-regression-sweep-on-staging";
         let user = "Maximiliana Okonkwo-Tanabe";
         let mut view = fixtures::steer_view();
@@ -645,27 +632,38 @@ mod tests {
                 }
             }
         }
-        let mut harness = keeping_out_over(on_contacts_over(80, 24, view), &review());
-        let screen = harness.draw();
-        let title = keep_out_title(session, user);
-        assert_eq!(
-            title,
-            "Keep nightly-regression-swee… (Maximiliana Okonkwo-Tan…) out of steering" // debris-exempt: the drawn cut mark
-        );
-        let rows = box_rows(&screen, &title);
-        let joined = rows
-            .iter()
-            .map(|row| row.trim())
-            .collect::<Vec<_>>()
-            .join(" ");
-        for whole in [
-            format!("{SAME_AS}{}", exclude_line(&session_id("review"), false)),
-            format!("now and after a restart; kept if {user}'s grant is taken back"),
-            format!("saved with this session; your other sessions still take {session}'s steers"),
+        for (width, height, title) in [
+            (
+                80,
+                24,
+                "Keep nightly-regression-swee… (Maximiliana Okonkwo-Tan…) out of steering" // debris-exempt: the drawn cut mark
+                    .to_string(),
+            ),
+            (160, 48, format!("Keep {session} ({user}) out of steering")),
         ] {
-            assert!(joined.contains(&whole), "{whole} in {rows:#?}");
+            let mut harness =
+                keeping_out_over(on_contacts_over(width, height, view.clone()), &review());
+            let screen = harness.draw();
+            let rows = box_rows(&screen, &format!("{title} "));
+            let joined = rows
+                .iter()
+                .map(|row| row.trim())
+                .collect::<Vec<_>>()
+                .join(" ");
+            for whole in [
+                format!("{SAME_AS}{}", exclude_line(&session_id("review"), false)),
+                format!("now and after a restart; kept if {user}'s grant is taken back"),
+                format!(
+                    "saved with this session; your other sessions still take {session}'s steers"
+                ),
+            ] {
+                assert!(
+                    joined.contains(&whole),
+                    "{whole} at {width}x{height} in {rows:#?}"
+                );
+            }
+            assert!(!joined.contains('…'), "{rows:#?}"); // debris-exempt: the drawn cut mark
         }
-        assert!(!joined.contains('…'), "{rows:#?}"); // debris-exempt: the drawn cut mark
     }
 
     #[test]

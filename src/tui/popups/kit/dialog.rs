@@ -37,6 +37,8 @@ const CHROME: u16 = 4;
 const DETAIL_INDENT: &str = "    ";
 /// The rows the highlighted option's note takes: a rule and the note.
 const OPTION_NOTE_ROWS: usize = 2;
+/// Where a name set by `Dialog::title_names` goes in the title.
+const TITLE_SLOT: &str = "{}";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DialogOption {
@@ -125,6 +127,9 @@ struct Menu {
     /// Words of the body drawn in bold where they first stand as whole
     /// words.
     bold_span: Option<String>,
+    /// The names filling the title's `{}` slots in turn, shortened to the
+    /// width the box is drawn at.
+    title_names: Vec<String>,
 }
 
 impl Dialog {
@@ -245,6 +250,7 @@ impl Dialog {
                 radio: false,
                 wrap_details: false,
                 bold_span: None,
+                title_names: Vec::new(),
             })
         })
     }
@@ -266,6 +272,14 @@ impl Dialog {
     /// body, such as the name the question is about; only a menu shows it.
     pub(crate) fn bold_span(mut self, span: impl Into<String>) -> Self {
         self.drawn_as_menu().bold_span = Some(span.into());
+        self
+    }
+
+    /// Fills each `{}` in the title with the next of `names` once the box's
+    /// width is known, shortening the names only where the whole title
+    /// cannot fit and never the title's own words; only a menu fills them.
+    pub(crate) fn title_names(mut self, names: Vec<String>) -> Self {
+        self.drawn_as_menu().title_names = names;
         self
     }
 
@@ -583,6 +597,7 @@ impl Widget for DialogView<'_> {
                 .menu
                 .as_ref()
                 .and_then(|menu| menu.bold_span.as_deref()),
+            title_names: dialog.menu.as_ref().map_or(&[], |menu| &menu.title_names),
         };
         render_frame(upper, buf, self.theme, &framing, |width, height| {
             dialog.rows(width, height)
@@ -612,6 +627,7 @@ impl Widget for TypedConfirmView<'_> {
             wrap_notes: false,
             option_note: None,
             bold_span: None,
+            title_names: &[],
         };
         render_frame(upper, buf, self.theme, &framing, |width, height| {
             confirm.rows(width, height)
@@ -640,6 +656,8 @@ struct Framing<'a> {
     option_note: Option<(&'a str, &'a str)>,
     /// Drawn in bold where it first stands as whole words in a text row.
     bold_span: Option<&'a str>,
+    /// The names filling the title's `{}` slots.
+    title_names: &'a [String],
 }
 
 impl Framing<'_> {
@@ -715,7 +733,10 @@ fn render_frame<'a>(
     let block = Block::bordered()
         .border_style(frame_style)
         .title(Span::styled(
-            format!(" {} ", framing.title),
+            format!(
+                " {} ",
+                fit_title(framing.title, framing.title_names, usize::from(text_width))
+            ),
             theme.heading.patch(frame_style),
         ))
         .title_bottom(hint_line(framing.hints, width, theme));
@@ -781,6 +802,37 @@ fn render_frame<'a>(
             }
         }
     }
+}
+
+/// `template` with each `{}` filled by the next of `names`, the names
+/// sharing what `room` leaves after the template's own words: the shortest
+/// takes all it needs from an even share, so only a name longer than what
+/// remains for it is cut.
+fn fit_title(template: &str, names: &[String], room: usize) -> String {
+    if names.is_empty() {
+        return template.to_string();
+    }
+    let words: Vec<&str> = template.split(TITLE_SLOT).collect();
+    let mut left = room.saturating_sub(words.iter().map(|word| word.width()).sum());
+    let mut shortest_first: Vec<usize> = (0..names.len()).collect();
+    shortest_first.sort_by_key(|&at| names[at].width());
+    let mut widths = vec![0; names.len()];
+    for (taken, &at) in shortest_first.iter().enumerate() {
+        let share = left / (names.len() - taken);
+        widths[at] = names[at].width().min(share);
+        left -= widths[at];
+    }
+    let mut title = String::new();
+    for (at, word) in words.iter().enumerate() {
+        if at > 0 {
+            match names.get(at - 1) {
+                Some(name) => title.push_str(&cut(name, widths[at - 1])),
+                None => title.push_str(TITLE_SLOT),
+            }
+        }
+        title.push_str(word);
+    }
+    title
 }
 
 /// Where `span` first stands in `text` as whole words, not inside a
@@ -1452,6 +1504,37 @@ mod tests {
         assert_eq!(whole_word("reviews and previews", "review"), None);
         assert_eq!(whole_word("a review", ""), None);
         assert_eq!(whole_word("(review)", "review"), Some(1));
+    }
+
+    #[test]
+    fn title_names_are_whole_with_room_and_only_the_longer_is_cut_without() {
+        let names = ["a-rather-long-name".to_string(), "Bo".to_string()];
+        let template = "Keep {} ({}) out";
+        assert_eq!(
+            fit_title(template, &names, 40),
+            "Keep a-rather-long-name (Bo) out"
+        );
+        assert_eq!(fit_title(template, &names, 20), "Keep a-rat… (Bo) out"); // debris-exempt: the drawn cut mark
+        assert_eq!(fit_title(template, &names, 16), "Keep a… (Bo) out"); // debris-exempt: the drawn cut mark
+        assert_eq!(fit_title(template, &[], 4), template);
+    }
+
+    #[test]
+    fn a_menu_fills_its_title_names_at_the_width_it_is_drawn() {
+        let theme = dark_truecolor_theme();
+        let dialog = Dialog::new(
+            "Keep {} out",
+            Vec::new(),
+            vec![DialogOption {
+                label: "Keep".to_string(),
+                danger: false,
+            }],
+            DIALOG_HINTS,
+        )
+        .menu()
+        .title_names(vec!["review".to_string()]);
+        let buf = drawn_menu(&dialog, &theme);
+        assert!(found(&buf, " Keep review out ").is_some());
     }
 
     #[test]
