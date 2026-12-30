@@ -1,5 +1,6 @@
 //! A confirmation asked over a pop-up.
 
+use super::form::command_rows;
 use super::frame::{HintLadder, hint_line, share_width};
 use crate::tui::help::MARGIN;
 use crate::tui::new_field;
@@ -117,6 +118,10 @@ struct Menu {
     /// The options marked as radio buttons, the highlighted one filled,
     /// rather than numbered.
     radio: bool,
+    /// Details and option notes too long for a row carried onto further
+    /// rows, broken at spaces so a hyphenated name stays whole, rather than
+    /// cut short.
+    wrap_details: bool,
     /// Words of the body drawn in bold where they first stand as whole
     /// words.
     bold_span: Option<String>,
@@ -219,6 +224,14 @@ impl Dialog {
         self
     }
 
+    /// The menu's details and option notes wrapped onto further rows where
+    /// a row cannot hold them; the note's rows are those of the tallest
+    /// note, so the box keeps its height as the highlight moves.
+    pub(crate) fn wrap_details(mut self) -> Self {
+        self.drawn_as_menu().wrap_details = true;
+        self
+    }
+
     fn drawn_as_menu(&mut self) -> &mut Menu {
         let options = self.options.len();
         debug_assert!(options <= 9, "a menu's options are keyed by one digit each");
@@ -230,6 +243,7 @@ impl Dialog {
                 option_notes: vec![None; options],
                 plain_frame: false,
                 radio: false,
+                wrap_details: false,
                 bold_span: None,
             })
         })
@@ -293,12 +307,6 @@ impl Dialog {
         Some((lead, text))
     }
 
-    fn has_option_notes(&self) -> bool {
-        self.menu
-            .as_ref()
-            .is_some_and(|menu| menu.option_notes.iter().any(Option::is_some))
-    }
-
     /// The body and any preview section `width` columns wide, then a row
     /// per option, at most `height` rows of them. The body is cut before
     /// the section and the section before any option, and options that do
@@ -337,7 +345,17 @@ impl Dialog {
             note.push(Row::Text(String::new()));
             note.extend(wrapped(&menu.note, width).into_iter().map(Row::Note));
         }
-        let with_details = self.options.len() + menu.details.iter().flatten().count();
+        let detail_width = usize::from(width).saturating_sub(DETAIL_INDENT.len());
+        let detail_rows: Vec<Vec<String>> = menu
+            .details
+            .iter()
+            .map(|detail| match detail {
+                Some(detail) if menu.wrap_details => command_rows(detail, detail_width),
+                Some(detail) => vec![detail.clone()],
+                None => Vec::new(),
+            })
+            .collect();
+        let with_details = self.options.len() + detail_rows.iter().map(Vec::len).sum::<usize>();
         let details = with_details <= height;
         if with_details + note.len() > height {
             note.clear();
@@ -347,14 +365,18 @@ impl Dialog {
         for (index, (option, detail)) in self
             .options
             .iter()
-            .zip(&menu.details)
+            .zip(&detail_rows)
             .enumerate()
             .skip(window_start(self.selected, options))
             .take(options)
         {
             tail.push(Row::Option(option, index == self.selected));
-            if let Some(detail) = detail.as_ref().filter(|_| details) {
-                tail.push(Row::Note(format!("{DETAIL_INDENT}{detail}")));
+            if details {
+                tail.extend(
+                    detail
+                        .iter()
+                        .map(|piece| Row::Note(format!("{DETAIL_INDENT}{piece}"))),
+                );
             }
         }
         tail.extend(note);
@@ -554,7 +576,8 @@ impl Widget for DialogView<'_> {
             radio: dialog.menu.as_ref().is_some_and(|menu| menu.radio),
             options: &dialog.options,
             asides: dialog.menu.as_ref().map_or(&[], |menu| &menu.asides),
-            option_notes: dialog.has_option_notes(),
+            option_notes: dialog.menu.as_ref().map_or(&[], |menu| &menu.option_notes),
+            wrap_notes: dialog.menu.as_ref().is_some_and(|menu| menu.wrap_details),
             option_note: dialog.highlighted_note(),
             bold_span: dialog
                 .menu
@@ -585,7 +608,8 @@ impl Widget for TypedConfirmView<'_> {
             radio: false,
             options: &[],
             asides: &[],
-            option_notes: false,
+            option_notes: &[],
+            wrap_notes: false,
             option_note: None,
             bold_span: None,
         };
@@ -607,9 +631,11 @@ struct Framing<'a> {
     /// The options the rows show, which `asides` follows index for index.
     options: &'a [DialogOption],
     asides: &'a [Option<String>],
-    /// Whether any option has a note, which keeps the note's rows under
-    /// the options whichever is highlighted, so the box keeps its height.
-    option_notes: bool,
+    /// Every option's note: any one keeps the note's rows under the options
+    /// whichever is highlighted, so the box keeps its height.
+    option_notes: &'a [Option<(String, String)>],
+    /// The note wrapped onto as many rows as the tallest note takes.
+    wrap_notes: bool,
     /// Drawn under a rule after the rows when there is room for it.
     option_note: Option<(&'a str, &'a str)>,
     /// Drawn in bold where it first stands as whole words in a text row.
@@ -645,8 +671,21 @@ fn render_frame<'a>(
     }
     let text_width = width - CHROME;
     let fits = usize::from(room.height - chrome_rows);
-    let noted = framing.option_notes && fits >= framing.options.len() + OPTION_NOTE_ROWS;
-    let note_rows = if noted { OPTION_NOTE_ROWS } else { 0 };
+    let note_lines = |lead: &str, text: &str| {
+        command_rows(text, usize::from(text_width).saturating_sub(lead.width()))
+    };
+    let note_rows = if framing.wrap_notes {
+        let tallest = framing.option_notes.iter().flatten();
+        1 + tallest
+            .map(|(lead, text)| note_lines(lead, text).len())
+            .max()
+            .unwrap_or(0)
+    } else {
+        OPTION_NOTE_ROWS
+    };
+    let noted = framing.option_notes.iter().any(Option::is_some)
+        && fits >= framing.options.len() + note_rows;
+    let note_rows = if noted { note_rows } else { 0 };
     let rows = rows(text_width, fits - note_rows);
     let height = u16::try_from(rows.len() + note_rows).unwrap_or(u16::MAX) + chrome_rows;
     // A menu sits one row above centre, its hint row clear of the area's foot.
@@ -727,12 +766,19 @@ fn render_frame<'a>(
         }
     }
     if noted {
-        let y = area.bottom() - 1 - inset - u16::try_from(OPTION_NOTE_ROWS).unwrap_or(u16::MAX);
+        let y = area.bottom() - 1 - inset - u16::try_from(note_rows).unwrap_or(u16::MAX);
         buf.set_stringn(x, y, RULE.repeat(room), room, theme.separator);
         if let Some((lead, text)) = framing.option_note {
             let (after, _) = buf.set_stringn(x, y + 1, lead, room, theme.faded);
             let left = usize::from(text_width.saturating_sub(after - x));
-            buf.set_stringn(after, y + 1, cut(text, left), left, theme.your_turn);
+            if framing.wrap_notes {
+                let lines = note_lines(lead, text).into_iter().take(note_rows - 1);
+                for (y, line) in (y + 1..).zip(lines) {
+                    buf.set_stringn(after, y, line, left, theme.your_turn);
+                }
+            } else {
+                buf.set_stringn(after, y + 1, cut(text, left), left, theme.your_turn);
+            }
         }
     }
 }
@@ -1266,6 +1312,34 @@ mod tests {
         let screen = screen_of(buf);
         let row_of = |corner: char| screen.lines().position(|row| row.contains(corner));
         (row_of('┌').unwrap(), row_of('└').unwrap()) // debris-exempt: drawn corners
+    }
+
+    #[test]
+    fn wrapped_details_and_notes_carry_on_under_themselves_and_keep_the_box_height() {
+        let detail = "a detail far too long for one row of a box this narrow, so it goes on";
+        let note = "/share grant --once --for-everyone-who-asks --until-revoked --quietly";
+        let mut menu = noted_menu()
+            .detail(0, detail)
+            .option_note(0, "Same as ", note)
+            .wrap_details();
+        let theme = dark_truecolor_theme();
+        let buf = drawn_menu(&menu, &theme);
+        let screen = screen_of(&buf);
+        assert!(!screen.contains(CUT_MARK), "{screen}");
+        let (detail_x, detail_y) = found(&buf, "a detail far").unwrap();
+        let (more_x, _) = found(&buf, "so it goes on").unwrap();
+        assert_eq!(more_x, detail_x);
+        assert!(found(&buf, "so it goes on").unwrap().1 > detail_y);
+        let (note_x, note_y) = found(&buf, "/share grant --once").unwrap();
+        let (rest_x, rest_y) = found(&buf, "--until-revoked --quietly").unwrap();
+        assert_eq!((rest_x, rest_y), (note_x, note_y + 1));
+        assert_eq!(buf[(rest_x, rest_y)].fg, theme.your_turn.fg.unwrap());
+        let wrapped_box = box_rows(&buf);
+
+        menu.on_key(PopupKey::Down);
+        let buf = drawn_menu(&menu, &theme);
+        assert!(found(&buf, "/share grant --always").is_some());
+        assert_eq!(box_rows(&buf), wrapped_box);
     }
 
     #[test]

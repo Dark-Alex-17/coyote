@@ -12,6 +12,7 @@ use crate::repl::mesh::{
     Ask, Confirmation, Consent, MESH_OFF, model_steering_hint_text, steering_exclude_core,
     steering_exclude_this_session, steering_grant_confirm, steering_grant_core,
 };
+use crate::tui::notices::cut;
 use crate::tui::popups::kit::actions::command_line;
 use crate::tui::popups::kit::detail::{Banner, BannerKind};
 use crate::tui::popups::kit::dialog::{Dialog, DialogOption};
@@ -61,6 +62,10 @@ const KEEP_OUT_HINTS: HintLadder = &[
 const GRANT_SHARE: u16 = 84;
 const NOTE_INDENT: u16 = 2;
 const KEEP_OUT_SHARE: u16 = 80;
+/// The most columns the keep-out title gives each name: a title is drawn
+/// on one row, and two names this long still leave the rest of it whole in
+/// the narrowest box.
+const TITLE_NAME_ROOM: usize = 24;
 const AT_MOST: &str = "At most";
 /// The grant form's hidden field holding the user ID it grants steering to.
 const USER: &str = "User";
@@ -303,13 +308,14 @@ pub(in crate::tui::popups::mesh) fn keep_out(target: &Target<'_>) -> OpenModal {
             };
             let options = vec![option("every session of yours".to_string()), option(here)];
             Dialog::new(
-                format!("Keep {name} ({user}) out of steering"),
+                keep_out_title(&name, &user),
                 vec![lead],
                 options,
                 KEEP_OUT_HINTS,
             )
             .menu()
             .radio()
+            .wrap_details()
             .width_share(KEEP_OUT_SHARE)
             .bold_span(name.clone())
             .detail(
@@ -336,6 +342,14 @@ pub(in crate::tui::popups::mesh) fn keep_out(target: &Target<'_>) -> OpenModal {
         on_yes: None,
         row: found.and(target.key.cloned()).map(Box::new),
     }
+}
+
+fn keep_out_title(session: &str, user: &str) -> String {
+    format!(
+        "Keep {} ({}) out of steering",
+        cut(session, TITLE_NAME_ROOM),
+        cut(user, TITLE_NAME_ROOM)
+    )
 }
 
 fn exclude_line(session: &SessionId, this_session: bool) -> String {
@@ -589,6 +603,72 @@ mod tests {
     }
 
     #[test]
+    fn moving_to_this_session_only_moves_the_filled_mark_and_the_command_line() {
+        let title = "Keep review (Maki) out of steering";
+        let mut harness = keeping_out();
+        press(&mut harness, KeyCode::Down);
+        let screen = harness.draw();
+        let rows = box_rows(&screen, title);
+        for marked in [
+            "  ○  every session of yours", // debris-exempt: the drawn radio mark
+            "▸ ●  this session only (parser-fix)", // debris-exempt: the drawn radio marks
+        ] {
+            assert!(
+                rows.iter().any(|row| row.contains(marked)),
+                "{marked} in {rows:#?}"
+            );
+        }
+        let same_as = rows
+            .iter()
+            .map(|row| row.trim())
+            .find(|row| row.starts_with(SAME_AS))
+            .unwrap_or_else(|| panic!("no Same as line in {rows:#?}"));
+        assert_eq!(
+            same_as,
+            format!("{SAME_AS}{}", exclude_line(&session_id("review"), true))
+        );
+        assert!(same_as.ends_with(THIS_SESSION_FLAG), "{same_as}");
+    }
+
+    #[test]
+    fn long_names_leave_the_keep_out_title_line_and_details_whole_at_80x24() {
+        let session = "nightly-regression-sweep-on-staging";
+        let user = "Maximiliana Okonkwo-Tanabe";
+        let mut view = fixtures::steer_view();
+        for person in &mut view.people {
+            if person.id == user_id("Maki") {
+                person.name = user.to_string();
+            }
+            for shown in &mut person.sessions {
+                if shown.id == session_id("review") {
+                    shown.name = session.to_string();
+                }
+            }
+        }
+        let mut harness = keeping_out_over(on_contacts_over(80, 24, view), &review());
+        let screen = harness.draw();
+        let title = keep_out_title(session, user);
+        assert_eq!(
+            title,
+            "Keep nightly-regression-swee… (Maximiliana Okonkwo-Tan…) out of steering" // debris-exempt: the drawn cut mark
+        );
+        let rows = box_rows(&screen, &title);
+        let joined = rows
+            .iter()
+            .map(|row| row.trim())
+            .collect::<Vec<_>>()
+            .join(" ");
+        for whole in [
+            format!("{SAME_AS}{}", exclude_line(&session_id("review"), false)),
+            format!("now and after a restart; kept if {user}'s grant is taken back"),
+            format!("saved with this session; your other sessions still take {session}'s steers"),
+        ] {
+            assert!(joined.contains(&whole), "{whole} in {rows:#?}");
+        }
+        assert!(!joined.contains('…'), "{rows:#?}"); // debris-exempt: the drawn cut mark
+    }
+
+    #[test]
     fn keeping_out_everywhere_runs_a_core_and_this_session_only_a_call() {
         assert!(matches!(keep_out_job(EVERYWHERE), PopupJob::Core(_)));
         assert!(matches!(keep_out_job(THIS_SESSION), PopupJob::Call(_)));
@@ -676,7 +756,7 @@ mod tests {
             Announced, PeerSighting, TempDir, announced, started_runtime,
         };
         use super::*;
-        use crate::config::{RequestContext, Session, WorkingMode};
+        use crate::config::{AppConfig, RequestContext, Session, WorkingMode};
         use crate::prompt::ScriptedPrompter;
         use crate::repl::mesh::{CoreCx, block_user_core, people_name_core, trust_user_core};
         use crate::testing::TestConfigDirGuard;
@@ -711,8 +791,12 @@ mod tests {
 
         impl Node {
             async fn start(tag: &str) -> Self {
+                Self::start_with(tag, |_| {}).await
+            }
+
+            async fn start_with(tag: &str, tweak: impl FnOnce(&mut AppConfig)) -> Self {
                 let started = started_runtime(tag).await;
-                let app = AppState::test_with(|_| {});
+                let app = AppState::test_with(tweak);
                 app.mesh.install(started.runtime.clone()).unwrap();
                 let bea = bea_id();
                 let abort = create_abort_signal();
@@ -991,6 +1075,58 @@ mod tests {
                 .steering_grant(bea_id().as_str())
                 .expect("Bea holds the grant");
             assert_eq!(granted.max_per_hour, Some(3));
+            node.stop().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn the_default_bound_the_form_offers_is_the_configs() {
+            let _guard = TestConfigDirGuard::new("steer-grant-config");
+            let node = Node::start_with("steer-grant-config", |config| {
+                config.mesh.steering.max_per_hour = 4;
+            })
+            .await;
+            let screen = node.granting().draw();
+            let default = "4 per hour (your default)";
+            let field = screen
+                .lines()
+                .find(|row| row.contains(AT_MOST))
+                .unwrap_or_else(|| panic!("no field in {screen}"));
+            assert!(field.contains(default), "{field}");
+            assert!(warning_shown(&screen).contains(default), "{screen}");
+            assert_eq!(warning_shown(&screen), node.warning(None));
+            node.stop().await;
+        }
+
+        /// The text the grant Enter makes returns, on a view whose model can
+        /// steer or not.
+        async fn granted_text(node: &Node, model_can_steer: bool) -> String {
+            let mut harness = node.granting();
+            let session = &mut state_of(&mut harness)
+                .view
+                .as_mut()
+                .unwrap()
+                .view
+                .steering
+                .session;
+            session.model_can_steer = model_can_steer;
+            session.model = "openai:gpt-3.5-turbo".to_string();
+            let PopupOutcome::Run(job) = state_of(&mut harness).on_key(PopupKey::Enter, &CX) else {
+                panic!("Enter grants nothing");
+            };
+            node.run(job).await.unwrap()
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn a_grant_says_when_the_views_model_cannot_steer_and_only_then() {
+            let _guard = TestConfigDirGuard::new("steer-grant-hint");
+            let node = Node::start("steer-grant-hint").await;
+            let hint = model_steering_hint_text(false, "openai:gpt-3.5-turbo").unwrap();
+            let text = granted_text(&node, false).await;
+            assert!(text.contains(&format!("({hint})")), "{text}");
+            let text = granted_text(&node, true).await;
+            assert!(!text.contains("steering-capable"), "{text}");
             node.stop().await;
         }
 

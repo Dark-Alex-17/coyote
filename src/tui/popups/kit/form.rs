@@ -435,7 +435,7 @@ fn wrapped(text: &str, width: usize) -> Vec<String> {
 
 /// `text` in rows `width` wide, broken only at spaces so a flag such as
 /// `--max-per-hour` stays whole; a word wider than a row is still split.
-fn command_rows(text: &str, width: usize) -> Vec<String> {
+pub(super) fn command_rows(text: &str, width: usize) -> Vec<String> {
     let options = textwrap::Options::new(width.max(1))
         .word_separator(textwrap::WordSeparator::AsciiSpace)
         .word_splitter(textwrap::WordSplitter::NoHyphenation);
