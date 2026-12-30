@@ -938,7 +938,7 @@ fn heard(session: &Session, now: SystemTime) -> String {
         Presence::Online => "online".to_string(),
         Presence::Quiet => since("quiet", session.last_heard),
         Presence::Left => since("left", session.left_at),
-        Presence::Unheard => "never heard".to_string(),
+        Presence::Unheard => "never seen".to_string(),
     }
 }
 
