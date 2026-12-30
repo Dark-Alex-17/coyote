@@ -18,15 +18,14 @@
 //!
 //! With a steer watch installed, the driver also raises the editor's break flag when a
 //! steer turn is ready, so the REPL can start it at an empty prompt. Nothing is filed
-//! through the driver when a steer arrives, and readiness also moves with config, trust
-//! and expiry, so the check runs on a poll tick rather than on an event.
+//! through the driver when a steer arrives, so the check runs on a poll tick rather than
+//! on an event. The tick asks the slot only once the steer epoch moves or a turn ends,
+//! and on every tick while a ready steer waits for the prompt to empty.
 
 mod context_target;
 
 use super::placeholder_edit::DraftView;
-use crate::config::{
-    AppState, CommandPrefix, RequestContext, autonomous_candidates, claimable_steers,
-};
+use crate::config::{AppState, CommandPrefix, RequestContext, claimable_steers};
 use crate::mesh::idle::{
     Coalescer, IDLE_COALESCE_TICK, IDLE_QUEUE_CAPACITY, IdleNotify, IdleSink, NoticeMark,
     NoticeOrigin, RateLimiter, SyncSchedule,
@@ -34,9 +33,10 @@ use crate::mesh::idle::{
 use crate::mesh::notify::{
     MESH_NOTIFICATION_QUEUE_CAPACITY, Notification, Source, mesh_events_dropped,
 };
-use crate::mesh::steering::SteerHandle;
+use crate::mesh::steering::{SteerHandle, SteerRef};
 use crate::mesh::{FetchReport, LoggingInboundSink, NodePurpose, SyncError, redact_hashes, short};
 use crate::supervisor::notification::{NotificationQueue, SystemNotification};
+use crate::turn::steer::{self, SteerLook};
 
 use log::{debug, warn};
 use parking_lot::{Mutex, RwLock};
@@ -153,16 +153,15 @@ impl DeferredSteers {
         self.0.lock().clear();
     }
 
-    /// Whether some steer that could open a turn now was not held back. A steer filed
-    /// after the draft held the others back is one, and once the prompt is empty again
-    /// nothing is held back.
+    /// Whether some steer of `candidates` that could open a turn now was not held back.
+    /// A steer filed after the draft held the others back is one, and once the prompt
+    /// is empty again nothing is held back.
     fn any_ready_undeferred(
         &self,
         ctx: &RequestContext,
-        now: SystemTime,
+        candidates: Vec<SteerRef>,
         draft: &DraftView,
     ) -> bool {
-        let candidates = autonomous_candidates(ctx, now);
         if draft.is_empty() || self.0.lock().is_empty() {
             return ctx.app.mesh.steer_turn_ready(candidates);
         }
@@ -179,6 +178,7 @@ pub(crate) struct SteerWatch {
     flag: Arc<AtomicBool>,
     deferred: DeferredSteers,
     draft: DraftView,
+    steers: Arc<Mutex<steer::SteerWatch>>,
 }
 
 impl SteerWatch {
@@ -193,12 +193,19 @@ impl SteerWatch {
             flag,
             deferred,
             draft,
+            steers: Arc::default(),
         }
+    }
+
+    /// The epoch gate the polls look through, for the REPL to end each turn on.
+    pub(super) fn steers(&self) -> Arc<Mutex<steer::SteerWatch>> {
+        Arc::clone(&self.steers)
     }
 
     /// Does nothing while a turn holds the context: the turn's own start hands steers
     /// over, and the next tick after it asks again. A steer a draft held back breaks on
-    /// the first tick after the draft is cleared, with no line submitted.
+    /// the first tick after the draft is cleared, with no line submitted. Claims
+    /// nothing: the REPL claims at the break.
     pub(super) fn poll(&self) {
         if self.flag.load(Ordering::Acquire) {
             return;
@@ -206,8 +213,18 @@ impl SteerWatch {
         let Some(ctx) = self.ctx.try_read() else {
             return;
         };
-        let now = SystemTime::now();
-        if self.deferred.any_ready_undeferred(&ctx, now, &self.draft) {
+        // The draft gate lives in `any_ready_undeferred`, so a waiting steer is
+        // looked at on every tick.
+        let Some(SteerLook { candidates, ready }) =
+            self.steers.lock().look(&ctx, true, SystemTime::now())
+        else {
+            return;
+        };
+        if ready
+            && self
+                .deferred
+                .any_ready_undeferred(&ctx, candidates, &self.draft)
+        {
             self.flag.store(true, Ordering::Release);
         }
     }
