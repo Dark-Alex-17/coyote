@@ -41,12 +41,23 @@ const HINTS: HintLadder = &[
         "Tab next tab",
         MOVE,
         "Enter read",
-        "v/1-2 received/sent",
+        "v/1-3 received/sent/steers",
         "n new",
         "s sync",
         "x clear",
         "Space actions",
         "? keys",
+        "Esc close",
+    ],
+    &[
+        "Tab next tab",
+        MOVE,
+        "Enter read",
+        "v/1-3 received/sent/steers",
+        "n new",
+        "s sync",
+        "x clear",
+        "Space actions",
         "Esc close",
     ],
     &[
@@ -225,7 +236,7 @@ async fn clear(cx: &CoreCx<'_>) -> Result<CoreOutcome> {
 }
 
 /// What reached the user, then what waits on them. A steer the user's model
-/// holds is not waiting on the user, so its row is accent and says how far
+/// holds is not waiting on the user, so its row is plain and says how far
 /// the model got instead.
 fn items(view: &MeshView) -> Vec<Item> {
     view.received
@@ -253,7 +264,7 @@ fn items(view: &MeshView) -> Vec<Item> {
             };
             match progress {
                 Some(progress) => Item {
-                    tone: Tone::Kind,
+                    tone: Tone::Text,
                     tag: Some((progress.text(), Tone::Delegated)),
                     ..item
                 },
@@ -270,7 +281,7 @@ fn model_holds(view: &MeshView, request: &Request) -> Option<SteerProgress> {
     request.steer.filter(|_| steering)
 }
 
-fn capitalized(text: &str) -> String {
+pub(super) fn capitalized(text: &str) -> String {
     let mut chars = text.chars();
     chars.next().map_or_else(String::new, |first| {
         first.to_uppercase().chain(chars).collect()
@@ -386,10 +397,15 @@ fn question_pane(
             let progress = capitalized(progress.text());
             // Outside the facts, which a short pane leaves out: who holds the
             // steer is the one thing the pane must still say there.
-            let steering = Section::new("").field_styled(
+            let steering = Section::new("").field_line(
                 "Steering",
-                format!("{progress}{SEPARATOR}not answered yet"),
-                tone(Tone::Kind),
+                Line::from(vec![
+                    Span::styled(
+                        progress.clone(),
+                        tone(Tone::Kind).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(format!("{SEPARATOR}not answered yet"), tone(Tone::Faded)),
+                ]),
             );
             (
                 progress,
@@ -471,7 +487,7 @@ impl<'a> Sender<'a> {
     }
 
     /// Who sent it, the names in plain text and the address quiet.
-    fn from(&self, tone: &dyn Fn(Tone) -> Style) -> Section {
+    pub(super) fn from(&self, tone: &dyn Fn(Tone) -> Style) -> Section {
         let from = Line::from(vec![
             Span::styled(
                 format!("{} ({})", self.session, self.user),
@@ -501,7 +517,7 @@ impl<'a> Sender<'a> {
         }
     }
 
-    fn details(&self) -> Section {
+    pub(super) fn details(&self) -> Section {
         let details = Section::collapsible(DETAILS).field("Session", printable(self.id.as_str()));
         match self.user_id {
             Some(user) => details.field("User", printable(user)),
@@ -526,7 +542,7 @@ impl<'a> Sender<'a> {
 }
 
 /// The envoy's own words, a blank line under what came before, in its voice.
-fn envoy_said(
+pub(super) fn envoy_said(
     section: Section,
     heading: &str,
     text: &str,
@@ -920,15 +936,19 @@ mod tests {
     }
 
     #[test]
-    fn a_steer_the_model_holds_is_an_accent_row_tagged_with_its_progress() {
+    fn a_steer_the_model_holds_is_a_plain_row_tagged_with_its_progress() {
         let row = steer_row(&fixtures::steer_view());
-        assert_eq!(row.tone, Tone::Kind);
+        assert_eq!(row.tone, Tone::Text);
         assert_eq!(row.tag, Some(("handed to your model", Tone::Delegated)));
 
         let theme = Theme::fallback(false);
         let attention = tone_style(Tone::Attention, &theme);
-        assert_ne!(tone_style(row.tone, &theme), attention);
         assert_ne!(tone_style(Tone::Delegated, &theme), attention);
+        assert!(
+            !tone_style(Tone::Delegated, &theme)
+                .add_modifier
+                .contains(Modifier::BOLD)
+        );
     }
 
     #[test]
@@ -938,6 +958,28 @@ mod tests {
             assert_eq!(row.tone, Tone::Attention);
             assert_eq!(row.tag, Some(("needs you", Tone::Attention)));
         }
+    }
+
+    /// The open steer's row as drawn: the kind mark as orange as a question
+    /// waiting on the user, the words plain and only the progress accent.
+    #[test]
+    fn an_open_steers_row_draws_its_mark_orange_and_its_words_plain() {
+        let view = fixtures::steer_view();
+        let tree = super::super::super::tree::build(&view, &SPEC, fixtures::now());
+        let row = tree.row(tree.position(&needs_you()).unwrap());
+        let pieces: Vec<(String, Tone)> = row
+            .segments(false)
+            .into_iter()
+            .filter(|(text, _)| !text.trim().is_empty())
+            .collect();
+        assert_eq!(pieces[1], ("?".to_string(), Tone::Attention));
+        assert_eq!(pieces[2].1, Tone::Text);
+        assert_eq!(
+            row.tag
+                .iter()
+                .find(|(text, _)| text == "handed to your model"),
+            Some(&("handed to your model".to_string(), Tone::Delegated))
+        );
     }
 
     #[test]
@@ -956,6 +998,31 @@ mod tests {
         assert_eq!(
             row_starting(&rows, "Steering"),
             format!("Steering   Handed to your model{SEPARATOR}not answered yet")
+        );
+        let y = u16::try_from(
+            rows.iter()
+                .position(|row| row.starts_with("Steering"))
+                .unwrap(),
+        )
+        .unwrap();
+        let cell = |word: &str| {
+            let x = (0..buf.area.width)
+                .find(|&x| {
+                    word.chars().enumerate().all(|(at, c)| {
+                        let x = x + u16::try_from(at).unwrap();
+                        x < buf.area.width && buf[(x, y)].symbol() == c.to_string()
+                    })
+                })
+                .unwrap_or_else(|| panic!("no {word} on the Steering row"));
+            buf[(x, y)].clone()
+        };
+        let accent = tone_style(Tone::Kind, &theme).add_modifier(Modifier::BOLD);
+        let handed = cell("Handed");
+        assert_eq!(Some(handed.fg), accent.fg);
+        assert!(handed.modifier.contains(Modifier::BOLD));
+        assert_eq!(
+            Some(cell("not answered").fg),
+            tone_style(Tone::Faded, &theme).fg
         );
         assert!(row_starting(&rows, "Maki").contains("was told you will answer"));
         assert!(
@@ -990,7 +1057,7 @@ mod tests {
             }
         }
         let row = steer_row(&view);
-        assert_eq!(row.tone, Tone::Kind);
+        assert_eq!(row.tone, Tone::Text);
         assert!(!row.text.chars().any(char::is_control), "{:?}", row.text);
         let buf = drawn(&view, &needs_you());
         assert!(rows(&buf)[0].starts_with("? Handed"));

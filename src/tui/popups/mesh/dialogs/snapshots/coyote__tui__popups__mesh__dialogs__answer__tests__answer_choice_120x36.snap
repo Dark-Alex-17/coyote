@@ -6,7 +6,7 @@ expression: harness.draw()
 " ┌ Mesh ─────────────────────────────────────────────────────────────────────────────────── on the mesh as parser-fix ┐ "
 "I│  Inbox ●4   Requests ●3   Contacts   Files   Me                                                                    │ "
 " │────────────────────────────────────────────────────────────────────────────────────────────────────────────────────│ "
-"P│  Received   Sent                                 v/1-2 │  ? Envoy needs you                             2 min ago  │ "
+"P│  Received   Sent   Steers                        v/1-3 │  ? Envoy needs you                             2 min ago  │ "
 "•│────────────────── ┌ Answer ephemeris (Maki) ───────────────────────────────────────────────────┐ ──────────────────│ "
 "•│ ▾ ME (1)          │ ▌ Should I rebase parser-fix onto main first, or wait for your merge? I    │                   │ "
 " │   ▾ ● docs-rewrit │ ▌ don't want to step on your branch.                                       │                   │ "

@@ -86,6 +86,22 @@ pub(crate) enum Disposition {
     Dismissed,
 }
 
+/// `answered by your model`, `declined by you` and the like: how a steer was settled
+/// and by whom, in the words `.mesh steering log` and the mesh area both use.
+pub(crate) fn settled_words(disposition: Disposition, answered_by: AnsweredBy) -> &'static str {
+    match (disposition, answered_by) {
+        (Disposition::Answered, AnsweredBy::Owner) => "answered by you",
+        (Disposition::Answered, AnsweredBy::Model) => "answered by your model",
+        (Disposition::Answered, AnsweredBy::Envoy) => "answered by your envoy",
+        (Disposition::Declined, AnsweredBy::Owner) => "declined by you",
+        (Disposition::Declined, AnsweredBy::Model) => "declined by your model",
+        (Disposition::Declined, AnsweredBy::Envoy) => "declined by your envoy",
+        (Disposition::Dismissed, AnsweredBy::Owner) => "dismissed by you",
+        (Disposition::Dismissed, AnsweredBy::Model) => "dismissed by your model",
+        (Disposition::Dismissed, AnsweredBy::Envoy) => "dismissed by your envoy",
+    }
+}
+
 const STEER_REVIEW_STORE: Store = Store {
     store: "steer review store",
     record: "steer review",
@@ -124,20 +140,9 @@ impl StoreRecord for ReviewRecord {
 }
 
 impl ReviewRecord {
-    /// `answered by your model`, `declined by you` and the like: how the steer was
-    /// settled and by whom.
+    /// How the steer was settled and by whom, as `settled_words` says it.
     pub(crate) fn settled_text(&self) -> String {
-        let settled = match self.disposition {
-            Disposition::Answered => "answered",
-            Disposition::Declined => "declined",
-            Disposition::Dismissed => "dismissed",
-        };
-        let by = match self.answered_by {
-            AnsweredBy::Owner => "you",
-            AnsweredBy::Model => "your model",
-            AnsweredBy::Envoy => "your envoy",
-        };
-        format!("{settled} by {by}")
+        settled_words(self.disposition, self.answered_by).to_string()
     }
 
     /// A record whose time does not parse reads as stale: the reader refuses such a line,

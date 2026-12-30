@@ -45,6 +45,8 @@ pub(crate) enum RowKey {
     Downloaded(DownloadId),
     /// A share rule by its place in the view's rules; `None` is the built-in deny list.
     Share(Option<usize>),
+    /// A settled steer by its place in the view's settled steers.
+    Steer(usize),
     Me(MeRow),
 }
 
@@ -117,7 +119,11 @@ impl Row {
         };
         let item = matches!(
             self.key,
-            RowKey::Received(_) | RowKey::Request(_) | RowKey::Sent(_) | RowKey::Downloaded(_)
+            RowKey::Received(_)
+                | RowKey::Request(_)
+                | RowKey::Sent(_)
+                | RowKey::Downloaded(_)
+                | RowKey::Steer(_)
         );
         let mut parts = Vec::new();
         if !item {
@@ -486,16 +492,23 @@ fn item_row(item: &Item, depth: usize, now: SystemTime) -> Row {
         tag.push((glyphs::MODEL_UNREAD.to_string(), Tone::Faded));
     }
     tag.push((age(item.at, now), Tone::Faded));
+    let index;
     let id = match &item.key {
         RowKey::Received(id) | RowKey::Sent(id) | RowKey::Request(RequestKey::Inbound(id)) => {
             id.as_str()
         }
         RowKey::Request(RequestKey::Knock(session)) => session.as_str(),
         RowKey::Downloaded(id) => id.as_str(),
+        RowKey::Steer(at) => {
+            index = at.to_string();
+            index.as_str()
+        }
         RowKey::Group(_) | RowKey::User { .. } | RowKey::Session(_) | RowKey::Me(_) => "",
         RowKey::Share(_) => "",
     };
-    let kind_tone = if item.tone == Tone::Attention {
+    // Every request's kind mark is in the attention colour, an open steer's
+    // too, though the model holds it and its text is plain.
+    let kind_tone = if item.tone == Tone::Attention || matches!(item.key, RowKey::Request(_)) {
         Tone::Attention
     } else {
         Tone::Kind

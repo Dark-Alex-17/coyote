@@ -6,7 +6,7 @@ expression: harness.draw()
 " ┌ Mesh ─────────────────────────────────────────────────────────────────────────────────── on the mesh as parser-fix ┐ "
 "I│  Inbox ●4   Requests ●3   Contacts   Files   Me                                                                    │ "
 " │────────────────────────────────────────────────────────────────────────────────────────────────────────────────────│ "
-"P│  Received   Sent                                 v/1-2 │  ? Envoy needs you                             2 min ago  │ "
+"P│  Received   Sent   Steers                        v/1-3 │  ? Envoy needs you                             2 min ago  │ "
 "•│────────────────────────────────────────────────────────│───────────────────────────────────────────────────────────│ "
 "•│ ▾ ME (1)                                               │  From       ephemeris (Maki) · a71c04d2                   │ "
 " │   ▾ ● docs-rewrite your other session                  │  To         parser-fix · this session                     │ "

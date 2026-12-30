@@ -16,7 +16,7 @@ use ratatui::backend::TestBackend;
 const SIZES: [(u16, u16); 2] = [(120, 36), (80, 24)];
 const SENTINEL: &str = "sentinel result zq";
 const BOTTOM_LEFT: &str = "└"; // debris-exempt: the drawn corner is looked for
-const TABS: [Tab; 8] = [
+const TABS: [Tab; 9] = [
     Tab::Inbox,
     Tab::Sent,
     Tab::Requests,
@@ -25,6 +25,7 @@ const TABS: [Tab; 8] = [
     Tab::Downloaded,
     Tab::Shares,
     Tab::Me,
+    Tab::Steers,
 ];
 
 /// `state` drawn alone at `width` by `height`, row by row.

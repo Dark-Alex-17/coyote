@@ -20,6 +20,8 @@ pub(crate) use crate::mesh::snapshot::SteeringView;
 pub(crate) use crate::mesh::steering::SteerProgress;
 use crate::mesh::steering::grant_bound_text;
 pub(crate) use crate::mesh::steering::review::AnsweredBy;
+pub(crate) use crate::mesh::steering::review::Disposition;
+pub(crate) use crate::mesh::steering::review::{REVIEW_KEPT_FOR, settled_words};
 use crate::mesh::steering::review::{ReviewRecord, ReviewStore};
 pub(crate) use crate::mesh::trust::TrustStore;
 use crate::mesh::trust::{IdentityStanding, TRUST_LABELS, Tier, trust_label};
@@ -226,6 +228,7 @@ pub(crate) struct SteerReview {
     pub(crate) answer: String,
     pub(crate) settled_at: SystemTime,
     pub(crate) answered_by: AnsweredBy,
+    pub(crate) disposition: Disposition,
     /// `answered by your model` and the like.
     pub(crate) settled: String,
 }
@@ -788,6 +791,7 @@ fn settled_from(reviewed: anyhow::Result<Vec<ReviewRecord>>) -> (Vec<SteerReview
                 settled: record.settled_text(),
                 settled_at: parse_rfc3339(&record.answered_at)?,
                 answered_by: record.answered_by,
+                disposition: record.disposition,
                 text: if record.title.is_empty() {
                     record.question
                 } else {

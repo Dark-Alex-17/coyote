@@ -133,12 +133,12 @@ fn exclusion(verb: Verb) -> Option<Excluded> {
         Verb::FilesRequest => Some(Excluded::NotOnScreen),
         Verb::FilesFetch => Some(Excluded::NotOnScreen),
         Verb::ConfigShow => Some(Excluded::EnterOn(Tab::Me)),
+        Verb::SteeringLog => Some(Excluded::ShownAs(Tab::Steers)),
         Verb::SteeringGrant
         | Verb::SteeringRevoke
         | Verb::SteeringExclude
         | Verb::SteeringInclude
         | Verb::SteeringList
-        | Verb::SteeringLog
         | Verb::SteeringOn
         | Verb::SteeringOff
         | Verb::SteeringAutonomous => Some(Excluded::NotOnScreen),

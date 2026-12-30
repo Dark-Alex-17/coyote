@@ -10,7 +10,11 @@ use ratatui::style::Modifier;
 /// The views of the Inbox tab and of the Files tab, in the order `v` steps
 /// through them and their digits number them.
 pub(super) const VIEWS: [&[(&str, Tab)]; 2] = [
-    &[("Received", Tab::Inbox), ("Sent", Tab::Sent)],
+    &[
+        ("Received", Tab::Inbox),
+        ("Sent", Tab::Sent),
+        ("Steers", Tab::Steers),
+    ],
     &[
         ("Their files", Tab::Files),
         ("Downloaded", Tab::Downloaded),
@@ -118,7 +122,7 @@ mod tests {
     use super::super::{PopupKey, fixtures, tabs};
     use super::*;
 
-    const TABS: [Tab; 8] = [
+    const TABS: [Tab; 9] = [
         Tab::Inbox,
         Tab::Sent,
         Tab::Requests,
@@ -127,6 +131,7 @@ mod tests {
         Tab::Downloaded,
         Tab::Shares,
         Tab::Me,
+        Tab::Steers,
     ];
 
     /// The view, else the filter, the area shows.
@@ -143,12 +148,19 @@ mod tests {
 
     #[test]
     fn v_steps_through_the_views_or_filters_and_each_digit_picks_its_own() {
+        // The last element is the view the menu is opened over, which must
+        // have actions to list: Steers and Their files have none.
         let cases = [
             (
                 Tab::Inbox,
-                vec![Pick::Tab(Tab::Inbox), Pick::Tab(Tab::Sent)],
+                vec![
+                    Pick::Tab(Tab::Inbox),
+                    Pick::Tab(Tab::Sent),
+                    Pick::Tab(Tab::Steers),
+                ],
+                0,
             ),
-            (Tab::Requests, (0..4).map(Pick::Filter).collect()),
+            (Tab::Requests, (0..4).map(Pick::Filter).collect(), 3),
             (
                 Tab::Files,
                 vec![
@@ -156,9 +168,10 @@ mod tests {
                     Pick::Tab(Tab::Downloaded),
                     Pick::Tab(Tab::Shares),
                 ],
+                2,
             ),
         ];
-        for (tab, picks) in cases {
+        for (tab, picks, menu_on) in cases {
             let mut state = loaded(fixtures::view());
             state.show_tab(tab, &CX);
             for step in 1..=picks.len() {
@@ -171,18 +184,21 @@ mod tests {
             }
             state.on_key(PopupKey::Act(digit(picks.len() + 1)), &CX);
             assert_eq!(shown(&state), picks[0], "{tab:?}: a digit past the last");
-            let last = picks.len() - 1;
-            state.on_key(PopupKey::Act(digit(picks.len())), &CX);
+            state.on_key(PopupKey::Act(digit(menu_on + 1)), &CX);
             state.on_key(PopupKey::Space, &CX);
             assert!(state.menu_open(), "{tab:?}");
-            state.on_key(PopupKey::Act('1'), &CX);
+            state.on_key(PopupKey::Act(digit((menu_on + 1) % picks.len() + 1)), &CX);
             assert_eq!(
                 shown(&state),
-                picks[last],
+                picks[menu_on],
                 "{tab:?}: a digit under the menu"
             );
             state.on_key(PopupKey::Act('v'), &CX);
-            assert_eq!(shown(&state), picks[0], "{tab:?}: v under the menu");
+            assert_eq!(
+                shown(&state),
+                picks[(menu_on + 1) % picks.len()],
+                "{tab:?}: v under the menu"
+            );
             assert!(state.menu, "{tab:?}");
         }
     }
