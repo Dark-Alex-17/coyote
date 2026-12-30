@@ -5,6 +5,7 @@
 pub(crate) mod driver;
 mod silent;
 mod stdout;
+pub(crate) mod steer;
 
 pub use driver::{TurnDriver, TurnMode};
 pub use silent::SilentSink;
