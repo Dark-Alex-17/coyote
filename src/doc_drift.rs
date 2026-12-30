@@ -162,10 +162,7 @@ const RECIPE: &str = "`COYOTE_WIKI_DIR=../coyote.wiki cargo test doc_drift`";
 /// Section links that resolve to no heading today, as (wiki page or source file, link as
 /// written). An entry no scan sees any more fails the test, so the list empties out as
 /// the links are fixed.
-const KNOWN_DANGLING_ANCHORS: &[(&str, &str)] = &[(
-    "Mesh-Commands.md",
-    "Mesh-File-Sharing#--attach-on-mesh-message-and-mesh-answer",
-)];
+const KNOWN_DANGLING_ANCHORS: &[(&str, &str)] = &[];
 
 fn repo_root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -12141,19 +12138,19 @@ mod mesh_docs {
             "A conversation belongs to the session that had it: your other sessions on this config dir cannot continue it, a fork starts without this session's threads (it can still continue a peer's question it carried over), and this session resumed later (`.session <session>` and `.mesh on`) can.".to_string(),
             "`kind: asked_by_another_session`".to_string(),
             "a Coyote sender names only a thread its own session sent or received, so your other sessions start their own conversations".to_string(),
-            "A new conversation is keyed by the proved sending identity, the proved sending destination (the instance that sent it) and the message's own id, never by a thread the sender names".to_string(),
-            "A message resumes only when its thread names a conversation this node already holds for that identity at that destination; another instance of the same identity naming the same thread".to_string(),
-            "A record is never loaded for a run on behalf of another identity or another destination of the same identity".to_string(),
-            "A conversation remembered before the sending destination was part of the key is never resumed; it is still listed, forgotten and aged out like the rest.".to_string(),
+            "A new conversation is keyed by the proved sending user, the proved sending session and the message's own id, never by a thread the sender names".to_string(),
+            "A message resumes only when its thread names a conversation this session already holds for that user at that session; another session of the same user naming the same thread".to_string(),
+            "A record is never loaded for a run on behalf of another user or another session of the same user".to_string(),
+            "A conversation remembered before the sending session was part of the key is never resumed; it is still listed, forgotten and aged out like the rest.".to_string(),
         ] {
             assert!(prose.contains(&needle), "Mesh.md does not say {needle:?}");
         }
 
         let configuration = flat(&read(wiki.join("Mesh-Configuration.md")));
         for needle in [
-            "A Coyote sender continues a thread only from the session that sent or received it, so a different session of the same identity starts a new conversation.",
-            "The receiving node holds to the same line: another instance of the identity naming the same thread is answered as a new conversation.",
-            "per (proved sender identity, sending destination, thread)",
+            "A Coyote sender continues a thread only from the session that sent or received it, so a different session of the same user starts a new conversation.",
+            "The receiving session holds to the same line: another session of the same user naming the same thread is answered as a new conversation.",
+            "per (proved sending user, sending session, thread)",
             "`mesh/sent-threads-<instance_id>.json` (the threads each session may continue)",
         ] {
             assert!(
