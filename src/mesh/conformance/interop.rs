@@ -13,9 +13,7 @@ use crate::mesh::envoy::EnvoySink;
 use crate::mesh::events::RecordingHookSink;
 use crate::mesh::instances::{self, InstanceSession};
 use crate::mesh::knock::{KnockIntro, KnockOutcome, KnockVia};
-use crate::mesh::lan_count::{
-    LanReading, ReadEffort, RnsdLanReader, RnsdLocator, TEST_RNSD_CONFIG_DIR_ENV,
-};
+use crate::mesh::lan_count::{LanReading, ReadEffort, RnsdLanReader, RnsdLocator};
 use crate::mesh::message::{OutboundPeer, PEER_MESSAGE_TYPE, PeerKind, PeerVia};
 use crate::mesh::node::{
     ANNOUNCE_STAMP_GRACE, FullEnvoy, InterfaceState, MeshRuntime, MeshSlot, NodeOptions,
@@ -2539,7 +2537,7 @@ impl WorkerProcess {
             .env("HOME", tmp.path.join("home"))
             .env("XDG_CACHE_HOME", tmp.path.join("xdg-cache"))
             // A debug build reads rnsd's stats from here instead of the host's rnsd.
-            .env(TEST_RNSD_CONFIG_DIR_ENV, tmp.path.join("rnsd-config"))
+            .env("COYOTE_TEST_RNSD_CONFIG_DIR", tmp.path.join("rnsd-config"))
             .env("COYOTE_RUNS_CHILD_EXE", &script)
             .env("NO_COLOR", "1")
             .env_remove("IS_SANDBOX")
