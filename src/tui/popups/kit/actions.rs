@@ -228,6 +228,8 @@ impl ActionList {
         at > 0 && (self.danger_rule_at() == Some(at) || self.actions[at].rule_above)
     }
 
+    /// How many dashed rules a boxed list draws, one per action that has
+    /// a rule above it however many reasons it has.
     fn rules(&self) -> usize {
         (0..self.actions.len())
             .filter(|&at| self.rule_above(at))
@@ -613,6 +615,36 @@ mod tests {
         assert!(lines[4].starts_with("│  g  grouped"), "{lines:#?}");
         assert_eq!(lines[5], rule, "{lines:#?}");
         assert!(lines[6].starts_with("│  D  remove  "), "{lines:#?}");
+    }
+
+    #[test]
+    fn a_group_starting_on_the_first_dangerous_action_draws_and_counts_one_rule() {
+        let mut actions = boxed();
+        actions.actions[2].rule_above = true;
+        let area = actions.boxed_area(Rect::new(0, 0, 48, 12));
+        assert_eq!(area.height, 6);
+        let mut buf = Buffer::empty(area);
+        BoxedActionsView {
+            actions: &actions,
+            title: "filesystem: actions",
+            theme: &Theme::fallback(true),
+        }
+        .render(area, &mut buf);
+        let rule = format!("│ {} │", DANGER_RULE.repeat(usize::from(area.width) - 4));
+        let lines: Vec<String> = (area.y..area.bottom())
+            .map(|y| {
+                (area.x..area.right())
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            lines.iter().filter(|line| **line == rule).count(),
+            1,
+            "{lines:#?}"
+        );
+        assert_eq!(lines[3], rule, "{lines:#?}");
+        assert!(lines[4].starts_with("│  D  remove  "), "{lines:#?}");
     }
 
     #[test]

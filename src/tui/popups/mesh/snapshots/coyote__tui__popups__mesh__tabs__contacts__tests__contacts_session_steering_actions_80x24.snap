@@ -1,0 +1,28 @@
+---
+source: src/tui/popups/mesh/tabs/contacts.rs
+expression: harness.draw()
+---
+"> make the parser tests deterministic                                           "
+" ┌ Mesh ─────────────────────────────────────────── on the mesh as parser-fix ┐ "
+"I│  Inbox ●4   Requests ●3   Contacts   Files   Me                            │ "
+" │──────┌ ephemeris: actions ───────────────────────────────────────────┐─────│ "
+"P│ Peopl│  s  Refresh the card   .mesh people status a71c04d2a71c04d2a7 │arch │ "
+"•│──────│  p  Pin or unpin the card                                     │─────│ "
+"•│ ▾ ME │  n  New message to on  .mesh messaging send a71c04d2a71c04d2a │     │ "
+" │     ◆│  r  Rename: your name for them     .mesh people name Maki "…" │     │ "
+" │     ●│  i  Show what you kno  .mesh people info a71c04d2a71c04d2a71c │     │ "
+" │ ▾ TRU│▸ o  Keep this session  .mesh steering exclude session a71c04d │     │ "
+"R│   ▾ M└ ↑↓ choose  key or Enter run  c command to composer  Esc close ┘eers │ "
+" │▸      ● ★ ephemeris a71c04d2                                            1m │ "
+" │       ◐ review 5be0e913                                     no steering 3h │ "
+" │   ▾ Bea c41d77a0                                                 1 session │ "
+" └ Tab next tab  Enter card  Space actions  Esc close ────────────────────────┘ "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"Alt+M = close mesh  ? = keys  Alt+A = notifications                             "
+"───────────────────────────────────────────────────────────────────── your turn "
+" Type a prompt or a .command; Enter sends                                       "
+"                                                                                "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"openai:test-model . no session . agents 0 . jobs 0                              "

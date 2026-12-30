@@ -2089,22 +2089,80 @@ mod tests {
                 fold_strangers(harness);
                 select(state_of(harness), &user_key(Standing::Trusted, "Maki"));
                 press(harness, KeyCode::Char(' '));
-                let on_grant = |harness: &mut Harness| {
-                    state_of(harness)
-                        .actions
-                        .highlighted()
-                        .map(|action| action.key)
-                        == Some("S")
-                };
-                for _ in 0..actions().len() {
-                    if on_grant(harness) {
-                        break;
-                    }
-                    press(harness, KeyCode::Down);
-                }
-                assert!(on_grant(harness));
+                highlight(harness, "S");
             },
         );
+    }
+
+    /// Moves the open menu's highlight down onto the action keyed `key`.
+    fn highlight(harness: &mut Harness, key: &str) {
+        let on_key = |harness: &mut Harness| {
+            state_of(harness)
+                .actions
+                .highlighted()
+                .map(|action| action.key)
+                == Some(key)
+        };
+        for _ in 0..actions().len() {
+            if on_key(harness) {
+                break;
+            }
+            press(harness, KeyCode::Down);
+        }
+        assert!(on_key(harness), "no action keyed {key}");
+    }
+
+    /// Opens the menu on the session `name` with its highlight on the
+    /// steering row.
+    fn session_steering_menu(harness: &mut Harness, name: &str) {
+        fold_strangers(harness);
+        select(state_of(harness), &session_key(name));
+        press(harness, KeyCode::Char(' '));
+        assert!(state_of(harness).menu);
+        highlight(harness, "o");
+    }
+
+    /// The menu on a session that may steer you, its highlight on keeping
+    /// it out.
+    #[test]
+    fn the_session_steering_actions_menu_snapshots() {
+        snapshot_at(
+            "contacts_session_steering_actions",
+            &fixtures::steer_view(),
+            &SIZES,
+            |harness, _| session_steering_menu(harness, "ephemeris"),
+        );
+    }
+
+    /// The menu on a session kept out of steering, its highlight on
+    /// allowing it again.
+    #[test]
+    fn the_session_kept_out_actions_menu_snapshots() {
+        snapshot_at(
+            "contacts_session_kept_out_actions",
+            &fixtures::steer_view(),
+            &SIZES,
+            |harness, _| session_steering_menu(harness, "review"),
+        );
+    }
+
+    /// A boxed menu lets a command take up to two thirds of a row, so a
+    /// long label shows only its start here.
+    #[test]
+    fn the_session_steering_row_shows_on_a_small_screen() {
+        for (name, label) in [
+            ("ephemeris", "Keep this session"),
+            ("review", "Allow again"),
+        ] {
+            let mut harness = on_contacts(80, 24, fixtures::steer_view());
+            session_steering_menu(&mut harness, name);
+            let screen = harness.draw();
+            let row = screen
+                .lines()
+                .find(|line| line.contains(label))
+                .unwrap_or_else(|| panic!("{label}:\n{screen}"));
+            assert!(row.contains(" o "), "{row}");
+        }
     }
 
     /// Each steering line, field and footer key of the person pane still
