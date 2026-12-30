@@ -3,6 +3,7 @@
 
 use super::RequestContext;
 use super::mesh_host::{MeshHost, SessionQueue};
+use super::mesh_snapshot::refresh_mesh_snapshot;
 use crate::mesh::notify::MeshVerbError;
 use crate::render::render_command_error;
 use crate::repl::mesh::{JoinPlan, autostart_wanted, err_text};
@@ -65,6 +66,7 @@ impl HeadlessMesh {
         let mesh = Self::attach(ctx);
         let join = tokio::spawn(plan.start(Arc::clone(&ctx.app.mesh)));
         ctx.app.mesh.begin_join(join);
+        refresh_mesh_snapshot(ctx);
         Some(mesh)
     }
 

@@ -151,6 +151,8 @@ async fn a_join_refused_up_front_is_one_stderr_line_and_installs_nothing() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn begin_joins_on_a_task_and_finish_lands_the_id_in_the_session() {
+    use super::mesh_snapshot::refresh_mesh_snapshot;
+    use crate::mesh::test_support::envoy_model::function_calling_model;
     use crate::mesh::test_support::{loopback_relay, rnsd_config};
     use crate::testing::TestConfigDirGuard;
 
@@ -163,12 +165,27 @@ async fn begin_joins_on_a_task_and_finish_lands_the_id_in_the_session() {
             ..rnsd_config(addr.port())
         }
     }));
+    ctx.role_like_mut()
+        .unwrap()
+        .set_model(function_calling_model());
+    let published_capable = |ctx: &RequestContext| {
+        ctx.app
+            .mesh
+            .snapshot()
+            .expect("a snapshot is published")
+            .steering
+            .capable
+    };
 
     let mesh = HeadlessMesh::begin(&ctx).expect("the mesh starts for the session");
     assert!(ctx.app.mesh.hooks().current().is_some());
     assert!(ctx.app.mesh.digest_hook().is_some());
     assert!(ctx.app.mesh.envoy_attached());
+    assert!(published_capable(&ctx), "while the join runs");
     ctx.app.mesh.await_join(Duration::from_secs(30)).await;
+    assert!(!ctx.steering_capable());
+    refresh_mesh_snapshot(&ctx);
+    assert!(published_capable(&ctx), "once the join has landed");
     let instance_id = ctx
         .app
         .mesh

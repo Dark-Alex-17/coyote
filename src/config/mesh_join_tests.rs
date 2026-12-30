@@ -113,3 +113,38 @@ async fn a_refused_join_is_one_stderr_line_and_leaves_the_mesh_off() {
     assert!(!ctx.app.config.mesh.enabled);
     assert_eq!(input.declared_function_names(), declared);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial]
+async fn a_refused_join_stops_the_published_snapshot_saying_capable() {
+    use super::mesh_snapshot::refresh_mesh_snapshot;
+
+    let _capture = capture::install();
+    let mut ctx = ctx_with_session();
+    ctx.role_like_mut()
+        .unwrap()
+        .set_model(crate::mesh::test_support::envoy_model::function_calling_model());
+    let mut input = Input::from_str(&ctx, "hi", None).unwrap();
+    let (open, gate) = oneshot::channel::<()>();
+    ctx.app.mesh.begin_join(tokio::spawn(async move {
+        gate.await?;
+        Err(anyhow!("refused-join-probe"))
+    }));
+    refresh_mesh_snapshot(&ctx);
+    let published_capable = |ctx: &RequestContext| {
+        ctx.app
+            .mesh
+            .snapshot()
+            .expect("a snapshot is published")
+            .steering
+            .capable
+    };
+    assert!(published_capable(&ctx));
+
+    open.send(()).unwrap();
+    ctx.app.mesh.await_join(Duration::from_secs(5)).await;
+    ctx.settle_mesh_join(&mut input);
+
+    assert!(!published_capable(&ctx));
+}

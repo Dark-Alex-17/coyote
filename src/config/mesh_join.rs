@@ -22,7 +22,8 @@ impl RequestContext {
 
     /// The join parked on the slot, once its task has finished: a node that came up is
     /// adopted and handed back, a refused join is one stderr line and `None`, as is a
-    /// join still running or none parked.
+    /// join still running or none parked. A refused join also republishes the snapshot,
+    /// which said the session could be steered while the join was parked.
     pub(crate) fn adopt_finished_join(&mut self) -> Option<JoinedNode> {
         match self.app.mesh.take_joined()? {
             Ok(node) => {
@@ -31,6 +32,7 @@ impl RequestContext {
             }
             Err(err) => {
                 err_text(&format!("{err:#}"));
+                refresh_mesh_snapshot(self);
                 None
             }
         }
@@ -40,8 +42,8 @@ impl RequestContext {
     /// while it runs or when none is parked. A node that came up is adopted, its mesh
     /// tools are declared on `input` from this request on, the published snapshot is
     /// refreshed so peers see the session can be steered, and the join's lines go to
-    /// stderr. A refused join is one stderr line and the session goes on without the
-    /// mesh.
+    /// stderr. A refused join is one stderr line, the published snapshot stops saying
+    /// the session can be steered, and the session goes on without the mesh.
     pub(crate) fn settle_mesh_join(&mut self, input: &mut Input) {
         let Some(node) = self.adopt_finished_join() else {
             return;

@@ -6082,6 +6082,78 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
+    async fn a_granted_steer_while_the_join_runs_is_filed() {
+        assert_a_granted_steer_before_the_first_settle_is_filed(false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn a_granted_steer_after_the_join_completes_but_before_any_request_is_filed() {
+        assert_a_granted_steer_before_the_first_settle_is_filed(true).await;
+    }
+
+    #[cfg(unix)]
+    async fn assert_a_granted_steer_before_the_first_settle_is_filed(join_completed: bool) {
+        let _headless = AtomicFlagGuard::set(&crate::utils::HEADLESS, true);
+        let _acp = AtomicFlagGuard::set(&crate::utils::ACP_SERVER, false);
+        let id = "unsettled-granted";
+        let _cfg = TestConfigDirGuard::new("mesh-envoy-unsettled-granted");
+        let (source, _source) = stub_envoy_source();
+        let app = test_app();
+        let link = LiveLink::open_with("envoy-unsettled-granted", &app, |config| {
+            config.steering.enabled = true
+        })
+        .await;
+        grant_steering(&app, &link, None);
+        let mut ctx = RequestContext::new(Arc::clone(&app), WorkingMode::Cmd);
+        ctx.model = crate::mesh::test_support::envoy_model::function_calling_model();
+        if join_completed {
+            app.mesh.begin_join(tokio::spawn(async {
+                Ok(crate::repl::mesh::JoinedNode {
+                    instance_id: None,
+                    lines: Vec::new(),
+                    warnings: Vec::new(),
+                })
+            }));
+            app.mesh.await_join(Duration::from_secs(60)).await;
+        } else {
+            app.mesh.begin_join(tokio::spawn(std::future::pending()));
+        }
+        assert!(!ctx.steering_capable());
+        crate::config::mesh_snapshot::refresh_mesh_snapshot(&ctx);
+        let store = app.mesh.inbound_store().expect("install opens the store");
+        let seen = Arc::new(Mutex::new(RunSeen::default()));
+        let runner = EnvoyRunner::start_with(
+            Arc::clone(&app),
+            asking_drive(&seen, "May I tidy the module?"),
+        );
+        runner.attach();
+        app.mesh.deliver_peer(link.ask(id, "tidy the module"));
+        wait_until("the peer to hear the escalation message", || {
+            link.heard_for(id).len() >= 2
+        })
+        .await;
+        runner.stop().await;
+
+        let heard = link.heard_for(id);
+        assert!(
+            heard
+                .iter()
+                .all(|body| body.disposition != Some(Disposition::Refused)),
+            "{heard:?}"
+        );
+        let record = store.get(id).unwrap().expect("the proposal is filed");
+        assert!(record.steer.is_some(), "the proposal is filed as a steer");
+        assert_eq!(steers_of(&app, &link.stub.identity_hex()), 1);
+
+        link.close(&app).await;
+        source.remove_dir();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
     async fn with_no_human_an_ungranted_sender_s_run_has_no_user_tools_and_files_nothing() {
         let _headless = AtomicFlagGuard::set(&crate::utils::HEADLESS, true);
         let _acp = AtomicFlagGuard::set(&crate::utils::ACP_SERVER, false);

@@ -350,6 +350,15 @@ impl MeshSlot {
         }
     }
 
+    /// Whether a join is parked that is still running or came up, so a request boundary
+    /// will settle a node from it. A join parked as failed does not count.
+    pub(crate) fn join_parked(&self) -> bool {
+        matches!(
+            self.join.lock().as_ref(),
+            Some(ParkedJoin::Running(_) | ParkedJoin::Finished(Ok(_)))
+        )
+    }
+
     /// Waits up to `budget` for the parked join to finish. Past it the task is aborted
     /// and waited for, so the instance and identity locks it took are released before
     /// this returns, and the join is parked as failed. Either way the next
@@ -2626,6 +2635,27 @@ mod join_tests {
 
         assert_eq!(taken.unwrap().unwrap().lines, ["join-probe"]);
         assert!(slot.take_joined().is_none());
+    }
+
+    #[tokio::test]
+    async fn join_parked_holds_for_a_running_or_landed_join_until_it_is_taken() {
+        let slot = MeshSlot::default();
+        assert!(!slot.join_parked());
+        let (open, gate) = oneshot::channel::<()>();
+        slot.begin_join(tokio::spawn(async move {
+            gate.await?;
+            Ok(joined("join-probe"))
+        }));
+        assert!(slot.join_parked(), "running");
+        open.send(()).unwrap();
+        slot.await_join(Duration::from_secs(5)).await;
+        assert!(slot.join_parked(), "landed");
+        assert!(slot.take_joined().is_some());
+        assert!(!slot.join_parked(), "taken");
+
+        slot.begin_join(tokio::spawn(async { Err(anyhow!("refused")) }));
+        slot.await_join(Duration::from_secs(5)).await;
+        assert!(!slot.join_parked(), "failed");
     }
 
     #[tokio::test]
