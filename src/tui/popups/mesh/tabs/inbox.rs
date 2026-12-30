@@ -733,6 +733,17 @@ mod tests {
         insta::assert_snapshot!("inbox_steer_80x24", screen);
     }
 
+    #[test]
+    fn the_open_steer_highlighted_in_the_list_at_80x24() {
+        let mut harness = open_on(80, 24, fixtures::steer_view());
+        select(state_of(&mut harness), &needs_you());
+        let screen = harness.draw();
+        for essential in ["Rebase parser-fix", "handed to your model", "v/1-3"] {
+            assert!(screen.contains(essential), "{essential}: {screen}");
+        }
+        insta::assert_snapshot!("inbox_steer_list_80x24", screen);
+    }
+
     /// The open steer on a tree trimmed to the mockup's rows, so the
     /// conformance check compares like with like.
     #[test]
@@ -995,6 +1006,7 @@ mod tests {
             .unwrap();
         assert_eq!(Some(title.fg), tone_style(Tone::Kind, &theme).fg);
         assert_ne!(Some(title.fg), tone_style(Tone::Attention, &theme).fg);
+        assert!(title.modifier.contains(Modifier::BOLD));
         assert_eq!(
             row_starting(&rows, "Steering"),
             format!("Steering   Handed to your model{SEPARATOR}not answered yet")
@@ -1033,6 +1045,28 @@ mod tests {
         assert!(text.contains("Maki may steer you"), "{rows:#?}");
         assert!(text.contains("Answering it yourself"), "{rows:#?}");
         assert!(!text.contains("Nothing more is sent"), "{rows:#?}");
+    }
+
+    #[test]
+    fn a_long_steer_question_wraps_in_the_pane_with_every_word_kept() {
+        let words: Vec<String> = (1..=30).map(|n| format!("word{n}")).collect();
+        let question = words.join(" ");
+        let mut view = fixtures::steer_view();
+        for request in &mut view.requests {
+            if request.key == RequestKey::Inbound(MessageId::new("q3"))
+                && let RequestKind::Question { text, .. } = &mut request.kind
+            {
+                *text = question.clone();
+            }
+        }
+        let buf = draw(&mut pane_of(&view, &needs_you()), Rect::new(0, 0, 58, 40));
+        let said: Vec<String> = said_rows(&buf)
+            .into_iter()
+            .filter(|(_, voice)| !voice)
+            .map(|(row, _)| row.trim_start_matches(BAR.trim_end()).trim().to_string())
+            .collect();
+        assert!(said.len() > 3, "{said:#?}");
+        assert_eq!(said[1..].join(" "), question, "{said:#?}");
     }
 
     #[test]

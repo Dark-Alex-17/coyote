@@ -234,6 +234,16 @@ mod tests {
         insta::assert_snapshot!("steers_80x24", screen);
     }
 
+    #[test]
+    fn the_settled_steer_highlighted_in_the_list_at_80x24() {
+        let mut harness = steers_on(80, 24, fixtures::steer_view(), &pinned());
+        let screen = harness.draw();
+        for essential in ["Pin the CI image?", "answered by your model", "v/1-3"] {
+            assert!(screen.contains(essential), "{essential}: {screen}");
+        }
+        insta::assert_snapshot!("steers_list_80x24", screen);
+    }
+
     fn review(disposition: Disposition, answered_by: AnsweredBy) -> SteerReview {
         SteerReview {
             disposition,
@@ -382,6 +392,44 @@ mod tests {
         assert!(
             owner.iter().any(|row| row.contains("You answered:")),
             "{owner:#?}"
+        );
+    }
+
+    #[test]
+    fn the_title_is_accent_bold() {
+        let theme = Theme::fallback(false);
+        let buf = drawn(&fixtures::steer_view(), &pinned());
+        let title = buf
+            .content()
+            .iter()
+            .find(|cell| cell.symbol() == "A")
+            .unwrap();
+        assert_eq!(Some(title.fg), tone_style(Tone::Kind, &theme).fg);
+        assert!(title.modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn a_long_question_and_answer_wrap_in_the_pane_with_every_word_kept() {
+        let words = |lead: &str| -> String {
+            (1..=30)
+                .map(|n| format!("{lead}{n}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let (question, answer) = (words("ask"), words("reply"));
+        let mut view = fixtures::steer_view();
+        view.steering.settled[1].text = question.clone();
+        view.steering.settled[1].answer = answer.clone();
+        let bar = BAR.trim_end();
+        let said: Vec<String> = rows(&drawn(&view, &pinned()))
+            .into_iter()
+            .filter(|row| row.starts_with(bar))
+            .map(|row| row.trim_start_matches(bar).trim().to_string())
+            .collect();
+        assert!(said.len() > 6, "{said:#?}");
+        assert_eq!(
+            said.join(" "),
+            format!("Maki (ephemeris) asked: {question} Your model answered: {answer}"),
         );
     }
 
