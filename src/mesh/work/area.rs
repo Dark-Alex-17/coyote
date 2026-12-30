@@ -267,11 +267,13 @@ impl WorkArea {
         let dir = self.inputs_dir(task);
         #[cfg(unix)]
         let handle = {
-            let session = dir_fd::open_dir(&self.session_dir).with_context(|| {
-                format!("Failed to open '{}'", self.session_dir.display())
-            })?;
+            let session = dir_fd::open_dir(&self.session_dir)
+                .with_context(|| format!("Failed to open '{}'", self.session_dir.display()))?;
             let inputs = open_or_make_dir_at(session.as_fd(), INPUTS_DIR).with_context(|| {
-                format!("Failed to open '{}'", self.session_dir.join(INPUTS_DIR).display())
+                format!(
+                    "Failed to open '{}'",
+                    self.session_dir.join(INPUTS_DIR).display()
+                )
             })?;
             dir_fd::make_dir_at(inputs.as_fd(), task.as_str())
                 .and_then(|()| dir_fd::open_dir_at(inputs.as_fd(), task.as_str()))
@@ -285,10 +287,8 @@ impl WorkArea {
             match fs::symlink_metadata(&inputs) {
                 Ok(metadata) if metadata.is_dir() => {}
                 Ok(_) => bail!("'{}' is not a directory", inputs.display()),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                    fs::create_dir(&inputs)
-                        .with_context(|| format!("Failed to create '{}'", inputs.display()))?
-                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => fs::create_dir(&inputs)
+                    .with_context(|| format!("Failed to create '{}'", inputs.display()))?,
                 Err(err) => {
                     return Err(err)
                         .with_context(|| format!("Failed to inspect '{}'", inputs.display()));
@@ -550,7 +550,6 @@ mod tests {
     use super::*;
     use crate::config::mesh_config::WorkerConfig;
     use crate::mesh::test_support::TempDir;
-    use crate::mesh::work::isolation::IsolationKind;
     use crate::source_scan;
 
     const IDENTITY: &str = "0123456789abcdef0123456789abcdef";
@@ -562,7 +561,6 @@ mod tests {
             &parse_hash(IDENTITY).unwrap(),
             &parse_hash(DESTINATION).unwrap(),
             "thread-one",
-            IsolationKind::Box,
         )
     }
 
@@ -1004,8 +1002,7 @@ mod tests {
         for name in &planted {
             write(&area.session_dir().join(name), b"x");
         }
-        let Collected { artifacts, skipped } =
-            area.collect_outputs_within(["**"], CAP, 4).unwrap();
+        let Collected { artifacts, skipped } = area.collect_outputs_within(["**"], CAP, 4).unwrap();
         assert_eq!(artifacts.len(), 4);
         assert_eq!(skipped, planted.len() - 4);
         for artifact in &artifacts {

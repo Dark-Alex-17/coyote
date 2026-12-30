@@ -5,6 +5,8 @@ pub(crate) const MULTI_SEGMENT_BYTES: usize =
 
 #[cfg(unix)]
 pub(crate) mod network;
+#[cfg(all(test, unix))]
+pub(crate) mod sbx;
 #[cfg(test)]
 pub(crate) mod work;
 

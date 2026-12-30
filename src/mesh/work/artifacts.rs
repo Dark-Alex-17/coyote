@@ -1077,7 +1077,7 @@ mod tests {
     use crate::mesh::test_support::work::{served_on_grant, work_root_share_set};
     use crate::mesh::test_support::{TempDir, fake_hash, t_epoch};
     use crate::mesh::trust::parse_hash;
-    use crate::mesh::work::isolation::{IsolationKind, WorkSessionKey};
+    use crate::mesh::work::isolation::WorkSessionKey;
     use std::sync::{Arc, Mutex};
 
     const NOW: u64 = 1_700_000_000;
@@ -1111,7 +1111,6 @@ mod tests {
                 &identity_hash,
                 &parse_hash(&destination).unwrap(),
                 "thread-one",
-                IsolationKind::Box,
             );
             let cache_dir = tmp.path.join("cache");
             let work_root = WorkerConfig::default().work_root_in(&cache_dir);
@@ -1891,12 +1890,8 @@ mod tests {
     fn one_requester_over_the_byte_cap_leaves_another_requesters_rows() {
         let fx = capped("artifacts-cap-per-identity");
         let other = parse_hash(&fake_hash(0x5e)).unwrap();
-        let session = WorkSessionKey::new(
-            &other,
-            &parse_hash(&fx.destination).unwrap(),
-            "thread-one",
-            IsolationKind::Box,
-        );
+        let session =
+            WorkSessionKey::new(&other, &parse_hash(&fx.destination).unwrap(), "thread-one");
         let other_area = WorkArea::new(&fx.work_root(), &other, &session);
         fs::create_dir_all(other_area.session_dir()).unwrap();
         fs::write(other_area.session_dir().join("theirs.txt"), b"12345678").unwrap();

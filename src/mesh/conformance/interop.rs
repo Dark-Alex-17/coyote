@@ -13,9 +13,7 @@ use crate::mesh::envoy::EnvoySink;
 use crate::mesh::events::RecordingHookSink;
 use crate::mesh::instances::{self, InstanceSession};
 use crate::mesh::knock::{KnockIntro, KnockOutcome, KnockVia};
-use crate::mesh::lan_count::{
-    LanReading, ReadEffort, RnsdLanReader, RnsdLocator, TEST_RNSD_CONFIG_DIR_ENV,
-};
+use crate::mesh::lan_count::{LanReading, ReadEffort, RnsdLanReader, RnsdLocator};
 use crate::mesh::message::{OutboundPeer, PEER_MESSAGE_TYPE, PeerKind, PeerVia};
 use crate::mesh::node::{
     ANNOUNCE_STAMP_GRACE, FullEnvoy, InterfaceState, MeshRuntime, MeshSlot, NodeOptions,
@@ -24,6 +22,7 @@ use crate::mesh::node::{
 use crate::mesh::notify::{NotificationSink, RenderedNotification};
 use crate::mesh::propagation_nodes::PROPAGATION_NODE_TABLE_FILE;
 use crate::mesh::request::{FETCH_PATH, MESSAGE_PATH};
+use crate::mesh::test_support::sbx::{SbxEnv, stub_stock_kits};
 use crate::mesh::test_support::{
     Compatibility, OriginName, TempDir, TrustList, disable_ingress_control, mesh_paths,
     rnsd_config, snapshot_fixture, wait_past_the_second_of, wait_until,
@@ -2367,14 +2366,13 @@ fn short_reply(reply: &Value) -> String {
 }
 
 const WORKER_UP_LINE: &str = "Worker node up as ";
-/// The profile the worker offers: `sandbox: false`, collecting what its run leaves under
-/// `out/`.
+/// The profile the worker offers: boxed, collecting what its run leaves under `out/`.
 const WORKER_PROFILE: &str = "open";
 /// A worker start, which grinds the announce stamp of the node it starts.
 const WORKER_START_TIMEOUT: Duration = Duration::from_secs(90);
-/// A task's whole round on the worker: the runs daemon started, the run, its outputs
-/// published and the reply sent.
-const TASK_ANSWER_TIMEOUT: Duration = Duration::from_secs(120);
+/// A task's whole round on the worker: its box built from the dev kit, the runs daemon
+/// started, the run, its outputs published and the reply sent.
+const TASK_ANSWER_TIMEOUT: Duration = Duration::from_secs(900);
 /// How long the reference keeps listening after the terminal reply: many times the
 /// worker's one-second scheduler tick, which is also when it sends any reply it owes.
 const TERMINAL_REPLY_SETTLE: Duration = Duration::from_secs(12);
@@ -2393,11 +2391,30 @@ fn built_coyote() -> PathBuf {
         .and_then(|stem| stem.rsplit_once('-'))
         .map(|(name, _hash)| format!("{name}{}", env::consts::EXE_SUFFIX))
         .unwrap_or_else(|| panic!("{} is not named <binary>-<hash>", exe.display()));
-    let binary = exe
+    // The classic layout keeps test exes in `<target>/<profile>/deps/`. A separate
+    // cargo build dir puts them elsewhere, while the binary stays under the target dir.
+    let beside_deps = exe
         .parent()
         .and_then(Path::parent)
-        .map(|profile_dir| profile_dir.join(name))
-        .unwrap_or_else(|| panic!("{} has no profile dir", exe.display()));
+        .map(|profile_dir| profile_dir.join(&name))
+        .filter(|binary| binary.is_file());
+    let binary = beside_deps.unwrap_or_else(|| {
+        let target_dir = env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("target"));
+        exe.ancestors()
+            .filter_map(|dir| dir.file_name())
+            .map(|profile| target_dir.join(profile).join(&name))
+            .find(|binary| binary.is_file())
+            .unwrap_or_else(|| {
+                let profile = if cfg!(debug_assertions) {
+                    "debug"
+                } else {
+                    "release"
+                };
+                target_dir.join(profile).join(&name)
+            })
+    });
     assert!(
         binary.is_file(),
         "{} is missing; build it with `cargo build --bin coyote`",
@@ -2407,8 +2424,9 @@ fn built_coyote() -> PathBuf {
 }
 
 /// A real `coyote --worker` joined to the reference's relay port, granting work to one
-/// requester identity. Its runs go to a stand-in child (`COYOTE_RUNS_CHILD_EXE`) that
-/// copies `artifact` to `out/` in the run's session dir and leaves an `answered` outcome.
+/// requester identity. The worker prepares each session's real box, then its runs go to
+/// a stand-in child (`COYOTE_RUNS_CHILD_EXE`) in place of the launch stage, which copies
+/// `artifact` to `out/` in the run's session dir and leaves an `answered` outcome.
 struct WorkerProcess {
     child: Child,
     lines: Receiver<String>,
@@ -2418,7 +2436,13 @@ struct WorkerProcess {
 }
 
 impl WorkerProcess {
-    fn spawn(relay_port: u16, requester_identity: &str, artifact: &[u8], answer: &str) -> Self {
+    fn spawn(
+        sbx: &SbxEnv,
+        relay_port: u16,
+        requester_identity: &str,
+        artifact: &[u8],
+        answer: &str,
+    ) -> Self {
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = TempDir::new("interop-worker");
@@ -2432,6 +2456,7 @@ impl WorkerProcess {
         }
         let vault_pass = config.join("vault-pass");
         fs::write(&vault_pass, "test-password\n").unwrap();
+        stub_stock_kits(&config);
         fs::write(
             config.join("config.yaml"),
             format!(
@@ -2452,7 +2477,7 @@ impl WorkerProcess {
                  mesh:\n\
                  \x20 announce: true\n\
                  \x20 rnsd: {{port: {relay_port}}}\n\
-                 \x20 worker: {{enabled: true, profiles: [{{name: {WORKER_PROFILE}, macro: [hi], sandbox: false, outputs: ['out/**']}}]}}\n",
+                 \x20 worker: {{enabled: true, profiles: [{{name: {WORKER_PROFILE}, macro: [hi], outputs: ['out/**']}}]}}\n",
                 vault = vault_pass.display(),
             ),
         )
@@ -2504,6 +2529,7 @@ impl WorkerProcess {
                 command.env_remove(key);
             }
         }
+        sbx.apply(&mut command);
         let mut child = command
             .arg("--worker")
             .env("COYOTE_CONFIG_DIR", &config)
@@ -2511,7 +2537,7 @@ impl WorkerProcess {
             .env("HOME", tmp.path.join("home"))
             .env("XDG_CACHE_HOME", tmp.path.join("xdg-cache"))
             // A debug build reads rnsd's stats from here instead of the host's rnsd.
-            .env(TEST_RNSD_CONFIG_DIR_ENV, tmp.path.join("rnsd-config"))
+            .env("COYOTE_TEST_RNSD_CONFIG_DIR", tmp.path.join("rnsd-config"))
             .env("COYOTE_RUNS_CHILD_EXE", &script)
             .env("NO_COLOR", "1")
             .env_remove("IS_SANDBOX")
@@ -2636,11 +2662,39 @@ impl WorkerProcess {
             signal(pid, "-KILL");
         }
     }
+
+    /// Prints the worker's stderr and the text files under its runs dir.
+    fn print_for_failure(&mut self) {
+        let left = Instant::now() + Duration::from_secs(5);
+        while let Ok(line) = self
+            .lines
+            .recv_timeout(left.saturating_duration_since(Instant::now()))
+        {
+            self.seen.push(line);
+        }
+        eprintln!("=== worker stderr\n{}", self.seen.join("\n"));
+        let mut pending = vec![self.tmp.path.join("cache").join("runs")];
+        while let Some(dir) = pending.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for path in entries.filter_map(|entry| entry.ok().map(|entry| entry.path())) {
+                if path.is_dir() {
+                    pending.push(path);
+                } else if path.is_file()
+                    && let Ok(text) = fs::read_to_string(&path)
+                {
+                    eprintln!("=== {}\n{text}", path.display());
+                }
+            }
+        }
+    }
 }
 
 /// Kills a worker a failed assertion left running, and its runs daemon, before the dir
 /// they write to goes. A root that outlives its removal fails the test, unless the test
-/// is already failing.
+/// is already failing, in which case the worker's stderr and its runs tree are printed
+/// first, since a timeout on the reference's side says nothing about the run.
 impl Drop for WorkerProcess {
     fn drop(&mut self) {
         if matches!(self.child.try_wait(), Ok(None)) {
@@ -2648,6 +2702,9 @@ impl Drop for WorkerProcess {
             let _ = self.child.wait();
         }
         self.stop_runs_daemon();
+        if thread::panicking() {
+            self.print_for_failure();
+        }
         let deadline = Instant::now() + WORKER_EXIT_GRACE;
         loop {
             let _ = fs::remove_dir_all(&self.tmp.path);
@@ -2705,7 +2762,8 @@ fn peer_body<'a>(heard: &'a Value, worker_identity: &str) -> &'a Value {
 /// The worker is a separate `coyote --worker` process with a work grant for the
 /// reference's identity, so every frame the reference hears crossed the wire between
 /// the two implementations. Its run leaves one file past the inline cap, so the
-/// artifact goes as a reference part the reference then fetches under its grant.
+/// artifact goes as a reference part the reference then fetches under its grant. The
+/// worker's profile is boxed, so the test also skips without sbx and a dev kit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs COYOTE_MESH_INTEROP=1 and scripts/mesh-interop/setup.sh"] // owned by the Mesh Interop CI job (ci.yaml)
 async fn a_reference_task_to_a_worker_is_accepted_then_answered_once_with_a_fetchable_artifact() {
@@ -2714,9 +2772,13 @@ async fn a_reference_task_to_a_worker_is_accepted_then_answered_once_with_a_fetc
     let Some(mut reference) = Reference::spawn().await else {
         return;
     };
+    let Some(sbx) = SbxEnv::detect("interop-worker") else {
+        return;
+    };
     let mut artifact = vec![0u8; usize::try_from(DEFAULT_INLINE_MAX_BYTES).unwrap() + 4096];
     RngCore::fill_bytes(&mut OsRng, &mut artifact);
     let mut worker = WorkerProcess::spawn(
+        &sbx,
         reference.ready.relay_port,
         &reference.ready.identity_hash,
         &artifact,

@@ -232,7 +232,7 @@ mod tests {
     #[cfg(unix)]
     use crate::mesh::work::area::INPUTS_DIR;
     use crate::mesh::work::area::{RUN_STATE_DIR, WorkArea};
-    use crate::mesh::work::isolation::{IsolationKind, WorkSessionKey};
+    use crate::mesh::work::isolation::WorkSessionKey;
     use crate::worker_run::protocol::WorkerTaskId;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -253,12 +253,8 @@ mod tests {
     /// An area under `tmp/work` and the inputs dir `create_inputs_dir` made for task `t1`.
     fn area(tmp: &TempDir) -> (WorkArea, WorkerTaskId, TaskInputs) {
         let identity = parse_hash(IDENTITY).unwrap();
-        let session = WorkSessionKey::new(
-            &identity,
-            &parse_hash(DESTINATION).unwrap(),
-            "thread-one",
-            IsolationKind::Box,
-        );
+        let session =
+            WorkSessionKey::new(&identity, &parse_hash(DESTINATION).unwrap(), "thread-one");
         let area = WorkArea::new(&tmp.path.join("work"), &identity, &session);
         let task = WorkerTaskId::parse("t1").unwrap();
         fs::create_dir_all(area.session_dir()).unwrap();

@@ -2,8 +2,9 @@
 //! rather than as text: which jobs gate a merge, the order and conditions of the steps
 //! that set up and tear down privileged state, the libtest flags CI passes, where the
 //! relay smoke installs to, the commands the scripts job and the image smokes run, the
-//! image smoke that gates the Docker Hub push, and in the `all` job the checkout depth
-//! the hygiene diff needs and the bash the relay scenario table runs under on macOS.
+//! image smoke that gates the Docker Hub push, the sbx sign-in and dev kit the boxed
+//! worker tests need, and in the `all` job the checkout depth the hygiene diff needs and
+//! the bash the relay scenario table runs under on macOS.
 //! Comments and step names are free to change: steps are found by what they run and set,
 //! and each command check reads only the one step that must carry it. The one display
 //! name checked is the `Mesh Interop` job's, which the interop record cites.
@@ -295,6 +296,23 @@ fn the_image_smoke_token_only_reads_contents() {
     );
 }
 
+/// The sbx jobs hold the Docker secrets, so a job without its own `permissions` must not
+/// fall back to the repository's default token scope.
+#[test]
+fn every_ci_token_defaults_to_reading_contents() {
+    let Some(ci) = workflow("ci.yaml") else {
+        return;
+    };
+    let permissions = ci["permissions"]
+        .as_mapping()
+        .expect("ci.yaml declares a top-level `permissions` map");
+    let expected: Mapping = serde_yaml::from_str("contents: read").expect("literal parses");
+    assert_eq!(
+        permissions, &expected,
+        "ci.yaml's top-level token must be exactly `contents: read`"
+    );
+}
+
 /// `scripts/mesh-interop/README.md` defers the Linux rows of its verification record to
 /// the CI job by this name.
 #[test]
@@ -420,8 +438,8 @@ fn the_interop_job_runs_the_suite_between_setup_and_teardown() {
         "`--ignored` would skip every test the other jobs run, and libtest rejects it beside --include-ignored: {command}"
     );
 
-    let summary = position(steps, "writes the step summary", |step| {
-        run(step).contains("GITHUB_STEP_SUMMARY")
+    let summary = position(steps, "writes the wall-clock to the step summary", |step| {
+        run(step).contains("GITHUB_STEP_SUMMARY") && run(step).contains("end=")
     });
     assert!(summary > test, "the wall-clock is recorded after the suite");
     assert_eq!(
@@ -471,6 +489,196 @@ fn the_worker_e2e_job_runs_the_suite_on_the_pinned_rnsd_it_installs() {
         steps[suite]["env"]["COYOTE_TEST_REQUIRE_RNSD"].as_str(),
         Some("1"),
         "without COYOTE_TEST_REQUIRE_RNSD the suite skips silently when rnsd is missing"
+    );
+}
+
+/// Whether `step` runs only when the job has the Docker secrets sbx signs in with.
+fn needs_sbx_secrets(step: &Value) -> bool {
+    step["if"]
+        .as_str()
+        .is_some_and(|condition| condition.contains("env.SBX_SECRETS == 'true'"))
+}
+
+/// A job that signs in to sbx learns from its own env whether it has the Docker secrets,
+/// signs in only when it does, and otherwise says in the step summary why the boxed
+/// tests did not run. Returns the job's steps.
+fn sbx_job<'a>(ci: &'a Value, name: &str) -> &'a [Value] {
+    let job = job(ci, "ci.yaml", name);
+    let secrets = job["env"]["SBX_SECRETS"].as_str().unwrap_or("");
+    for secret in ["secrets.DOCKER_USERNAME", "secrets.DOCKER_PASSWORD"] {
+        assert!(
+            secrets.contains(secret),
+            "the `{name}` job's SBX_SECRETS must read {secret}: {secrets:?}"
+        );
+    }
+    let steps = steps(job);
+    let login = only_step(steps, "signing in to sbx", |step| {
+        run(step).contains("sbx login")
+    });
+    assert!(
+        needs_sbx_secrets(login),
+        "the `{name}` job signs in to sbx only with the secrets"
+    );
+    let skipped = only_step(steps, "saying why without the secrets", |step| {
+        step["if"]
+            .as_str()
+            .is_some_and(|condition| condition.contains("env.SBX_SECRETS != 'true'"))
+    });
+    assert_runs(
+        skipped,
+        "GITHUB_STEP_SUMMARY",
+        "a run without the secrets says in its summary why the boxed tests did not run",
+    );
+    assert_runs(
+        skipped,
+        "::notice::",
+        "a run without the secrets says on the run page why the boxed tests did not run",
+    );
+    let install = only_step(steps, "installing sbx", |step| {
+        run(step).contains("docker-sbx")
+    });
+    assert!(
+        needs_sbx_secrets(install),
+        "the `{name}` job installs sbx only with the secrets"
+    );
+    for (needle, why) in [
+        (
+            "apt-get install -y 'docker-sbx=0.57.*'",
+            "sbx is pinned to the version the boxed tests were proven on",
+        ),
+        (
+            "gpg --show-keys --with-colons",
+            "the downloaded apt key is checked before apt trusts it",
+        ),
+        (
+            "9DC858229FC7DD38854AE2D88D81803C0EBFCD88",
+            "the apt key must be Docker's published release key",
+        ),
+        (
+            "signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu",
+            "apt trusts only the checked key, and only for Docker's repo",
+        ),
+    ] {
+        assert_runs(install, needle, why);
+    }
+    assert!(
+        !run(install).contains("get.docker.com"),
+        "the `{name}` job sets up Docker's apt repo itself rather than running a fetched script"
+    );
+    steps
+}
+
+/// The kit step builds the dev kit from the debug binary the tests start, so the box and
+/// the host speak the same run protocol, and builds its image once through a throwaway
+/// box, so a test's box does not wait out a cold image build inside the test's own wait.
+fn kit_step(steps: &[Value], name: &str) -> usize {
+    let kit = only_position(steps, "building the dev kit", |step| {
+        run(step).contains("sbx-dev-kit/kit/coyote")
+    });
+    assert!(
+        needs_sbx_secrets(&steps[kit]),
+        "the `{name}` job builds the dev kit only with the secrets"
+    );
+    assert_runs(
+        &steps[kit],
+        "objcopy --strip-debug target/debug/coyote",
+        "the box runs the debug binary the tests start",
+    );
+    assert_runs(
+        &steps[kit],
+        "timeout 1500 sbx create --name coyote-kit-warm \"$kit\"",
+        "the kit image is built before the tests create their boxes",
+    );
+    assert_runs(
+        &steps[kit],
+        "sbx rm -f coyote-kit-warm",
+        "the warming box is removed once the image is built",
+    );
+    kit
+}
+
+/// The worker suite starts every worker on a boxed profile and the worker-run suite
+/// launches its runs in a box, so with the secrets the job builds the kit and runs each
+/// suite with `COYOTE_TEST_REQUIRE_SBX` set and the kit named; without them it runs
+/// nothing.
+#[test]
+fn the_worker_e2e_job_runs_the_suite_on_a_signed_in_sbx() {
+    let Some(ci) = workflow("ci.yaml") else {
+        return;
+    };
+    let steps = sbx_job(&ci, "worker-e2e");
+    let kit = kit_step(steps, "worker-e2e");
+    for test in ["worker_task_e2e", "worker_run_binary"] {
+        let suite = only_position(steps, &format!("running {test}"), |step| {
+            run(step).contains("cargo test") && run(step).contains(&format!("--test {test}"))
+        });
+        assert!(kit < suite, "the dev kit is built before {test} runs");
+        assert!(
+            needs_sbx_secrets(&steps[suite]),
+            "without the secrets {test} would only skip, so it does not run"
+        );
+        let env = &steps[suite]["env"];
+        assert_eq!(
+            env["COYOTE_TEST_REQUIRE_SBX"].as_str(),
+            Some("1"),
+            "without COYOTE_TEST_REQUIRE_SBX {test} skips silently when sbx is missing"
+        );
+        assert!(
+            env["COYOTE_SANDBOX_KIT"]
+                .as_str()
+                .is_some_and(|kit| kit.ends_with("target/sbx-dev-kit/kit/coyote")),
+            "{test} is pointed at the dev kit the job built: {:?}",
+            env["COYOTE_SANDBOX_KIT"]
+        );
+    }
+}
+
+/// The interop suite runs with or without the secrets; only with them does the kit step
+/// hand the suite the kit and `COYOTE_TEST_REQUIRE_SBX`, so a fork's run skips the boxed
+/// worker round trip instead of failing it.
+#[test]
+fn the_interop_job_requires_sbx_only_with_the_secrets() {
+    let Some(ci) = workflow("ci.yaml") else {
+        return;
+    };
+    let steps = sbx_job(&ci, "mesh-interop");
+    let kit = kit_step(steps, "mesh-interop");
+    for line in [
+        "COYOTE_SANDBOX_KIT=$kit\" >> \"$GITHUB_ENV\"",
+        "COYOTE_TEST_REQUIRE_SBX=1\" >> \"$GITHUB_ENV\"",
+    ] {
+        assert_runs(
+            &steps[kit],
+            line,
+            "the suite gets the kit and the requirement only from a run that built the kit",
+        );
+    }
+    let suite = only_position(steps, "running the conformance suite", |step| {
+        run(step).contains("cargo test") && run(step).contains("mesh::conformance")
+    });
+    assert!(kit < suite, "the dev kit is built before the suite runs");
+    assert!(
+        steps[suite]["if"].is_null(),
+        "the conformance suite runs without the secrets too"
+    );
+    assert!(
+        steps[suite]["env"]["COYOTE_TEST_REQUIRE_SBX"].is_null(),
+        "a requirement on the suite step would fail a run that has no sbx"
+    );
+}
+
+/// `gh workflow run CI --ref <branch>` needs the manual trigger.
+#[test]
+fn ci_can_be_started_by_hand() {
+    let Some(ci) = workflow("ci.yaml") else {
+        return;
+    };
+    assert!(
+        ci["on"]
+            .as_mapping()
+            .is_some_and(|on| on.contains_key("workflow_dispatch")),
+        "ci.yaml has no workflow_dispatch trigger: {:?}",
+        ci["on"]
     );
 }
 

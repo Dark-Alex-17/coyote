@@ -64,7 +64,7 @@ pub(crate) async fn run(invocation: &WorkerRunInvocation) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mesh::work::isolation::{Isolation, WorkerBoxName};
+    use crate::mesh::work::isolation::WorkerBoxName;
     use crate::runs::actions::{OutcomeKind, RunsAction, perform};
     use crate::runs::engine::test_daemon::TestDaemon;
     use crate::runs::records::{self, RunMeta};
@@ -88,7 +88,7 @@ mod tests {
     fn invocation(stage: WorkerRunStage) -> WorkerRunInvocation {
         let run = || TaskRun {
             task: WorkerTaskId::parse("t1").unwrap(),
-            isolation: Isolation::Box(WorkerBoxName::parse(BOX).unwrap()),
+            box_name: WorkerBoxName::parse(BOX).unwrap(),
         };
         match stage {
             WorkerRunStage::Probe => WorkerRunInvocation::Probe,

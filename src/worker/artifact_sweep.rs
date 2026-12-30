@@ -86,7 +86,7 @@ mod tests {
     use crate::mesh::wire_path::WirePath;
     use crate::mesh::work::area::WorkArea;
     use crate::mesh::work::artifacts::{EarlyEviction, Offered, Publication, PublishGate};
-    use crate::mesh::work::isolation::{IsolationKind, WorkSessionKey};
+    use crate::mesh::work::isolation::WorkSessionKey;
     use std::fs;
     use std::path::PathBuf;
     use std::sync::Mutex;
@@ -113,7 +113,6 @@ mod tests {
                 &identity_hash,
                 &parse_hash(&destination).unwrap(),
                 "thread-one",
-                IsolationKind::Box,
             );
             let area = WorkArea::new(&work_root, &identity_hash, &session);
             fs::create_dir_all(area.session_dir()).unwrap();

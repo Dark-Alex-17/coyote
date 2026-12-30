@@ -1,7 +1,7 @@
 //! The launch stage: the runs queue starts it as a task's run, in the session dir, with
-//! the run plan on stdin. It starts the exec stage in the task's box or as a local coyote,
-//! then leaves a run outcome in the task's outcome dir and the run's usage in its host run
-//! record, whatever the inner stage did.
+//! the run plan on stdin. It starts the exec stage in the task's box, then leaves a run
+//! outcome in the task's outcome dir and the run's usage in its host run record, whatever
+//! the inner stage did.
 
 use super::protocol::{
     PROTOCOL_VERSION, ProtocolError, RunOutcome, RunOutcomeStatus, RunPlan, RunUsage, TaskRun,
@@ -9,35 +9,22 @@ use super::protocol::{
 };
 use crate::mesh::work::area::{InvalidParams, RUN_STATE_DIR, confine_in};
 use crate::mesh::work::fields::is_expired;
-use crate::mesh::work::isolation::{Isolation, WorkerBoxName, staged_config_dir};
+use crate::mesh::work::isolation::WorkerBoxName;
 use crate::mesh::{redact_hashes, write_atomically};
 use crate::runs::exec::write_child_usage;
 use crate::runs::model;
-use crate::sandbox::worker_box;
-use crate::utils::get_env_name;
+use crate::sandbox::worker_box::{self, ExecOutput};
 
 use anyhow::{Context, Result, bail};
 use std::env;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const PLAN_UNREADABLE: &str = "The worker could not read the run plan.";
 const BOX_FIX: &str = "The worker needs a box image or sandbox kit with a coyote that speaks it.";
-
-/// Where the inner stage runs.
-enum Inner<'a> {
-    Box(&'a WorkerBoxName),
-    /// `exe` is the running coyote outside tests, which pass a script.
-    Local {
-        exe: PathBuf,
-        state_dir: &'a Path,
-    },
-}
 
 /// Runs the launch stage from the session dir and returns the outcome status as its
 /// stdout line. A failed run is an error, after its outcome and usage are written.
@@ -48,14 +35,7 @@ pub(super) fn run(run: &TaskRun) -> Result<String> {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let inner = match &run.isolation {
-        Isolation::Box(name) => Inner::Box(name),
-        Isolation::Local(state_dir) => Inner::Local {
-            exe: env::current_exe().context("Failed to find the running coyote executable")?,
-            state_dir,
-        },
-    };
-    let outcome = launch(run, &session_dir, &inner, io::stdin().lock(), now)?;
+    let outcome = launch(run, &session_dir, worker_box::exec, io::stdin().lock(), now)?;
     settle(&outcome, write_child_usage)
 }
 
@@ -79,10 +59,11 @@ fn settle(
 
 /// Every outcome this returns is also on disk. One that does not come from the inner stage
 /// is written before it starts or after it has exited, so the two never write together.
+/// `exec` runs the exec stage in the box; outside tests it is `worker_box::exec`.
 fn launch(
     run: &TaskRun,
     session_dir: &Path,
-    inner: &Inner,
+    exec: impl FnOnce(&WorkerBoxName, &Path, &[OsString], &[u8]) -> Result<ExecOutput>,
     stdin: impl Read,
     now: u64,
 ) -> Result<RunOutcome> {
@@ -108,8 +89,15 @@ fn launch(
         return write_outcome(session_dir, task, failed(InvalidParams.to_string()));
     }
     let argv = WorkerRunInvocation::Exec(run.clone()).to_argv();
-    let code = match run_inner(inner, session_dir, &argv, &plan.to_json()?) {
-        Ok(code) => code,
+    let code = match exec(&run.box_name, session_dir, &argv, &plan.to_json()?) {
+        Ok(output) => {
+            // The box's stdout may carry model text, so only its size is kept.
+            debug!(
+                "The worker box run printed {} byte(s) on stdout",
+                output.stdout.len()
+            );
+            Some(output.code)
+        }
         Err(err) => {
             warn!("The inner stage of the worker run did not run");
             debug!("{}", redact_hashes(&format!("{err:#}")));
@@ -124,7 +112,7 @@ fn launch(
                 .map_or_else(|| "its outcome dir was replaced".to_string(), describe);
             warn!("The worker run left no outcome this coyote can read, exit code {code:?}: {why}");
             reclaim_outcome_file(session_dir, task)?;
-            let content = unread_content(inner, err.as_ref());
+            let content = unread_content(err.as_ref());
             write_outcome(session_dir, task, failed(content))
         }
     }
@@ -231,79 +219,15 @@ fn failed(content: String) -> RunOutcome {
     launch_outcome(RunOutcomeStatus::Failed, content)
 }
 
-/// The exit code of the inner stage, `None` when a signal ended it.
-fn run_inner(inner: &Inner, cwd: &Path, argv: &[OsString], stdin: &[u8]) -> Result<Option<i32>> {
-    match inner {
-        Inner::Box(name) => {
-            // The box's stdout may carry model text, so only its size is kept.
-            let output = worker_box::exec(name, cwd, argv, stdin)?;
-            debug!(
-                "The worker box run printed {} byte(s) on stdout",
-                output.stdout.len()
-            );
-            Ok(Some(output.code))
-        }
-        Inner::Local { exe, state_dir } => {
-            let mut child = local_command(exe, state_dir, cwd, argv)
-                .spawn()
-                .with_context(|| format!("Failed to start '{}'", exe.display()))?;
-            let mut pipe = child
-                .stdin
-                .take()
-                .context("The local worker run has no stdin pipe")?;
-            // The plan is written from another thread while this one waits, so a child
-            // that exits without reading it all cannot block the launch.
-            let status = thread::scope(|scope| {
-                let writer = scope.spawn(move || pipe.write_all(stdin));
-                let status = child.wait();
-                if let Ok(Err(err)) = writer.join() {
-                    debug!("The local worker run did not read all of its plan: {err}");
-                }
-                status
-            })
-            .context("Failed to wait for the local worker run")?;
-            Ok(status.code())
-        }
-    }
-}
-
-/// The exec stage as a local coyote: its cache dir is the session's state dir and its
-/// config dir the owner's config the worker staged under it (`stage_local` in
-/// `src/sandbox/worker_box.rs`). `XDG_CONFIG_HOME` is the state dir too, so the vault
-/// finds the staged data file, and the tools and MCP servers the run starts inherit it
-/// as their XDG config home. Nothing else is added to the environment it inherits. It
-/// stays in the launch stage's process group: the runs wrapper starts the launch stage in
-/// a group of its own (`process_group(0)` in `src/runs/exec.rs`) and `stop_child` there
-/// signals that whole group with `killpg`.
-fn local_command(exe: &Path, state_dir: &Path, cwd: &Path, argv: &[OsString]) -> Command {
-    let mut command = Command::new(exe);
-    command
-        .args(argv)
-        .current_dir(cwd)
-        .env(get_env_name("config_dir"), staged_config_dir(state_dir))
-        .env(get_env_name("cache_dir"), state_dir)
-        .env("XDG_CONFIG_HOME", state_dir)
-        .stdin(Stdio::piped());
-    command
-}
-
 /// The outcome content when the inner stage left none this coyote can read. It names
 /// what to change and never carries text from the outcome file.
-fn unread_content(inner: &Inner, err: Option<&ProtocolError>) -> String {
-    match (inner, err) {
-        (Inner::Box(_), Some(ProtocolError::VersionMismatch { expected, found })) => format!(
+fn unread_content(err: Option<&ProtocolError>) -> String {
+    match err {
+        Some(ProtocolError::VersionMismatch { expected, found }) => format!(
             "The worker's box left a run outcome in worker run protocol {found}, but this coyote speaks protocol {expected}. {BOX_FIX}"
         ),
-        (Inner::Box(_), _) => format!(
+        _ => format!(
             "The worker's box did not leave a run outcome this coyote can read, so its coyote does not speak worker run protocol {PROTOCOL_VERSION}. {BOX_FIX}"
-        ),
-        (Inner::Local { .. }, Some(ProtocolError::VersionMismatch { expected, found })) => {
-            format!(
-                "The worker's local run left a run outcome in worker run protocol {found}, but this coyote speaks protocol {expected}."
-            )
-        }
-        (Inner::Local { .. }, _) => format!(
-            "The worker's local run did not leave a run outcome this coyote can read, so the coyote it ran does not speak worker run protocol {PROTOCOL_VERSION}."
         ),
     }
 }
@@ -347,9 +271,7 @@ mod tests {
     use super::*;
     use crate::mesh::trust::parse_hash;
     use crate::mesh::work::area::WorkArea;
-    use crate::mesh::work::isolation::{IsolationKind, WorkSessionKey};
-    use std::collections::BTreeMap;
-    use std::ffi::OsStr;
+    use crate::mesh::work::isolation::WorkSessionKey;
 
     const BOX: &str = "coyote-work-0123456789abcdef01234567";
     const SENTINEL: &str = "LAUNCH_STAGE_SENTINEL";
@@ -360,36 +282,29 @@ mod tests {
 
     #[test]
     fn the_forwarded_argv_carries_only_flags_ids_and_dirs() {
-        let state = PathBuf::from("/state/abc");
-        for (isolation, tail) in [
-            (
-                Isolation::Box(WorkerBoxName::parse(BOX).unwrap()),
-                ["--worker-box", BOX],
-            ),
-            (
-                Isolation::Local(state.clone()),
-                ["--worker-local", "/state/abc"],
-            ),
-        ] {
-            let argv = WorkerRunInvocation::Exec(TaskRun {
-                task: task(),
-                isolation,
-            })
-            .to_argv();
-            let expected: Vec<OsString> = ["--worker-run=exec", "--worker-task", "t1"]
-                .into_iter()
-                .chain(tail)
-                .map(OsString::from)
-                .collect();
-            assert_eq!(argv, expected);
-        }
+        let argv = WorkerRunInvocation::Exec(TaskRun {
+            task: task(),
+            box_name: WorkerBoxName::parse(BOX).unwrap(),
+        })
+        .to_argv();
+        let expected: Vec<OsString> = [
+            "--worker-run=exec",
+            "--worker-task",
+            "t1",
+            "--worker-box",
+            BOX,
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        assert_eq!(argv, expected);
     }
 
     #[test]
     fn the_outcome_dir_is_the_work_area_outcome_dir() {
         let identity = parse_hash("0123456789abcdef0123456789abcdef").unwrap();
         let destination = parse_hash("00112233445566778899aabbccddeeff").unwrap();
-        let session = WorkSessionKey::new(&identity, &destination, "thread", IsolationKind::Box);
+        let session = WorkSessionKey::new(&identity, &destination, "thread");
         let area = WorkArea::new(Path::new("/work"), &identity, &session);
         assert_eq!(
             outcome_dir(area.session_dir(), &task()),
@@ -398,52 +313,14 @@ mod tests {
     }
 
     #[test]
-    fn the_local_command_adds_only_the_staged_config_and_state_dirs_and_no_wrapper_flag() {
-        let state = PathBuf::from("/state/abc");
-        let config = state.join("coyote");
-        let argv = WorkerRunInvocation::Exec(TaskRun {
-            task: task(),
-            isolation: Isolation::Local(state.clone()),
-        })
-        .to_argv();
-        let command = local_command(
-            Path::new("/bin/coyote"),
-            &state,
-            Path::new("/session"),
-            &argv,
-        );
-        let args: Vec<&OsStr> = command.get_args().collect();
-        assert_eq!(
-            args,
-            argv.iter().map(OsString::as_os_str).collect::<Vec<_>>()
-        );
-        assert!(!args.contains(&OsStr::new("--runs-child-of")));
-        let envs: BTreeMap<&OsStr, Option<&OsStr>> = command.get_envs().collect();
-        assert_eq!(
-            envs,
-            BTreeMap::from([
-                (OsStr::new("COYOTE_CACHE_DIR"), Some(state.as_os_str())),
-                (OsStr::new("COYOTE_CONFIG_DIR"), Some(config.as_os_str())),
-                (OsStr::new("XDG_CONFIG_HOME"), Some(state.as_os_str())),
-            ])
-        );
-        assert_eq!(command.get_current_dir(), Some(Path::new("/session")));
-    }
-
-    #[test]
     fn a_box_without_a_readable_outcome_names_the_image_or_kit_to_change() {
-        let name = WorkerBoxName::parse(BOX).unwrap();
-        let inner = Inner::Box(&name);
-        let missing = unread_content(&inner, None);
+        let missing = unread_content(None);
         assert!(missing.contains("worker run protocol 1"), "{missing}");
         assert!(missing.contains("box image or sandbox kit"), "{missing}");
-        let mismatch = unread_content(
-            &inner,
-            Some(&ProtocolError::VersionMismatch {
-                expected: 1,
-                found: 2,
-            }),
-        );
+        let mismatch = unread_content(Some(&ProtocolError::VersionMismatch {
+            expected: 1,
+            found: 2,
+        }));
         assert!(mismatch.contains("protocol 2"), "{mismatch}");
         assert!(mismatch.contains("box image or sandbox kit"), "{mismatch}");
     }
@@ -481,7 +358,8 @@ mod tests {
         );
     }
 
-    /// Each test starts a shell script as the inner stage, in place of the coyote binary.
+    /// Each test runs a shell script on the host in place of the box's exec stage; the
+    /// script shares the session dir as the box's workspace does.
     #[cfg(unix)]
     mod spawned {
         use super::*;
@@ -493,29 +371,24 @@ mod tests {
         use crate::worker_run::protocol::{
             InteractionPolicy, OUTCOME_FILE_MAX_BYTES, PLAN_MAX_BYTES, Step,
         };
+        use std::collections::BTreeMap;
+        use std::io::Write;
         use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::process::{Command, Stdio};
 
         const NOW: u64 = 1_700_000_000;
 
         struct Fixture {
             tmp: TempDir,
             session: PathBuf,
-            state: PathBuf,
         }
 
         impl Fixture {
             fn new(tag: &str) -> Self {
                 let tmp = TempDir::new(tag);
                 let session = tmp.path.join("session");
-                let state = tmp.path.join("state");
-                for dir in [&session, &state] {
-                    fs::create_dir_all(dir).unwrap();
-                }
-                Self {
-                    tmp,
-                    session,
-                    state,
-                }
+                fs::create_dir_all(&session).unwrap();
+                Self { tmp, session }
             }
 
             fn path(&self, name: &str) -> PathBuf {
@@ -540,13 +413,25 @@ mod tests {
             fn launch(&self, exe: PathBuf, stdin: &[u8]) -> RunOutcome {
                 let run = TaskRun {
                     task: task(),
-                    isolation: Isolation::Local(self.state.clone()),
+                    box_name: WorkerBoxName::parse(BOX).unwrap(),
                 };
-                let inner = Inner::Local {
-                    exe,
-                    state_dir: &self.state,
+                let in_box = |_: &WorkerBoxName, cwd: &Path, argv: &[OsString], plan: &[u8]| {
+                    let mut child = Command::new(&exe)
+                        .args(argv)
+                        .current_dir(cwd)
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .spawn()?;
+                    // A script that exits without reading the plan breaks the pipe.
+                    let _ = child.stdin.take().unwrap().write_all(plan);
+                    let output = child.wait_with_output()?;
+                    Ok(ExecOutput {
+                        code: output.status.code().unwrap_or(-1),
+                        stdout: output.stdout,
+                        truncated: false,
+                    })
                 };
-                launch(&run, &self.session, &inner, stdin, NOW).unwrap()
+                launch(&run, &self.session, in_box, stdin, NOW).unwrap()
             }
 
             fn on_disk(&self) -> RunOutcome {
@@ -590,12 +475,12 @@ mod tests {
             }
         }
 
-        fn assert_unread_by_local(outcome: &RunOutcome, case: &str) {
+        fn assert_unread(outcome: &RunOutcome, case: &str) {
             assert_eq!(outcome.status, RunOutcomeStatus::Failed, "{case}");
             assert!(
                 outcome
                     .content
-                    .contains("local run did not leave a run outcome this coyote can read"),
+                    .contains("box did not leave a run outcome this coyote can read"),
                 "{case}: {}",
                 outcome.content
             );
@@ -622,21 +507,21 @@ mod tests {
         }
 
         #[test]
-        fn a_local_run_gets_the_plan_on_stdin_and_its_outcome_is_read_back() {
-            let fixture = Fixture::new("launch-local");
+        fn a_box_run_gets_the_plan_on_stdin_and_its_outcome_is_read_back() {
+            let fixture = Fixture::new("launch-box");
             let source = fixture.path("answer.json");
             fs::write(&source, answered().to_json().unwrap()).unwrap();
             let captured = fixture.path("stdin.json");
             let args = fixture.path("args.txt");
-            let seen_env = fixture.path("env.txt");
+            let seen_cwd = fixture.path("cwd.txt");
             let exe = fixture.stub(&format!(
                 "cat > {captured}\n\
                  printf '%s\\n' \"$@\" > {args}\n\
-                 printf '%s\\n%s\\n%s\\n%s\\n' \"$(pwd -P)\" \"$COYOTE_CONFIG_DIR\" \"$COYOTE_CACHE_DIR\" \"$XDG_CONFIG_HOME\" > {seen_env}\n\
+                 pwd -P > {seen_cwd}\n\
                  cp {source} {outcome}",
                 captured = quoted(&captured),
                 args = quoted(&args),
-                seen_env = quoted(&seen_env),
+                seen_cwd = quoted(&seen_cwd),
                 source = quoted(&source),
                 outcome = quoted(&fixture.outcome_file()),
             ));
@@ -651,21 +536,12 @@ mod tests {
             let args = fs::read_to_string(&args).unwrap();
             assert_eq!(
                 args,
-                format!(
-                    "--worker-run=exec\n--worker-task\nt1\n--worker-local\n{}\n",
-                    fixture.state.display()
-                )
+                format!("--worker-run=exec\n--worker-task\nt1\n--worker-box\n{BOX}\n")
             );
             assert!(!args.contains(SENTINEL), "{args}");
             assert_eq!(
-                fs::read_to_string(&seen_env).unwrap(),
-                format!(
-                    "{}\n{}\n{}\n{}\n",
-                    fixture.session.display(),
-                    fixture.state.join("coyote").display(),
-                    fixture.state.display(),
-                    fixture.state.display()
-                )
+                fs::read_to_string(&seen_cwd).unwrap(),
+                format!("{}\n", fixture.session.canonicalize().unwrap().display())
             );
 
             let paths = RunsPaths::under(&fixture.tmp.path);
@@ -707,7 +583,7 @@ mod tests {
 
                 let outcome = fixture.launch(exe, &plan(None).to_json().unwrap());
 
-                assert_unread_by_local(&outcome, case);
+                assert_unread(&outcome, case);
                 let on_disk = fs::symlink_metadata(fixture.outcome_file()).unwrap();
                 assert!(on_disk.is_file(), "{case}");
                 assert_eq!(fixture.on_disk(), outcome, "{case}");
@@ -768,7 +644,7 @@ mod tests {
 
                 let outcome = fixture.launch(exe, &plan(None).to_json().unwrap());
 
-                assert_unread_by_local(&outcome, case);
+                assert_unread(&outcome, case);
                 assert!(is_real_dir(&fixture.session.join(RUN_STATE_DIR)), "{case}");
                 assert!(is_real_dir(&fixture.task_dir()), "{case}");
                 assert_eq!(fixture.on_disk(), outcome, "{case}");
@@ -796,7 +672,7 @@ mod tests {
             let outcome = fixture.launch(exe, &plan(None).to_json().unwrap());
 
             assert_eq!(fs::read_to_string(&listing).unwrap(), "");
-            assert_unread_by_local(&outcome, "stale task dir");
+            assert_unread(&outcome, "stale task dir");
             assert_ne!(outcome, answered());
             assert_eq!(fixture.on_disk(), outcome);
         }
@@ -809,7 +685,7 @@ mod tests {
 
             let outcome = fixture.launch(exe, &plan(None).to_json().unwrap());
 
-            assert_unread_by_local(&outcome, "no outcome");
+            assert_unread(&outcome, "no outcome");
             assert_eq!(fs::read_to_string(&pid).unwrap(), "42\n");
         }
 
@@ -875,7 +751,7 @@ mod tests {
 
                 let outcome = fixture.launch(exe, &plan(None).to_json().unwrap());
 
-                assert_unread_by_local(&outcome, case);
+                assert_unread(&outcome, case);
                 assert!(is_real_dir(&state_dir), "{case}");
                 assert!(is_real_dir(&fixture.task_dir()), "{case}");
                 assert_eq!(fixture.on_disk(), outcome, "{case}");
@@ -915,7 +791,10 @@ mod tests {
             })
             .unwrap_err();
 
-            assert_eq!(err.to_string(), "The worker run failed; its outcome says why.");
+            assert_eq!(
+                err.to_string(),
+                "The worker run failed; its outcome says why."
+            );
             assert_eq!(
                 records::read_usage(&paths, RunId(7)).unwrap(),
                 Some(model::RunUsage::default())

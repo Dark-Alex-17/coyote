@@ -192,7 +192,7 @@ mod tests {
     use crate::mesh::test_support::work::{served_on_grant, work_root_share_set};
     use crate::mesh::test_support::{TempDir, fake_hash, t_epoch};
     use crate::mesh::trust::parse_hash;
-    use crate::mesh::work::isolation::{IsolationKind, WorkSessionKey};
+    use crate::mesh::work::isolation::WorkSessionKey;
     use crate::mesh::work::task::terminal_reply_id;
 
     const NOW: u64 = 1_700_000_000;
@@ -224,12 +224,8 @@ mod tests {
                 None,
             );
             let identity = parse_hash(&identity).unwrap();
-            let session = WorkSessionKey::new(
-                &identity,
-                &parse_hash(&destination).unwrap(),
-                &task.thread,
-                IsolationKind::Box,
-            );
+            let session =
+                WorkSessionKey::new(&identity, &parse_hash(&destination).unwrap(), &task.thread);
             let cache_dir = tmp.path.join("cache");
             let work_root = WorkerConfig::default().work_root_in(&cache_dir);
             let area = WorkArea::new(&work_root, &identity, &session);

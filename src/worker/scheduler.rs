@@ -30,7 +30,7 @@ use crate::mesh::work::constants::WORK_CANCEL_GRACE_SECS;
 use crate::mesh::work::fields::{FailureReason, FieldsRefusal, is_expired};
 use crate::mesh::work::grant::{UsdAmount, WorkGrant};
 use crate::mesh::work::input::{TaskInput, held_inputs, remove_input};
-use crate::mesh::work::isolation::{Isolation, WorkSessionKey};
+use crate::mesh::work::isolation::{WorkSessionKey, WorkerBoxName};
 use crate::mesh::work::profile::{Builtins, CompiledProfile, ProfileSet};
 use crate::mesh::work::queue::{QueueSnapshot, QueueUnreadable, WorkQueue};
 use crate::mesh::work::sessions::{Evicted, WorkSessions};
@@ -401,7 +401,7 @@ struct Placement {
     identity: AddressHash,
     key: WorkSessionKey,
     area: WorkArea,
-    isolation: Isolation,
+    box_name: WorkerBoxName,
 }
 
 /// Whether a submit may use its session now. A failed removal is retried on a later
@@ -587,7 +587,7 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
         }
     }
 
-    fn place(&self, record: &TaskRecord, profile: &CompiledProfile) -> Result<Placement> {
+    fn place(&self, record: &TaskRecord) -> Result<Placement> {
         let task = WorkerTaskId::parse(&record.id)?;
         let (Some(identity), Some(destination)) = (
             parse_hash(&record.requester),
@@ -598,13 +598,12 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
                 record.id
             );
         };
-        let kind = profile.isolation_kind();
-        let key = WorkSessionKey::new(&identity, &destination, &record.thread, kind);
+        let key = WorkSessionKey::new(&identity, &destination, &record.thread);
         Ok(Placement {
             task,
             identity,
             area: WorkArea::new(&self.setup.work_root, &identity, &key),
-            isolation: key.isolation(kind, &self.setup.cache_dir),
+            box_name: key.box_name(),
             key,
         })
     }
@@ -640,7 +639,7 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
                 anyhow!("the worker no longer has its profile"),
             )
         })?;
-        let placement = self.place(record, profile).map_err(failed)?;
+        let placement = self.place(record).map_err(failed)?;
         match self.purge_if_pending(&placement).await.map_err(failed)? {
             Purge::Ready => {}
             Purge::Deferred => return Ok(()),
@@ -726,7 +725,7 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
                 .label
                 .clone()
                 .unwrap_or_else(|| short(&record.requester).to_string()),
-            isolation: placement.isolation.clone(),
+            box_name: placement.box_name.clone(),
             plan,
             session_dir: workspace,
         };
@@ -758,20 +757,20 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
     /// Box calls block on `sbx`, each under its own deadline in `worker_box`.
     async fn ensure_box(&self, placement: &Placement) -> Result<PathBuf> {
         let boxes = Arc::clone(&self.setup.boxes);
-        let (isolation, area) = (placement.isolation.clone(), placement.area.clone());
-        tokio::task::spawn_blocking(move || boxes.ensure(&isolation, &area))
+        let (name, area) = (placement.box_name.clone(), placement.area.clone());
+        tokio::task::spawn_blocking(move || boxes.ensure(&name, &area))
             .await
             .context("The box setup did not finish")?
     }
 
     async fn stop_box(&self, placement: &Placement) -> Result<()> {
         let boxes = Arc::clone(&self.setup.boxes);
-        let (isolation, area, task) = (
-            placement.isolation.clone(),
+        let (name, area, task) = (
+            placement.box_name.clone(),
             placement.area.clone(),
             placement.task.clone(),
         );
-        tokio::task::spawn_blocking(move || boxes.stop(&isolation, &area, Some(&task)))
+        tokio::task::spawn_blocking(move || boxes.stop(&name, &area, Some(&task)))
             .await
             .context("The box stop did not finish")?
     }
@@ -821,9 +820,13 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
         }
     }
 
+    /// A task whose profile left the config is not placed, so while it holds a run every
+    /// session counts as in use (`session_in_use`).
     fn placement_of(&self, record: &TaskRecord) -> Option<Placement> {
-        let profile = self.setup.profiles.get(&record.profile)?;
-        self.place(record, profile).ok()
+        if !self.setup.profiles.contains(&record.profile) {
+            return None;
+        }
+        self.place(record).ok()
     }
 
     /// False when the box may still be running.
@@ -1039,7 +1042,7 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
         ) else {
             return Ok(text_only()?);
         };
-        if !box_stopped && matches!(placement.isolation, Isolation::Box(_)) {
+        if !box_stopped {
             // The box is the thread's, so stopping it would stop the later task's run.
             let successor = records.iter().any(|other| {
                 other.id != *task
@@ -1256,8 +1259,8 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
 
     async fn remove_session(&self, gone: &Evicted) -> Result<()> {
         let boxes = Arc::clone(&self.setup.boxes);
-        let isolation = gone.isolation_in(&self.setup.cache_dir);
-        tokio::task::spawn_blocking(move || boxes.remove(&isolation))
+        let name = gone.box_name.clone();
+        tokio::task::spawn_blocking(move || boxes.remove(&name))
             .await
             .context("The box removal did not finish")??;
         let dir = gone.key.state_dir(&self.setup.cache_dir);
@@ -1446,7 +1449,6 @@ mod tests {
     use crate::mesh::work::fields::SessionFlag;
     use crate::mesh::work::grant::{BudgetOverrides, ProfileScope};
     use crate::mesh::work::input::work_inputs_dir;
-    use crate::mesh::work::isolation::IsolationKind;
     use crate::mesh::work::queue::{CancelBy, WORK_REPLY_CLAIM_SECS};
     use crate::mesh::work::sessions::{WorkSessions, work_sessions_path};
     use crate::mesh::work::task::terminal_reply_id;
@@ -2184,7 +2186,7 @@ mod tests {
 
         /// A session of the requester's thread `thread` last used at the epoch, long past
         /// its TTL by `WORK_NOW`, with its state dir made.
-        fn expired_session(&self, thread: &str, kind: IsolationKind) -> WorkSessionKey {
+        fn expired_session(&self, thread: &str) -> WorkSessionKey {
             let cache_dir = self.fixture.cache_dir();
             let mut sessions = self.sessions();
             let key = sessions
@@ -2192,7 +2194,6 @@ mod tests {
                     &self.identity(&self.fixture.requester),
                     &parse_hash(&self.fixture.requester.destination).unwrap(),
                     thread,
-                    kind,
                     t_epoch(0),
                 )
                 .key;
@@ -2296,9 +2297,7 @@ mod tests {
     #[cfg(unix)]
     fn box_stop(scheduler: &Scheduler<Fake>, record: &TaskRecord) -> [Call; 2] {
         let placement = scheduler.placement_of(record).unwrap();
-        let Isolation::Box(name) = &placement.isolation else {
-            panic!("{} is not boxed", record.id);
-        };
+        let name = &placement.box_name;
         let pidfile = fs::canonicalize(placement.area.session_dir())
             .unwrap()
             .join(outcome_rel_path(&placement.task))
@@ -2905,7 +2904,6 @@ mod tests {
         let limit = |peer: &WorkPeer| runs_bridge::group_limit_in(&runs, &driver.identity(peer));
         assert_eq!(limit(&driver.fixture.requester), Some(1));
         assert_eq!(limit(&driver.fixture.other), Some(3));
-        assert!(driver.calls().is_empty(), "a host task makes no box");
     }
 
     #[tokio::test]
@@ -3204,8 +3202,7 @@ mod tests {
         let ttl = Duration::from_secs(WORK_SESSION_TTL_SECS);
         let at = UNIX_EPOCH + Duration::from_secs(WORK_NOW);
         let mut sessions = WorkSessions::load(&cache_dir, ttl).unwrap();
-        let session =
-            sessions.resume_or_fresh(&identity, &destination, "th-a", IsolationKind::Box, at);
+        let session = sessions.resume_or_fresh(&identity, &destination, "th-a", at);
         sessions.save().unwrap();
         fs::create_dir_all(work_dir.join(session.key.as_str())).unwrap();
         (work_dir, session.key.box_name().as_str().to_string())
@@ -3413,26 +3410,22 @@ mod tests {
         runs_bridge::ensure_group(driver.paths(), &identity, 1)
             .await
             .unwrap();
-        let Isolation::Box(boxed) = driver.placement(&scheduler, &queued).isolation else {
-            panic!("t1 is not boxed");
-        };
+        let boxed = driver.placement(&scheduler, &queued).box_name;
         let cache_dir = driver.fixture.cache_dir();
         let ttl = Duration::from_secs(WORK_SESSION_TTL_SECS);
         let at = UNIX_EPOCH + Duration::from_secs(WORK_NOW);
         let mut sessions = WorkSessions::load(&cache_dir, ttl).unwrap();
         let destination = parse_hash(&driver.fixture.requester.destination).unwrap();
-        sessions.resume_or_fresh(&identity, &destination, "th-t1", IsolationKind::Box, at);
-        let local = sessions
-            .resume_or_fresh(&identity, &destination, "th-t1", IsolationKind::Local, at)
+        let state = sessions
+            .resume_or_fresh(&identity, &destination, "th-t1", at)
             .key
             .state_dir(&cache_dir);
-        fs::create_dir_all(&local).unwrap();
+        fs::create_dir_all(&state).unwrap();
         let other = &driver.fixture.other;
         let kept = sessions.resume_or_fresh(
             &driver.identity(other),
             &parse_hash(&other.destination).unwrap(),
             "th-x",
-            IsolationKind::Box,
             at,
         );
         sessions.save().unwrap();
@@ -3472,7 +3465,7 @@ mod tests {
             [boxed.as_str()],
             "a box that is not removed stays pending"
         );
-        assert!(!local.exists());
+        assert!(state.exists(), "a state dir outlasts its box");
         assert!(session.exists());
         scheduler.tick(WORK_NOW + 2).await.unwrap();
         assert!(
@@ -3487,6 +3480,7 @@ mod tests {
             .unwrap();
         assert_eq!(driver.calls(), [Call::Remove(boxed.as_str().to_string())]);
         assert!(listed("removing").is_empty());
+        assert!(!state.exists());
         assert!(
             session.exists(),
             "the work dir outlasts the boxes that mount it"
@@ -3536,8 +3530,7 @@ mod tests {
         let at = UNIX_EPOCH + Duration::from_secs(WORK_NOW);
         let leave_work = |thread: &str| {
             let mut sessions = WorkSessions::load(&cache_dir, ttl).unwrap();
-            let session =
-                sessions.resume_or_fresh(&identity, &destination, thread, IsolationKind::Box, at);
+            let session = sessions.resume_or_fresh(&identity, &destination, thread, at);
             sessions.save().unwrap();
             fs::create_dir_all(work_dir.join(session.key.as_str())).unwrap();
             session.key.box_name().as_str().to_string()
@@ -3597,10 +3590,9 @@ mod tests {
         let ttl = Duration::from_secs(WORK_SESSION_TTL_SECS);
         let at = UNIX_EPOCH + Duration::from_secs(WORK_NOW);
         let mut sessions = WorkSessions::load(&cache_dir, ttl).unwrap();
-        let first =
-            sessions.resume_or_fresh(&identity, &destination, "th-a", IsolationKind::Box, at);
+        let first = sessions.resume_or_fresh(&identity, &destination, "th-a", at);
         sessions.save().unwrap();
-        let second = WorkSessionKey::new(&identity, &destination, "th-b", IsolationKind::Box);
+        let second = WorkSessionKey::new(&identity, &destination, "th-b");
         let indexed = || -> Vec<String> {
             let mut sessions = WorkSessions::load(&cache_dir, ttl).unwrap();
             let mut held = sessions.pending_removals();
@@ -3614,7 +3606,7 @@ mod tests {
         *driver.boxes.runtime().on_remove.lock().unwrap() = Some(Box::new(move || {
             let _sessions = lock.lock().unwrap();
             let mut sessions = WorkSessions::load(&hook_cache_dir, ttl).unwrap();
-            sessions.resume_or_fresh(&identity, &destination, "th-b", IsolationKind::Box, at);
+            sessions.resume_or_fresh(&identity, &destination, "th-b", at);
             sessions.save().unwrap();
         }));
         driver
@@ -3736,8 +3728,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
-    async fn a_host_run_past_the_workers_timeout_is_killed_with_no_box_call() {
-        let driver = Driver::with("scheduler-host-timeout", |worker| {
+    async fn a_run_past_the_workers_timeout_is_killed_and_stopped_in_its_box() {
+        let driver = Driver::with("scheduler-worker-timeout", |worker| {
             worker.run_timeout_secs = 5;
         })
         .await;
@@ -3759,6 +3751,7 @@ mod tests {
         scheduler.tick(WORK_NOW).await.unwrap();
 
         scheduler.tick(WORK_NOW + 6).await.unwrap();
+        assert_eq!(driver.calls(), box_stop(&scheduler, &record));
         wait_for(driver.paths(), RunId(1), RunStatus::Killed).await;
         scheduler.tick(WORK_NOW + 7).await.unwrap();
 
@@ -3766,7 +3759,6 @@ mod tests {
             driver.replies(),
             [closing("t1", FailureReason::RunTimeout.into(), "")]
         );
-        assert!(driver.calls().is_empty());
     }
 
     /// `t1` submitted as run 1 and that run started, on a scheduler that has already
@@ -4890,9 +4882,7 @@ mod tests {
             *seen.lock().unwrap() = Some(snapshot.records()[0].state().clone());
         }));
         let mut scheduler = driver.scheduler();
-        let Isolation::Box(name) = driver.placement(&scheduler, &record).isolation else {
-            panic!("t1 is not boxed");
-        };
+        let name = driver.placement(&scheduler, &record).box_name;
 
         scheduler.tick(WORK_NOW + 5).await.unwrap();
 
@@ -5254,7 +5244,7 @@ mod tests {
             .await
             .unwrap();
         pause_group(driver.paths(), &identity).await;
-        let key = driver.expired_session("th-t1", IsolationKind::Box);
+        let key = driver.expired_session("th-t1");
         let mut sessions = driver.sessions();
         sessions.evict_expired(t_epoch(WORK_NOW));
         sessions.save().unwrap();
@@ -5314,36 +5304,32 @@ mod tests {
 
     #[tokio::test]
     #[serial]
-    async fn an_expired_session_has_its_box_and_state_dir_removed_and_a_local_one_no_box() {
-        for kind in [IsolationKind::Box, IsolationKind::Local] {
-            let driver = Driver::new("scheduler-session-expiry").await;
-            let key = driver.expired_session("th-old", kind);
-            let state_dir = key.state_dir(&driver.fixture.cache_dir());
+    async fn an_expired_session_has_its_box_and_state_dir_removed() {
+        let driver = Driver::new("scheduler-session-expiry").await;
+        let key = driver.expired_session("th-old");
+        let state_dir = key.state_dir(&driver.fixture.cache_dir());
 
-            driver.scheduler().tick(WORK_NOW).await.unwrap();
+        driver.scheduler().tick(WORK_NOW).await.unwrap();
 
-            let removed: Vec<Call> = match kind {
-                IsolationKind::Box => vec![Call::Remove(key.box_name().as_str().to_string())],
-                IsolationKind::Local => Vec::new(),
-            };
-            assert_eq!(driver.calls(), removed, "{kind:?}");
-            assert!(!state_dir.exists(), "{kind:?}");
-            let sessions = driver.sessions();
-            assert!(sessions.pending_removals().is_empty(), "{kind:?}");
-            assert!(
-                !fs::read_to_string(work_sessions_path(&driver.fixture.cache_dir()))
-                    .unwrap()
-                    .contains(key.as_str()),
-                "{kind:?}"
-            );
-        }
+        assert_eq!(
+            driver.calls(),
+            [Call::Remove(key.box_name().as_str().to_string())]
+        );
+        assert!(!state_dir.exists());
+        let sessions = driver.sessions();
+        assert!(sessions.pending_removals().is_empty());
+        assert!(
+            !fs::read_to_string(work_sessions_path(&driver.fixture.cache_dir()))
+                .unwrap()
+                .contains(key.as_str())
+        );
     }
 
     #[tokio::test]
     #[serial]
     async fn a_box_that_cannot_be_removed_stays_pending_and_is_removed_on_a_later_sweep() {
         let driver = Driver::new("scheduler-session-remove-fails").await;
-        let key = driver.expired_session("th-old", IsolationKind::Box);
+        let key = driver.expired_session("th-old");
         let state_dir = key.state_dir(&driver.fixture.cache_dir());
         *driver.boxes.runtime().fail_remove.lock().unwrap() = true;
         let mut scheduler = driver.scheduler();
@@ -5371,7 +5357,7 @@ mod tests {
         let driver = Driver::new("scheduler-session-in-use").await;
         let mut scheduler = driver.scheduler();
         scheduler.tick(WORK_NOW).await.unwrap();
-        let key = driver.expired_session("th-t1", IsolationKind::Local);
+        let key = driver.expired_session("th-t1");
         let state_dir = key.state_dir(&driver.fixture.cache_dir());
         let mut sessions = driver.sessions();
         sessions.evict_expired(t_epoch(WORK_NOW));
@@ -5411,14 +5397,13 @@ mod tests {
             .await
             .unwrap();
         pause_group(driver.paths(), &identity).await;
-        let key = driver.expired_session("th-t1", IsolationKind::Box);
+        let key = driver.expired_session("th-t1");
         let mut sessions = driver.sessions();
         sessions.evict_expired(t_epoch(WORK_NOW));
         sessions.resume_or_fresh(
             &identity,
             &parse_hash(&driver.fixture.requester.destination).unwrap(),
             "th-t1",
-            IsolationKind::Box,
             t_epoch(WORK_NOW),
         );
         sessions.save().unwrap();
@@ -5451,14 +5436,13 @@ mod tests {
             .await
             .unwrap();
         pause_group(driver.paths(), &identity).await;
-        let key = driver.expired_session("th-t1", IsolationKind::Box);
+        let key = driver.expired_session("th-t1");
         let mut sessions = driver.sessions();
         sessions.evict_expired(t_epoch(WORK_NOW));
         sessions.resume_or_fresh(
             &identity,
             &parse_hash(&driver.fixture.requester.destination).unwrap(),
             "th-t1",
-            IsolationKind::Box,
             t_epoch(WORK_NOW),
         );
         sessions.save().unwrap();
@@ -5497,7 +5481,7 @@ mod tests {
     #[serial]
     async fn a_task_whose_sessions_index_cannot_be_read_fails_and_is_not_retried() {
         let driver = Driver::new("scheduler-session-index-unreadable").await;
-        driver.expired_session("th-t1", IsolationKind::Box);
+        driver.expired_session("th-t1");
         let mut sessions = driver.sessions();
         sessions.evict_expired(t_epoch(WORK_NOW));
         sessions.save().unwrap();
@@ -5539,7 +5523,7 @@ mod tests {
     #[serial]
     async fn the_sessions_lock_is_free_while_a_swept_box_is_removed() {
         let driver = Driver::new("scheduler-session-lock").await;
-        driver.expired_session("th-old", IsolationKind::Box);
+        driver.expired_session("th-old");
         let lock_free = lock_free_at_remove(&driver);
 
         driver.scheduler().tick(WORK_NOW).await.unwrap();
@@ -5552,14 +5536,13 @@ mod tests {
     #[serial]
     async fn a_session_reopened_before_its_task_starts_is_left_to_that_tasks_submit() {
         let driver = Driver::new("scheduler-session-reopened-sweep").await;
-        let key = driver.expired_session("th-t1", IsolationKind::Box);
+        let key = driver.expired_session("th-t1");
         let mut sessions = driver.sessions();
         sessions.evict_expired(t_epoch(WORK_NOW));
         sessions.resume_or_fresh(
             &driver.identity(&driver.fixture.requester),
             &parse_hash(&driver.fixture.requester.destination).unwrap(),
             "th-t1",
-            IsolationKind::Box,
             t_epoch(WORK_NOW),
         );
         sessions.save().unwrap();
@@ -5585,7 +5568,7 @@ mod tests {
             .await
             .unwrap();
         pause_group(driver.paths(), &identity).await;
-        let key = driver.expired_session("th-t1", IsolationKind::Box);
+        let key = driver.expired_session("th-t1");
         let mut sessions = driver.sessions();
         sessions.evict_expired(t_epoch(WORK_NOW));
         sessions.save().unwrap();
@@ -5660,7 +5643,7 @@ esac
         use std::os::unix::fs::PermissionsExt;
 
         let driver = Driver::new("scheduler-session-sbx").await;
-        let key = driver.expired_session("th-old", IsolationKind::Box);
+        let key = driver.expired_session("th-old");
         let name = key.box_name().as_str().to_string();
         let bin = driver.fixture.tmp.path.join("bin");
         fs::create_dir_all(&bin).unwrap();
@@ -5672,6 +5655,24 @@ esac
         )
         .unwrap();
         fs::set_permissions(&sbx, fs::Permissions::from_mode(0o755)).unwrap();
+        // A thread forking while the stub was written can leave a child holding its
+        // write fd, so exec fails with ETXTBSY until that child execs; the scheduler's
+        // own exec is not retried, so one call here waits that out first.
+        let mut attempts = 0;
+        loop {
+            match std::process::Command::new(&sbx).arg("ls").output() {
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 20 =>
+                {
+                    attempts += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                done => {
+                    done.unwrap();
+                    break;
+                }
+            }
+        }
         fs::write(
             bin.join("boxes"),
             format!("{name} stopped\nother running\n"),

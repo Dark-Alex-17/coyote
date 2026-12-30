@@ -177,11 +177,22 @@ To check that the box speaks the host's run protocol, ask its coyote for the pro
 does not answer the probe, which means the box lacks the run protocol:
 
 ```shell
-sbx exec coyote-dev coyote --worker-run=probe --worker-task probe --worker-local /tmp
+sbx exec coyote-dev coyote --worker-run=probe
 ```
 
 Tests and sandboxed worker profiles that need the in-box `--worker-run` run against this dev kit until the release CI
 publishes an image that carries it.
+
+The tests that start a worker run its profiles in real boxes, and the worker-run launch tests run in boxes they create,
+so they need `sbx` signed in and a dev kit. With both in place, run them like this:
+
+```shell
+COYOTE_SANDBOX_KIT="$PWD/target/sbx-dev-kit/kit/coyote" COYOTE_TEST_REQUIRE_SBX=1 cargo test --test worker_task_e2e --test worker_binary --test worker_run_binary
+```
+
+Without `sbx`, a signed-in daemon or `COYOTE_SANDBOX_KIT`, those tests print why and skip; `COYOTE_TEST_REQUIRE_SBX`
+turns the skip into a failure. The first boxed test builds the box image from the kit, which takes a few minutes, and
+each test removes the boxes it created when it ends.
 
 ### Recording the docs media
 The TUI and REPL screenshots and gifs in the wiki and the README hero image are recorded by one script:
@@ -243,6 +254,15 @@ filmed session to see the peer, the peer's steps wait until `.mesh people list` 
 mesh tape, on free loopback ports and with no interfaces, so nothing from the real mesh or your network can show. Use
 demo names only, such as `ada`, `ben` or `chloe`. The tape fails if the peer did not finish its steps, and the peer's
 log is leak-scanned like the log of the filmed session.
+
+A tape whose scenario's `peer` object has `"mode": "worker"`, such as `mesh--work-task`, starts a hidden
+`coyote --worker` instead, and that worker runs each task in an sbx box. It needs `sbx` on your `PATH` and signed in
+(`sbx ls` must work), and `COYOTE_SANDBOX_KIT` set to the absolute path of a dev kit built from your tree, as described
+above, so the box runs the same code as the release binary. The worker reaches sbx through a wrapper in
+`/tmp/demo/bin` that puts back your `HOME` and `TMPDIR`. The demo model listens on `0.0.0.0` for such a tape, because a
+box reaches the host only as `host.docker.internal`; the worker gets its own copy of the config that names the model
+there, while the filmed session still uses `127.0.0.1`. Afterwards the script removes the `coyote-work-*` boxes the tape
+created and leaves every other box alone; the tape fails if `sbx ls` still lists one of them.
 
 A tape's name picks where its images go. A tape named `<area>--<name>`, such as `agents--sql`, shows a feature of another
 wiki page, so its files land next to that page's REPL images as `images/<area>/tui-<file>`. `<area>` is the image

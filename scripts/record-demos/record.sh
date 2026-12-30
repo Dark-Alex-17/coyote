@@ -39,6 +39,17 @@ set -euo pipefail
 # tape fails when the worker never comes up or ignores SIGTERM. The leak scan
 # lets through the ids its mesh minted (the worker's hashes, its task ids
 # and inbox dirs) and the demo HOME spelled as a resolved path.
+# The worker runs every task in an sbx box, so a worker tape needs sbx on
+# PATH and signed in (`sbx ls` must work) and COYOTE_SANDBOX_KIT set to the
+# absolute path of a kit built from this tree. The worker gets a copy of that
+# kit under /tmp/demo, because sbx prints the kit path. It reaches sbx through
+# /tmp/demo/bin/sbx, which puts back your HOME and TMPDIR, where sbx keeps its
+# login and daemon socket, and logs each box it creates. The demo model then
+# listens on 0.0.0.0, and the worker's own copy of the config names it as
+# host.docker.internal, the only way a box reaches the host; the filmed session
+# still dials 127.0.0.1. After the tape the logged coyote-work-*
+# boxes are removed, and no other box is touched; the tape fails when sbx
+# still lists one. The leak scan lets those box names through too.
 #
 # Each tape runs against a scripted model (mock_llm.py replaying
 # scenarios/<tape>.json) with HOME set to a fresh /tmp/demo, the config dir at
@@ -129,6 +140,9 @@ usage() {
   echo "With \"mode\": \"worker\" the peer is coyote --worker, started once the filmed"
   echo "session shows the \"trigger\" text; it takes no \"session\" or \"send\", and its"
   echo "runs use the demo model, so the scenario's replies script them."
+  echo "The worker runs each task in an sbx box: it needs sbx on PATH and signed in,"
+  echo "and COYOTE_SANDBOX_KIT set to the absolute path of a kit built from this tree."
+  echo "The boxes the tape creates are removed after it."
   echo
   echo "Tapes:"
   for tape in "$here"/tapes/*.tape; do
@@ -174,6 +188,41 @@ sys.exit(0 if re.search(rf"^{re.escape(sys.argv[2])}:", config, re.M) else 1)
 EOF
 }
 
+# Prints the mode of scenario $1's "peer" object, repl unless it says worker,
+# or no when it has none.
+scenario_peer() {
+  local mode
+  mode="$(python3 -c 'import json, sys; s = json.load(open(sys.argv[1])); print(s["peer"].get("mode", "repl") if "peer" in s else "no")' "$1")" \
+    || die "${1##*/} is not readable JSON"
+  [[ $mode == no || $mode == repl || $mode == worker ]] || die "${1##*/} has peer.mode $mode, not repl or worker"
+  echo "$mode"
+}
+
+# True when tape $1 starts a hidden worker, whose runs go in sbx boxes. A
+# scenario with peer steps is a scripted mesh tape and never starts one.
+boxed_worker_tape() {
+  local scenario="$here/scenarios/$1.json"
+  [[ $1 == mesh--* ]] && ! has_key "$scenario" peer steps \
+    && [[ "$(scenario_peer "$scenario")" == worker ]]
+}
+
+# Stops the run unless sbx is on PATH and signed in and COYOTE_SANDBOX_KIT
+# names an existing kit by an absolute path, which the worker needs to create
+# its boxes. Sets real_sbx to the sbx the tape's wrapper runs.
+check_boxed_worker() {
+  real_sbx="$(command -v sbx)" \
+    || die "sbx is not on PATH for $1, whose worker runs tasks in sbx boxes; install Docker Sandboxes"
+  "$real_sbx" ls < /dev/null > /dev/null 2>&1 \
+    || die "\`sbx ls\` failed, so sbx is not ready for $1; run sbx login"
+  [[ -n ${COYOTE_SANDBOX_KIT:-} ]] \
+    || die "COYOTE_SANDBOX_KIT is unset; $1 needs it to name the sbx kit built from this tree"
+  [[ $COYOTE_SANDBOX_KIT == /* ]] \
+    || die "COYOTE_SANDBOX_KIT must be an absolute path, not $COYOTE_SANDBOX_KIT"
+  [[ -e $COYOTE_SANDBOX_KIT ]] || die "COYOTE_SANDBOX_KIT names $COYOTE_SANDBOX_KIT, which does not exist"
+  COYOTE_SANDBOX_KIT="${COYOTE_SANDBOX_KIT%/}"
+}
+
+real_sbx=""
 names=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -226,6 +275,7 @@ for name in "${names[@]}"; do
     command -v rnsd > /dev/null \
       || die "rnsd is not on PATH for $name; bash scripts/mesh-relay.sh --no-service installs it"
     command -v lsof > /dev/null || die "lsof is not on PATH"
+    ! boxed_worker_tape "$name" || check_boxed_worker "$name"
   fi
 done
 
@@ -256,6 +306,8 @@ daemon_pids=()
 daemon_killed=""
 held_by=""
 saved_clipboard=""
+# The boxes of the current tape that sbx still listed after remove_boxes.
+boxes_left=""
 
 # Sends SIGTERM to pid $1, gives it $2 tenths of a second, then SIGKILLs it.
 # Returns 1 when it had to, judged by whether it outlived the grace period,
@@ -443,11 +495,39 @@ stop_daemon() {
   return 1
 }
 
+# Removes the boxes the tape's sbx wrapper logged creating, through the real
+# sbx. Only a worker box name is removed, so a box of yours never is, even
+# should the log hold another name. Returns 1, naming the boxes in
+# boxes_left, when `sbx ls` fails or still lists one of them.
+remove_boxes() {
+  local name names listed
+  boxes_left=""
+  [[ -n "$real_sbx" && ! -L "$demo" ]] || return 0
+  names="$(demo_box_names "$demo")"
+  [[ -n "$names" ]] || return 0
+  while IFS= read -r name; do
+    "$real_sbx" rm -f "$name" < /dev/null > /dev/null 2>&1 || true
+  done <<< "$names"
+  if ! listed="$("$real_sbx" ls < /dev/null 2> /dev/null)"; then
+    boxes_left="${names//$'\n'/ } (sbx ls failed)"
+    return 1
+  fi
+  while IFS= read -r name; do
+    if awk -v name="$name" 'NR > 1 && $1 == name { found = 1 } END { exit !found }' <<< "$listed"; then
+      boxes_left+="${boxes_left:+ }$name"
+    fi
+  done <<< "$names"
+  [[ -z "$boxes_left" ]]
+}
+
 # Runs on every exit, so no step may stop it before the lock is removed.
 cleanup() {
   local rc=$? leftover
   set +e
   stop_peer
+  if [[ -n "$current" ]] && ! remove_boxes; then
+    echo "record.sh: sbx still lists boxes $current created: $boxes_left" >&2
+  fi
   if [[ -n "$current" ]] && ! stop_daemon; then
     echo "record.sh: a process still holds $demo/.cache/coyote/runs open: ${held_by:-unknown}" >&2
   fi
@@ -499,11 +579,12 @@ if [[ " ${names[*]} " == *copy* ]] && command -v pbpaste > /dev/null; then
 fi
 
 start_mock() {
-  local dir="$1" scenario="$2" label="$3" pid _
+  local dir="$1" scenario="$2" label="$3" host="${4:-127.0.0.1}" pid _
   env -i PATH="$PATH" HOME="$demo" python3 "$here/mock_llm.py" \
     --scenario "$scenario" \
     --port-file "$dir/port" \
-    --log "$dir/mock.log" &
+    --log "$dir/mock.log" \
+    --host "$host" &
   pid=$!
   mock_pids+=("$pid")
   mock_dirs+=("$dir")
@@ -596,27 +677,42 @@ with open(path, "w", encoding="utf-8") as f:
 EOF
 }
 
-# Prints the mode of scenario $1's "peer" object, repl unless it says worker,
-# or no when it has none.
-scenario_peer() {
-  local mode
-  mode="$(python3 -c 'import json, sys; s = json.load(open(sys.argv[1])); print(s["peer"].get("mode", "repl") if "peer" in s else "no")' "$1")" \
-    || die "${1##*/} is not readable JSON"
-  [[ $mode == no || $mode == repl || $mode == worker ]] || die "${1##*/} has peer.mode $mode, not repl or worker"
-  echo "$mode"
-}
-
 # Prints the "peer" object's $2 from scenario $1.
 peer_setting() {
   python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["peer"][sys.argv[2]])' "$1" "$2" \
     || die "${1##*/} has no peer.$2"
 }
 
+# Writes the config dir of a worker peer. A box reaches the host only as
+# host.docker.internal, which the host itself cannot resolve, so only the
+# worker's config.yaml names the demo model there. The box gets a copy of
+# config.yaml, agents, functions, roles and skills, so those are copies too;
+# every other entry, the mesh dir with the filmed session's identity and
+# grants among them, is a link to the shared config dir.
+write_worker_config() {
+  local dir="$demo/.demo/worker-config" port entry
+  port="$(cat "$demo/.demo/port")"
+  [[ -d $conf/mesh ]] || mkdir -m 700 "$conf/mesh"
+  mkdir -m 700 "$dir"
+  for entry in "$conf"/*; do
+    case "${entry##*/}" in
+      config.yaml)
+        sed "s|'http://127.0.0.1:$port/v1'|'http://host.docker.internal:$port/v1'|" "$entry" > "$dir/config.yaml" ;;
+      agents | functions | roles | skills) cp -R "$entry" "$dir/" ;;
+      *) ln -s "$entry" "$dir/" ;;
+    esac
+  done
+  grep -q "host.docker.internal:$port/v1" "$dir/config.yaml" \
+    || die "could not point the worker's config at the demo model"
+}
+
 # Starts the hidden peer of a mesh tape in mode $2. A repl peer joins the
 # mesh once the filmed session has and runs with the peer client's model. A
 # worker peer starts once the filmed session shows the trigger, so a grant
-# made before it is in place; its runs use the demo config's own model. Both
-# run under the launcher's pinned env.
+# made before it is in place; its runs use the demo config's own model, in
+# sbx boxes made from record's copy of the kit. Both run under the
+# launcher's pinned env; the worker also gets COYOTE_SANDBOX_KIT naming that
+# copy and the config dir from write_worker_config.
 start_peer() {
   local meta="$demo/.demo" scenario="$here/scenarios/$1.json" mode="$2" session trigger send
   local helper=(env -i PATH="$PATH" HOME="$demo" python3 "$here/mesh_peer.py"
@@ -626,6 +722,8 @@ start_peer() {
     COYOTE_CONFIG_DIR="$conf" COYOTE_CACHE_DIR="$demo/.cache/coyote")
   trigger="$(peer_setting "$scenario" trigger)"
   if [[ $mode == worker ]]; then
+    write_worker_config
+    coyote+=(COYOTE_SANDBOX_KIT="$meta/kit/${COYOTE_SANDBOX_KIT##*/}" COYOTE_CONFIG_DIR="$meta/worker-config")
     peer_args="$binary --worker"
     (cd "$demo/work" && exec "${helper[@]}" --mode worker \
       --start-after "$trigger" --joined "Worker node up as " -- \
@@ -1245,9 +1343,23 @@ exec env -i \\
 EOF
 }
 
+# Writes the sbx the worker of a boxed tape finds first on its PATH. The
+# worker runs with HOME at the demo dir, but sbx keeps its login and daemon
+# socket under your HOME, so the wrapper puts back your HOME and TMPDIR. It
+# logs each box it creates for remove_boxes and the leak scan.
+write_sbx_wrapper() {
+  write_script "$demo/bin/sbx" << EOF
+#!/bin/sh
+if [ "\$1" = create ] && [ "\$2" = --name ]; then printf '%s\\n' "\$3" >> '$demo/.demo/boxes'; fi
+export HOME='$HOME' TMPDIR='${TMPDIR:-/tmp}'
+unset XDG_CONFIG_HOME XDG_CACHE_HOME XDG_STATE_HOME XDG_DATA_HOME
+exec '$real_sbx' "\$@"
+EOF
+}
+
 record() {
   local name="$1" meta="$demo/.demo" scenario="$here/scenarios/$1.json" held="" peer_failed=""
-  local leftover="" peer=no mesh_yaml=""
+  local leftover="" peer=no mesh_yaml="" boxes_failed=""
   mkdir -m 700 "$demo" || die "could not create $demo for $name"
   [[ -O "$demo" && ! -L "$demo" ]] || die "$demo is not a directory of yours"
   current="$name"
@@ -1260,7 +1372,18 @@ record() {
   write_demo_agents "$conf"
   write_demo_project "$demo/work"
   write_launcher
-  start_mock "$meta" "$here/scenarios/$name.json" "$name"
+  # A box reaches the host only as host.docker.internal, and only a server
+  # bound past loopback answers there.
+  if boxed_worker_tape "$name"; then
+    write_sbx_wrapper
+    # sbx prints the kit's path when it creates a box, and the worker's
+    # output is leak-scanned, so the worker gets a copy under the demo HOME.
+    mkdir "$meta/kit"
+    cp -R "$COYOTE_SANDBOX_KIT" "$meta/kit/"
+    start_mock "$meta" "$here/scenarios/$name.json" "$name" 0.0.0.0
+  else
+    start_mock "$meta" "$here/scenarios/$name.json" "$name"
+  fi
   if has_key "$scenario" peer steps; then
     setup_mesh "$name" "$meta"
     mesh_yaml="$meta/mesh.yaml"
@@ -1293,6 +1416,7 @@ record() {
     || die "vhs failed on $name (mock log: $run/$name/.demo/mock.log${peer_pid:+, peer errors: $run/$name/.demo/peer.err})"
   # A worker peer stops the runs daemon it started, so it goes first.
   stop_peer || peer_failed=1
+  remove_boxes || boxes_failed=1
   stop_mesh
   stop_daemon || held=1
   stop_mocks
@@ -1307,6 +1431,7 @@ record() {
     || die "a process of $name still held its runs dir open after the daemon stopped: ${held_by:-unknown}"
   [[ -z "$rnsd_killed" ]] || die "the rnsd of $name ignored SIGTERM and was killed"
   [[ -z "$leftover" ]] || die "processes of $name outlived it: ${leftover//$'\n'/; }"
+  [[ -z "$boxes_failed" ]] || die "sbx still lists boxes $name created: $boxes_left"
   if [[ $peer != no ]]; then
     [[ -z "$peer_failed" ]] \
       || die "the mesh peer of $name failed: $(cat "$run/$name/.demo/peer.err")"
@@ -1389,6 +1514,7 @@ check_leaks() {
     fi
     allowed="$run/$name/.demo/allowed-ids"
     harvest_ids "$run/$name" > "$allowed"
+    demo_box_names "$run/$name" >> "$allowed"
     demo_ids="$(demo_mesh_ids "$run/$name")"
     for dump in "${dumps[@]}"; do
       scanned="$run/$name/.demo/$(basename "$dump").scanned"

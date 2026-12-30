@@ -5,7 +5,7 @@
 use crate::hooks::HookEvent;
 use crate::mesh::request::short;
 use crate::mesh::work::constants::WORK_MAX_CONCURRENT_DEFAULT;
-use crate::mesh::work::isolation::Isolation;
+use crate::mesh::work::isolation::WorkerBoxName;
 use crate::mesh::work::task::RunObserved;
 use crate::runs::actions::{self, ActionReport, OutcomeKind, RunsAction, groups, perform};
 use crate::runs::model::RunRecord;
@@ -93,7 +93,7 @@ pub(crate) struct WorkerRunSpec {
     pub(crate) task: WorkerTaskId,
     pub(crate) identity: AddressHash,
     pub(crate) requester_label: String,
-    pub(crate) isolation: Isolation,
+    pub(crate) box_name: WorkerBoxName,
     pub(crate) plan: RunPlan,
     /// The run's working directory, from which its outcome is read back.
     pub(crate) session_dir: PathBuf,
@@ -105,14 +105,14 @@ impl WorkerRunSpec {
     pub(crate) fn submit_request(&self, env: WorkerEnv) -> Result<SubmitRequest> {
         let argv = WorkerRunInvocation::Launch(TaskRun {
             task: self.task.clone(),
-            isolation: self.isolation.clone(),
+            box_name: self.box_name.clone(),
         })
         .to_argv()
         .into_iter()
         .map(|arg| {
             arg.into_string().map_err(|arg| {
                 anyhow!(
-                    "The worker-run argument {arg:?} is not UTF-8; the runs queue holds a run's arguments as text, so use a UTF-8 state dir"
+                    "The worker-run argument {arg:?} is not UTF-8; the runs queue holds a run's arguments as text"
                 )
             })
         })
@@ -543,7 +543,6 @@ pub(crate) mod test_support {
 mod tests {
     use super::*;
     use crate::mesh::test_support::TempDir;
-    use crate::mesh::work::isolation::WorkerBoxName;
     use crate::runs::model::test_support::record;
     use crate::runs::records::RunMeta;
     use crate::testing::{EnvVarGuard, TestConfigDirGuard};
@@ -574,9 +573,7 @@ mod tests {
             task: task(),
             identity: identity(),
             requester_label: PEER_LABEL.to_string(),
-            isolation: Isolation::Box(
-                WorkerBoxName::parse("coyote-work-0123456789abcdef01234567").unwrap(),
-            ),
+            box_name: WorkerBoxName::parse("coyote-work-0123456789abcdef01234567").unwrap(),
             plan: RunPlan {
                 v: PROTOCOL_VERSION,
                 profile: "review".to_string(),

@@ -1661,8 +1661,7 @@ fn stage_config(content: &str, temp_root: &Path) -> Result<StagedDir> {
     stage_config_in(create_staging_dir(temp_root)?, content)
 }
 
-/// Names every staging dir `create_staging_dir` makes, so a leftover one can be found.
-pub(crate) const STAGING_DIR_PREFIX: &str = "coyote-sandbox-config-";
+const STAGING_DIR_PREFIX: &str = "coyote-sandbox-config-";
 
 /// A fresh owner-only dir under `temp_root`.
 fn create_staging_dir(temp_root: &Path) -> Result<StagedDir> {
@@ -1692,37 +1691,23 @@ fn stage_config_in(staged: StagedDir, content: &str) -> Result<StagedDir> {
 /// Matches the private `SESSIONS_DIR_NAME` in the config module.
 const AGENT_SESSIONS_DIR_NAME: &str = "sessions";
 
-/// Matches `mesh::fsio::mesh_config_dir`.
-const MESH_DIR_NAME: &str = "mesh";
-
 /// Copies the config-dir dir `dir` into a fresh dir under `temp_root`, under the same
 /// name so `sbx cp` lands it in the same place. With `skip_sessions` each agent's
-/// session history is left out. Files at the resolved `excluded` paths are left out too.
-fn stage_dir(
-    dir: &Path,
-    skip_sessions: bool,
-    excluded: &[PathBuf],
-    temp_root: &Path,
-) -> Result<StagedDir> {
+/// session history is left out.
+fn stage_dir(dir: &Path, skip_sessions: bool, temp_root: &Path) -> Result<StagedDir> {
     let Some(name) = dir.file_name() else {
         bail!("No file name in {}", dir.display());
     };
     let staged = create_staging_dir(temp_root)?;
-    copy_plain_tree(dir, &staged.0.join(name), skip_sessions, excluded, 0)
+    copy_plain_tree(dir, &staged.0.join(name), skip_sessions, 0)
         .with_context(|| format!("Failed to stage {}", dir.display()))?;
     Ok(staged)
 }
 
 /// Copies `src` to the new dir `dest`, skipping anything that is not a plain file or
 /// dir, so no symlink is followed. With `skip_sessions`, `<agent>/sessions` dirs (found
-/// at `depth` 1) are skipped too, as is a file at one of the resolved `excluded` paths.
-fn copy_plain_tree(
-    src: &Path,
-    dest: &Path,
-    skip_sessions: bool,
-    excluded: &[PathBuf],
-    depth: usize,
-) -> Result<()> {
+/// at `depth` 1) are skipped too.
+fn copy_plain_tree(src: &Path, dest: &Path, skip_sessions: bool, depth: usize) -> Result<()> {
     fs::create_dir(dest).with_context(|| format!("Failed to create {}", dest.display()))?;
     for entry in fs::read_dir(src).with_context(|| format!("Failed to read {}", src.display()))? {
         let entry = entry?;
@@ -1733,26 +1718,14 @@ fn copy_plain_tree(
             if skip_sessions && depth == 1 && entry.file_name() == AGENT_SESSIONS_DIR_NAME {
                 continue;
             }
-            copy_plain_tree(&from, &to, skip_sessions, excluded, depth + 1)?;
-        } else if file_type.is_file() && !is_excluded(&from, excluded) {
+            copy_plain_tree(&from, &to, skip_sessions, depth + 1)?;
+        } else if file_type.is_file() {
             fs::copy(&from, &to).with_context(|| format!("Failed to copy {}", from.display()))?;
         } else {
             debug!("Not copying {} into a worker run sandbox", from.display());
         }
     }
     Ok(())
-}
-
-/// `path` with symlinks and `..` resolved, so two spellings of one file compare equal; a
-/// path that cannot be canonicalized, such as a missing file, is made absolute instead.
-fn resolved_path(path: &Path) -> PathBuf {
-    fs::canonicalize(path)
-        .or_else(|_| std::path::absolute(path))
-        .unwrap_or_else(|_| path.to_path_buf())
-}
-
-fn is_excluded(path: &Path, excluded: &[PathBuf]) -> bool {
-    !excluded.is_empty() && excluded.contains(&resolved_path(path))
 }
 
 /// Which host files a new sandbox gets.
@@ -1763,17 +1736,11 @@ enum CopyPolicy {
     /// Only config.yaml and the `WORKER_RUN_DIRS`, so the box gets no mesh state, vault
     /// data or OAuth tokens.
     WorkerRun,
-    /// The whole config dir except sessions, mesh state and the vault data file, for a
-    /// worker run on the host, which gets its vault data and OAuth tokens separately.
-    LocalWorkerRun,
 }
 
 const AGENTS_DIR_NAME: &str = "agents";
 
 const WORKER_RUN_DIRS: [&str; 4] = [AGENTS_DIR_NAME, "roles", "functions", "skills"];
-
-const LOCAL_WORKER_RUN_SKIPPED: [&str; 3] =
-    [AGENT_SESSIONS_DIR_NAME, MESH_DIR_NAME, VAULT_DATA_FILE_NAME];
 
 impl CopyPolicy {
     fn sends(&self, name: &OsStr) -> bool {
@@ -1782,45 +1749,27 @@ impl CopyPolicy {
             Self::WorkerRun => {
                 name == CONFIG_FILE_NAME || WORKER_RUN_DIRS.iter().any(|&dir| name == dir)
             }
-            Self::LocalWorkerRun => !LOCAL_WORKER_RUN_SKIPPED.iter().any(|&skip| name == skip),
         }
     }
 
     fn copies_oauth_tokens(self) -> bool {
         self == Self::Full
     }
-
-    fn is_worker_run(self) -> bool {
-        matches!(self, Self::WorkerRun | Self::LocalWorkerRun)
-    }
 }
 
-/// `copy_config_entries_excluding` with nothing excluded.
+/// Passes each entry of `config_dir` that `policy` sends to `copy`, with a staged
+/// `config_override` standing in for config.yaml. Under the worker run policy
+/// everything is staged before anything is sent, and a missing override, a missing
+/// config.yaml or a staging failure is an error rather than a reason to send the host
+/// file.
 fn copy_config_entries(
     config_dir: &Path,
     config_override: Option<&str>,
     policy: CopyPolicy,
     temp_root: &Path,
-    copy: impl FnMut(&Path) -> Result<()>,
-) -> Result<OverrideOutcome> {
-    copy_config_entries_excluding(config_dir, config_override, policy, &[], temp_root, copy)
-}
-
-/// Passes each entry of `config_dir` that `policy` sends to `copy`, with a staged
-/// `config_override` standing in for config.yaml. Under either worker run policy
-/// everything is staged before anything is sent, and a missing override, a missing
-/// config.yaml or a staging failure is an error rather than a reason to send the host
-/// file. A worker run also leaves out the files at the `excluded` paths, at any depth;
-/// other policies send whole entries and ignore `excluded`.
-fn copy_config_entries_excluding(
-    config_dir: &Path,
-    config_override: Option<&str>,
-    policy: CopyPolicy,
-    excluded: &[PathBuf],
-    temp_root: &Path,
     mut copy: impl FnMut(&Path) -> Result<()>,
 ) -> Result<OverrideOutcome> {
-    if policy.is_worker_run() {
+    if policy == CopyPolicy::WorkerRun {
         let Some(content) = config_override else {
             bail!(
                 "A worker run needs its rewritten config.yaml, but none was given; nothing was copied"
@@ -1833,16 +1782,13 @@ fn copy_config_entries_excluding(
                 host_config.display()
             );
         }
-        let excluded: Vec<PathBuf> = excluded.iter().map(|path| resolved_path(path)).collect();
         let mut sources = Vec::new();
         for entry in fs::read_dir(config_dir)
             .with_context(|| format!("Failed to read {}", config_dir.display()))?
         {
             let path = entry?.path();
-            if path.file_name().is_some_and(|n| policy.sends(n)) && !is_excluded(&path, &excluded) {
-                sources.extend(worker_run_source(
-                    &path, content, policy, &excluded, temp_root,
-                )?);
+            if path.file_name().is_some_and(|n| policy.sends(n)) {
+                sources.extend(worker_run_source(&path, content, temp_root)?);
             }
         }
         for source in &sources {
@@ -1870,16 +1816,9 @@ fn copy_config_entries_excluding(
 }
 
 /// What a worker run gets for the config-dir entry `path`: `content` staged as
-/// config.yaml, a staged copy of a dir (the agents dir without session history), a
-/// staged copy of a plain file under `LocalWorkerRun`, or nothing for a symlink or any
-/// other entry. A staged dir leaves out the files at the resolved `excluded` paths.
-fn worker_run_source(
-    path: &Path,
-    content: &str,
-    policy: CopyPolicy,
-    excluded: &[PathBuf],
-    temp_root: &Path,
-) -> Result<Option<CopySource>> {
+/// config.yaml, a staged copy of a dir (the agents dir without session history), or
+/// nothing for a symlink or any other entry.
+fn worker_run_source(path: &Path, content: &str, temp_root: &Path) -> Result<Option<CopySource>> {
     let Some(name) = path.file_name() else {
         bail!("No file name in {}", path.display());
     };
@@ -1890,9 +1829,7 @@ fn worker_run_source(
         stage_config(content, temp_root)
             .context("Failed to stage the worker run config.yaml; nothing was copied")?
     } else if file_type.is_dir() {
-        stage_dir(path, name == AGENTS_DIR_NAME, excluded, temp_root)?
-    } else if file_type.is_file() && policy == CopyPolicy::LocalWorkerRun {
-        stage_file(path, temp_root)?
+        stage_dir(path, name == AGENTS_DIR_NAME, temp_root)?
     } else {
         debug!("Not copying {} into a worker run sandbox", path.display());
         return Ok(None);
@@ -1901,17 +1838,6 @@ fn worker_run_source(
         path: staged.0.join(name),
         _staged: Some(staged),
     }))
-}
-
-/// Copies the plain file `path` into a fresh dir under `temp_root`, under the same name.
-fn stage_file(path: &Path, temp_root: &Path) -> Result<StagedDir> {
-    let Some(name) = path.file_name() else {
-        bail!("No file name in {}", path.display());
-    };
-    let staged = create_staging_dir(temp_root)?;
-    fs::copy(path, staged.0.join(name))
-        .with_context(|| format!("Failed to stage {}", path.display()))?;
-    Ok(staged)
 }
 
 /// The outcome before any config.yaml has been sent with `config_override`.

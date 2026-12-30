@@ -1625,7 +1625,6 @@ mod tests {
                 .collect::<IndexMap<_, _>>(),
             run_timeout_secs: None,
             outputs: Vec::new(),
-            sandbox: false,
             restartable: false,
         };
         let repo = ParamConfig {

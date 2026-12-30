@@ -79,8 +79,8 @@ use crate::mesh::trust::{
 };
 use crate::mesh::work::area::WorkArea;
 use crate::mesh::work::fields::FailureReason;
-use crate::mesh::work::grant::GrantWarning;
-use crate::mesh::work::isolation::{IsolationKind, WorkSessionKey};
+use crate::mesh::work::grant::WORK_GRANT_WARNING;
+use crate::mesh::work::isolation::WorkSessionKey;
 use crate::mesh::work::profile::{Builtins, PROFILE_VERBS, ProfileSet};
 use crate::mesh::{
     CUT_MARKER, DECLINE_NOT_TOLD_LEAD, DECLINE_NOT_TOLD_TAIL, DialAdvice, DialFailure,
@@ -3180,15 +3180,10 @@ fn the_docs_state_the_worker_profile_limits_the_config_enforces() {
     report("wiki pages that misstate the worker profile limits", &hits);
 }
 
-/// The worker wiki pages quote both grant warnings as `GrantWarning::lines` prints them
-/// for a grant covering an unsandboxed profile.
+/// The worker wiki pages quote the grant warning as the code prints it.
 #[test]
 fn the_worker_pages_quote_the_grant_warnings_the_code_prints() {
-    let warning = GrantWarning {
-        unsandboxed: vec!["shell".to_string()],
-    };
-    let needles: Vec<String> = warning.lines().into_iter().map(String::from).collect();
-    assert_eq!(needles.len(), 2, "an unsandboxed grant shows two warnings");
+    let needles = vec![WORK_GRANT_WARNING.to_string()];
     assert_phrase_fixture(&needles);
 
     let Some(wiki) = wiki_dir() else { return };
@@ -14209,7 +14204,7 @@ async fn the_workers_quick_start_profile_loads_and_renders_a_task() {
     let tmp = TempDir::new("doc-drift-quick-start-area");
     let identity = parse_hash("0123456789abcdef0123456789abcdef").unwrap();
     let destination = parse_hash("00112233445566778899aabbccddeeff").unwrap();
-    let session = WorkSessionKey::new(&identity, &destination, "thread", IsolationKind::Local);
+    let session = WorkSessionKey::new(&identity, &destination, "thread");
     let area = WorkArea::new(&tmp.path.join("work"), &identity, &session);
     std::fs::create_dir_all(area.session_dir()).unwrap();
     let params = profile.validate(&serde_json::Map::new()).unwrap();

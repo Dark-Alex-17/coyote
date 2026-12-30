@@ -1,6 +1,6 @@
 //! The work sessions index: one record per (sender identity, sending destination,
-//! thread, isolation kind), so a task on a thread it has worked before resumes the box or
-//! state that thread already has.
+//! thread), so a task on a thread it has worked before resumes the box that thread
+//! already has.
 
 use crate::mesh::format::{parse_rfc3339, rfc3339_utc};
 use crate::mesh::mesh_cache_dir;
@@ -8,7 +8,7 @@ use crate::mesh::schema::Remedy;
 use crate::mesh::trust::parse_hash;
 use crate::mesh::work::constants::WORK_SESSION_MAX_PER_IDENTITY;
 use crate::mesh::work::fields::SessionFlag;
-use crate::mesh::work::isolation::{Isolation, IsolationKind, WorkSessionKey, WorkerBoxName};
+use crate::mesh::work::isolation::{WorkSessionKey, WorkerBoxName};
 use crate::mesh::work::store::{VersionedDoc, WORK_STORE_VERSION};
 
 use anyhow::{Result, anyhow, bail};
@@ -51,50 +51,16 @@ pub(crate) struct WorkSessionRecord {
     pub identity: String,
     pub destination: String,
     pub thread: String,
-    pub isolation: RecordedIsolation,
     pub box_name: String,
     pub created_at: String,
     pub last_used_at: String,
-}
-
-/// The isolation a session was first used under, as the file spells it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum RecordedIsolation {
-    Box,
-    Local,
-}
-
-impl From<IsolationKind> for RecordedIsolation {
-    fn from(kind: IsolationKind) -> Self {
-        match kind {
-            IsolationKind::Box => Self::Box,
-            IsolationKind::Local => Self::Local,
-        }
-    }
-}
-
-impl From<RecordedIsolation> for IsolationKind {
-    fn from(recorded: RecordedIsolation) -> Self {
-        match recorded {
-            RecordedIsolation::Box => Self::Box,
-            RecordedIsolation::Local => Self::Local,
-        }
-    }
 }
 
 /// A session that went, waiting for its box or state dir to be removed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Evicted {
     pub box_name: WorkerBoxName,
-    pub isolation: IsolationKind,
     pub key: WorkSessionKey,
-}
-
-impl Evicted {
-    pub(crate) fn isolation_in(&self, cache_dir: &Path) -> Isolation {
-        self.key.isolation(self.isolation, cache_dir)
-    }
 }
 
 /// The session a task runs in and whether it was resumed for the `accepted` reply.
@@ -110,7 +76,6 @@ struct Session {
     identity: AddressHash,
     destination: AddressHash,
     thread: String,
-    isolation: IsolationKind,
     created_at: String,
     last_used_at: String,
 }
@@ -123,7 +88,6 @@ impl Session {
     fn evicted(&self) -> Evicted {
         Evicted {
             box_name: self.key.box_name(),
-            isolation: self.isolation,
             key: self.key.clone(),
         }
     }
@@ -134,7 +98,6 @@ impl Session {
             identity: self.identity.to_hex_string(),
             destination: self.destination.to_hex_string(),
             thread: self.thread.clone(),
-            isolation: self.isolation.into(),
             box_name: self.key.box_name().as_str().to_string(),
             created_at: self.created_at.clone(),
             last_used_at: self.last_used_at.clone(),
@@ -179,10 +142,7 @@ impl WorkSessions {
         SESSIONS_DOC.save(&self.path, &file)
     }
 
-    /// Resumes the session keyed by all four inputs, or opens a fresh one. A task whose
-    /// isolation differs from the one its thread was first used under gets its own
-    /// session under its own key, so box and host state are never mixed; the other
-    /// session stays and resumes when the thread switches back. Opening a session past
+    /// Resumes the session keyed by all three inputs, or opens a fresh one. Opening a session past
     /// `WORK_SESSION_MAX_PER_IDENTITY` evicts the identity's least recently used one. A
     /// session pushed out waits in the pending removals, and one waiting there is not
     /// resumed: its key opens fresh.
@@ -191,10 +151,9 @@ impl WorkSessions {
         identity: &AddressHash,
         destination: &AddressHash,
         thread: &str,
-        isolation: IsolationKind,
         now: SystemTime,
     ) -> OpenedSession {
-        let key = WorkSessionKey::new(identity, destination, thread, isolation);
+        let key = WorkSessionKey::new(identity, destination, thread);
         if self.touch(&key, now) {
             return OpenedSession {
                 key,
@@ -208,7 +167,6 @@ impl WorkSessions {
             identity: *identity,
             destination: *destination,
             thread: thread.to_string(),
-            isolation,
             created_at: stamp.clone(),
             last_used_at: stamp,
         });
@@ -336,18 +294,13 @@ fn sessions_from(records: Vec<WorkSessionRecord>) -> Result<Vec<Session>> {
 fn session_from(record: WorkSessionRecord) -> Result<Session> {
     let identity = parse_hash(&record.identity)
         .ok_or_else(|| anyhow!("identity {:?} is not an address hash", record.identity))?;
-    let destination = parse_hash(&record.destination).ok_or_else(|| {
-        anyhow!(
-            "session {:?} is not an address hash",
-            record.destination
-        )
-    })?;
+    let destination = parse_hash(&record.destination)
+        .ok_or_else(|| anyhow!("session {:?} is not an address hash", record.destination))?;
     WorkerBoxName::parse(&record.box_name)?;
-    let isolation = IsolationKind::from(record.isolation);
-    let key = WorkSessionKey::new(&identity, &destination, &record.thread, isolation);
+    let key = WorkSessionKey::new(&identity, &destination, &record.thread);
     if record.key != key.as_str() || record.box_name != key.box_name().as_str() {
         bail!(
-            "session {:?} with box {:?} does not match the key its user, session, thread and isolation give",
+            "session {:?} with box {:?} does not match the key its user, session and thread give",
             record.key,
             record.box_name
         );
@@ -357,7 +310,6 @@ fn session_from(record: WorkSessionRecord) -> Result<Session> {
         identity,
         destination,
         thread: record.thread,
-        isolation,
         created_at: record.created_at,
         last_used_at: record.last_used_at,
     })
@@ -395,10 +347,9 @@ mod tests {
         sessions: &mut WorkSessions,
         identity: &str,
         thread: &str,
-        isolation: IsolationKind,
         now: SystemTime,
     ) -> OpenedSession {
-        sessions.resume_or_fresh(&hash(identity), &hash(DESTINATION), thread, isolation, now)
+        sessions.resume_or_fresh(&hash(identity), &hash(DESTINATION), thread, now)
     }
 
     fn box_names(evicted: &[Evicted]) -> Vec<String> {
@@ -415,13 +366,13 @@ mod tests {
     }
 
     #[test]
-    fn the_same_tuple_and_isolation_resumes_one_session_across_a_save() {
+    fn the_same_tuple_resumes_one_session_across_a_save() {
         let (tmp, mut sessions) = empty("work-sessions-resume");
 
-        let first = open(&mut sessions, IDENTITY, "t1", IsolationKind::Box, at(0));
+        let first = open(&mut sessions, IDENTITY, "t1", at(0));
         sessions.save().unwrap();
         let mut reloaded = WorkSessions::load(&tmp.path, TTL).unwrap();
-        let second = open(&mut reloaded, IDENTITY, "t1", IsolationKind::Box, at(60));
+        let second = open(&mut reloaded, IDENTITY, "t1", at(60));
 
         assert_eq!(first.flag, SessionFlag::Fresh);
         assert_eq!(second.flag, SessionFlag::Resumed);
@@ -437,8 +388,8 @@ mod tests {
     fn a_new_thread_is_a_fresh_session() {
         let (_tmp, mut sessions) = empty("work-sessions-new-thread");
 
-        let first = open(&mut sessions, IDENTITY, "t1", IsolationKind::Box, at(0));
-        let second = open(&mut sessions, IDENTITY, "t2", IsolationKind::Box, at(1));
+        let first = open(&mut sessions, IDENTITY, "t1", at(0));
+        let second = open(&mut sessions, IDENTITY, "t2", at(1));
 
         assert_eq!(second.flag, SessionFlag::Fresh);
         assert_ne!(first.key, second.key);
@@ -446,29 +397,10 @@ mod tests {
     }
 
     #[test]
-    fn switching_isolation_opens_a_stable_session_of_its_own_and_switching_back_resumes() {
-        let (_tmp, mut sessions) = empty("work-sessions-isolation-switch");
-
-        let boxed = open(&mut sessions, IDENTITY, "t1", IsolationKind::Box, at(0));
-        let local = open(&mut sessions, IDENTITY, "t1", IsolationKind::Local, at(1));
-        let local_again = open(&mut sessions, IDENTITY, "t1", IsolationKind::Local, at(2));
-        let boxed_again = open(&mut sessions, IDENTITY, "t1", IsolationKind::Box, at(3));
-
-        assert_eq!(local.flag, SessionFlag::Fresh);
-        assert_ne!(local.key, boxed.key);
-        assert_ne!(local.key.box_name(), boxed.key.box_name());
-        assert_eq!(local_again.flag, SessionFlag::Resumed);
-        assert_eq!(local_again.key, local.key);
-        assert_eq!(boxed_again.flag, SessionFlag::Resumed);
-        assert_eq!(boxed_again.key, boxed.key);
-        assert_eq!(sessions.sessions.len(), 2);
-    }
-
-    #[test]
     fn sessions_idle_for_the_ttl_are_evicted_with_their_box_names() {
         let (_tmp, mut sessions) = empty("work-sessions-ttl");
-        let idle = open(&mut sessions, IDENTITY, "idle", IsolationKind::Box, at(0));
-        let busy = open(&mut sessions, IDENTITY, "busy", IsolationKind::Box, at(10));
+        let idle = open(&mut sessions, IDENTITY, "idle", at(0));
+        let busy = open(&mut sessions, IDENTITY, "busy", at(10));
         let ttl = TTL.as_secs();
 
         assert!(sessions.evict_expired(at(ttl - 1)).is_empty());
@@ -483,7 +415,7 @@ mod tests {
     fn a_configured_ttl_is_the_one_judged() {
         let tmp = TempDir::new("work-sessions-configured-ttl");
         let mut sessions = WorkSessions::load(&tmp.path, Duration::from_secs(60)).unwrap();
-        let opened = open(&mut sessions, IDENTITY, "t1", IsolationKind::Local, at(0));
+        let opened = open(&mut sessions, IDENTITY, "t1", at(0));
 
         let evicted = sessions.evict_expired(at(60));
 
@@ -493,8 +425,8 @@ mod tests {
     #[test]
     fn a_last_used_at_that_does_not_parse_is_expired_unless_touched() {
         let (_tmp, mut sessions) = empty("work-sessions-bad-stamp");
-        let broken = open(&mut sessions, IDENTITY, "broken", IsolationKind::Box, at(0));
-        let mended = open(&mut sessions, IDENTITY, "mended", IsolationKind::Box, at(0));
+        let broken = open(&mut sessions, IDENTITY, "broken", at(0));
+        let mended = open(&mut sessions, IDENTITY, "mended", at(0));
         for session in &mut sessions.sessions {
             session.last_used_at = "yesterday".to_string();
         }
@@ -511,8 +443,8 @@ mod tests {
     fn a_last_used_at_too_far_in_the_future_is_expired() {
         let (_tmp, mut sessions) = empty("work-sessions-future-stamp");
         let skew = LAST_USED_FUTURE_SKEW.as_secs();
-        let ahead = open(&mut sessions, IDENTITY, "ahead", IsolationKind::Box, at(0));
-        let near = open(&mut sessions, IDENTITY, "near", IsolationKind::Box, at(0));
+        let ahead = open(&mut sessions, IDENTITY, "ahead", at(0));
+        let near = open(&mut sessions, IDENTITY, "near", at(0));
         assert!(sessions.touch(&ahead.key, at(skew + 1)));
         assert!(sessions.touch(&near.key, at(skew)));
 
@@ -526,13 +458,8 @@ mod tests {
     #[test]
     fn touch_stamps_only_a_held_session() {
         let (_tmp, mut sessions) = empty("work-sessions-touch");
-        let opened = open(&mut sessions, IDENTITY, "t1", IsolationKind::Box, at(0));
-        let absent = WorkSessionKey::new(
-            &hash(IDENTITY),
-            &hash(DESTINATION),
-            "t1",
-            IsolationKind::Local,
-        );
+        let opened = open(&mut sessions, IDENTITY, "t1", at(0));
+        let absent = WorkSessionKey::new(&hash(IDENTITY), &hash(DESTINATION), "t2");
 
         assert!(sessions.touch(&opened.key, at(100)));
         assert!(!sessions.touch(&absent, at(100)));
@@ -546,32 +473,14 @@ mod tests {
         let (_tmp, mut sessions) = empty("work-sessions-bound");
         let mut keys = Vec::new();
         for n in 0..WORK_SESSION_MAX_PER_IDENTITY as u64 {
-            let opened = open(
-                &mut sessions,
-                IDENTITY,
-                &format!("t{n}"),
-                IsolationKind::Box,
-                at(n),
-            );
+            let opened = open(&mut sessions, IDENTITY, &format!("t{n}"), at(n));
             assert!(sessions.pending_removals().is_empty());
             keys.push(opened.key);
         }
-        open(
-            &mut sessions,
-            OTHER_IDENTITY,
-            "t0",
-            IsolationKind::Box,
-            at(0),
-        );
+        open(&mut sessions, OTHER_IDENTITY, "t0", at(0));
         assert!(sessions.touch(&keys[0], at(100)));
 
-        let extra = open(
-            &mut sessions,
-            IDENTITY,
-            "extra",
-            IsolationKind::Box,
-            at(101),
-        );
+        let extra = open(&mut sessions, IDENTITY, "extra", at(101));
 
         assert_eq!(extra.flag, SessionFlag::Fresh);
         assert_eq!(
@@ -596,26 +505,21 @@ mod tests {
     }
 
     #[test]
-    fn purging_an_identity_removes_all_its_sessions_and_returns_their_box_names_and_kinds() {
+    fn purging_an_identity_removes_all_its_sessions_and_returns_their_box_names() {
         let (_tmp, mut sessions) = empty("work-sessions-purge");
-        let boxed = open(&mut sessions, IDENTITY, "t1", IsolationKind::Box, at(0));
-        let local = open(&mut sessions, IDENTITY, "t1", IsolationKind::Local, at(1));
-        let other = open(
-            &mut sessions,
-            OTHER_IDENTITY,
-            "t1",
-            IsolationKind::Box,
-            at(2),
-        );
+        let first = open(&mut sessions, IDENTITY, "t1", at(0));
+        let second = open(&mut sessions, IDENTITY, "t2", at(1));
+        let other = open(&mut sessions, OTHER_IDENTITY, "t1", at(2));
 
         let evicted = sessions.purge_identity(&hash(IDENTITY));
 
         assert_eq!(
             box_names(&evicted),
-            [boxed.key.box_name().as_str(), local.key.box_name().as_str()]
+            [
+                first.key.box_name().as_str(),
+                second.key.box_name().as_str()
+            ]
         );
-        let kinds: Vec<IsolationKind> = evicted.iter().map(|gone| gone.isolation).collect();
-        assert_eq!(kinds, [IsolationKind::Box, IsolationKind::Local]);
         assert_eq!(sessions.sessions.len(), 1);
         assert_eq!(sessions.sessions[0].key, other.key);
         assert!(sessions.purge_identity(&hash(IDENTITY)).is_empty());
@@ -624,15 +528,9 @@ mod tests {
     #[test]
     fn an_identity_is_held_until_its_purged_sessions_are_removed() {
         let (_tmp, mut sessions) = empty("work-sessions-holds-identity");
-        let boxed = open(&mut sessions, IDENTITY, "t1", IsolationKind::Box, at(0));
-        let local = open(&mut sessions, IDENTITY, "t1", IsolationKind::Local, at(1));
-        open(
-            &mut sessions,
-            OTHER_IDENTITY,
-            "t1",
-            IsolationKind::Box,
-            at(2),
-        );
+        let first = open(&mut sessions, IDENTITY, "t1", at(0));
+        let second = open(&mut sessions, IDENTITY, "t2", at(1));
+        open(&mut sessions, OTHER_IDENTITY, "t1", at(2));
         assert!(sessions.holds_identity(&hash(IDENTITY)));
 
         sessions.purge_identity(&hash(IDENTITY));
@@ -641,9 +539,9 @@ mod tests {
             sessions.identities(),
             BTreeSet::from([hash(IDENTITY), hash(OTHER_IDENTITY)])
         );
-        sessions.removed(&boxed.key);
+        sessions.removed(&first.key);
         assert!(sessions.holds_identity(&hash(IDENTITY)));
-        sessions.removed(&local.key);
+        sessions.removed(&second.key);
 
         assert!(!sessions.holds_identity(&hash(IDENTITY)));
         assert!(sessions.holds_identity(&hash(OTHER_IDENTITY)));
@@ -656,46 +554,34 @@ mod tests {
     #[test]
     fn an_evicted_session_waits_for_removal_across_a_save_and_its_key_opens_fresh() {
         let (tmp, mut sessions) = empty("work-sessions-removing");
-        let boxed = open(&mut sessions, IDENTITY, "boxed", IsolationKind::Box, at(0));
-        let local = open(
-            &mut sessions,
-            IDENTITY,
-            "local",
-            IsolationKind::Local,
-            at(0),
-        );
+        let first = open(&mut sessions, IDENTITY, "first", at(0));
+        let second = open(&mut sessions, IDENTITY, "second", at(0));
         let evicted = sessions.evict_expired(at(TTL.as_secs()));
         sessions.save().unwrap();
 
         let mut reloaded = WorkSessions::load(&tmp.path, TTL).unwrap();
         let expected = vec![
             Evicted {
-                box_name: boxed.key.box_name(),
-                isolation: IsolationKind::Box,
-                key: boxed.key.clone(),
+                box_name: first.key.box_name(),
+                key: first.key.clone(),
             },
             Evicted {
-                box_name: local.key.box_name(),
-                isolation: IsolationKind::Local,
-                key: local.key.clone(),
+                box_name: second.key.box_name(),
+                key: second.key.clone(),
             },
         ];
         assert_eq!(evicted, expected);
         assert_eq!(reloaded.pending_removals(), expected);
-        assert_eq!(
-            expected[1].isolation_in(&tmp.path),
-            Isolation::Local(local.key.state_dir(&tmp.path))
-        );
 
-        assert!(!reloaded.holds(&boxed.key));
-        let reopened = open(&mut reloaded, IDENTITY, "boxed", IsolationKind::Box, at(1));
+        assert!(!reloaded.holds(&first.key));
+        let reopened = open(&mut reloaded, IDENTITY, "first", at(1));
         assert_eq!(reopened.flag, SessionFlag::Fresh);
-        assert!(reloaded.holds(&boxed.key));
-        assert!(!reloaded.holds(&local.key));
+        assert!(reloaded.holds(&first.key));
+        assert!(!reloaded.holds(&second.key));
         assert_eq!(reloaded.pending_removals().len(), 2);
 
-        reloaded.removed(&boxed.key);
-        reloaded.removed(&local.key);
+        reloaded.removed(&first.key);
+        reloaded.removed(&second.key);
         reloaded.save().unwrap();
         let written: serde_json::Value =
             serde_json::from_slice(&fs::read(work_sessions_path(&tmp.path)).unwrap()).unwrap();
@@ -706,15 +592,9 @@ mod tests {
     #[test]
     fn a_key_evicted_again_before_its_removal_is_pending_once() {
         let (tmp, mut sessions) = empty("work-sessions-removing-twice");
-        let first = open(&mut sessions, IDENTITY, "t1", IsolationKind::Box, at(0));
+        let first = open(&mut sessions, IDENTITY, "t1", at(0));
         sessions.evict_expired(at(TTL.as_secs()));
-        open(
-            &mut sessions,
-            IDENTITY,
-            "t1",
-            IsolationKind::Box,
-            at(TTL.as_secs()),
-        );
+        open(&mut sessions, IDENTITY, "t1", at(TTL.as_secs()));
         sessions.evict_expired(at(2 * TTL.as_secs()));
 
         assert_eq!(
@@ -734,7 +614,7 @@ mod tests {
     #[test]
     fn the_file_holds_the_documented_shape() {
         let (tmp, mut sessions) = empty("work-sessions-shape");
-        let opened = open(&mut sessions, IDENTITY, "t1", IsolationKind::Local, at(0));
+        let opened = open(&mut sessions, IDENTITY, "t1", at(0));
         sessions.save().unwrap();
 
         let path = tmp.path.join("mesh").join("work").join("sessions.json");
@@ -748,7 +628,6 @@ mod tests {
                     "identity": IDENTITY,
                     "destination": DESTINATION,
                     "thread": "t1",
-                    "isolation": "local",
                     "box_name": opened.key.box_name().as_str(),
                     "created_at": rfc3339_utc(at(0)),
                     "last_used_at": rfc3339_utc(at(0)),
@@ -757,33 +636,23 @@ mod tests {
         );
     }
 
-    fn record_object(key: &str, box_name: &str, isolation: &str) -> String {
+    fn record_object(key: &str, box_name: &str) -> String {
         format!(
-            r#"{{"key": "{key}", "identity": "{IDENTITY}", "destination": "{DESTINATION}", "thread": "t1", "isolation": "{isolation}", "box_name": "{box_name}", "created_at": "2024-01-01T00:00:00Z", "last_used_at": "2024-01-01T00:00:00Z"}}"#
+            r#"{{"key": "{key}", "identity": "{IDENTITY}", "destination": "{DESTINATION}", "thread": "t1", "box_name": "{box_name}", "created_at": "2024-01-01T00:00:00Z", "last_used_at": "2024-01-01T00:00:00Z"}}"#
         )
     }
 
-    fn record_json(key: &str, box_name: &str, isolation: &str) -> String {
-        let record = record_object(key, box_name, isolation);
+    fn record_json(key: &str, box_name: &str) -> String {
+        let record = record_object(key, box_name);
         format!(r#"{{"v": 1, "sessions": [{record}]}}"#)
     }
 
     #[test]
     fn an_unreadable_file_fails_closed_and_is_left_untouched() {
-        let key = WorkSessionKey::new(
-            &hash(IDENTITY),
-            &hash(DESTINATION),
-            "t1",
-            IsolationKind::Box,
-        );
+        let key = WorkSessionKey::new(&hash(IDENTITY), &hash(DESTINATION), "t1");
         let box_name = key.box_name();
-        let valid = record_object(key.as_str(), box_name.as_str(), "box");
-        let local_key = WorkSessionKey::new(
-            &hash(IDENTITY),
-            &hash(DESTINATION),
-            "t1",
-            IsolationKind::Local,
-        );
+        let valid = record_object(key.as_str(), box_name.as_str());
+        let other_key = WorkSessionKey::new(&hash(IDENTITY), &hash(DESTINATION), "t2");
         let cases = [
             ("corrupt", "{\"v\": 1, \"sessions\": [".to_string()),
             ("newer", r#"{"v": 2, "sessions": []}"#.to_string()),
@@ -792,21 +661,14 @@ mod tests {
                 "unknown field",
                 r#"{"v": 1, "sessions": [], "x": 1}"#.to_string(),
             ),
+            ("bad box name", record_json(key.as_str(), "coyote-box-0")),
             (
-                "unknown isolation",
-                record_json(key.as_str(), box_name.as_str(), "vm"),
+                "key of another thread",
+                record_json(other_key.as_str(), box_name.as_str()),
             ),
             (
-                "bad box name",
-                record_json(key.as_str(), "coyote-box-0", "box"),
-            ),
-            (
-                "key of the other isolation",
-                record_json(local_key.as_str(), box_name.as_str(), "box"),
-            ),
-            (
-                "box of the other isolation",
-                record_json(key.as_str(), local_key.box_name().as_str(), "box"),
+                "box of another thread",
+                record_json(key.as_str(), other_key.box_name().as_str()),
             ),
             (
                 "duplicate key",
@@ -820,7 +682,7 @@ mod tests {
                 "bad pending removal",
                 format!(
                     r#"{{"v": 1, "sessions": [], "removing": [{}]}}"#,
-                    record_object(key.as_str(), "coyote-box-0", "box")
+                    record_object(key.as_str(), "coyote-box-0")
                 ),
             ),
         ];
@@ -841,22 +703,13 @@ mod tests {
     #[test]
     fn a_valid_record_loads() {
         let tmp = TempDir::new("work-sessions-valid-record");
-        let key = WorkSessionKey::new(
-            &hash(IDENTITY),
-            &hash(DESTINATION),
-            "t1",
-            IsolationKind::Box,
-        );
+        let key = WorkSessionKey::new(&hash(IDENTITY), &hash(DESTINATION), "t1");
         let path = work_sessions_path(&tmp.path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(
-            &path,
-            record_json(key.as_str(), key.box_name().as_str(), "box"),
-        )
-        .unwrap();
+        fs::write(&path, record_json(key.as_str(), key.box_name().as_str())).unwrap();
 
         let mut sessions = WorkSessions::load(&tmp.path, TTL).unwrap();
-        let opened = open(&mut sessions, IDENTITY, "t1", IsolationKind::Box, at(0));
+        let opened = open(&mut sessions, IDENTITY, "t1", at(0));
 
         assert_eq!(opened.flag, SessionFlag::Resumed);
         assert_eq!(opened.key, key);

@@ -336,9 +336,6 @@ pub struct ProfileConfig {
     /// Globs, relative to the session dir, naming the files returned as artifacts.
     #[serde(default)]
     pub outputs: Vec<String>,
-    /// Whether the run is sandboxed; on unless the owner turns it off.
-    #[serde(default = "default_true")]
-    pub sandbox: bool,
     /// Whether a run interrupted by a worker restart is run again rather than failed.
     #[serde(default)]
     pub restartable: bool,
@@ -380,10 +377,6 @@ impl fmt::Display for ParamType {
             Self::Bool => "bool",
         })
     }
-}
-
-fn default_true() -> bool {
-    true
 }
 
 /// A `mesh.worker` setting out of bounds, naming the profile and param it sits in.
@@ -1221,19 +1214,17 @@ mod tests {
                 panic!("{label}: expected one example profile, got {worker:?}");
             };
             assert_eq!(profile.name, "review", "{label}");
-            assert!(profile.sandbox, "{label}");
             assert!(!profile.params.is_empty(), "{label}");
         }
     }
 
     #[test]
-    fn a_profile_is_sandboxed_and_not_restartable_by_default() {
+    fn a_profile_is_not_restartable_by_default() {
         let cfg: Config = serde_yaml::from_str(
             "mesh:\n  worker:\n    profiles:\n      - {name: echo, macro: [say hi]}\n",
         )
         .unwrap();
         let profile = &cfg.mesh.worker.profiles[0];
-        assert!(profile.sandbox);
         assert!(!profile.restartable);
         assert!(profile.params.is_empty());
         assert!(profile.outputs.is_empty());
@@ -1266,7 +1257,6 @@ mod tests {
             params: IndexMap::new(),
             run_timeout_secs: None,
             outputs: Vec::new(),
-            sandbox: true,
             restartable: false,
         }
     }

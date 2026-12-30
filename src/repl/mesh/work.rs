@@ -2,7 +2,7 @@ use super::*;
 use crate::mesh::is_control_or_invisible;
 use crate::mesh::trust::TRUST_TEXT_MAX_CHARS;
 use crate::mesh::work::fields::{ParamDescriptor, ParamType};
-use crate::mesh::work::grant::{BudgetOverrides, GrantWarning, ProfileScope, WorkGrant};
+use crate::mesh::work::grant::{BudgetOverrides, ProfileScope, WORK_GRANT_WARNING, WorkGrant};
 use crate::runs::paths::RunsPaths;
 use crate::worker::owner::{
     self, CardListing, GrantRow, ProfileRow, QueueView, UNLIMITED_GROUP_LIMIT,
@@ -19,7 +19,7 @@ const GRANTS_TABLE_HEADER: [&str; 7] = [
     "takes tasks",
 ];
 
-const PROFILES_TABLE_HEADER: [&str; 5] = ["profile", "sandboxed", "params", "default", "card"];
+const PROFILES_TABLE_HEADER: [&str; 4] = ["profile", "params", "default", "card"];
 
 const QUEUE_TABLE_HEADER: [&str; 5] = ["task", "from", "profile", "state", "run"];
 
@@ -63,8 +63,7 @@ pub(super) async fn work_grant(ctx: &RequestContext, rest: Option<&str>) -> Resu
     let grant = WorkGrant::new(scope, overrides, args.label, args.note, SystemTime::now());
     let user = runtime.namer().user(Some(&identity));
     let existed = store.work_grant(&identity).is_some();
-    let warning = owner::preview_warning(worker, &grant);
-    let disclosure = out_text_shown(&grant_disclosure(&warning, &grant, &user, existed));
+    let disclosure = out_text_shown(&grant_disclosure(&grant, &user, existed));
     let question = format!("Grant {user} work on this machine?");
     if !confirm_preview_or_flag(
         ctx.prompter.as_ref(),
@@ -78,20 +77,13 @@ pub(super) async fn work_grant(ctx: &RequestContext, rest: Option<&str>) -> Resu
     }
     let concurrency = grant.overrides.concurrency;
     let profiles = profiles_text(&grant.profiles);
-    let applied =
-        owner::apply_grant(&store, worker, &RunsPaths::resolve(), &identity, grant).await?;
+    let applied = owner::apply_grant(&store, &RunsPaths::resolve(), &identity, grant).await?;
     let lead = if existed {
         format!("Updated the work grant of {user}")
     } else {
         format!("Granted {user} work")
     };
     let mut text = format!("{lead}: their sessions may send this machine tasks under {profiles}.");
-    if !applied.warning.unsandboxed.is_empty() {
-        text.push_str(&format!(
-            " Their tasks under {} run with no sandbox.",
-            applied.warning.unsandboxed.join(", ")
-        ));
-    }
     if applied.group_limit_changed
         && let Some(concurrency) = concurrency
     {
@@ -132,23 +124,8 @@ fn check_private_text(flag: &str, text: Option<&str>) -> Result<()> {
 
 /// What a grant lets its holder do, shown before it is stored: the warning, every time,
 /// then the whole grant, since a re-grant replaces every stored limit the old one set.
-fn grant_disclosure(
-    warning: &GrantWarning,
-    grant: &WorkGrant,
-    user: &str,
-    existed: bool,
-) -> String {
-    let mut lines: Vec<String> = warning
-        .lines()
-        .iter()
-        .map(|line| line.to_string())
-        .collect();
-    if !warning.unsandboxed.is_empty() {
-        lines.push(format!(
-            "Covered profiles with sandbox: false: {}.",
-            warning.unsandboxed.join(", ")
-        ));
-    }
+fn grant_disclosure(grant: &WorkGrant, user: &str, existed: bool) -> String {
+    let mut lines = vec![WORK_GRANT_WARNING.to_string()];
     lines.push(format!(
         "The grant covers {} with {}.",
         profiles_text(&grant.profiles),
@@ -333,7 +310,6 @@ fn render_profiles(rows: &[ProfileRow]) -> NoticeText {
         };
         table.add_row([
             row.name.clone(),
-            yes_no(row.sandboxed).to_string(),
             params,
             if row.default { "default" } else { "" }.to_string(),
             card.to_string(),
@@ -349,10 +325,6 @@ fn render_profiles(rows: &[ProfileRow]) -> NoticeText {
         ],
         "\n",
     )
-}
-
-fn yes_no(yes: bool) -> &'static str {
-    if yes { "yes" } else { "no" }
 }
 
 fn param_text(param: &ParamDescriptor) -> String {
@@ -522,7 +494,7 @@ pub(super) fn work_footer(store: &TrustStore, worker_enabled: bool) -> Option<St
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mesh::work::grant::{UNSANDBOXED_PROFILE_WARNING, WORK_GRANT_WARNING, Why};
+    use crate::mesh::work::grant::Why;
     use crate::worker::owner::{QueueRow, RequesterLoad};
     use std::time::Duration;
 
@@ -575,19 +547,14 @@ mod tests {
     #[test]
     fn the_grant_disclosure_shows_the_warning_and_the_whole_new_grant() {
         let grant = held(Some("bea's laptop"), None, None).grant;
-        let warning = GrantWarning {
-            unsandboxed: vec!["shell".to_string()],
-        };
 
-        let fresh = grant_disclosure(&warning, &grant, "bea", false);
-        let again = grant_disclosure(&warning, &grant, "bea", true);
+        let fresh = grant_disclosure(&grant, "bea", false);
+        let again = grant_disclosure(&grant, "bea", true);
 
         assert_eq!(
             fresh,
             [
                 WORK_GRANT_WARNING,
-                UNSANDBOXED_PROFILE_WARNING,
-                "Covered profiles with sandbox: false: shell.",
                 "The grant covers coding, review with no limit on tasks at once, 2 queued.",
                 "Label: bea's laptop",
             ]
@@ -600,9 +567,6 @@ mod tests {
             )
         );
         let plain = grant_disclosure(
-            &GrantWarning {
-                unsandboxed: Vec::new(),
-            },
             &WorkGrant::new(
                 ProfileScope::All,
                 BudgetOverrides::default(),
@@ -621,10 +585,9 @@ mod tests {
         );
     }
 
-    fn profile(name: &str, sandboxed: bool, default: bool, card: CardListing) -> ProfileRow {
+    fn profile(name: &str, default: bool, card: CardListing) -> ProfileRow {
         ProfileRow {
             name: name.to_string(),
-            sandboxed,
             default,
             params: Some(vec![ParamDescriptor {
                 name: "repo".to_string(),
@@ -639,12 +602,12 @@ mod tests {
     }
 
     #[test]
-    fn the_profiles_listing_shows_sandboxing_params_the_default_and_the_card() {
-        let mut bare = profile("notes", true, false, CardListing::Absent);
+    fn the_profiles_listing_shows_params_the_default_and_the_card() {
+        let mut bare = profile("notes", false, CardListing::Absent);
         bare.params = None;
         let rows = [
-            profile("coding", true, true, CardListing::WithParams),
-            profile("shell", false, false, CardListing::NameOnly),
+            profile("coding", true, CardListing::WithParams),
+            profile("shell", false, CardListing::NameOnly),
             bare,
         ];
 
@@ -660,16 +623,16 @@ mod tests {
                 .to_string()
         };
         let coding = line_of("coding");
-        for cell in ["yes", "repo (str, required)", "default", "name and params"] {
+        for cell in ["repo (str, required)", "default", "name and params"] {
             assert!(coding.contains(cell), "{cell}: {coding}");
         }
         let shell = line_of("shell");
-        for cell in ["no", "name only"] {
+        for cell in ["repo (str, required)", "name only"] {
             assert!(shell.contains(cell), "{cell}: {shell}");
         }
         assert!(!shell.contains("default"), "{shell}");
         let notes = line_of("notes");
-        for cell in ["yes", "cannot be described", "not listed"] {
+        for cell in ["cannot be described", "not listed"] {
             assert!(notes.contains(cell), "{cell}: {notes}");
         }
         assert!(text.contains("3 profiles."), "{text}");

@@ -9,9 +9,9 @@ mod messaging;
 mod output;
 mod people;
 mod task;
-mod work;
 #[cfg(test)]
 mod test_support;
+mod work;
 
 pub(crate) use access::*;
 pub(crate) use config::*;
@@ -712,7 +712,7 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         usage: ".mesh work profiles",
         flags: &[],
         refused_flags: &[],
-        summary: "List the worker profiles: sandboxed or not, their params, the default and what the card shows",
+        summary: "List the worker profiles: their params, the default and what the card shows",
         note: Some(
             "The card column is what a session you granted work sees of each profile. Profiles change in mesh.worker.profiles in config.yaml.",
         ),
@@ -5504,7 +5504,9 @@ mod tests {
                     "--older-than" | "--for" => format!("{flag} 30m"),
                     "--note" | "--intro" | "--confirm" | "--peer" | "--prefix" | "--next"
                     | "--profiles" | "--label" => format!("{flag} x"),
-                    "--concurrency" | "--max-queued" | "--max-tokens-per-day"
+                    "--concurrency"
+                    | "--max-queued"
+                    | "--max-tokens-per-day"
                     | "--run-timeout-secs" => format!("{flag} 1"),
                     "--max-cost-usd-per-day" => format!("{flag} 1.5"),
                     _ => flag.to_string(),
@@ -7800,19 +7802,19 @@ mod tests {
             ),
             (
                 "work",
-                "3460a88b1ec85fef54cd4a25c26bd9503f24a8e9f221c220d6ee872eca28bc0d",
+                "b83fcfe36cd06e0824a59dea86296b9982ef7003c7ef8686d4416024e4803aaa",
             ),
             (
                 "work help",
-                "3460a88b1ec85fef54cd4a25c26bd9503f24a8e9f221c220d6ee872eca28bc0d",
+                "b83fcfe36cd06e0824a59dea86296b9982ef7003c7ef8686d4416024e4803aaa",
             ),
             (
                 "work --help",
-                "3460a88b1ec85fef54cd4a25c26bd9503f24a8e9f221c220d6ee872eca28bc0d",
+                "b83fcfe36cd06e0824a59dea86296b9982ef7003c7ef8686d4416024e4803aaa",
             ),
             (
                 "help work",
-                "3460a88b1ec85fef54cd4a25c26bd9503f24a8e9f221c220d6ee872eca28bc0d",
+                "b83fcfe36cd06e0824a59dea86296b9982ef7003c7ef8686d4416024e4803aaa",
             ),
             (
                 "task",
@@ -8004,7 +8006,7 @@ mod tests {
             ),
             (
                 "work profiles --help",
-                "b204c9886bbb539b9831e576dd265cc818d4208a102d3956f6cb7c6063ddc422",
+                "8d84f8d6cebd056afd7f2e0cc75a791023728b3532946e45811a9fb4f4004381",
             ),
             (
                 "work queue --help",
@@ -9598,16 +9600,14 @@ mod tests {
 
             mod work_verbs {
                 use super::*;
-                use crate::mesh::work::grant::{
-                    ProfileScope, UNSANDBOXED_PROFILE_WARNING, WORK_GRANT_WARNING,
-                };
+                use crate::mesh::work::grant::{ProfileScope, WORK_GRANT_WARNING};
                 use crate::mesh::work::queue::WorkQueue;
                 use crate::mesh::work::task::{TaskRecord, TaskState};
 
-                /// A worker that takes work under a sandboxed and an unsandboxed profile.
+                /// A worker that takes work under two profiles.
                 fn working_mesh() -> MeshConfig {
                     crate::config::Config::load_from_str(
-                        "mesh:\n  worker:\n    enabled: true\n    profiles:\n    - name: coding\n      macro: [\"Code {{r}}\"]\n      params:\n        r: {type: str}\n    - name: shell\n      sandbox: false\n      macro: [\"Run {{r}}\"]\n      params:\n        r: {type: str}\n",
+                        "mesh:\n  worker:\n    enabled: true\n    profiles:\n    - name: coding\n      macro: [\"Code {{r}}\"]\n      params:\n        r: {type: str}\n    - name: shell\n      macro: [\"Run {{r}}\"]\n      params:\n        r: {type: str}\n",
                     )
                     .unwrap()
                     .mesh
@@ -9684,7 +9684,7 @@ mod tests {
 
                 #[test]
                 #[serial]
-                fn a_self_grant_discloses_the_work_warning_and_the_unsandboxed_profile() {
+                fn a_self_grant_discloses_the_work_warning() {
                     let _guard = TestConfigDirGuard::new("repl-mesh-work-self-grant");
                     let _capture = capture::install();
                     let _script = prompt_script::install(&[true]);
@@ -9698,13 +9698,7 @@ mod tests {
                             .await
                             .unwrap();
 
-                        for line in [
-                            WORK_GRANT_WARNING,
-                            UNSANDBOXED_PROFILE_WARNING,
-                            "Covered profiles with sandbox: false: shell.",
-                        ] {
-                            assert!(out.contains(line), "{line}: {out}");
-                        }
+                        assert!(out.contains(WORK_GRANT_WARNING), "{out}");
                         assert_eq!(prompt_script::prompts_asked(), 1);
                         assert_eq!(
                             started.runtime.trust().work_grant(&own).unwrap().profiles,
@@ -9724,8 +9718,7 @@ mod tests {
                     run_async(async {
                         let (started, mut ctx, id) =
                             node_with_tia("repl-mesh-work-concurrency-zero").await;
-                        let daemon =
-                            crate::runs::engine::test_daemon::TestDaemon::start().await;
+                        let daemon = crate::runs::engine::test_daemon::TestDaemon::start().await;
                         let info = serde_json::json!({
                             "pid": std::process::id(),
                             "version": env!("CARGO_PKG_VERSION"),
@@ -34976,13 +34969,20 @@ mod tests {
                     disposition: Disposition,
                     fields: Option<Value>,
                 ) {
-                    fx.ctx.app.mesh.deliver_peer(PeerMessage::new(RawPeerMessage {
-                        source_identity: fx.stub.identity_hex(),
-                        source_destination: fx.stub.destination_hex(),
-                        disposition: Some(disposition),
-                        fields,
-                        ..raw_message(PeerKind::Reply, &format!("r-{disposition:?}"), Some(task_id))
-                    }));
+                    fx.ctx
+                        .app
+                        .mesh
+                        .deliver_peer(PeerMessage::new(RawPeerMessage {
+                            source_identity: fx.stub.identity_hex(),
+                            source_destination: fx.stub.destination_hex(),
+                            disposition: Some(disposition),
+                            fields,
+                            ..raw_message(
+                                PeerKind::Reply,
+                                &format!("r-{disposition:?}"),
+                                Some(task_id),
+                            )
+                        }));
                 }
 
                 fn task_ids(fx: &PeerFixture) -> Vec<String> {
@@ -35059,10 +35059,7 @@ mod tests {
                         assert_eq!(work["profile"], json!("coding"));
                         assert_eq!(work["params"], json!({"repo": "coyote", "depth": 3}));
                         let expires = work["expires_at_secs"].as_u64().unwrap();
-                        assert!(
-                            (before + 60..=before + 70).contains(&expires),
-                            "{expires}"
-                        );
+                        assert!((before + 60..=before + 70).contains(&expires), "{expires}");
                         let ids = task_ids(&fx);
                         assert_eq!(ids.len(), 1, "{ids:?}");
                         let id = ids[0].clone();
@@ -35078,7 +35075,9 @@ mod tests {
 
                         out_of(
                             &mut fx.ctx,
-                            &format!(".mesh task send {to} \"review it\" --param repo=coyote --yes"),
+                            &format!(
+                                ".mesh task send {to} \"review it\" --param repo=coyote --yes"
+                            ),
                         )
                         .await
                         .unwrap();
@@ -35184,7 +35183,8 @@ mod tests {
                     run_async(async {
                         let mut fx = PeerFixture::new("repl-mesh-task-refused").await;
                         let to = fx.stub.destination_hex();
-                        let line = format!(".mesh task send {to} \"fix it\" --param depth=deep --yes");
+                        let line =
+                            format!(".mesh task send {to} \"fix it\" --param depth=deep --yes");
                         let no_cap = format!(
                             "{}'s last status card does not list `work`, or no card from it is known, so it is not known to take tasks from you; nothing was sent. `.mesh people status {to}` fetches its card.",
                             with_hash(&fx.who(), &to)
@@ -35235,9 +35235,12 @@ mod tests {
                         );
                         assert!(fx.stub.seen().is_empty(), "{:?}", fx.stub.seen());
 
-                        out_of(&mut fx.ctx, &format!(".mesh task send {to} \"say hi\" --yes"))
-                            .await
-                            .unwrap();
+                        out_of(
+                            &mut fx.ctx,
+                            &format!(".mesh task send {to} \"say hi\" --yes"),
+                        )
+                        .await
+                        .unwrap();
                         let id = task_ids(&fx).remove(0);
                         reply_from_stub(&fx, &id, Disposition::Accepted, None);
                         out_of(&mut fx.ctx, &format!(".mesh task cancel {id} --yes"))
@@ -35262,18 +35265,17 @@ mod tests {
                         );
                         assert_eq!(fx.stub.seen().len(), 2);
 
-                        out_of(&mut fx.ctx, &format!(".mesh task send {to} \"ask me\" --yes"))
-                            .await
-                            .unwrap();
-                        let asked = task_ids(&fx)
-                            .into_iter()
-                            .find(|task| *task != id)
-                            .unwrap();
+                        out_of(
+                            &mut fx.ctx,
+                            &format!(".mesh task send {to} \"ask me\" --yes"),
+                        )
+                        .await
+                        .unwrap();
+                        let asked = task_ids(&fx).into_iter().find(|task| *task != id).unwrap();
                         reply_from_stub(&fx, &asked, Disposition::Escalated, None);
                         assert_eq!(state_of(&mut fx, &asked).await, "escalated");
                         assert_eq!(
-                            refusal(&mut fx.ctx, &format!(".mesh task cancel {asked} --yes"))
-                                .await,
+                            refusal(&mut fx.ctx, &format!(".mesh task cancel {asked} --yes")).await,
                             unheld(&asked)
                         );
                         assert_eq!(fx.stub.seen().len(), 3);
