@@ -201,7 +201,7 @@ impl ActionList {
     pub(crate) fn boxed_area(&self, within: Rect) -> Rect {
         let rows = match self.actions.len() {
             0 => 0,
-            actions => actions + self.rules() + 2,
+            actions => actions + self.rules(self.rules_drawn(within.height)) + 2,
         };
         let width = u16::try_from(u32::from(within.width) * 7 / 8).unwrap_or(within.width);
         let height = u16::try_from(rows).unwrap_or(u16::MAX).min(within.height);
@@ -222,19 +222,43 @@ impl ActionList {
             .filter(|&at| at > 0)
     }
 
+    /// The rules a box `height` rows tall, border included, has room for
+    /// beside every action. The box cannot scroll, so a short one drops its
+    /// group rules and then its danger rule rather than its last actions.
+    fn rules_drawn(&self, height: u16) -> Rules {
+        [Rules::All, Rules::Danger]
+            .into_iter()
+            .find(|&drawn| self.actions.len() + self.rules(drawn) + 2 <= usize::from(height))
+            .unwrap_or(Rules::None)
+    }
+
     /// Whether a boxed list draws a dashed rule above the action at `at`:
-    /// the first dangerous one or one starting a group, past the first row.
-    fn rule_above(&self, at: usize) -> bool {
-        at > 0 && (self.danger_rule_at() == Some(at) || self.actions[at].rule_above)
+    /// the first dangerous one or one starting a group, past the first row,
+    /// when `drawn` includes that kind of rule.
+    fn rule_above(&self, at: usize, drawn: Rules) -> bool {
+        let danger = self.danger_rule_at() == Some(at);
+        at > 0
+            && match drawn {
+                Rules::All => danger || self.actions[at].rule_above,
+                Rules::Danger => danger,
+                Rules::None => false,
+            }
     }
 
     /// How many dashed rules a boxed list draws, one per action that has
     /// a rule above it however many reasons it has.
-    fn rules(&self) -> usize {
+    fn rules(&self, drawn: Rules) -> usize {
         (0..self.actions.len())
-            .filter(|&at| self.rule_above(at))
+            .filter(|&at| self.rule_above(at, drawn))
             .count()
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rules {
+    All,
+    Danger,
+    None,
 }
 
 fn wrapped(action: &Action, width: u16) -> Vec<String> {
@@ -349,9 +373,10 @@ impl Widget for BoxedActionsView<'_> {
         let label_x = key_x + key_columns + BOX_GAP;
         let right = inner.right().saturating_sub(1);
         let room = right.saturating_sub(label_x);
+        let drawn = list.rules_drawn(area.height);
         let mut y = inner.y;
         for (at, action) in list.actions.iter().enumerate() {
-            if list.rule_above(at) && y < inner.bottom() {
+            if list.rule_above(at, drawn) && y < inner.bottom() {
                 let width = usize::from(inner.width.saturating_sub(2));
                 buf.set_stringn(
                     inner.x + 1,
@@ -645,6 +670,46 @@ mod tests {
         );
         assert_eq!(lines[3], rule, "{lines:#?}");
         assert!(lines[4].starts_with("│  D  remove  "), "{lines:#?}");
+    }
+
+    fn boxed_lines(actions: &ActionList, area: Rect) -> Vec<String> {
+        let mut buf = Buffer::empty(area);
+        BoxedActionsView {
+            actions,
+            title: "filesystem: actions",
+            theme: &Theme::fallback(true),
+        }
+        .render(area, &mut buf);
+        (area.y..area.bottom())
+            .map(|y| {
+                (area.x..area.right())
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_short_box_drops_its_group_rules_then_its_danger_rule_but_no_action() {
+        let mut actions = boxed();
+        actions.actions[1].rule_above = true;
+        assert_eq!(actions.boxed_area(Rect::new(0, 0, 48, 7)).height, 7);
+
+        let area = actions.boxed_area(Rect::new(0, 0, 48, 6));
+        assert_eq!(area.height, 6);
+        let rule = format!("│ {} │", DANGER_RULE.repeat(usize::from(area.width) - 4));
+        let lines = boxed_lines(&actions, area);
+        assert!(lines[1].starts_with("│▸ d  disable  "), "{lines:#?}");
+        assert!(lines[2].starts_with("│  a  sign in  "), "{lines:#?}");
+        assert_eq!(lines[3], rule, "{lines:#?}");
+        assert!(lines[4].starts_with("│  D  remove  "), "{lines:#?}");
+
+        let area = actions.boxed_area(Rect::new(0, 0, 48, 5));
+        assert_eq!(area.height, 5);
+        let lines = boxed_lines(&actions, area);
+        assert!(lines[1].starts_with("│▸ d  disable  "), "{lines:#?}");
+        assert!(lines[2].starts_with("│  a  sign in  "), "{lines:#?}");
+        assert!(lines[3].starts_with("│  D  remove  "), "{lines:#?}");
     }
 
     #[test]

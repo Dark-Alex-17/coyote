@@ -2164,6 +2164,48 @@ mod tests {
         }
     }
 
+    /// The keys of the menu on `row`, each asserted to show beside the start
+    /// of its label once the menu is open at 80x24.
+    fn keys_on_small_screen(view: MeshView, row: &RowKey) -> Vec<&'static str> {
+        let rows = menu_rows(&mut contacts(view.clone()), row);
+        let mut harness = on_contacts(80, 24, view);
+        fold_strangers(&mut harness);
+        select(state_of(&mut harness), row);
+        press(&mut harness, KeyCode::Char(' '));
+        assert!(state_of(&mut harness).menu);
+        let screen = harness.draw();
+        for (key, label, _) in &rows {
+            let start: String = label.chars().take(6).collect();
+            let shown = format!(" {key}  {start}");
+            assert!(
+                screen.lines().any(|line| line.contains(&shown)),
+                "{shown:?} is not on screen:\n{screen}"
+            );
+        }
+        keys_of(&rows)
+    }
+
+    #[test]
+    fn every_person_menu_key_shows_on_a_small_screen() {
+        let maki = user_key(Standing::Trusted, "Maki");
+        assert_eq!(
+            keys_on_small_screen(fixtures::view(), &maki),
+            ["n", "r", "i", "w", "e", "S", "v", "b", "F"]
+        );
+        assert_eq!(
+            keys_on_small_screen(fixtures::steer_view(), &maki),
+            ["n", "r", "i", "w", "e", "S", "s", "v", "b", "F"]
+        );
+    }
+
+    #[test]
+    fn every_session_menu_key_shows_on_a_small_screen() {
+        for name in ["docs-rewrite", "ephemeris", "review"] {
+            let keys = keys_on_small_screen(fixtures::steer_view(), &session_key(name));
+            assert!(!keys.is_empty(), "{name}");
+        }
+    }
+
     /// Each steering line, field and footer key of the person pane still
     /// shows on the smallest screen once the pane is given the screen, and
     /// the note is a scroll away.
