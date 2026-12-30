@@ -816,7 +816,9 @@ async fn run(
     if cli.acp_server {
         ctx.render_mode = RenderMode::Silent;
         ctx.ui = Arc::new(SilentSink);
-        return acp::run_acp_server(ctx, abort_signal).await;
+        let result = acp::run_acp_server(ctx, abort_signal).await;
+        hooks::drain_pending(EXIT_HOOK_DRAIN_TIMEOUT).await;
+        return result;
     }
 
     // Dispatch committed (headless directive or REPL): open the top-level
@@ -1458,6 +1460,29 @@ mod tests {
         let cli = Cli::try_parse_from(["coyote", "hi"]).unwrap();
 
         reject_unsplit_sandbox(&cli).unwrap();
+    }
+
+    /// `mesh.stopped` fires as a spawned hook task, so an exit path that
+    /// returns without draining can let the runtime shut down before the
+    /// hook's child process starts.
+    #[test]
+    fn the_acp_server_exit_path_drains_pending_hooks_before_returning() {
+        let main = include_str!("main.rs").replace("\r\n", "\n");
+        let main = &main[..main.find("\n#[cfg(test)]\nmod tests").unwrap()];
+        let start = main.find("\n    if cli.acp_server {\n").unwrap();
+        let branch = &main[start..];
+        let branch = &branch[..branch.find("\n    }\n").unwrap()];
+
+        let served = branch
+            .find("let result = acp::run_acp_server(")
+            .unwrap_or_else(|| panic!("the ACP branch keeps the server's result:\n{branch}"));
+        let drained = branch
+            .find("hooks::drain_pending(EXIT_HOOK_DRAIN_TIMEOUT).await;")
+            .unwrap_or_else(|| panic!("the ACP branch drains pending hooks:\n{branch}"));
+        let returned = branch
+            .find("return result;")
+            .unwrap_or_else(|| panic!("the ACP branch returns the server's result:\n{branch}"));
+        assert!(served < drained && drained < returned, "{branch}");
     }
 
     #[tokio::test(start_paused = true)]
