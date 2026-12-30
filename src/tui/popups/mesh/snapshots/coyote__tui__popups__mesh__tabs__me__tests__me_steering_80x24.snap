@@ -15,7 +15,7 @@ expression: harness.draw()
 "R│ Steering grants                                                           ││ "
 " │ • Maki · granted 2d ago · 6 per hour (your default)                       ││ "
 " │ ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄  │ "
-" │ s steering off   a autonomous on   c command                               │ "
+" │ s steering off   a autonomous on   l full log   c command                  │ "
 " └ ↑↓ scroll  Esc back to the list ───────────────────────────────────────────┘ "
 "                                                                                "
 "────────────────────────────────────────────────────────────────────────────────"

@@ -190,7 +190,6 @@ enum Tab {
     Downloaded,
     Shares,
     Me,
-    #[expect(dead_code, reason = "TASK-1897: the Me tab's l key constructs it")]
     Steers,
 }
 
@@ -415,14 +414,24 @@ impl State {
             PopupKey::Act('c') => self.first_command(cx).map_or(PopupOutcome::None, |line| {
                 PopupOutcome::ToComposer(command_line(&line))
             }),
-            PopupKey::Act(c) => match self.pick_view(c) {
-                Some(Pick::Tab(tab)) => self.show_tab(tab, cx),
-                Some(Pick::Filter(at)) => {
-                    self.show_filter(at, cx);
-                    PopupOutcome::None
+            PopupKey::Act(c) => {
+                let key = self.selected_key();
+                let shows = self
+                    .view
+                    .as_ref()
+                    .and_then(|data| (self.spec().shows)(&data.target(key.as_ref()), c));
+                if let Some(tab) = shows {
+                    return self.show_tab(tab, cx);
                 }
-                None => self.fire(c, cx),
-            },
+                match self.pick_view(c) {
+                    Some(Pick::Tab(tab)) => self.show_tab(tab, cx),
+                    Some(Pick::Filter(at)) => {
+                        self.show_filter(at, cx);
+                        PopupOutcome::None
+                    }
+                    None => self.fire(c, cx),
+                }
+            }
             key => self.list_key(key, cx),
         }
     }
@@ -519,7 +528,8 @@ impl State {
         let hints = if !on {
             OFF_HINTS
         } else if !pane_keys {
-            self.spec().hints
+            let key = self.selected_key();
+            (self.spec().row_hints)(&data.target(key.as_ref())).unwrap_or(self.spec().hints)
         } else if self
             .row_pane()
             .is_some_and(|pane| pane.focused_section().is_some())

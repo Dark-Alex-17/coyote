@@ -7,7 +7,7 @@ use super::super::tree::{self, MeRow, RowKey, Tone, Tree, printable};
 use super::super::view::{
     Activity, Card, EnvoyMemory, KeptOut, MeshView, Presence, SessionId, ThisSession, UserId,
 };
-use super::super::{MOVE, glyphs};
+use super::super::{MOVE, Tab, glyphs};
 use super::{Enter, MenuSpec, Rows, TabSpec};
 use crate::config::mesh_config::MeshBrief;
 use crate::config::{RequestContext, SteeringSource};
@@ -50,6 +50,7 @@ const ENVOY_FOOTER: &[&str] = &[
 ];
 const LEAVE_FOOTER: &[&str] = &["l leave the mesh…"]; // debris-exempt: the ellipsis is drawn
 const KEY_FOOTER: &[&str] = &["R new user ID…"]; // debris-exempt: the ellipsis is drawn
+const LOG_KEY: &str = "l full log";
 const THIS_SESSIONS_SETTING: &str = "this session's setting";
 const OPT_IN_KEY: &str = "mesh.steering.enabled in config.yaml (read-only here)";
 /// What `model_steering_hint_text` puts before its words, which the pane's
@@ -88,6 +89,8 @@ pub(super) static SPEC: TabSpec = TabSpec {
     actions,
     rows: Rows::Tree(rows),
     hints: HINTS,
+    row_hints,
+    shows,
     detail,
     on_enter,
     menu: Some(MenuSpec {
@@ -109,6 +112,34 @@ const HINTS: HintLadder = &[
         "Esc close",
     ],
     &["Tab next tab", "Enter open", "Space actions", "Esc close"],
+];
+
+const STEERING_HINTS: HintLadder = &[
+    &[
+        "Tab next tab",
+        MOVE,
+        "s steering on/off",
+        "a autonomous on/off",
+        "l log",
+        "Space actions",
+        "? keys",
+        "Esc close",
+    ],
+    &[
+        "Tab next tab",
+        "s steering on/off",
+        "a autonomous on/off",
+        "l log",
+        "Space actions",
+        "Esc close",
+    ],
+    &[
+        "Tab next tab",
+        "s steering on/off",
+        "a autonomous on/off",
+        "l log",
+        "Esc close",
+    ],
 ];
 
 static ACTIONS: &[ActionSpec] = &[
@@ -454,6 +485,15 @@ fn on_enter(target: &Target<'_>) -> Option<Enter> {
     }
 }
 
+/// `l` on Steering opens the full log.
+fn shows(target: &Target<'_>, key: char) -> Option<Tab> {
+    (key == 'l' && steering(target).is_ok()).then_some(Tab::Steers)
+}
+
+fn row_hints(target: &Target<'_>) -> Option<HintLadder<'static>> {
+    steering(target).is_ok().then_some(STEERING_HINTS)
+}
+
 fn rows(view: &MeshView, _now: SystemTime) -> Tree {
     let online = Tone::Presence(Presence::Online);
     let row = |key, text, tag| tree::leaf_row(RowKey::Me(key), Vec::new(), text, Tone::Name, tag);
@@ -766,23 +806,21 @@ fn steering_pane(view: &MeshView, now: SystemTime, tone: &dyn Fn(Tone) -> Style)
             line.spans.extend(value.spans);
             section.line(line)
         });
-    let mut settled: Vec<(String, Tone)> = steering
+    let mut settled: Vec<ListLine> = steering
         .settled
         .iter()
         .map(|review| {
             let (person, session) = session_names(view, &review.from, &review.user);
-            let line = format!(
-                "{} {} {session} ({person}): \"{}\"{BETWEEN}{}",
-                glyphs::BULLET,
+            ListLine::Item(format!(
+                "{} {session} ({person}): \"{}\"{BETWEEN}{}",
                 printable(&review.settled),
                 printable(&review.text),
                 age_text(now, review.settled_at)
-            );
-            (line, Tone::Text)
+            ))
         })
         .collect();
     if let Some(refusal) = &steering.settled_refusal {
-        settled.push((printable(refusal), Tone::Faded));
+        settled.push(ListLine::Note(printable(refusal)));
     }
     let lists = [
         ("Steering grants", grant_lines(view, now)),
@@ -831,17 +869,24 @@ fn switch_line(value: bool, source: &str, tone: &dyn Fn(Tone) -> Style) -> Line<
 /// The Steering pane's keys, each naming what it turns the setting to.
 fn steering_footer(switch_on: bool, autonomous: bool) -> &'static [&'static str] {
     match (switch_on, autonomous) {
-        (true, false) => &["s steering off", "a autonomous on", "c command"],
-        (true, true) => &["s steering off", "a autonomous off", "c command"],
-        (false, false) => &["s steering on", "a autonomous on", "c command"],
-        (false, true) => &["s steering on", "a autonomous off", "c command"],
+        (true, false) => &["s steering off", "a autonomous on", LOG_KEY, "c command"],
+        (true, true) => &["s steering off", "a autonomous off", LOG_KEY, "c command"],
+        (false, false) => &["s steering on", "a autonomous on", LOG_KEY, "c command"],
+        (false, true) => &["s steering on", "a autonomous off", LOG_KEY, "c command"],
     }
+}
+
+/// A row of one of the Steering pane's lists.
+enum ListLine {
+    Item(String),
+    /// Said in the list's place, as when its source could not be read.
+    Note(String),
 }
 
 /// Each list under a dashed rule with its heading, a blank row between them;
 /// an empty list is left out, and with it the rule when all are.
 fn steering_lists(
-    lists: [(&str, Vec<(String, Tone)>); 3],
+    lists: [(&str, Vec<ListLine>); 3],
     tone: &dyn Fn(Tone) -> Style,
 ) -> Option<Section> {
     let shown: Vec<_> = lists
@@ -857,15 +902,22 @@ fn steering_lists(
             section = section.line(Line::default());
         }
         section = section.line(Line::styled(heading.to_string(), tone(Tone::Attention)));
-        for (line, line_tone) in lines {
-            section = section.wrapped(Span::raw(""), line, tone(line_tone));
+        for line in lines {
+            section = match line {
+                ListLine::Item(text) => section.bulleted(
+                    Span::styled(glyphs::BULLET, tone(Tone::Kind)),
+                    text,
+                    tone(Tone::Text),
+                ),
+                ListLine::Note(text) => section.wrapped(Span::raw(""), text, tone(Tone::Faded)),
+            };
         }
     }
     Some(section)
 }
 
 /// The users holding a steering grant, by name, each with its age and bound.
-fn grant_lines(view: &MeshView, now: SystemTime) -> Vec<(String, Tone)> {
+fn grant_lines(view: &MeshView, now: SystemTime) -> Vec<ListLine> {
     let mut grants: Vec<(String, String)> = view
         .steering
         .grants
@@ -882,28 +934,23 @@ fn grant_lines(view: &MeshView, now: SystemTime) -> Vec<(String, Tone)> {
     grants.sort();
     grants
         .into_iter()
-        .map(|(name, detail)| {
-            let line = format!("{} {name}{BETWEEN}{detail}", glyphs::BULLET);
-            (line, Tone::Text)
-        })
+        .map(|(name, detail)| ListLine::Item(format!("{name}{BETWEEN}{detail}")))
         .collect()
 }
 
 /// The sessions the trust list keeps out of steering in every session of yours.
-fn kept_out_lines(view: &MeshView) -> Vec<(String, Tone)> {
+fn kept_out_lines(view: &MeshView) -> Vec<ListLine> {
     view.people
         .iter()
         .flat_map(|person| person.sessions.iter().map(move |session| (person, session)))
         .filter(|(_, session)| session.kept_out == Some(KeptOut::EverySession))
         .map(|(person, session)| {
-            let line = format!(
-                "{} {} ({}){BETWEEN}{}",
-                glyphs::BULLET,
+            ListLine::Item(format!(
+                "{} ({}){BETWEEN}{}",
                 printable(&session.name),
                 printable(&person.name),
                 printable(session.id.short())
-            );
-            (line, Tone::Text)
+            ))
         })
         .collect()
 }
@@ -1552,6 +1599,11 @@ mod tests {
                     assert_eq!(harness.app.composer_text(), ".mesh steering on", "{row:?}");
                     continue;
                 }
+                if row == MeRow::Steering && key == "l" {
+                    send(&mut harness, KeyCode::Char('l'));
+                    assert_eq!(state_of(&mut harness).tab, Tab::Steers);
+                    continue;
+                }
                 let spec = spec(key);
                 let view = fixtures::view();
                 let shown = me_key(row);
@@ -1768,6 +1820,56 @@ mod tests {
                 );
             }
             _ => panic!("yes does not leave the mesh"),
+        }
+    }
+
+    #[test]
+    fn l_on_steering_shows_the_full_log() {
+        let mut state = me(fixtures::steer_view());
+        select(&mut state, &me_key(MeRow::Steering));
+        state.on_key(PopupKey::Act('l'), &CX);
+        assert_eq!(state.tab, Tab::Steers);
+        assert!(state.modal.is_none());
+    }
+
+    /// The frame's foot names the Steering row's own keys, the action keys
+    /// kept on a small screen; the other rows keep the tab's hints.
+    #[test]
+    fn the_steering_row_hints_name_its_keys_and_the_other_rows_keep_enter() {
+        let foot = |screen: String| {
+            screen
+                .lines()
+                .find(|row| row.contains('└')) // debris-exempt: the drawn corner
+                .unwrap_or_default()
+                .to_string()
+        };
+        for (width, height, shown) in [
+            (
+                120,
+                36,
+                &["s steering on/off", "a autonomous on/off", "l log"][..],
+            ),
+            (
+                80,
+                24,
+                &[
+                    "s steering on/off",
+                    "a autonomous on/off",
+                    "l log",
+                    "Esc close",
+                ][..],
+            ),
+        ] {
+            let row = foot(me_on(width, height, fixtures::steer_view(), MeRow::Steering).draw());
+            for hint in shown {
+                assert!(row.contains(hint), "{width}x{height} {hint}: {row}");
+            }
+            assert!(!row.contains("Enter open"), "{row}");
+        }
+        for row in ROWS.into_iter().filter(|row| *row != MeRow::Steering) {
+            let shown = foot(me_on(120, 36, fixtures::steer_view(), row).draw());
+            assert!(shown.contains("Enter open"), "{row:?}: {shown}");
+            assert!(!shown.contains("l log"), "{row:?}: {shown}");
         }
     }
 
@@ -2000,6 +2102,7 @@ mod tests {
                 "Steering grants",
                 "s steering off",
                 "a autonomous on",
+                "l full log",
                 "c command",
             ] {
                 assert!(

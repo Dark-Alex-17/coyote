@@ -71,6 +71,9 @@ enum DetailLine {
     Line(Line<'static>),
     /// Text in one style, wrapped, each row led by the same span.
     Wrapped(Span<'static>, String, Style),
+    /// Text in one style, wrapped after a mark and a space, its later rows
+    /// indented to sit under the text.
+    Bulleted(Span<'static>, String, Style),
     /// A dashed rule across the pane.
     Rule,
 }
@@ -158,6 +161,17 @@ impl Section {
     ) -> Self {
         self.lines
             .push(DetailLine::Wrapped(lead, text.into(), style));
+        self
+    }
+
+    pub(crate) fn bulleted(
+        mut self,
+        mark: Span<'static>,
+        text: impl Into<String>,
+        style: Style,
+    ) -> Self {
+        self.lines
+            .push(DetailLine::Bulleted(mark, text.into(), style));
         self
     }
 
@@ -477,6 +491,22 @@ impl DetailPane {
                                 Line::from(vec![lead.clone(), Span::styled(piece, *style)])
                             }),
                     ),
+                    DetailLine::Bulleted(mark, text, style) => {
+                        let indent = mark.width() + 1;
+                        lines.extend(
+                            wrap(text, width.saturating_sub(indent))
+                                .into_iter()
+                                .enumerate()
+                                .map(|(row, piece)| {
+                                    let lead = if row == 0 {
+                                        vec![mark.clone(), Span::raw(" ")]
+                                    } else {
+                                        vec![Span::raw(" ".repeat(indent))]
+                                    };
+                                    Line::from([lead, vec![Span::styled(piece, *style)]].concat())
+                                }),
+                        );
+                    }
                     DetailLine::Rule => {
                         lines.push(Line::styled(DASHED_RULE.repeat(width), theme.separator));
                     }
@@ -888,6 +918,19 @@ mod tests {
         assert_eq!(
             lines(&mut pane, 7)[3..6],
             ["> the quick brown fox jumps", "> over the lazy dog", ""]
+        );
+    }
+
+    #[test]
+    fn bulleted_text_hangs_its_later_rows_under_the_text() {
+        let mut pane = DetailPane::new("note").section(Section::new("Said").bulleted(
+            Span::raw("•"),
+            "the quick brown fox jumps over the lazy dog",
+            Style::new(),
+        ));
+        assert_eq!(
+            lines(&mut pane, 7)[3..6],
+            ["• the quick brown fox jumps", "  over the lazy dog", ""]
         );
     }
 
