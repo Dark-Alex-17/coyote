@@ -2612,6 +2612,24 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
+    async fn mesh_completion_table_holds_the_peers_a_verb_argument_reaches_while_the_mesh_is_on() {
+        let _guard = HelperConfigDirGuard::new();
+        let fixture = seed_mesh_completion_fixture("rc-mesh-complete-table").await;
+        let table = fixture.ctx.mesh_completion_table();
+        for words in [&["access", "trust"][..], &["access", "trust", "user"]] {
+            let key: Vec<String> = words.iter().map(|word| word.to_string()).collect();
+            let mut args = words.to_vec();
+            args.push("");
+            let expected = fixture.ctx.mesh_completion(&args);
+            assert!(!expected.is_empty(), "{words:?} has rows to offer");
+            assert_eq!(table.get(&key), Some(&expected), "{words:?}");
+        }
+        fixture.stop().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
     async fn repl_complete_mesh_offers_nothing_after_a_retired_verb_while_the_mesh_is_on() {
         let _guard = HelperConfigDirGuard::new();
         let fixture = seed_mesh_completion_fixture("rc-mesh-complete-retired-verbs").await;

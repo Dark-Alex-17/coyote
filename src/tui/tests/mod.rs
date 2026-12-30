@@ -5948,7 +5948,8 @@ fn mid_turn_mesh_arguments_are_the_rows_the_context_offered() {
 }
 
 /// The peers the context listed when it was last in hand are offered
-/// while a turn has it, even for a peer heard since.
+/// while a turn has it, even for a peer heard since; the next sync
+/// brings that peer in.
 // The mesh test node it runs on is built for unix only.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5979,7 +5980,15 @@ async fn mid_turn_mesh_peer_rows_are_the_ones_last_listed() {
         Some(live.clone())
     );
     harness.app.begin_turn("hello", false);
-    assert_eq!(palette_for_line(&mut harness, line, None), Some(live));
+    assert_eq!(
+        palette_for_line(&mut harness, line, None),
+        Some(live.clone())
+    );
+
+    harness.app.sync_from_ctx(&mut ctx);
+    let refreshed = palette_for_line(&mut harness, line, Some(&ctx)).expect("Cal is a row");
+    assert_eq!(refreshed.rows.len(), live.rows.len() + 1);
+    assert_eq!(palette_for_line(&mut harness, line, None), Some(refreshed));
 
     assert!(ctx.app.mesh.stop().await.unwrap());
     started.relay_handle.abort();
