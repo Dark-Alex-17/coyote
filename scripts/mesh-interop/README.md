@@ -44,12 +44,13 @@ Last verified 2026-12-13 (row 1 refreshed 2026-12-30), with the Rust side at
 | `cargo test --all mesh::fuzz` | 20 passed |
 | `cargo test --all --no-fail-fast` | 12800 passed, 0 failed, 34 ignored in the unit binary; 1559 passed, 0 failed, 1 ignored across the integration binaries |
 
-The conformance slice counted 89 on 2026-12-13 and 86 since: TASK-1158 (c0cb8737e) removed
-`a_listing_does_not_ask_rnsd_when_another_interface_bypasses_it` and
-`two_sessions_of_one_user_dialing_a_transport_relay_directly_over_tcp`, TASK-1161
-(e90fc80c6) removed `a_rejoined_node_gets_back_the_paths_rnsd_holds_without_a_listing` and
-`a_second_listing_inside_the_refresh_gap_does_not_ask_rnsd_again`, and TASK-1720
-(06e4fd53e) added
+The conformance slice counted 89 on 2026-12-13 and 86 since: c0cb8737e (the mesh joins only
+through rnsd) removed `a_listing_does_not_ask_rnsd_when_another_interface_bypasses_it` and
+`two_sessions_of_one_user_dialing_a_transport_relay_directly_over_tcp`, e90fc80c6 (listings
+read rnsd's path table) removed
+`a_rejoined_node_gets_back_the_paths_rnsd_holds_without_a_listing` and
+`a_second_listing_inside_the_refresh_gap_does_not_ask_rnsd_again`, and 06e4fd53e (the steer
+interop vector) added
 `a_reference_proposal_is_escalated_and_the_model_s_answer_reaches_it_as_answered`. Row 1's
 97 is those 86 plus the 11 netns rows.
 
