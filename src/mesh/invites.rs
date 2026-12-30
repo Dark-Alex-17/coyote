@@ -26,6 +26,13 @@ pub(crate) const INVITE_LABEL_MAX_CHARS: usize = 80;
 
 const TOKEN_SHA256_HEX_LEN: usize = 64;
 
+/// How many leading hex characters of `token_sha256` make the id the invite list shows.
+const INVITE_ID_LEN: usize = 6;
+
+/// The shortest id prefix `cancel_by_label_or_id` takes, so a short stray word cancels
+/// nothing.
+const INVITE_ID_PREFIX_MIN: usize = 4;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum InviteScope {
@@ -149,6 +156,12 @@ impl InviteRecord {
     fn is_open(&self, now: SystemTime) -> bool {
         self.uses_left >= 1 && self.expires.time().is_some_and(|expires| now < expires)
     }
+
+    /// The short id the invite list shows. It names the hash, never the token, so showing
+    /// it gives nothing away.
+    pub(crate) fn id(&self) -> &str {
+        &self.token_sha256[..INVITE_ID_LEN]
+    }
 }
 
 /// The index of the open record whose hash is SHA-256 of `token`. Every record is
@@ -177,6 +190,29 @@ fn prune(records: &mut Vec<InviteRecord>, now: SystemTime) -> bool {
     records.len() < before
 }
 
+/// The indexes of the open records labelled exactly `word` or, when none is, of those
+/// whose hash starts with `word` taken as an id prefix of at least
+/// `INVITE_ID_PREFIX_MIN` hex characters.
+fn matching_open(records: &[InviteRecord], word: &str, now: SystemTime) -> Vec<usize> {
+    let open_where = |hit: &dyn Fn(&InviteRecord) -> bool| -> Vec<usize> {
+        records
+            .iter()
+            .enumerate()
+            .filter(|(_, record)| record.is_open(now) && hit(record))
+            .map(|(index, _)| index)
+            .collect()
+    };
+    let labelled = open_where(&|record| record.label.as_deref() == Some(word));
+    if !labelled.is_empty() {
+        return labelled;
+    }
+    let prefix = word.to_ascii_lowercase();
+    if prefix.len() < INVITE_ID_PREFIX_MIN || !prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Vec::new();
+    }
+    open_where(&|record| record.token_sha256.starts_with(&prefix))
+}
+
 pub(crate) struct NewInvite {
     pub scope: InviteScope,
     pub lifetime: Duration,
@@ -188,6 +224,14 @@ pub(crate) struct NewInvite {
 pub(crate) enum Redeemed<T> {
     NoOpenInvite,
     Spent(T),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LabelOrIdCancel {
+    Cancelled,
+    NoMatch,
+    /// More than one open invite matched, so none was cancelled; their ids.
+    Ambiguous(Vec<String>),
 }
 
 pub(crate) struct InviteStore {
@@ -258,6 +302,35 @@ impl InviteStore {
             Ok(found.is_some())
         })?;
         Ok(cancelled.unwrap_or(false))
+    }
+
+    /// Cancels the one open invite `word` names, by exact label first and then by id
+    /// prefix, for an invite whose code is gone. Neither is secret, unlike the token
+    /// `cancel` takes, so plain comparison is fine.
+    pub(crate) fn cancel_by_label_or_id(
+        &self,
+        word: &str,
+        now: SystemTime,
+    ) -> Result<LabelOrIdCancel> {
+        let outcome = self.file.with_locked_if_exists(|mut records| {
+            let outcome = match matching_open(&records, word, now).as_slice() {
+                [] => LabelOrIdCancel::NoMatch,
+                &[index] => {
+                    records.remove(index);
+                    LabelOrIdCancel::Cancelled
+                }
+                many => LabelOrIdCancel::Ambiguous(
+                    many.iter()
+                        .map(|&index| records[index].id().to_string())
+                        .collect(),
+                ),
+            };
+            if prune(&mut records, now) || outcome == LabelOrIdCancel::Cancelled {
+                self.file.write_all(&records)?;
+            }
+            Ok(outcome)
+        })?;
+        Ok(outcome.unwrap_or(LabelOrIdCancel::NoMatch))
     }
 
     /// Runs `act` on the open invite `token` matches and spends one of its uses, with the
@@ -599,6 +672,152 @@ mod tests {
     fn cancel_on_a_missing_file_touches_nothing() {
         let (store, tmp) = store("invites-cancel-missing");
         assert!(!store.cancel(&[3; TOKEN_LEN], t_epoch(1_000)).unwrap());
+        assert!(!tmp.path.join("mesh").exists());
+    }
+
+    fn planted(hash_head: &str, label: Option<&str>) -> InviteRecord {
+        InviteRecord {
+            token_sha256: format!("{hash_head}{}", "0".repeat(64 - hash_head.len())),
+            label: label.map(str::to_string),
+            ..record()
+        }
+    }
+
+    fn plant(tag: &str, records: &[InviteRecord]) -> (InviteStore, TempDir) {
+        let (store, tmp) = store(tag);
+        token_of(&store, invite(1, 600), t_epoch(1_000));
+        store.file.write_all(records).unwrap();
+        (store, tmp)
+    }
+
+    fn ids_on_disk(store: &InviteStore) -> Vec<String> {
+        on_disk(store)
+            .iter()
+            .map(|record| record.id().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn the_id_is_the_first_six_hex_of_the_hash() {
+        assert_eq!(planted("3fa9c1d2", None).id(), "3fa9c1");
+    }
+
+    #[test]
+    fn cancel_by_label_removes_the_one_open_invite_with_that_exact_label() {
+        let (store, _tmp) = plant(
+            "invites-cancel-label",
+            &[
+                planted("111111", Some("Sam's laptop")),
+                planted("222222", Some("Sam")),
+            ],
+        );
+
+        assert_eq!(
+            store.cancel_by_label_or_id("Sam", t_epoch(1_100)).unwrap(),
+            LabelOrIdCancel::Cancelled
+        );
+        assert_eq!(ids_on_disk(&store), ["111111"]);
+        assert_eq!(
+            store
+                .cancel_by_label_or_id("sam's laptop", t_epoch(1_100))
+                .unwrap(),
+            LabelOrIdCancel::NoMatch
+        );
+        assert_eq!(
+            store
+                .cancel_by_label_or_id("Sam's laptop", t_epoch(1_100))
+                .unwrap(),
+            LabelOrIdCancel::Cancelled
+        );
+        assert!(on_disk(&store).is_empty());
+    }
+
+    #[test]
+    fn an_exact_label_wins_over_an_id_prefix() {
+        let (store, _tmp) = plant(
+            "invites-cancel-label-first",
+            &[planted("cafe01", None), planted("123456", Some("cafe"))],
+        );
+
+        assert_eq!(
+            store.cancel_by_label_or_id("cafe", t_epoch(1_100)).unwrap(),
+            LabelOrIdCancel::Cancelled
+        );
+        assert_eq!(ids_on_disk(&store), ["cafe01"]);
+    }
+
+    #[test]
+    fn cancel_by_id_takes_a_prefix_of_four_or_more_hex_in_either_case() {
+        let (store, _tmp) = plant(
+            "invites-cancel-prefix",
+            &[planted("3fa9c1", None), planted("abcdef", None)],
+        );
+
+        for short in ["3fa", "3f", "zzzz", "3fa9c1x"] {
+            assert_eq!(
+                store.cancel_by_label_or_id(short, t_epoch(1_100)).unwrap(),
+                LabelOrIdCancel::NoMatch,
+                "{short}"
+            );
+        }
+        assert_eq!(
+            store.cancel_by_label_or_id("3FA9", t_epoch(1_100)).unwrap(),
+            LabelOrIdCancel::Cancelled
+        );
+        assert_eq!(
+            store
+                .cancel_by_label_or_id("abcdef", t_epoch(1_100))
+                .unwrap(),
+            LabelOrIdCancel::Cancelled
+        );
+        assert!(on_disk(&store).is_empty());
+    }
+
+    #[test]
+    fn a_label_or_prefix_matching_more_than_one_open_invite_cancels_none() {
+        let records = [
+            planted("abcd11", Some("Bob")),
+            planted("abcd22", Some("Bob")),
+            planted("ffff00", None),
+        ];
+        let (store, _tmp) = plant("invites-cancel-ambiguous", &records);
+        let before = fs::read_to_string(store.path()).unwrap();
+
+        for word in ["Bob", "abcd"] {
+            assert_eq!(
+                store.cancel_by_label_or_id(word, t_epoch(1_100)).unwrap(),
+                LabelOrIdCancel::Ambiguous(vec!["abcd11".to_string(), "abcd22".to_string()]),
+                "{word}"
+            );
+        }
+        assert_eq!(fs::read_to_string(store.path()).unwrap(), before);
+    }
+
+    #[test]
+    fn cancel_by_label_or_id_skips_expired_invites_and_prunes_them() {
+        let expired = InviteRecord {
+            expires: Rfc3339::at(t_epoch(1_050)),
+            ..planted("abcd11", Some("Bob"))
+        };
+        let (store, _tmp) = plant(
+            "invites-cancel-expired",
+            &[expired, planted("abcd22", Some("Bob"))],
+        );
+
+        assert_eq!(
+            store.cancel_by_label_or_id("Bob", t_epoch(1_100)).unwrap(),
+            LabelOrIdCancel::Cancelled
+        );
+        assert!(on_disk(&store).is_empty());
+    }
+
+    #[test]
+    fn cancel_by_label_or_id_on_a_missing_file_touches_nothing() {
+        let (store, tmp) = store("invites-cancel-label-missing");
+        assert_eq!(
+            store.cancel_by_label_or_id("Bob", t_epoch(1_000)).unwrap(),
+            LabelOrIdCancel::NoMatch
+        );
         assert!(!tmp.path.join("mesh").exists());
     }
 
