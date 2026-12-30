@@ -1,0 +1,28 @@
+---
+source: src/tui/popups/mesh/tabs/me.rs
+expression: harness.draw()
+---
+"> make the parser tests deterministic                                           "
+" ┌ Mesh ─────────────────────────────────────────── on the mesh as parser-fix ┐ "
+"I│  Inbox ●4   Requests ●3   Contacts   Files   Me                            │ "
+" │────────────────────────────────────────────────────────────────────────────│ "
+"P│ Steering                                                        1 waiting  │ "
+"•│────────────────────────────────────────────────────────────────────────────│ "
+"•│ Opt-in      On · mesh.steering.enabled in config.yaml (read-only here)    ┃│ "
+" │ Switch      On · this session's setting                                   ┃│ "
+" │ Autonomous  Off · config                                                  ││ "
+" │ ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄ ││ "
+"R│ Steering grants                                                           ││ "
+" │ • Maki · granted 2d ago · 6 per hour (your default)                       ││ "
+" │ ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄  │ "
+" │ s steering off   a autonomous on   l full log   c command                  │ "
+" └ ↑↓ scroll  Esc back to the list ───────────────────────────────────────────┘ "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"Alt+M = close mesh  ? = keys  Alt+A = notifications                             "
+"───────────────────────────────────────────────────────────────────── your turn "
+" Type a prompt or a .command; Enter sends                                       "
+"                                                                                "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"openai:test-model . no session . agents 0 . jobs 0                              "

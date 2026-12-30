@@ -1,20 +1,26 @@
 //! The Me tab: this session on the mesh, the card others see, the envoy that
-//! answers for it, the mesh settings config.yaml holds and the user ID.
+//! answers for it, its steering, the mesh settings config.yaml holds and the
+//! user ID.
 
 use super::super::actions::{ActionSpec, Target};
 use super::super::tree::{self, MeRow, RowKey, Tone, Tree, printable};
-use super::super::view::{Activity, Card, EnvoyMemory, MeshView, Presence, ThisSession};
-use super::super::{MOVE, glyphs};
+use super::super::view::{
+    Activity, Card, EnvoyMemory, KeptOut, MeshView, Presence, SessionId, ThisSession, UserId,
+};
+use super::super::{MOVE, Tab, glyphs};
 use super::{Enter, MenuSpec, Rows, TabSpec};
 use crate::config::mesh_config::MeshBrief;
+use crate::config::{RequestContext, SteeringSource};
 use crate::repl::mesh::{
     Consent, CoreOutcome, ForgetReach, ForgetScope, Verb, asked_text, brief_core, brief_mode_apply,
-    brief_note_core, confirmed, memory_forget_confirm, memory_forget_core, rotate_identity_confirm,
-    rotate_identity_core, show_config_core, status_objective_core,
+    brief_note_core, confirmed, memory_forget_confirm, memory_forget_core,
+    model_steering_hint_text, rotate_identity_confirm, rotate_identity_core, show_config_core,
+    status_objective_core, steering_autonomous_apply, steering_switch_apply,
 };
+use crate::tui::cells::age_text;
 use crate::tui::popups::kit::detail::{DetailPane, Section};
 use crate::tui::popups::kit::frame::HintLadder;
-use crate::tui::popups::run::CoreJob;
+use crate::tui::popups::run::{CoreJob, TypedJob};
 use anyhow::Result;
 #[cfg(not(test))]
 use chrono::Local;
@@ -27,6 +33,7 @@ const HEADER: &str = "This session";
 const ON_MESH: &str = "On the mesh";
 const CARD: &str = "Your status card";
 const ENVOY: &str = "Envoy";
+const STEERING: &str = "Steering";
 const SETTINGS: &str = "Settings";
 const KEY: &str = "User ID";
 const TITLE_MARK: &str = "◆"; // debris-exempt: the glyph is drawn
@@ -43,14 +50,33 @@ const ENVOY_FOOTER: &[&str] = &[
 ];
 const LEAVE_FOOTER: &[&str] = &["l leave the mesh…"]; // debris-exempt: the ellipsis is drawn
 const KEY_FOOTER: &[&str] = &["R new user ID…"]; // debris-exempt: the ellipsis is drawn
+const LOG_KEY: &str = "l full log";
+const THIS_SESSIONS_SETTING: &str = "this session's setting";
+const OPT_IN_KEY: &str = "mesh.steering.enabled in config.yaml (read-only here)";
+/// What `model_steering_hint_text` puts before its words, which the pane's
+/// own field name says instead.
+const MODEL_HINT_LABEL: &str = "model: ";
+const AUTONOMOUS_OFF_NOTE: &str =
+    "Autonomous turns off: a waiting steer goes to your model at its next turn.";
+const AUTONOMOUS_ON_NOTE: &str =
+    "Autonomous turns on: a waiting steer may start a turn on its own.";
+/// The REPL's words for a node that has not opted in to steering.
+const NOT_OPTED_IN_NOTE: &str =
+    "Steering is off on this Coyote: set mesh.steering.enabled: true in config.yaml.";
 /// Room for the longest setting's name, wider than a ruled pane's field names.
 const SETTING_NAME_COLUMNS: usize = 15;
+/// Room for `Autonomous` and `Your model` and two blanks before their values,
+/// narrow enough that the Opt-in row's source fits a two-pane popup at 120x36.
+const STEERING_NAME_COLUMNS: usize = 12;
 /// How `mesh_settings_rows` shows a setting config.yaml leaves unset.
 const UNSET: &str = "null";
 /// The config section that names the mesh service, shown as written.
 const SERVICE_KEY: &str = "mesh.rnsd";
 const NOT_CARD: &str = "Highlight your status card";
 const NOT_ENVOY: &str = "Highlight the envoy";
+const NOT_STEERING: &str = "Highlight steering";
+const ALREADY_ON: &str = "Steering is on in this session already";
+const ALREADY_OFF: &str = "Steering is off in this session already";
 const NOT_LEAVING: &str = "Highlight On the mesh or Settings";
 const NOT_KEY: &str = "Highlight your user ID";
 const NO_NOTE: &str = "There is no note to clear";
@@ -63,6 +89,8 @@ pub(super) static SPEC: TabSpec = TabSpec {
     actions,
     rows: Rows::Tree(rows),
     hints: HINTS,
+    row_hints,
+    shows,
     detail,
     on_enter,
     menu: Some(MenuSpec {
@@ -84,6 +112,34 @@ const HINTS: HintLadder = &[
         "Esc close",
     ],
     &["Tab next tab", "Enter open", "Space actions", "Esc close"],
+];
+
+const STEERING_HINTS: HintLadder = &[
+    &[
+        "Tab next tab",
+        MOVE,
+        "s steering on/off",
+        "a autonomous on/off",
+        "l log",
+        "Space actions",
+        "? keys",
+        "Esc close",
+    ],
+    &[
+        "Tab next tab",
+        "s steering on/off",
+        "a autonomous on/off",
+        "l log",
+        "Space actions",
+        "Esc close",
+    ],
+    &[
+        "Tab next tab",
+        "s steering on/off",
+        "a autonomous on/off",
+        "l log",
+        "Esc close",
+    ],
 ];
 
 static ACTIONS: &[ActionSpec] = &[
@@ -223,6 +279,62 @@ static ACTIONS: &[ActionSpec] = &[
         opens: None,
     },
     ActionSpec {
+        verb: Some(Verb::SteeringOn),
+        key: "s",
+        label: "Turn steering on in this session",
+        applies: |target, _| turns_switch(target, true),
+        command: |target| {
+            turns_switch(target, true).ok()?;
+            Some(".mesh steering on".to_string())
+        },
+        job: |_| None,
+        danger: false,
+        core_confirms: false,
+        call: |target| {
+            turns_switch(target, true).ok()?;
+            Some(on_context(steering_switch_apply, true))
+        },
+        opens: None,
+    },
+    ActionSpec {
+        verb: Some(Verb::SteeringOff),
+        key: "s",
+        label: "Turn steering off in this session",
+        applies: |target, _| turns_switch(target, false),
+        command: |target| {
+            turns_switch(target, false).ok()?;
+            Some(".mesh steering off".to_string())
+        },
+        job: |_| None,
+        danger: false,
+        core_confirms: false,
+        call: |target| {
+            turns_switch(target, false).ok()?;
+            Some(on_context(steering_switch_apply, false))
+        },
+        opens: None,
+    },
+    ActionSpec {
+        verb: Some(Verb::SteeringAutonomous),
+        key: "a",
+        label: "Turn autonomous turns on or off",
+        applies: |target, _| steering(target),
+        command: |target| {
+            steering(target).ok()?;
+            let next = !target.view.steering.session.autonomous;
+            Some(format!(".mesh steering autonomous {}", on_off(next)))
+        },
+        job: |_| None,
+        danger: false,
+        core_confirms: false,
+        call: |target| {
+            steering(target).ok()?;
+            let next = !target.view.steering.session.autonomous;
+            Some(on_context(steering_autonomous_apply, next))
+        },
+        opens: None,
+    },
+    ActionSpec {
         verb: Some(Verb::Off),
         key: "l",
         label: "Leave the mesh...",
@@ -305,6 +417,35 @@ fn envoy(target: &Target<'_>) -> Result<(), &'static str> {
     on_row(target, &[MeRow::Envoy], NOT_ENVOY)
 }
 
+fn steering(target: &Target<'_>) -> Result<(), &'static str> {
+    on_row(target, &[MeRow::Steering], NOT_STEERING)
+}
+
+/// The Steering row while this session's switch is not `on` already.
+fn turns_switch(target: &Target<'_>, on: bool) -> Result<(), &'static str> {
+    steering(target)?;
+    match (target.view.steering.session.switch_on, on) {
+        (true, true) => Err(ALREADY_ON),
+        (false, false) => Err(ALREADY_OFF),
+        _ => Ok(()),
+    }
+}
+
+/// Runs a steering setting's verb body on the context, which alone can save
+/// the setting with the session, and says what the verb says.
+fn on_context(apply: fn(&mut RequestContext, bool) -> Result<CoreOutcome>, on: bool) -> TypedJob {
+    Box::new(move |ctx| {
+        Box::pin(async move {
+            let outcome = apply(ctx, on)?;
+            Ok(outcome.text.render(ctx.command_prefix()))
+        })
+    })
+}
+
+fn on_off(on: bool) -> &'static str {
+    if on { "on" } else { "off" }
+}
+
 fn noted(target: &Target<'_>) -> Result<(), &'static str> {
     envoy(target)?;
     match target.view.me.envoy.note {
@@ -344,6 +485,15 @@ fn on_enter(target: &Target<'_>) -> Option<Enter> {
     }
 }
 
+/// `l` on Steering opens the full log.
+fn shows(target: &Target<'_>, key: char) -> Option<Tab> {
+    (key == 'l' && steering(target).is_ok()).then_some(Tab::Steers)
+}
+
+fn row_hints(target: &Target<'_>) -> Option<HintLadder<'static>> {
+    steering(target).is_ok().then_some(STEERING_HINTS)
+}
+
 fn rows(view: &MeshView, _now: SystemTime) -> Tree {
     let online = Tone::Presence(Presence::Online);
     let row = |key, text, tag| tree::leaf_row(RowKey::Me(key), Vec::new(), text, Tone::Name, tag);
@@ -361,9 +511,23 @@ fn rows(view: &MeshView, _now: SystemTime) -> Tree {
             ENVOY,
             vec![(view.me.envoy.brief_mode.to_string(), Tone::Faded)],
         ),
+        row(MeRow::Steering, STEERING, steering_tag(view)),
         row(MeRow::Settings, SETTINGS, Vec::new()),
         row(MeRow::Key, KEY, Vec::new()),
     ])
+}
+
+/// Whether this session's switch is on, then the steers open with the model.
+fn steering_tag(view: &MeshView) -> Vec<(String, Tone)> {
+    let switch = match view.steering.session.switch_on {
+        true => (on_off(true).to_string(), Tone::Presence(Presence::Online)),
+        false => (on_off(false).to_string(), Tone::Faded),
+    };
+    let mut tag = vec![switch];
+    if view.steering.open > 0 {
+        tag.push((format!("  {} waiting", view.steering.open), Tone::Delegated));
+    }
+    tag
 }
 
 fn detail(target: &Target<'_>, tone: &dyn Fn(Tone) -> Style) -> Option<DetailPane> {
@@ -376,6 +540,7 @@ fn detail(target: &Target<'_>, tone: &dyn Fn(Tone) -> Style) -> Option<DetailPan
         MeRow::OnMesh => on_mesh_pane(view, this, tone),
         MeRow::Card => card_pane(this, tone),
         MeRow::Envoy => envoy_pane(view, tone),
+        MeRow::Steering => steering_pane(view, target.now, tone),
         MeRow::Settings => settings_pane(view, tone),
         MeRow::Key => key_pane(this, tone),
     })
@@ -605,6 +770,203 @@ fn envoy_pane(view: &MeshView, tone: &dyn Fn(Tone) -> Style) -> DetailPane {
         .section(told)
 }
 
+/// This session's steering as `.mesh steering list` and `.mesh steering log`
+/// give it, each value beside where it comes from.
+fn steering_pane(view: &MeshView, now: SystemTime, tone: &dyn Fn(Tone) -> Style) -> DetailPane {
+    let steering = &view.steering;
+    let session = &steering.session;
+    let autonomous_source = match session.autonomous_source {
+        SteeringSource::Session => THIS_SESSIONS_SETTING,
+        SteeringSource::Config => "config",
+    };
+    let mut fields = vec![
+        ("Opt-in", switch_line(steering.enabled, OPT_IN_KEY, tone)),
+        (
+            "Switch",
+            switch_line(session.switch_on, THIS_SESSIONS_SETTING, tone),
+        ),
+        (
+            "Autonomous",
+            switch_line(session.autonomous, autonomous_source, tone),
+        ),
+    ];
+    if let Some(hint) =
+        model_steering_hint_text(session.model_can_steer, &printable(&session.model))
+    {
+        let hint = hint.strip_prefix(MODEL_HINT_LABEL).unwrap_or(&hint);
+        fields.push(("Your model", toned(hint, Tone::Name, None, tone)));
+    }
+    let fields = fields
+        .into_iter()
+        .fold(Section::new(""), |section, (name, value)| {
+            let name = Span::styled(format!("{name:<STEERING_NAME_COLUMNS$}"), tone(Tone::Faded));
+            section.hanging_line(name, value)
+        });
+    let mut settled: Vec<ListLine> = steering
+        .settled
+        .iter()
+        .map(|review| {
+            let (person, session) = session_names(view, &review.from, &review.user);
+            ListLine::Item(format!(
+                "{} {session} ({person}): \"{}\"{BETWEEN}{}",
+                printable(&review.settled),
+                printable(&review.text),
+                age_text(now, review.settled_at)
+            ))
+        })
+        .collect();
+    if let Some(refusal) = &steering.settled_refusal {
+        settled.push(ListLine::Note(printable(refusal)));
+    }
+    let lists = [
+        ("Steering grants", grant_lines(view, now)),
+        (
+            "Kept out of steering in every session of yours",
+            kept_out_lines(view),
+        ),
+        ("Steers settled in the last seven days", settled),
+    ];
+    let mut said = match session.autonomous {
+        true => AUTONOMOUS_ON_NOTE,
+        false => AUTONOMOUS_OFF_NOTE,
+    }
+    .to_string();
+    if !steering.enabled {
+        said = format!("{said} {NOT_OPTED_IN_NOTE}");
+    }
+    let waiting = match steering.open {
+        0 => String::new(),
+        open => format!("{open} waiting"),
+    };
+    let mut pane = pane(STEERING.to_string(), &waiting, tone)
+        .title_style(tone(Tone::Name))
+        .footer(steering_footer(session.switch_on, session.autonomous))
+        .section(fields);
+    if let Some(lists) = steering_lists(lists, tone) {
+        pane = pane.section(lists);
+    }
+    let said =
+        Section::new("")
+            .line(Line::default())
+            .wrapped(Span::raw("  "), said, tone(Tone::Faded));
+    pane.section(said)
+}
+
+/// `value` on or off, toned as other panes tone a setting that is on, with
+/// `source` after it.
+fn switch_line(value: bool, source: &str, tone: &dyn Fn(Tone) -> Style) -> Line<'static> {
+    let (shown, shown_tone) = match value {
+        true => ("On", Tone::Presence(Presence::Online)),
+        false => ("Off", Tone::Name),
+    };
+    toned(shown, shown_tone, Some(source.to_string()), tone)
+}
+
+/// The Steering pane's keys, each naming what it turns the setting to.
+fn steering_footer(switch_on: bool, autonomous: bool) -> &'static [&'static str] {
+    match (switch_on, autonomous) {
+        (true, false) => &["s steering off", "a autonomous on", LOG_KEY, "c command"],
+        (true, true) => &["s steering off", "a autonomous off", LOG_KEY, "c command"],
+        (false, false) => &["s steering on", "a autonomous on", LOG_KEY, "c command"],
+        (false, true) => &["s steering on", "a autonomous off", LOG_KEY, "c command"],
+    }
+}
+
+/// A row of one of the Steering pane's lists.
+enum ListLine {
+    Item(String),
+    /// Said in the list's place, as when its source could not be read.
+    Note(String),
+}
+
+/// Each list under a dashed rule with its heading, a blank row between them;
+/// an empty list is left out, and with it the rule when all are.
+fn steering_lists(
+    lists: [(&str, Vec<ListLine>); 3],
+    tone: &dyn Fn(Tone) -> Style,
+) -> Option<Section> {
+    let shown: Vec<_> = lists
+        .into_iter()
+        .filter(|(_, lines)| !lines.is_empty())
+        .collect();
+    if shown.is_empty() {
+        return None;
+    }
+    let mut section = Section::new("").rule();
+    for (at, (heading, lines)) in shown.into_iter().enumerate() {
+        if at > 0 {
+            section = section.line(Line::default());
+        }
+        section = section.line(Line::styled(heading.to_string(), tone(Tone::Attention)));
+        for line in lines {
+            section = match line {
+                ListLine::Item(text) => section.bulleted(
+                    Span::styled(glyphs::BULLET, tone(Tone::Text)),
+                    text,
+                    tone(Tone::Text),
+                ),
+                ListLine::Note(text) => section.wrapped(Span::raw(""), text, tone(Tone::Faded)),
+            };
+        }
+    }
+    Some(section)
+}
+
+/// The users holding a steering grant, by name, each with its age and bound.
+fn grant_lines(view: &MeshView, now: SystemTime) -> Vec<ListLine> {
+    let mut grants: Vec<(String, String)> = view
+        .steering
+        .grants
+        .iter()
+        .map(|(user, grant)| {
+            let detail = format!(
+                "granted {}{BETWEEN}{}",
+                age_text(now, grant.granted_at),
+                printable(&grant.bound_text)
+            );
+            (person_name(view, user), detail)
+        })
+        .collect();
+    grants.sort();
+    grants
+        .into_iter()
+        .map(|(name, detail)| ListLine::Item(format!("{name}{BETWEEN}{detail}")))
+        .collect()
+}
+
+/// The sessions the trust list keeps out of steering in every session of yours.
+fn kept_out_lines(view: &MeshView) -> Vec<ListLine> {
+    view.people
+        .iter()
+        .flat_map(|person| person.sessions.iter().map(move |session| (person, session)))
+        .filter(|(_, session)| session.kept_out == Some(KeptOut::EverySession))
+        .map(|(person, session)| {
+            ListLine::Item(format!(
+                "{} ({}){BETWEEN}{}",
+                printable(&session.name),
+                printable(&person.name),
+                printable(session.id.short())
+            ))
+        })
+        .collect()
+}
+
+fn person_name(view: &MeshView, user: &UserId) -> String {
+    view.people
+        .iter()
+        .find(|person| person.id == *user)
+        .map_or_else(|| printable(user.short()), |person| printable(&person.name))
+}
+
+/// The names of the person and the session a steer came from, or their short
+/// IDs while the view does not list that session.
+fn session_names(view: &MeshView, from: &SessionId, user: &UserId) -> (String, String) {
+    match view.session(from) {
+        Some((person, session)) => (printable(&person.name), printable(&session.name)),
+        None => (person_name(view, user), printable(from.short())),
+    }
+}
+
 /// The settings the pane reads from the rows `.mesh config show` lists,
 /// each beside the key that sets it.
 fn settings_pane(view: &MeshView, tone: &dyn Fn(Tone) -> Style) -> DetailPane {
@@ -783,10 +1145,11 @@ mod tests {
     use serial_test::serial;
     use std::path::PathBuf;
 
-    const ROWS: [MeRow; 5] = [
+    const ROWS: [MeRow; 6] = [
         MeRow::OnMesh,
         MeRow::Card,
         MeRow::Envoy,
+        MeRow::Steering,
         MeRow::Settings,
         MeRow::Key,
     ];
@@ -858,15 +1221,28 @@ mod tests {
         }
     }
 
-    /// The one row each action is for.
-    fn row_of(spec: &ActionSpec) -> MeRow {
-        let view = fixtures::view();
-        let rows: Vec<MeRow> = ROWS
+    /// The views the action tests run on: the fixture, and the fixture with
+    /// this session's steering switch on, so each of the two `s` actions has
+    /// a view it applies in.
+    fn views() -> [MeshView; 2] {
+        [
+            fixtures::view(),
+            fixtures::view_with(|view| view.steering.session.switch_on = true),
+        ]
+    }
+
+    /// The one row each action is for, and the first of `views` it applies
+    /// in there.
+    fn row_of(spec: &ActionSpec) -> (MeRow, MeshView) {
+        views()
             .into_iter()
-            .filter(|row| (spec.applies)(&target(&view, &me_key(*row)), &CX).is_ok())
-            .collect();
-        assert!(!rows.is_empty(), "{} applies to no row", spec.key);
-        rows[0]
+            .find_map(|view| {
+                let row = ROWS
+                    .into_iter()
+                    .find(|row| (spec.applies)(&target(&view, &me_key(*row)), &CX).is_ok())?;
+                Some((row, view))
+            })
+            .unwrap_or_else(|| panic!("{} applies to no row", spec.key))
     }
 
     fn core_of(outcome: PopupOutcome) -> PopupJob {
@@ -921,7 +1297,7 @@ mod tests {
     }
 
     #[test]
-    fn the_tree_is_five_leaves_the_first_counting_who_is_online_the_envoy_naming_its_mode() {
+    fn the_tree_is_six_leaves_the_first_counting_who_is_online_the_envoy_naming_its_mode() {
         let view = fixtures::view();
         let state = me(view.clone());
         let shown: Vec<RowKey> = state
@@ -945,6 +1321,23 @@ mod tests {
         }
         let screen = on_me(120, 36, view).draw();
         assert!(screen.contains(HEADER), "{screen}");
+    }
+
+    /// The Steering row says whether this session's switch is on, then how
+    /// many steers are open with the model, only when some are.
+    #[test]
+    fn the_steering_row_names_the_switch_and_counts_the_open_steers() {
+        let state = me(fixtures::steer_view());
+        assert_eq!(tag(&state, MeRow::Steering), "on  1 waiting");
+        let at = state.tree.position(&me_key(MeRow::Steering)).unwrap();
+        let waiting = &state.tree.row(at).tag[1];
+        assert_eq!(waiting.1, Tone::Delegated);
+
+        let mut quiet = fixtures::steer_view();
+        quiet.steering.open = 0;
+        quiet.steering.session.switch_on = false;
+        assert_eq!(tag(&me(quiet), MeRow::Steering), "off");
+        assert_eq!(tag(&me(fixtures::view()), MeRow::Steering), "off");
     }
 
     /// The whole terminal as a grid of colour tokens, drawn in the theme
@@ -979,19 +1372,43 @@ mod tests {
         });
     }
 
+    /// `view` with this session's steering switched on and a steer open with
+    /// the model, as the Me list stands beside every pane.
+    fn steering_on(mut view: MeshView) -> MeshView {
+        view.steering.session.switch_on = true;
+        view.steering.open = 1;
+        view
+    }
+
     #[test]
     fn the_status_card_snapshots() {
-        snapshot("me_card", &fixtures::view(), MeRow::Card);
+        snapshot("me_card", &steering_on(fixtures::view()), MeRow::Card);
     }
 
     #[test]
     fn the_envoy_snapshots() {
-        snapshot("me_envoy", &fixtures::view(), MeRow::Envoy);
+        snapshot("me_envoy", &steering_on(fixtures::view()), MeRow::Envoy);
     }
 
     #[test]
     fn the_settings_snapshot() {
-        snapshot("me_settings", &configured_view(), MeRow::Settings);
+        snapshot(
+            "me_settings",
+            &steering_on(configured_view()),
+            MeRow::Settings,
+        );
+    }
+
+    #[test]
+    fn the_steering_snapshots() {
+        let view = fixtures::steer_view();
+        snapshot("me_steering", &view, MeRow::Steering);
+        insta::with_settings!({ snapshot_path => "../snapshots" }, {
+            insta::assert_snapshot!(
+                "me_steering_160x48",
+                me_on(160, 48, view, MeRow::Steering).draw()
+            );
+        });
     }
 
     /// Each key the Me hints name, pressed on the status card.
@@ -1057,7 +1474,7 @@ mod tests {
             let row = actions()
                 .iter()
                 .find(|spec| spec.key == chord)
-                .map_or(MeRow::Card, row_of);
+                .map_or(MeRow::Card, |spec| row_of(spec).0);
             let leaf = me_key(row);
             let mut harness = me_on(120, 36, fixtures::view(), row);
             let plain = KeyModifiers::NONE;
@@ -1131,7 +1548,7 @@ mod tests {
                     assert_eq!(state.pane(), PopupPane::List, "{chord}");
                     assert_eq!(highlighted.as_ref(), Some(&leaf), "{chord}");
                 }
-                "o" | "O" | "m" | "N" | "X" | "F" | "R" => assert!(runs, "{chord}"),
+                "o" | "O" | "m" | "N" | "X" | "F" | "R" | "s" | "a" => assert!(runs, "{chord}"),
                 "v" | "1-9" => {
                     assert!(command.is_none(), "{chord}");
                     assert_eq!(state.tab, Tab::Me, "{chord}");
@@ -1157,6 +1574,7 @@ mod tests {
             (MeRow::OnMesh, LEAVE_FOOTER),
             (MeRow::Card, CARD_FOOTER),
             (MeRow::Envoy, ENVOY_FOOTER),
+            (MeRow::Steering, steering_footer(false, false)),
             (MeRow::Settings, LEAVE_FOOTER),
             (MeRow::Key, KEY_FOOTER),
         ];
@@ -1169,6 +1587,17 @@ mod tests {
                 if key == "Space" {
                     send(&mut harness, KeyCode::Char(' '));
                     assert!(state_of(&mut harness).menu, "{row:?}");
+                    continue;
+                }
+                if key == "c" {
+                    send(&mut harness, KeyCode::Char('c'));
+                    assert_eq!(harness.app.top_popup(), None, "{row:?}");
+                    assert_eq!(harness.app.composer_text(), ".mesh steering on", "{row:?}");
+                    continue;
+                }
+                if row == MeRow::Steering && key == "l" {
+                    send(&mut harness, KeyCode::Char('l'));
+                    assert_eq!(state_of(&mut harness).tab, Tab::Steers);
                     continue;
                 }
                 let spec = spec(key);
@@ -1210,8 +1639,9 @@ mod tests {
     #[test]
     fn every_me_action_key_does_what_it_says() {
         for spec in actions() {
-            let row = me_key(row_of(spec));
-            let mut state = me(fixtures::view());
+            let (row, view) = row_of(spec);
+            let row = me_key(row);
+            let mut state = me(view);
             select(&mut state, &row);
             let outcome = state.on_key(PopupKey::Act(spec.key.chars().next().unwrap()), &CX);
             match spec.key {
@@ -1219,9 +1649,13 @@ mod tests {
                     assert!(matches!(outcome, PopupOutcome::None));
                     assert!(state.modal.is_some(), "l asks nothing first");
                 }
-                "m" => {
-                    assert!(matches!(outcome, PopupOutcome::Run(PopupJob::Call(_))));
-                    assert!(state.modal.is_none());
+                "m" | "s" | "a" => {
+                    assert!(
+                        matches!(outcome, PopupOutcome::Run(PopupJob::Call(_))),
+                        "{}",
+                        spec.key
+                    );
+                    assert!(state.modal.is_none(), "{}", spec.key);
                 }
                 key => {
                     core_of(outcome);
@@ -1317,6 +1751,13 @@ mod tests {
                 assert_eq!((spec.command)(&target(&view, &key)), None, "{c} {row:?}");
                 assert!((spec.job)(&target(&view, &key)).is_none(), "{c} {row:?}");
                 assert!((spec.call)(&target(&view, &key)).is_none(), "{c} {row:?}");
+                // The row takes the other action under the same key instead.
+                let shadowed = actions().iter().any(|other| {
+                    other.key == spec.key && (other.applies)(&target(&view, &key), &CX).is_ok()
+                });
+                if shadowed {
+                    continue;
+                }
                 let mut state = me(view);
                 select(&mut state, &key);
                 assert!(matches!(
@@ -1378,6 +1819,56 @@ mod tests {
         }
     }
 
+    #[test]
+    fn l_on_steering_shows_the_full_log() {
+        let mut state = me(fixtures::steer_view());
+        select(&mut state, &me_key(MeRow::Steering));
+        state.on_key(PopupKey::Act('l'), &CX);
+        assert_eq!(state.tab, Tab::Steers);
+        assert!(state.modal.is_none());
+    }
+
+    /// The frame's foot names the Steering row's own keys, the action keys
+    /// kept on a small screen; the other rows keep the tab's hints.
+    #[test]
+    fn the_steering_row_hints_name_its_keys_and_the_other_rows_keep_enter() {
+        let foot = |screen: String| {
+            screen
+                .lines()
+                .find(|row| row.contains('└')) // debris-exempt: the drawn corner
+                .unwrap_or_default()
+                .to_string()
+        };
+        for (width, height, shown) in [
+            (
+                120,
+                36,
+                &["s steering on/off", "a autonomous on/off", "l log"][..],
+            ),
+            (
+                80,
+                24,
+                &[
+                    "s steering on/off",
+                    "a autonomous on/off",
+                    "l log",
+                    "Esc close",
+                ][..],
+            ),
+        ] {
+            let row = foot(me_on(width, height, fixtures::steer_view(), MeRow::Steering).draw());
+            for hint in shown {
+                assert!(row.contains(hint), "{width}x{height} {hint}: {row}");
+            }
+            assert!(!row.contains("Enter open"), "{row}");
+        }
+        for row in ROWS.into_iter().filter(|row| *row != MeRow::Steering) {
+            let shown = foot(me_on(120, 36, fixtures::steer_view(), row).draw());
+            assert!(shown.contains("Enter open"), "{row:?}: {shown}");
+            assert!(!shown.contains("l log"), "{row:?}: {shown}");
+        }
+    }
+
     /// Enter on the envoy and the settings runs the core that shows them
     /// and gives the pane the keys; on the other rows it only gives the keys.
     #[test]
@@ -1398,9 +1889,9 @@ mod tests {
     /// Each command line is the usage of a `.mesh` verb.
     #[test]
     fn each_command_is_spelled_as_its_verbs_usage() {
-        let view = fixtures::view();
         for spec in actions() {
-            let row = me_key(row_of(spec));
+            let (row, view) = row_of(spec);
+            let row = me_key(row);
             let line = (spec.command)(&target(&view, &row)).expect("each action names its command");
             let verb = COMMANDS
                 .iter()
@@ -1577,6 +2068,324 @@ mod tests {
             assert!(!screen.contains('\u{1b}'), "{row:?}: {screen:?}");
             assert!(!screen.contains('\u{9b}'), "{row:?}: {screen:?}");
             assert!(!screen.contains('\u{7}'), "{row:?}: {screen:?}");
+        }
+    }
+
+    /// The Steering pane at `width` by `height`; the narrow layout shows only
+    /// the list until Enter opens the pane.
+    fn steering_screen(width: u16, height: u16, view: MeshView) -> String {
+        let mut harness = me_on(width, height, view, MeRow::Steering);
+        if width == 80 {
+            send(&mut harness, KeyCode::Enter);
+        }
+        harness.draw()
+    }
+
+    /// The screen's row naming `field`, for the value beside it.
+    fn field_row<'a>(screen: &'a str, field: &str) -> &'a str {
+        screen
+            .lines()
+            .find(|line| line.contains(&format!("{field} ")))
+            .unwrap_or_else(|| panic!("no {field} row:\n{screen}"))
+    }
+
+    /// The value beside `field`, the rows it wraps to joined into one line.
+    fn field_value(screen: &str, field: &str) -> String {
+        let rows: Vec<&str> = screen.lines().collect();
+        let named = format!("{field} ");
+        let at = rows
+            .iter()
+            .position(|row| row.contains(&named))
+            .unwrap_or_else(|| panic!("no {field} row:\n{screen}"));
+        let column = rows[at][..rows[at].find(&named).unwrap()].chars().count();
+        let is_border =
+            |c: char| c == '"' || c.is_whitespace() || ('\u{2500}'..='\u{257f}').contains(&c);
+        let mut pieces = Vec::new();
+        for (index, row) in rows[at..].iter().enumerate() {
+            let name: String = row
+                .chars()
+                .skip(column)
+                .take(STEERING_NAME_COLUMNS)
+                .collect();
+            let value: String = row.chars().skip(column + STEERING_NAME_COLUMNS).collect();
+            let value = value.trim_end_matches(is_border).trim_start();
+            if index > 0 && (!name.trim().is_empty() || value.is_empty()) {
+                break;
+            }
+            pieces.push(value.to_string());
+        }
+        pieces.join(" ")
+    }
+
+    #[test]
+    fn the_steering_pane_keeps_its_fields_note_and_keys_at_every_size() {
+        for (width, height) in [(120, 36), (80, 24), (160, 48)] {
+            let screen = steering_screen(width, height, fixtures::steer_view());
+            for shown in [
+                "1 waiting",
+                "Steering grants",
+                "s steering off",
+                "a autonomous on",
+                "l full log",
+                "c command",
+            ] {
+                assert!(
+                    screen.contains(shown),
+                    "{width}x{height} {shown}:\n{screen}"
+                );
+            }
+            for (field, value) in [
+                (
+                    "Opt-in",
+                    format!("On{BETWEEN}mesh.steering.enabled in config.yaml (read-only here)"),
+                ),
+                ("Switch", format!("On{BETWEEN}this session's setting")),
+                ("Autonomous", format!("Off{BETWEEN}config")),
+            ] {
+                let shown = field_value(&screen, field);
+                assert_eq!(shown, value, "{width}x{height}:\n{screen}");
+            }
+        }
+        for (width, height) in [(120, 36), (160, 48)] {
+            let screen = steering_screen(width, height, fixtures::steer_view());
+            assert!(
+                screen.contains("Autonomous turns off:"),
+                "{width}x{height}:\n{screen}"
+            );
+        }
+        let mut narrow = me_on(80, 24, fixtures::steer_view(), MeRow::Steering);
+        send(&mut narrow, KeyCode::Enter);
+        let first = narrow.draw();
+        assert!(!first.contains("Autonomous turns off:"), "{first}");
+        let mut scrolled = first;
+        for _ in 0..5 {
+            if scrolled.contains("Autonomous turns off:") {
+                break;
+            }
+            send(&mut narrow, KeyCode::PageDown);
+            scrolled = narrow.draw();
+        }
+        for shown in ["Autonomous turns off:", "s steering off", "c command"] {
+            assert!(scrolled.contains(shown), "{shown}:\n{scrolled}");
+        }
+        let wide = steering_screen(120, 36, fixtures::steer_view());
+        let bullet = glyphs::BULLET;
+        for shown in [
+            "Steering grants".to_string(),
+            format!("{bullet} Maki{BETWEEN}granted 2d ago{BETWEEN}6 per hour (your default)"),
+            "Kept out of steering in every session of yours".to_string(),
+            format!("{bullet} review (Maki){BETWEEN}"),
+            "Steers settled in the last seven days".to_string(),
+            format!("{bullet} answered by your model ephemeris (Maki): \"Pin the CI image?\""),
+            format!(
+                "{bullet} answered by you ephemeris (Maki): \"Skip the flaky test?\"{BETWEEN}1d ago"
+            ),
+        ] {
+            assert!(wide.contains(&shown), "{shown}:\n{wide}");
+        }
+    }
+
+    #[test]
+    fn your_model_is_named_only_when_it_cannot_take_a_steer() {
+        let capable = steering_screen(120, 36, fixtures::steer_view());
+        assert!(!capable.contains("Your model"), "{capable}");
+        let mut view = fixtures::steer_view();
+        view.steering.session.model_can_steer = false;
+        let screen = steering_screen(120, 36, view);
+        let row = field_row(&screen, "Your model");
+        assert!(
+            row.contains("not steering-capable (openai:gpt-4o)"),
+            "{row}"
+        );
+        assert!(!row.contains(MODEL_HINT_LABEL), "{row}");
+    }
+
+    /// Only a session kept out in every session of yours is listed: one kept
+    /// out of this session alone, or kept out nowhere, is not.
+    #[test]
+    fn the_kept_out_list_names_only_the_sessions_kept_out_everywhere() {
+        let mut view = fixtures::steer_view();
+        let this = view.me.this.as_ref().map(|this| this.id.clone());
+        let mut others = view
+            .people
+            .iter_mut()
+            .flat_map(|person| person.sessions.iter_mut())
+            .filter(|session| session.kept_out.is_none() && Some(&session.id) != this.as_ref());
+        let here_only = others.next().expect("a second session to keep out here");
+        here_only.kept_out = Some(KeptOut::ThisSession);
+        let here_only = here_only.name.clone();
+        let nowhere = others.next().expect("a third session kept out nowhere");
+        let nowhere = nowhere.name.clone();
+        let everywhere: Vec<String> = view
+            .people
+            .iter()
+            .flat_map(|person| &person.sessions)
+            .filter(|session| session.kept_out == Some(KeptOut::EverySession))
+            .map(|session| session.name.clone())
+            .collect();
+        assert_eq!(everywhere, ["review"]);
+        let screen = steering_screen(160, 48, view);
+        let list: Vec<&str> = screen
+            .lines()
+            .skip_while(|line| !line.contains("Kept out of steering in every session of yours"))
+            .skip(1)
+            .take_while(|line| !line.contains("Steers settled in the last seven days"))
+            .filter(|line| line.contains(glyphs::BULLET))
+            .collect();
+        assert_eq!(list.len(), 1, "{screen}");
+        assert!(
+            list[0].contains(&format!("{} review (Maki)", glyphs::BULLET)),
+            "{screen}"
+        );
+        for absent in [&here_only, &nowhere] {
+            assert!(
+                !list.iter().any(|line| line.contains(absent.as_str())),
+                "{absent}:\n{screen}"
+            );
+        }
+    }
+
+    /// A pane too narrow for the Opt-in row's source wraps it under the
+    /// value rather than cutting it at the edge.
+    #[test]
+    fn the_opt_in_row_keeps_its_whole_source_as_the_pane_narrows() {
+        for (width, height) in [(120, 36), (100, 30), (80, 24)] {
+            let screen = steering_screen(width, height, fixtures::steer_view());
+            assert_eq!(
+                field_value(&screen, "Opt-in"),
+                format!("On{BETWEEN}{OPT_IN_KEY}"),
+                "{width}x{height}:\n{screen}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_note_says_what_autonomous_turns_do_and_when_the_node_has_not_opted_in() {
+        let mut view = fixtures::steer_view();
+        view.steering.session.autonomous = true;
+        view.steering.session.autonomous_source = SteeringSource::Session;
+        view.steering.enabled = false;
+        let screen = steering_screen(160, 48, view);
+        for shown in [
+            "Autonomous turns on:",
+            "Steering is off on this Coyote",
+            "mesh.steering.enabled: true in config.yaml",
+            "s steering off",
+            "a autonomous off",
+        ] {
+            assert!(screen.contains(shown), "{shown}:\n{screen}");
+        }
+        assert!(field_row(&screen, "Opt-in").contains(&format!("Off{BETWEEN}")));
+        let autonomous = field_row(&screen, "Autonomous");
+        assert!(
+            autonomous.contains(&format!("On{BETWEEN}{THIS_SESSIONS_SETTING}")),
+            "{autonomous}"
+        );
+    }
+
+    /// The action `key` takes on the Steering row of `view`.
+    fn steering_action(view: &MeshView, key: &str) -> &'static ActionSpec {
+        let row = me_key(MeRow::Steering);
+        actions()
+            .iter()
+            .find(|spec| spec.key == key && (spec.applies)(&target(view, &row), &CX).is_ok())
+            .unwrap_or_else(|| panic!("no {key} on the Steering row"))
+    }
+
+    /// `s` turns the switch the other way and `a` the autonomous turns, each
+    /// as a job on the context standing for its `.mesh steering` line.
+    #[test]
+    fn s_and_a_turn_the_setting_the_other_way() {
+        let row = me_key(MeRow::Steering);
+        for (switch_on, autonomous, switch_line, autonomous_line) in [
+            (
+                true,
+                false,
+                ".mesh steering off",
+                ".mesh steering autonomous on",
+            ),
+            (
+                false,
+                true,
+                ".mesh steering on",
+                ".mesh steering autonomous off",
+            ),
+        ] {
+            let mut view = fixtures::steer_view();
+            view.steering.session.switch_on = switch_on;
+            view.steering.session.autonomous = autonomous;
+            for (key, line) in [("s", switch_line), ("a", autonomous_line)] {
+                let spec = steering_action(&view, key);
+                assert_eq!((spec.command)(&target(&view, &row)).as_deref(), Some(line));
+                let mut state = me(view.clone());
+                select(&mut state, &row);
+                let c = key.chars().next().unwrap();
+                assert!(
+                    matches!(
+                        state.on_key(PopupKey::Act(c), &CX),
+                        PopupOutcome::Run(PopupJob::Call(_))
+                    ),
+                    "{key}"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    mod live {
+        use super::super::super::super::view::{self, started_runtime};
+        use super::*;
+        use crate::config::{Session, refresh_mesh_snapshot};
+        use crate::testing::TestConfigDirGuard;
+
+        /// `s` and `a` run the verbs' bodies on the context, which flips this
+        /// session's switch and its autonomous turns, and the view read
+        /// afterwards shows the new values in the pane.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn s_and_a_flip_the_sessions_steering_and_the_reloaded_pane_shows_it() {
+            let tag = "tui-me-steering-flip";
+            let _guard = TestConfigDirGuard::new(tag);
+            let started = started_runtime(tag).await;
+            let mut ctx = RequestContext::new(
+                AppState::test_with(|config| config.mesh.steering.enabled = true),
+                WorkingMode::Repl,
+            );
+            ctx.app.mesh.install(started.runtime.clone()).unwrap();
+            ctx.session = Some(Session::default());
+            refresh_mesh_snapshot(&ctx);
+            let before = view::load(&ctx.app).await.unwrap().steering.session;
+
+            for key in ['s', 'a'] {
+                let mut state = me(view::load(&ctx.app).await.unwrap());
+                select(&mut state, &me_key(MeRow::Steering));
+                let PopupOutcome::Run(PopupJob::Call(job)) = state.on_key(PopupKey::Act(key), &CX)
+                else {
+                    panic!("{key} runs no job on the context");
+                };
+                job(&mut ctx).await.unwrap();
+            }
+
+            let after = view::load(&ctx.app).await.unwrap();
+            let session = &after.steering.session;
+            assert_eq!(session.switch_on, !before.switch_on);
+            assert_eq!(session.autonomous, !before.autonomous);
+            assert_eq!(session.autonomous_source, SteeringSource::Session);
+            let shown = |on: bool| format!("{}{BETWEEN}", if on { "On" } else { "Off" });
+            let screen = steering_screen(120, 36, after.clone());
+            let switch = field_row(&screen, "Switch");
+            assert!(switch.contains(&shown(session.switch_on)), "{switch}");
+            let autonomous = field_row(&screen, "Autonomous");
+            assert!(
+                autonomous.contains(&format!(
+                    "{}{THIS_SESSIONS_SETTING}",
+                    shown(session.autonomous)
+                )),
+                "{autonomous}"
+            );
+
+            assert!(ctx.app.mesh.stop().await.unwrap());
+            started.relay_handle.abort();
         }
     }
 }
