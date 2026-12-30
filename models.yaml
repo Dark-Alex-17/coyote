@@ -927,7 +927,7 @@
     max_input_tokens: 262144
     input_price: 0.0
     output_price: 0.0
-    cache_read_price: 0.0319
+    cache_read_price: 0.0228
     max_output_tokens: 32768
     supports_vision: true
     supports_function_calling: true
@@ -937,7 +937,7 @@
     max_input_tokens: 262144
     input_price: 0.0
     output_price: 0.0
-    cache_read_price: 0.042
+    cache_read_price: 0.031
     max_output_tokens: 32768
     supports_vision: true
     supports_function_calling: true
@@ -8217,8 +8217,8 @@
   - name: amazon/ergo-1.0:batch
     type: chat
     max_input_tokens: 1048576
-    input_price: 0.489
-    output_price: 1.467
+    input_price: 0.496
+    output_price: 1.451
     cache_read_price: 0.015
     max_output_tokens: 131072
     supports_function_calling: true
@@ -8972,9 +8972,9 @@
   - name: deepseek/deepseek-v4-pro
     type: chat
     max_input_tokens: 1048576
-    input_price: 0.89
-    output_price: 1.5069
-    cache_read_price: 0.2
+    input_price: 0.9
+    output_price: 1.7
+    cache_read_price: 0.08
     max_output_tokens: 393216
     supports_function_calling: true
   - name: deepseek/deepseek-v4-pro-0813
@@ -9033,10 +9033,10 @@
   - name: deepseek/deepseek-v4.1-flash-1214:batch
     type: chat
     max_input_tokens: 1048576
-    input_price: 0.038
-    output_price: 0.135
-    cache_read_price: 0.002
-    max_output_tokens: 943718
+    input_price: 0.05
+    output_price: 0.15
+    cache_read_price: 0.0
+    max_output_tokens: 384000
     supports_vision: true
     supports_function_calling: true
   - name: deepseek/deepseek-v4.1-flash-1214:tee
@@ -9525,9 +9525,9 @@
   - name: google/gemma-4-26b-a4b-it
     type: chat
     max_input_tokens: 262144
-    input_price: 0.0638
-    output_price: 0.1913
-    cache_read_price: 0.0319
+    input_price: 0.0455
+    output_price: 0.221
+    cache_read_price: 0.0228
     max_output_tokens: 235929
     supports_vision: true
     supports_function_calling: true
@@ -9553,9 +9553,9 @@
   - name: google/gemma-4-31b-it
     type: chat
     max_input_tokens: 262144
-    input_price: 0.083
-    output_price: 0.139
-    cache_read_price: 0.042
+    input_price: 0.061
+    output_price: 0.103
+    cache_read_price: 0.031
     max_output_tokens: 16384
     supports_vision: true
     supports_function_calling: true
@@ -9913,9 +9913,9 @@
   - name: minimax/minimax-m3.1-flash
     type: chat
     max_input_tokens: 1048576
-    input_price: 0.075
-    output_price: 0.3
-    cache_read_price: 0.0075
+    input_price: 0.15
+    output_price: 0.6
+    cache_read_price: 0.015
     max_output_tokens: 524288
     supports_vision: true
     supports_function_calling: true
