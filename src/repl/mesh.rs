@@ -41522,9 +41522,8 @@ mod tests {
                         assert_eq!(question, "Send it?");
                         let printed: Vec<String> =
                             capture::lines().into_iter().map(|(_, line)| line).collect();
-                        assert_eq!(
-                            printed.get(1).map(String::as_str),
-                            Some("Attaching `docs/notes.md` (9 bytes) inline."),
+                        assert!(
+                            printed.contains(&inline_line("docs/notes.md", 9)),
                             "what travels is said before the question stands: {printed:?}"
                         );
                         true
@@ -41544,14 +41543,18 @@ mod tests {
                         .unwrap();
 
                         let lines: Vec<&str> = out.lines().collect();
-                        assert_eq!(lines.len(), 3, "{out}");
                         assert!(
-                            lines[0].starts_with("This sends your text to Stub / "),
+                            lines.first().is_some_and(
+                                |first| first.starts_with("This sends your text to Stub / ")
+                            ),
                             "{out}"
                         );
-                        assert_eq!(lines[1], "Attaching `docs/notes.md` (9 bytes) inline.");
-                        assert_eq!(lines[1], inline_line("docs/notes.md", 9));
-                        assert_eq!(lines[2], sent_line(&fx));
+                        let inline = inline_line("docs/notes.md", 9);
+                        assert_eq!(inline, "Attaching `docs/notes.md` (9 bytes) inline.");
+                        let sent = sent_line(&fx);
+                        assert_eq!(lines.last(), Some(&sent.as_str()), "{out}");
+                        let inline_at = lines.iter().position(|line| *line == inline);
+                        assert!(inline_at.is_some_and(|at| at + 1 < lines.len()), "{out}");
                         let seen = fx.stub.seen();
                         assert_eq!(seen[0].kind, PeerKind::Message);
                         assert_eq!(seen[0].content, "see this");

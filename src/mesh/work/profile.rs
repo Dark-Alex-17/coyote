@@ -240,18 +240,12 @@ impl CompiledProfile {
         &self.name
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no caller until the worker runs tasks")
-    )]
+    #[cfg(test)]
     pub(crate) fn steps(&self) -> &[Step] {
         &self.steps
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no caller until the worker runs tasks")
-    )]
+    #[cfg(test)]
     pub(crate) fn params(&self) -> &[ParamSchema] {
         &self.params
     }

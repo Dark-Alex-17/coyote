@@ -10,7 +10,10 @@ pub(crate) mod isolation;
 pub(crate) mod profile;
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "no caller until a command edits the worker profiles")
+    expect(
+        dead_code,
+        reason = "no caller until a command edits the worker profiles"
+    )
 )]
 pub(crate) mod profile_edit;
 pub(crate) mod queue;

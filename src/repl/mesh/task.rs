@@ -31,21 +31,27 @@ enum TaskState {
 
 impl TaskState {
     #[cfg(test)]
-    const ALL: [TaskState; 5] =
-        [Self::Sent, Self::Accepted, Self::Escalated, Self::Answered, Self::Failed];
+    const ALL: [TaskState; 5] = [
+        Self::Sent,
+        Self::Accepted,
+        Self::Escalated,
+        Self::Answered,
+        Self::Failed,
+    ];
 
     fn of(correlation: &Correlation) -> Self {
         match correlation.record.state {
             PendingState::Open => Self::Sent,
             PendingState::Accepted => Self::Accepted,
             PendingState::Escalated => Self::Escalated,
-            PendingState::Answered => match correlation.reply.as_ref().map(PeerMessage::disposition)
-            {
-                Some(Disposition::Failed | Disposition::Refused | Disposition::BudgetExhausted) => {
-                    Self::Failed
+            PendingState::Answered => {
+                match correlation.reply.as_ref().map(PeerMessage::disposition) {
+                    Some(
+                        Disposition::Failed | Disposition::Refused | Disposition::BudgetExhausted,
+                    ) => Self::Failed,
+                    _ => Self::Answered,
                 }
-                _ => Self::Answered,
-            },
+            }
         }
     }
 
@@ -123,8 +129,8 @@ pub(super) async fn task_send(
             "\"{thread}\" is not a thread this session sent or received; leave `--thread` out to start a new one. Nothing was sent."
         );
     }
-    let mut preview = task_confirmation(&name, &destination, args.profile.as_deref())
-        .render(live_prefix());
+    let mut preview =
+        task_confirmation(&name, &destination, args.profile.as_deref()).render(live_prefix());
     out_path_text(&preview);
     for notice in notices {
         out_path_text(&notice);
@@ -451,8 +457,14 @@ mod tests {
         );
         let tasks = [
             (task("t1", PendingState::Open, None), TaskState::Sent),
-            (task("t2", PendingState::Accepted, None), TaskState::Accepted),
-            (task("t7", PendingState::Escalated, None), TaskState::Escalated),
+            (
+                task("t2", PendingState::Accepted, None),
+                TaskState::Accepted,
+            ),
+            (
+                task("t7", PendingState::Escalated, None),
+                TaskState::Escalated,
+            ),
             (
                 task(
                     "t3",
@@ -465,7 +477,10 @@ mod tests {
                 task(
                     "t4",
                     PendingState::Answered,
-                    Some((Disposition::Failed, json!({"work": {"failure": "cancelled"}}))),
+                    Some((
+                        Disposition::Failed,
+                        json!({"work": {"failure": "cancelled"}}),
+                    )),
                 ),
                 TaskState::Failed,
             ),
@@ -487,11 +502,18 @@ mod tests {
             ),
         ];
         for (correlation, state) in &tasks {
-            assert_eq!(TaskState::of(correlation), *state, "{}", correlation.record.id);
+            assert_eq!(
+                TaskState::of(correlation),
+                *state,
+                "{}",
+                correlation.record.id
+            );
         }
 
-        let correlations: Vec<Correlation> =
-            tasks.into_iter().map(|(correlation, _)| correlation).collect();
+        let correlations: Vec<Correlation> = tasks
+            .into_iter()
+            .map(|(correlation, _)| correlation)
+            .collect();
         let text = render_tasks(&Namer::default(), &correlations).plain();
 
         for header in TASKS_TABLE_HEADER {
@@ -510,7 +532,10 @@ mod tests {
             ("t4", &["failed", "failed: cancelled"]),
             (
                 "t5",
-                &["failed", "refused: no_profile (its card lists the profiles it runs)"],
+                &[
+                    "failed",
+                    "refused: no_profile (its card lists the profiles it runs)",
+                ],
             ),
             ("t6", &["failed", "refused: budget_exhausted"]),
             ("t7", &["escalated"]),

@@ -1324,7 +1324,10 @@ mod tests {
         assert_eq!(summaries.len(), 1, "{lines:?}");
         assert_eq!(summaries[0], "[mesh] (3 more from deadbeef)");
         let prefix = format!("{} ", Source::Work.prefix());
-        let shown = lines.iter().filter(|line| line.starts_with(&prefix)).count();
+        let shown = lines
+            .iter()
+            .filter(|line| line.starts_with(&prefix))
+            .count();
         assert_eq!(shown, IDLE_NOTIFY_BURST as usize, "{lines:?}");
         assert_eq!(lines.len(), IDLE_NOTIFY_BURST as usize + 1);
         driver.stop().await;

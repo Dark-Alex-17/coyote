@@ -232,7 +232,6 @@ impl WorkerFixture {
         self.message(from, PeerKind::Task, id, None, json!({ "work": work }))
     }
 
-    /// A cancel notice from `from` naming `task`.
     pub(crate) fn cancel(&self, from: &WorkPeer, id: &str, task: &str) -> PeerMessage {
         self.message(
             from,

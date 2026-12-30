@@ -180,9 +180,6 @@ does not answer the probe, which means the box lacks the run protocol:
 sbx exec coyote-dev coyote --worker-run=probe
 ```
 
-Tests and sandboxed worker profiles that need the in-box `--worker-run` run against this dev kit until the release CI
-publishes an image that carries it.
-
 The tests that start a worker run its profiles in real boxes, and the worker-run launch tests run in boxes they create,
 so they need `sbx` signed in and a dev kit. With both in place, run them like this:
 

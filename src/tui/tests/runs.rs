@@ -348,10 +348,7 @@ fn a_worker_run_drops_control_characters_from_its_requester() {
     let mut harness = runs_harness(120, 36, with_worker("al\u{1b}[31mice\u{7}\r\n\u{202E}"));
     open(&mut harness);
     let frame = harness.draw();
-    assert!(
-        frame.contains("worker · al[31mice · task t7"),
-        "{frame}"
-    );
+    assert!(frame.contains("worker · al[31mice · task t7"), "{frame}");
     assert!(
         !frame.contains(['\u{1b}', '\u{7}', '\r', '\u{202E}']),
         "{frame:?}"
