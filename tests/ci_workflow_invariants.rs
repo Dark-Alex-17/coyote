@@ -296,6 +296,23 @@ fn the_image_smoke_token_only_reads_contents() {
     );
 }
 
+/// The sbx jobs hold the Docker secrets, so a job without its own `permissions` must not
+/// fall back to the repository's default token scope.
+#[test]
+fn every_ci_token_defaults_to_reading_contents() {
+    let Some(ci) = workflow("ci.yaml") else {
+        return;
+    };
+    let permissions = ci["permissions"]
+        .as_mapping()
+        .expect("ci.yaml declares a top-level `permissions` map");
+    let expected: Mapping = serde_yaml::from_str("contents: read").expect("literal parses");
+    assert_eq!(
+        permissions, &expected,
+        "ci.yaml's top-level token must be exactly `contents: read`"
+    );
+}
+
 /// `scripts/mesh-interop/README.md` defers the Linux rows of its verification record to
 /// the CI job by this name.
 #[test]
