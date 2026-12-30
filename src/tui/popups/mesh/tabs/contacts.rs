@@ -59,6 +59,9 @@ const MENU_TITLE: &str = "actions";
 const PERSON_FOOTER: &[&str] = &["S steering…", "n message", "Space all actions"]; // debris-exempt: the ellipsis is drawn
 const UNSTEERABLE_FOOTER: &[&str] = &["n message", "Space all actions"];
 const PERSON_DETAILS: &str = "Details (d shows the full addresses)";
+/// Where a ruled pane's field values start, so the hanging steering lines
+/// line up with the fields drawn by `field_line` and `field_styled`.
+const RULED_VALUE_COLUMN: usize = 11;
 /// Every pane's title is drawn in this one colour, whoever it names; the
 /// tree carries presence and standing.
 const TITLE_TONE: Tone = Tone::Presence(Presence::Online);
@@ -928,14 +931,16 @@ fn person_pane(
             ]),
             None => toned_value("Not granted".to_string(), Tone::Faded, None, tone),
         };
-        fields = fields.field_line("Steering", steering);
+        let lead =
+            |name: &str| Span::styled(format!("{name:<RULED_VALUE_COLUMN$}"), tone(Tone::Faded));
+        fields = fields.hanging_line(lead("Steering"), steering);
         for (session, place) in kept_out {
             let place = match place {
                 KeptOut::EverySession => "in every session of yours",
                 KeptOut::ThisSession => "in this session",
             };
-            fields = fields.field_line(
-                "",
+            fields = fields.hanging_line(
+                lead(""),
                 toned_value(
                     "Kept out".to_string(),
                     Tone::Name,
@@ -2333,6 +2338,72 @@ mod tests {
         }
         assert!(screen.contains("Steering: a proposal"), "{screen}");
         assert!(screen.contains("first."), "{screen}");
+    }
+
+    #[test]
+    fn long_steering_lines_wrap_under_the_value_column_on_a_small_screen() {
+        let bound = "12 per hour while the parser rewrite is under review and none at weekends";
+        let session = "review of the deterministic parser test harness for the nightly build";
+        let mut view = fixtures::steer_view();
+        for grant in view.steering.grants.values_mut() {
+            grant.bound_text = bound.to_string();
+        }
+        for found in view
+            .people
+            .iter_mut()
+            .flat_map(|person| &mut person.sessions)
+        {
+            if found.id == session_id("review") {
+                found.name = session.to_string();
+            }
+        }
+        let mut harness = on_contacts(80, 24, view);
+        select(state_of(&mut harness), &user_key(Standing::Trusted, "Maki"));
+        state_of(&mut harness).hub.get_mut().set_detail_open(true);
+        let screen = harness.draw();
+        let rows: Vec<Vec<char>> = screen.lines().map(|row| row.chars().collect()).collect();
+        let start = rows
+            .iter()
+            .position(|row| String::from_iter(row).contains("Steering   Granted"))
+            .expect("the steering line is drawn");
+        let end = rows
+            .iter()
+            .position(|row| String::from_iter(row).contains("Sessions   "))
+            .expect("the sessions line is drawn");
+        let lead = rows[start]
+            .windows(8)
+            .position(|cells| String::from_iter(cells) == "Steering")
+            .unwrap();
+        let value = lead + RULED_VALUE_COLUMN;
+        assert!(end - start > 3, "both lines wrap:\n{screen}");
+        let mut text = String::new();
+        for row in &rows[start..end] {
+            if row[lead..value].iter().all(|c| *c == ' ') {
+                assert_ne!(
+                    row[value], ' ',
+                    "a continuation starts at the value column:\n{screen}"
+                );
+            }
+            let tail: String = row[value..]
+                .iter()
+                .map(|c| {
+                    if ('\u{2500}'..='\u{257f}').contains(c) {
+                        ' '
+                    } else {
+                        *c
+                    }
+                })
+                .collect();
+            text.push_str(&tail);
+            text.push(' ');
+        }
+        let words: Vec<&str> = text
+            .split_whitespace()
+            .map(|word| word.trim_end_matches(','))
+            .collect();
+        for word in bound.split(' ').chain(session.split(' ')) {
+            assert!(words.contains(&word), "{word}:\n{screen}");
+        }
     }
 
     /// The steering actions run against the trust list of a running node.

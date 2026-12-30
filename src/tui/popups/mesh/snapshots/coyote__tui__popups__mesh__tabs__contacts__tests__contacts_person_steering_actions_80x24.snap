@@ -14,7 +14,7 @@ expression: harness.draw()
 " │ ▾ TRU│  s  Take back Maki's steerin  .mesh steering revoke user Maki │     │ "
 "R│▸  ▾ M│  v  Revoke trust for every ses  .mesh access revoke user Maki │eers │ "
 " │      │  b  Block Maki…                  .mesh access block user Maki │  1m │ "
-" │      │  F  Forget everything about ……  .mesh access forget user Maki │g 3h │ "
+" │      │  F  Forget everything about M…  .mesh access forget user Maki │g 3h │ "
 " │   ▾ B└ ↑↓ choose  key or Enter run  c command to composer  Esc close ┘sion │ "
 " └ Tab next tab  Enter card  Space actions  Esc close ────────────────────────┘ "
 "                                                                                "

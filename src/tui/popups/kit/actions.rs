@@ -3,6 +3,7 @@
 
 use super::frame::{HintLadder, hint_line};
 use crate::config::live_prefix;
+use crate::config::notices::ELLIPSIS;
 use crate::tui::notices::cut;
 use crate::tui::popups::PopupKey;
 use crate::tui::theme::Theme;
@@ -104,7 +105,8 @@ impl Action {
     /// The label with its name filled in, the name alone cut so the label
     /// fits `room` columns. When the rest of the label does not fit even
     /// with no name, the name stays whole and the row cuts the label's end
-    /// as it does any other.
+    /// as it does any other. A cut name drops the label's own trailing
+    /// ellipsis, so the cut mark is the only one drawn.
     fn fitted_label(&self, room: usize) -> String {
         let label = live_prefix().render_hints(&self.label).into_owned();
         let Some(name) = &self.name else {
@@ -114,11 +116,17 @@ impl Action {
             return label;
         };
         let words = before.width() + after.width();
-        let name = match room.checked_sub(words) {
-            Some(left) => cut(name, left),
-            None => name.clone(),
-        };
-        format!("{before}{name}{after}")
+        match room.checked_sub(words) {
+            Some(left) if name.width() > left => {
+                let (after, left) = match after.strip_suffix(ELLIPSIS) {
+                    Some(trimmed) if name.width() > left + 1 => (trimmed, left + 1),
+                    Some(trimmed) => (trimmed, left),
+                    None => (after, left),
+                };
+                format!("{before}{}{after}", cut(name, left))
+            }
+            _ => format!("{before}{name}{after}"),
+        }
     }
 
     /// What a boxed row shows at its right: why the action is disabled,
@@ -771,6 +779,18 @@ mod tests {
             action.fitted_label(10),
             "Take back Makiko Tanaka's steering grant"
         );
+    }
+
+    #[test]
+    fn a_cut_name_shows_one_ellipsis_where_the_label_ends_in_one() {
+        let action = named("Forget everything about {}…", Some("Makiko Tanaka")); // debris-exempt: the ellipsis is drawn
+        assert_eq!(
+            action.fitted_label(40),
+            "Forget everything about Makiko Tanaka…" // debris-exempt: the ellipsis is drawn
+        );
+        assert_eq!(action.fitted_label(30), "Forget everything about Makik…"); // debris-exempt: the drawn cut mark
+        let action = named("Let {} steer you…", Some("Maki")); // debris-exempt: the ellipsis is drawn
+        assert_eq!(action.fitted_label(17), "Let Ma… steer you"); // debris-exempt: the drawn cut mark
     }
 
     #[test]
