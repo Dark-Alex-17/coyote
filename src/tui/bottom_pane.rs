@@ -1294,7 +1294,7 @@ mod tests {
         };
         for line in [
             ".mesh ",
-            ".mesh st",
+            ".mesh status",
             ".mesh people ",
             ".mesh session ",
             ".mesh status ",
