@@ -88,6 +88,8 @@ pub(crate) async fn network_find_confirm(
 
 /// Writes `choice` into the mesh service config and finds what follows: a restart to offer
 /// or the line said instead. `consent` must be the token of the preview as it is now.
+/// Another service's config and a private address are refused by `network_find_confirm`,
+/// so a caller asks it first and passes its token.
 #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1952: a screen runs it"))]
 pub(crate) async fn network_find_core(
     cx: &CoreCx<'_>,
