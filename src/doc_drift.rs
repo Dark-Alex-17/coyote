@@ -8600,14 +8600,14 @@ mod mesh_docs {
 
         for phrase in [
             ".mesh envoy memory forget",
-            "identity",
+            "the proved sending user",
             "thread",
-            "the proved sending destination",
+            "the proved sending session",
             "forget every thread of the user, whichever of their sessions it was held for",
             "`mesh.envoy_memory.*`",
             "whose index cannot be read is counted and named so you can empty it with `.mesh envoy memory forget all`",
-            "256 threads across all peers",
-            "16 per identity",
+            "256 threads across all users",
+            "16 per user",
             "40 turns",
             "65536 bytes",
             "168 hours",
