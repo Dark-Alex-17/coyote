@@ -5191,7 +5191,7 @@ fn the_mesh_page_sets_the_card_beside_the_brief_and_explains_the_digest() {
         "served to trusted peers".to_string(),
         "**Brief**".to_string(),
         "it is never the transcript and it is never sent as such".to_string(),
-        "a peer only ever reads what the envoy writes from it".to_string(),
+        "another session only ever reads what the envoy writes from it".to_string(),
         "every message so far is folded into it (never the transcript itself)".to_string(),
         format!("at least {MESH_DIGEST_MIN_NEW_MESSAGES} new messages"),
         format!(
@@ -13331,7 +13331,7 @@ mod mesh_docs {
             (
                 "Mesh-Commands.md",
                 flat(&read(wiki.join("Mesh-Commands.md"))),
-                "(the node's announce_interval apart, see [Mesh Deployment](Mesh-Deployment#propagation-nodes))",
+                "(the mailbox server's `announce_interval` apart, see [Mesh Deployment](Mesh-Deployment#propagation-nodes))",
             ),
             (
                 "Mesh-Deployment.md",
