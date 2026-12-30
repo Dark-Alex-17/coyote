@@ -50,6 +50,8 @@ src/config/mesh_digest.rs comment-hygiene
 src/config/mesh_envoy.rs comment-hygiene
 src/config/mesh_hooks.rs comment-hygiene
 src/config/mesh_host.rs comment-hygiene
+src/config/mesh_join.rs comment-hygiene
+src/config/mesh_join_tests.rs comment-hygiene
 src/config/mesh_pins.rs comment-hygiene
 src/config/mesh_snapshot.rs comment-hygiene
 src/config/reserved_agents.rs comment-hygiene
@@ -69,6 +71,8 @@ tests/fixtures/mesh-relay-windows-probe.ps1 comment-hygiene
 tests/installer_script.rs comment-hygiene
 tests/mesh_autostart_repl.rs comment-hygiene
 tests/mesh_envoy_prune_repl.rs comment-hygiene
+tests/mesh_headless.rs comment-hygiene
+tests/mesh_headless_acp.rs comment-hygiene
 tests/mesh_relay_script.rs comment-hygiene
 tests/mesh_relay_task.rs comment-hygiene
 tests/mesh_relay_windows_probe.rs comment-hygiene
