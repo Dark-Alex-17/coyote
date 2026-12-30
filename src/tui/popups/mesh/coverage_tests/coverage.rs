@@ -120,7 +120,10 @@ fn exclusion(verb: Verb) -> Option<Excluded> {
         | Verb::SteeringGrant
         | Verb::SteeringRevoke
         | Verb::SteeringExclude
-        | Verb::SteeringInclude => None,
+        | Verb::SteeringInclude
+        | Verb::SteeringOn
+        | Verb::SteeringOff
+        | Verb::SteeringAutonomous => None,
         Verb::On => Some(Excluded::OffPage),
         Verb::Session => Some(Excluded::NotOnScreen),
         Verb::Help => Some(Excluded::ReplOnly(
@@ -137,11 +140,8 @@ fn exclusion(verb: Verb) -> Option<Excluded> {
         Verb::FilesRequest => Some(Excluded::NotOnScreen),
         Verb::FilesFetch => Some(Excluded::NotOnScreen),
         Verb::ConfigShow => Some(Excluded::EnterOn(Tab::Me)),
-        Verb::SteeringList
-        | Verb::SteeringLog
-        | Verb::SteeringOn
-        | Verb::SteeringOff
-        | Verb::SteeringAutonomous => Some(Excluded::NotOnScreen),
+        Verb::SteeringList => Some(Excluded::ShownAs(Tab::Me)),
+        Verb::SteeringLog => Some(Excluded::NotOnScreen),
     }
 }
 
