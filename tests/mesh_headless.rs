@@ -401,3 +401,170 @@ fn sigterm_mid_turn_exits_as_an_aborted_turn_and_stops_the_mesh() {
         .unwrap_or_else(|why| panic!("{why}\n{text}"));
     assert_eq!(probe.count(AGENT_COMPLETED), 0, "{text}");
 }
+
+/// Every file under `dir`, recursively, relative to it.
+fn files_under(dir: &std::path::Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(next) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&next) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                found.push(path.strip_prefix(dir).unwrap().display().to_string());
+            }
+        }
+    }
+    found
+}
+
+fn session_files(probe: &Probe) -> Vec<String> {
+    files_under(&probe.config_dir())
+        .into_iter()
+        .filter(|path| path.contains("sessions") && path.ends_with(&format!("{SESSION}.yaml")))
+        .collect()
+}
+
+#[test]
+fn usage_probe_an_execute_run_with_a_session_never_joins() {
+    let probe = Probe::new();
+    let fake = FakeLlm::start(vec![Reply::Text("echo probe".to_string())]);
+    let relay = SilentRelay::start();
+    probe.write_config(&fake, &relay);
+
+    let output = probe
+        .command(&["--agent", "probe", "--session", SESSION, "-e", "say hi"])
+        .output()
+        .unwrap();
+
+    let text = transcript(&output, &probe);
+    probe
+        .wait_for_markers(&[AGENT_STARTED])
+        .unwrap_or_else(|why| panic!("{why}\n{text}"));
+    assert_eq!(probe.count(MESH_STARTED), 0, "{text}");
+    assert_eq!(probe.count(MESH_STOPPED), 0, "{text}");
+}
+
+#[test]
+fn usage_probe_a_macro_run_with_a_session_never_joins() {
+    let probe = Probe::new();
+    let fake = FakeLlm::start(vec![Reply::Text(REPLY.to_string())]);
+    let relay = SilentRelay::start();
+    probe.write_config(&fake, &relay);
+    let macros = probe.config_dir().join("macros");
+    fs::create_dir_all(&macros).unwrap();
+    fs::write(macros.join("hello.yaml"), "steps:\n  - hi\n").unwrap();
+
+    let output = probe
+        .command(&["--agent", "probe", "--session", SESSION, "--macro", "hello"])
+        .output()
+        .unwrap();
+
+    let text = transcript(&output, &probe);
+    probe
+        .wait_for_markers(&[AGENT_STARTED])
+        .unwrap_or_else(|why| panic!("{why}\n{text}"));
+    assert_eq!(probe.count(MESH_STARTED), 0, "{text}");
+    assert_eq!(probe.count(MESH_STOPPED), 0, "{text}");
+}
+
+#[test]
+fn usage_probe_sigterm_mid_turn_stops_a_runs_child_the_same_way() {
+    let probe = Probe::new();
+    let fake = FakeLlm::start(vec![Reply::After {
+        gate: probe.gate(),
+        reply: Box::new(Reply::Text(REPLY.to_string())),
+    }]);
+    let _release = OpenOnDrop(probe.gate());
+    let relay = SilentRelay::start();
+    probe.write_config(&fake, &relay);
+
+    let mut child = probe
+        .command(&[
+            "--headless",
+            "--runs-child-of",
+            "7",
+            "--agent",
+            "probe",
+            "--session",
+            SESSION,
+            "hi",
+        ])
+        .spawn()
+        .unwrap();
+    if let Err(why) = probe.wait_for_markers(&[MESH_STARTED]) {
+        fail_with(child, &probe, &why);
+    }
+    let pid = i32::try_from(child.id()).unwrap();
+    // SAFETY: kill takes a pid and a signal number and no pointers.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    let signalled = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if signalled.elapsed() > SIGTERM_EXIT_LIMIT {
+            fail_with(child, &probe, "runs child still running after SIGTERM");
+        }
+        thread::sleep(POLL);
+    }
+    let output = child.wait_with_output().unwrap();
+
+    let text = transcript(&output, &probe);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    probe
+        .wait_for_markers(&[MESH_STOPPED, AGENT_INTERRUPTED])
+        .unwrap_or_else(|why| panic!("{why}\n{text}"));
+    assert_eq!(probe.count(MESH_STOPPED), 1, "{text}");
+    assert_eq!(probe.count(AGENT_COMPLETED), 0, "{text}");
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains(REPLY),
+        "{text}"
+    );
+}
+
+#[test]
+fn usage_probe_a_saving_mesh_run_saves_its_session_only_when_the_turn_succeeds() {
+    // Ok: the session is saved after the mesh stops.
+    let (output, probe) =
+        run_with_mesh_up(&["--headless", "--save-session", "--session", SESSION, "hi"]);
+    let text = transcript(&output, &probe);
+    assert!(output.status.success(), "{text}");
+    let saved = session_files(&probe);
+    assert_eq!(saved.len(), 1, "{saved:?}\n{text}");
+
+    // Signal: the aborted turn saves nothing.
+    let probe = Probe::new();
+    let fake = FakeLlm::start(vec![Reply::After {
+        gate: probe.gate(),
+        reply: Box::new(Reply::Text(REPLY.to_string())),
+    }]);
+    let _release = OpenOnDrop(probe.gate());
+    let relay = SilentRelay::start();
+    probe.write_config(&fake, &relay);
+    let mut child = probe
+        .command(&["--headless", "--save-session", "--session", SESSION, "hi"])
+        .spawn()
+        .unwrap();
+    if let Err(why) = probe.wait_for_markers(&[MESH_STARTED]) {
+        fail_with(child, &probe, &why);
+    }
+    let pid = i32::try_from(child.id()).unwrap();
+    // SAFETY: kill takes a pid and a signal number and no pointers.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    let signalled = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if signalled.elapsed() > SIGTERM_EXIT_LIMIT {
+            fail_with(child, &probe, "still running after SIGTERM");
+        }
+        thread::sleep(POLL);
+    }
+    let output = child.wait_with_output().unwrap();
+    let text = transcript(&output, &probe);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    probe
+        .wait_for_markers(&[MESH_STOPPED])
+        .unwrap_or_else(|why| panic!("{why}\n{text}"));
+    assert!(session_files(&probe).is_empty(), "{text}");
+}
