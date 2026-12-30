@@ -33,6 +33,8 @@ original AIChat look or a line-based prompt, so it comes down to personal prefer
 
 Coming from [AIChat](https://github.com/sigoden/aichat)? Follow the [migration guide](https://github.com/Dark-Alex-17/coyote/wiki/AIChat-Migration) to get started.
 
+---
+
 ## What Coyote Is (and Isn't)
 Coyote isn't another coding agent. Tools like Claude Code, Codex, OpenCode, and Antigravity are applications: one agent
 loop tuned for one job. Coyote is the layer underneath: a general-purpose LLM tool for power users and anyone building
@@ -64,6 +66,8 @@ configuration on those same building blocks: agents you can read, change, or rep
   Drive Coyote over ACP.
 
 See [Recipes](https://github.com/Dark-Alex-17/coyote/wiki/Recipes) for these and many more.
+
+---
 
 ## Quick Links
 * [AIChat Migration Guide](https://github.com/Dark-Alex-17/coyote/wiki/AIChat-Migration): Coming from AIChat? Follow the migration guide to get started.
