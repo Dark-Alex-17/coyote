@@ -1458,9 +1458,9 @@ fn card_value_shows_the_work_offer_and_null_without_one() {
 /// Every free-text field a peer writes into its card reaches the model as one
 /// labelled line inside the single fence under the peer's short marker, in a fixed
 /// order, an absent field leaving no line; the display name, `caps`, the `work` offer
-/// and the numbers are identifiers and stay bare; the old per-field keys are gone. A
-/// `work` profile name, param name and allowed value holding the same peer's whole end
-/// marker each stay a JSON string value that never opens a line.
+/// and the numbers are identifiers and stay bare. A `work` profile name, param name
+/// and allowed value holding the same peer's whole end marker each stay a JSON string
+/// value that never opens a line.
 #[test]
 fn card_value_fences_the_free_text_in_one_block_under_the_peers_short_marker_and_leaves_identifiers_bare()
  {
@@ -8442,8 +8442,6 @@ mod with_a_node {
         live.stub.stop().await;
     }
 
-    /// Remembers a last status card for the stub listing `caps`, with `work` as its
-    /// work offer.
     fn remember_stub_card(
         live: &TrustedStub,
         caps: &[&str],
@@ -8683,8 +8681,6 @@ mod with_a_node {
         live.stub.stop().await;
     }
 
-    /// Holds a correlation `id` of `kind` in `state` for a task sent to `destination`
-    /// under the stub's identity.
     fn hold_correlation(
         live: &TrustedStub,
         id: &str,

@@ -269,14 +269,13 @@ jobs:
         } >> "$GITHUB_STEP_SUMMARY"
 
   # Informational for the same reasons as the interop job above: outside the required
-  # `All` matrix until it proves stable, and deliberately NOT `continue-on-error`. The
-  # worker suite drives real binaries over a real rnsd and runs every worker's profiles
-  # in real sbx boxes, neither of which `All` installs, so there it skips. Here rnsd is
-  # installed at the version the Dockerfile pins, sbx is installed and signed in, a dev
-  # kit is built from the debug binary, and COYOTE_TEST_REQUIRE_RNSD and
-  # COYOTE_TEST_REQUIRE_SBX turn a missing rnsd or sbx into a failure instead of a skip.
-  # A run without the Docker secrets (a pull request from a fork) cannot sign in to sbx,
-  # so it says why and runs nothing.
+  # `All` matrix, and deliberately NOT `continue-on-error`. The worker suite drives real
+  # binaries over a real rnsd and runs every worker's profiles in real sbx boxes, neither
+  # of which `All` installs, so there it skips. Here rnsd is installed at the version the
+  # Dockerfile pins, sbx is installed and signed in, a dev kit is built from the debug
+  # binary, and COYOTE_TEST_REQUIRE_RNSD and COYOTE_TEST_REQUIRE_SBX turn a missing rnsd
+  # or sbx into a failure instead of a skip. A run without the Docker secrets (a pull
+  # request from a fork) cannot sign in to sbx, so it says why and runs nothing.
   worker-e2e:
     name: Worker E2E
 

@@ -393,7 +393,6 @@ impl Drop for InputsFetch {
     }
 }
 
-/// Where a task's run lives.
 struct Placement {
     task: WorkerTaskId,
     identity: AddressHash,
