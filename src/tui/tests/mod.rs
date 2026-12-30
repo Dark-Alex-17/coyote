@@ -5911,6 +5911,122 @@ fn mid_turn_the_palette_lists_commands_from_the_snapshot_only() {
     assert!(palette.rows.iter().any(|row| row.value == ".help "));
 }
 
+/// The palette's rows for `line`, with the context in hand when `ctx` is
+/// given and from what the app cached of it otherwise.
+fn palette_for_line(
+    harness: &mut Harness,
+    line: &str,
+    ctx: Option<&RequestContext>,
+) -> Option<PaletteState> {
+    harness.app.set_composer_text(line);
+    harness.app.refresh_palette(ctx);
+    palette(harness).cloned()
+}
+
+#[test]
+fn mid_turn_mesh_arguments_are_the_rows_the_context_offered() {
+    let mut ctx = chat_ctx();
+    let mut harness = Harness::for_ctx(&ctx);
+    harness.app.sync_from_ctx(&mut ctx);
+    let lines = [
+        ".mesh ",
+        ".mesh people ",
+        ".mesh session ",
+        ".mesh access trust ",
+        ".mesh access revoke --stale ",
+        ".mesh steering grant ",
+    ];
+    let live: Vec<Option<PaletteState>> = lines
+        .iter()
+        .map(|line| palette_for_line(&mut harness, line, Some(&ctx)))
+        .collect();
+    harness.app.begin_turn("hello", false);
+    for (line, live) in lines.iter().zip(live) {
+        assert!(live.is_some(), "{line:?} has rows with the context in hand");
+        assert_eq!(palette_for_line(&mut harness, line, None), live, "{line:?}");
+    }
+}
+
+/// The peers the context listed when it was last in hand are offered
+/// while a turn has it, even for a peer heard since; the next sync
+/// brings that peer in.
+// The mesh test node it runs on is built for unix only.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn mid_turn_mesh_peer_rows_are_the_ones_last_listed() {
+    use crate::mesh::test_support::{derived_sighting, started_runtime};
+
+    let _guard = TestConfigDirGuard::new("tui-mesh-arguments");
+    let started = started_runtime("tui-mesh-arguments").await;
+    let mut ctx = chat_ctx();
+    ctx.app.mesh.install(started.runtime.clone()).unwrap();
+    let now = std::time::SystemTime::now();
+    started
+        .runtime
+        .peers()
+        .observe(derived_sighting("tui-mesh-arguments-bea", Some("Bea")), now);
+    let mut harness = Harness::for_ctx(&ctx);
+    harness.app.sync_from_ctx(&mut ctx);
+    let line = ".mesh people info ";
+    let live = palette_for_line(&mut harness, line, Some(&ctx)).expect("Bea is a row");
+
+    started
+        .runtime
+        .peers()
+        .observe(derived_sighting("tui-mesh-arguments-cal", Some("Cal")), now);
+    assert_ne!(
+        palette_for_line(&mut harness, line, Some(&ctx)),
+        Some(live.clone())
+    );
+    harness.app.begin_turn("hello", false);
+    assert_eq!(
+        palette_for_line(&mut harness, line, None),
+        Some(live.clone())
+    );
+
+    harness.app.sync_from_ctx(&mut ctx);
+    let refreshed = palette_for_line(&mut harness, line, Some(&ctx)).expect("Cal is a row");
+    assert_eq!(refreshed.rows.len(), live.rows.len() + 1);
+    assert_eq!(palette_for_line(&mut harness, line, None), Some(refreshed));
+
+    assert!(ctx.app.mesh.stop().await.unwrap());
+    started.relay_handle.abort();
+}
+
+/// Completing a `.mesh` line mid-turn leaves the submit as it was: a
+/// command that reads runs beside the turn, one that changes the tools
+/// waits for it.
+#[test]
+fn a_mesh_command_completed_mid_turn_runs_or_waits_as_before() {
+    let mut ctx = chat_ctx();
+    let mut harness = Harness::for_ctx(&ctx);
+    harness.app.sync_from_ctx(&mut ctx);
+    harness.app.begin_turn("explain", false);
+
+    harness.type_text(".mesh status ");
+    let band = palette(&harness).expect("the cached arguments are rows");
+    assert!(band.rows.iter().any(|row| row.value == "clear"), "{band:?}");
+    assert!(matches!(
+        harness.press(KeyCode::Enter),
+        Some(Command::RunNow(line)) if line.trim_end() == ".mesh status"
+    ));
+    assert!(harness.app.queued.is_empty());
+
+    harness.type_text(".mesh off ");
+    let band = palette(&harness).expect("the cached arguments are rows");
+    assert!(band.rows.iter().any(|row| row.value == "--yes"), "{band:?}");
+    assert_eq!(harness.press(KeyCode::Enter), None);
+    let queued: Vec<&str> = harness
+        .app
+        .queued
+        .iter()
+        .map(|line| line.text.trim_end())
+        .collect();
+    assert_eq!(queued, [".mesh off"]);
+    assert!(harness.draw().contains("pending: 1"));
+}
+
 #[test]
 fn a_prompt_arriving_closes_the_palette() {
     let mut harness = Harness::standalone(80, 24);

@@ -1103,6 +1103,48 @@ impl RequestContext {
         }
     }
 
+    /// The `.mesh` completion lists a line reaches by whole words, keyed by the arguments
+    /// before the token being typed: each group's verbs, each command's first argument, and
+    /// the argument after a first-position row that takes one (`session name `, `access
+    /// revoke --stale `). Each list is what `mesh_completion` gives for an empty token; the
+    /// empty ones are left out.
+    pub(crate) fn mesh_completion_table(
+        &self,
+    ) -> HashMap<Vec<String>, Vec<(String, Option<String>)>> {
+        let after = |words: &[String]| {
+            let mut args: Vec<&str> = words.iter().map(String::as_str).collect();
+            args.push("");
+            self.mesh_completion(&args)
+        };
+        let mut table = HashMap::new();
+        let mut keep = |words: Vec<String>, rows: Vec<(String, Option<String>)>| {
+            if !rows.is_empty() {
+                table.insert(words, rows);
+            }
+        };
+        for group in crate::repl::mesh::GROUPS {
+            let words = vec![group.name.to_string()];
+            keep(words.clone(), after(&words));
+        }
+        for spec in crate::repl::mesh::COMMANDS {
+            let path: Vec<String> = [spec.group, spec.verb]
+                .into_iter()
+                .filter(|word| !word.is_empty())
+                .map(str::to_string)
+                .collect();
+            let first = after(&path);
+            for (value, _) in &first {
+                if value.ends_with(' ') || value.starts_with("--") {
+                    let mut words = path.clone();
+                    words.push(value.trim_end().to_string());
+                    keep(words.clone(), after(&words));
+                }
+            }
+            keep(path, first);
+        }
+        table
+    }
+
     /// What peers escalated and this node has not yet decided; empty, with a debug line,
     /// naming the `path` being completed, when the store cannot be read, since completion
     /// never fails the prompt.
@@ -2531,6 +2573,58 @@ mod tests {
                 crate::testing::completion_pairs(ctx.repl_complete(".mesh", &[verb, ""], ""));
             assert!(offered.is_empty(), "{verb}: {offered:?}");
         }
+    }
+
+    #[test]
+    fn mesh_completion_table_holds_each_list_a_line_reaches_by_whole_words() {
+        let ctx = create_test_ctx();
+        let table = ctx.mesh_completion_table();
+        for words in [
+            &["people"][..],
+            &["session"],
+            &["session", "name"],
+            &["status"],
+            &["access", "revoke"],
+            &["access", "revoke", "--stale"],
+            &["envoy", "brief"],
+            &["envoy", "brief", "note"],
+        ] {
+            let key: Vec<String> = words.iter().map(|word| word.to_string()).collect();
+            let mut args = words.to_vec();
+            args.push("");
+            let expected = ctx.mesh_completion(&args);
+            assert_eq!(
+                table.get(&key),
+                (!expected.is_empty()).then_some(&expected),
+                "{words:?}"
+            );
+        }
+        assert_eq!(
+            table[&vec!["session".to_string()]],
+            [("name ".to_string(), None)]
+        );
+        assert!(
+            !table.contains_key(&vec!["people".to_string(), "info".to_string()]),
+            "a list with nothing in it while the mesh is off is left out"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn mesh_completion_table_holds_the_peers_a_verb_argument_reaches_while_the_mesh_is_on() {
+        let _guard = HelperConfigDirGuard::new();
+        let fixture = seed_mesh_completion_fixture("rc-mesh-complete-table").await;
+        let table = fixture.ctx.mesh_completion_table();
+        for words in [&["access", "trust"][..], &["access", "trust", "user"]] {
+            let key: Vec<String> = words.iter().map(|word| word.to_string()).collect();
+            let mut args = words.to_vec();
+            args.push("");
+            let expected = fixture.ctx.mesh_completion(&args);
+            assert!(!expected.is_empty(), "{words:?} has rows to offer");
+            assert_eq!(table.get(&key), Some(&expected), "{words:?}");
+        }
+        fixture.stop().await;
     }
 
     #[cfg(unix)]
