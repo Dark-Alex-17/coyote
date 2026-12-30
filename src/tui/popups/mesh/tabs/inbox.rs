@@ -1078,6 +1078,26 @@ mod tests {
     }
 
     #[test]
+    fn a_and_x_on_an_open_steer_open_the_answer_dialog_as_on_any_question() {
+        let views = std::iter::once(fixtures::steer_view()).chain(fallen_back());
+        for (at, view) in views.enumerate() {
+            for (key, highlight) in [('a', 0), ('x', 2)] {
+                let mut state = loaded(view.clone());
+                select(&mut state, &needs_you());
+                assert!(
+                    matches!(state.on_key(PopupKey::Act(key), &CX), PopupOutcome::None),
+                    "view {at} key {key}"
+                );
+                assert_eq!(
+                    answer_highlight(&state),
+                    Some(highlight),
+                    "view {at} key {key}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_steers_peer_text_never_reaches_the_row_or_pane_unescaped() {
         let mut view = fixtures::steer_view();
         for request in &mut view.requests {
