@@ -22,12 +22,6 @@ pub(crate) fn headless_stop_budget() -> Duration {
     job_kill_grace().saturating_sub(Duration::from_secs(1))
 }
 
-/// What a headless turn aborted by a signal may take to end: the kill grace less the
-/// mesh's stop budget.
-pub(crate) fn aborted_turn_wait() -> Duration {
-    job_kill_grace().saturating_sub(headless_stop_budget())
-}
-
 /// Why a headless run is stopping its mesh.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StopCause {

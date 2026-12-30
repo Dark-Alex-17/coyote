@@ -34,26 +34,28 @@ pub(crate) struct AcpServerState {
     mesh: Option<HeadlessMesh>,
 }
 
-impl AcpServerState {
-    fn new(
-        ctx: Option<RequestContext>,
-        abort: AbortSignal,
-        runner: Box<CompletionRunner<'static>>,
-    ) -> Self {
-        Self {
-            ctx,
-            abort,
-            session_active: false,
-            runner,
-            mesh: None,
-        }
-    }
-}
-
 pub async fn run_acp_server(ctx: RequestContext, abort: AbortSignal) -> Result<()> {
     publish_mesh_snapshot(&ctx, TurnState::idle_now());
-    let state = AcpServerState::new(Some(ctx), abort, Box::new(acp_completion_runner()));
-    let stop = Termination::stop_signal(true);
+    let state = AcpServerState {
+        ctx: Some(ctx),
+        abort,
+        session_active: false,
+        runner: Box::new(acp_completion_runner()),
+        mesh: None,
+    };
+    let termination = match Termination::arm() {
+        Ok(termination) => Some(termination),
+        Err(err) => {
+            eprintln!("Could not arm termination signals, running without them: {err}");
+            None
+        }
+    };
+    let stop = async move {
+        match termination {
+            Some(mut termination) => termination.recv().await,
+            None => std::future::pending().await,
+        }
+    };
 
     run_acp_server_with_state(spawn_stdin_reader()?, tokio::io::stdout(), state, stop).await
 }
@@ -124,11 +126,13 @@ where
     use crate::utils::{create_abort_signal, drain_acp_permissions};
 
     drain_acp_permissions();
-    let state = AcpServerState::new(
-        None,
-        create_abort_signal(),
-        Box::new(acp_completion_runner()),
-    );
+    let state = AcpServerState {
+        ctx: None,
+        abort: create_abort_signal(),
+        session_active: false,
+        runner: Box::new(acp_completion_runner()),
+        mesh: None,
+    };
 
     run_acp_server_with_state(reader, writer, state, std::future::pending()).await
 }
@@ -164,7 +168,13 @@ where
     use crate::utils::{create_abort_signal, drain_acp_permissions};
 
     drain_acp_permissions();
-    let state = AcpServerState::new(Some(ctx), create_abort_signal(), runner);
+    let state = AcpServerState {
+        ctx: Some(ctx),
+        abort: create_abort_signal(),
+        session_active: false,
+        runner,
+        mesh: None,
+    };
 
     run_acp_server_with_state(reader, writer, state, stop).await
 }
