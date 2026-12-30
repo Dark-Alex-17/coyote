@@ -439,7 +439,9 @@ impl State {
                     .filter(|spec| menu.is_none_or(|menu| (menu.shown)(&target, spec, cx)))
                     .filter(|spec| !shadowed(specs, spec, &target, cx))
                     .map(|spec| Action {
-                        rule_above: menu.is_some_and(|menu| (menu.rule_above)(spec)),
+                        // The steering actions are set apart in a boxed menu as a group.
+                        rule_above: menu.is_some()
+                            && spec.verb == Some(crate::repl::mesh::Verb::SteeringGrant),
                         ..spec.to_action(&target, cx)
                     })
                     .collect()

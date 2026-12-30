@@ -68,7 +68,6 @@ pub(super) static SPEC: TabSpec = TabSpec {
     menu: Some(MenuSpec {
         title: |_| MENU_TITLE.to_string(),
         shown: |target, spec, cx| (spec.applies)(target, cx).is_ok(),
-        rule_above: |_| false,
     }),
     header: Some(HEADER),
     list_columns: LIST_COLUMNS,
