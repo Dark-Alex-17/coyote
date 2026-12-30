@@ -1104,6 +1104,105 @@ fn an_unwritable_config_prints_the_change_to_make_by_hand() {
 }
 
 const Q_RESTART: &str = r"Restart the mesh service now\?";
+
+/// After find wrote the entry and the discovery keys, a remove into a config Coyote
+/// cannot write prints the lines to delete under `[reticulum]` and writes nothing.
+#[test]
+fn remove_into_an_unwritable_config_prints_the_lines_to_delete() {
+    let install = Install::new("find-remove-manual", Service::Absent);
+    let mut session = install.start();
+    open_find(&mut session, ".mesh network find --yes");
+    pick_entry_then_done(&mut session);
+    the_prompt(&mut session);
+    let found = install.read_rns();
+    assert!(block_of(&found, ENTRY).is_some(), "{found}");
+    fs::set_permissions(install.rns_config(), fs::Permissions::from_mode(0o444)).unwrap();
+    fs::set_permissions(install.rns_dir(), fs::Permissions::from_mode(0o555)).unwrap();
+    keys(
+        &mut session,
+        &format!(".mesh network remove {ENTRY} --yes\r"),
+    );
+    let shown = the_prompt(&mut session);
+    exit_clean(&mut session);
+    fs::set_permissions(install.rns_dir(), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(install.rns_config(), fs::Permissions::from_mode(0o600)).unwrap();
+
+    eprintln!("--- remove\n{shown}");
+    assert_eq!(install.read_rns(), found, "a read-only config was changed");
+    for want in [
+        "remove  discover_interfaces = yes",
+        "remove  autoconnect_discovered_interfaces = 3",
+        "and delete these lines under [reticulum]:",
+    ] {
+        assert!(shown.contains(want), "lacks {want:?}:\n{shown}");
+    }
+    let after = shown
+        .split("and delete these lines under [reticulum]:")
+        .nth(1)
+        .unwrap_or("");
+    for line in [
+        "discover_interfaces = Yes",
+        "autoconnect_discovered_interfaces = 3",
+    ] {
+        assert!(
+            after
+                .to_ascii_lowercase()
+                .contains(&line.to_ascii_lowercase()),
+            "the lines to delete lack {line:?}:\n{shown}"
+        );
+    }
+    assert!(!shown.contains("set     discover_interfaces"), "{shown}");
+}
+
+/// A config with the entry and the discovery keys but no record of what Coyote wrote
+/// (as an older build left it): the remove sets discovery off as before and deletes no
+/// key.
+#[test]
+fn remove_without_a_record_keeps_todays_treatment() {
+    let install = Install::new("find-remove-unrecorded", Service::Absent);
+    let mut session = install.start();
+    open_find(&mut session, ".mesh network find --yes");
+    pick_entry_then_done(&mut session);
+    the_prompt(&mut session);
+    exit_clean(&mut session);
+    let record = install
+        .probe
+        .config_dir
+        .join("mesh")
+        .join("rnsd-writes.jsonl");
+    assert!(
+        record.exists(),
+        "find wrote no record at {}",
+        record.display()
+    );
+    fs::remove_file(&record).unwrap();
+
+    let mut session = install.start();
+    keys(
+        &mut session,
+        &format!(".mesh network remove {ENTRY} --yes\r"),
+    );
+    let shown = the_prompt(&mut session);
+    exit_clean(&mut session);
+
+    eprintln!("--- remove\n{shown}");
+    let written = install.read_rns();
+    assert!(block_of(&written, ENTRY).is_none(), "{written}");
+    assert!(!shown.contains("remove  discover_interfaces"), "{shown}");
+    assert!(
+        !shown.contains("remove  autoconnect_discovered_interfaces"),
+        "{shown}"
+    );
+    assert_eq!(
+        setting(&written, "discover_interfaces").as_deref(),
+        Some("No"),
+        "{written}"
+    );
+    assert!(
+        setting(&written, "autoconnect_discovered_interfaces").is_some(),
+        "{written}"
+    );
+}
 const RESTART_READY: &str = r"y/N|Y/n";
 
 /// Writes `ENTRY` and the discovery settings with `--yes` while no service is set up, so

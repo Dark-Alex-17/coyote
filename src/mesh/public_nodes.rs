@@ -1011,6 +1011,10 @@ pub(crate) fn plan_remove(
         if wrote.is_some() {
             plan.forget.push(setting.key().to_string());
         }
+        // A recorded key the user has deleted since is already gone, so nothing is written.
+        if wrote.is_some() && now.is_none() {
+            continue;
+        }
         if wrote.is_some_and(|wrote| now.as_ref() == Some(wrote) && *wrote == setting.value()) {
             plan.apply.push(Change::Unset(setting));
             plan.rows.push(PreviewRow::Unset { setting });
@@ -2120,6 +2124,44 @@ mod tests {
                 "3".to_string(),
             ),
         ])
+    }
+
+    #[test]
+    fn turning_discovery_off_writes_nothing_for_a_recorded_key_the_user_deleted() {
+        let dir = TempDir::new("public-nodes-remove-deleted");
+        let a = candidate("A", "a.example.org");
+        let rns = added(&dir, TEMPLATE, &[&a], false);
+        let entry = added_entry(&rns, "A").unwrap();
+        let deleted = std::fs::read_to_string(dir.path.join("config"))
+            .unwrap()
+            .replace("discover_interfaces = Yes\n", "");
+        assert!(!deleted.contains("discover_interfaces"), "{deleted}");
+        let rns = rns_config(&dir, &deleted);
+        assert_eq!(
+            plan_remove(&rns, &entry, true, &both_written()),
+            RemovePlan {
+                apply: vec![
+                    Change::Remove {
+                        name: "A".to_string(),
+                    },
+                    Change::Unset(Setting::AutoconnectDiscoveredInterfaces(3)),
+                ],
+                rows: vec![
+                    PreviewRow::Remove {
+                        name: "A".to_string(),
+                        host: "a.example.org".to_string(),
+                        port: Some(4242),
+                    },
+                    PreviewRow::Unset {
+                        setting: Setting::AutoconnectDiscoveredInterfaces(3),
+                    },
+                ],
+                forget: vec![
+                    "discover_interfaces".to_string(),
+                    "autoconnect_discovered_interfaces".to_string(),
+                ],
+            }
+        );
     }
 
     #[test]

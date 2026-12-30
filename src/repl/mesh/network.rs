@@ -314,7 +314,10 @@ pub(super) async fn remove_with(
     let discovery_off = is_last_with_discovery(&rns, &entry)
         && confirm_yes_or_flag(prompter, &discovery_question(&entry.name), "--yes", yes)?;
     let written = deps.writes.written(rns.target()).unwrap_or_else(|err| {
-        warn!("Failed to read what Coyote wrote into the mesh service config: {err:#}");
+        warn!(
+            "Failed to read what Coyote wrote into the mesh service config: {}",
+            redact_hashes(&format!("{err:#}"))
+        );
         BTreeMap::new()
     });
     let plan = plan_remove(&rns, &entry, discovery_off, &written);
@@ -337,7 +340,10 @@ pub(super) async fn remove_with(
             if !plan.forget.is_empty()
                 && let Err(err) = deps.writes.forget(rns.target(), &plan.forget)
             {
-                warn!("Failed to update what Coyote wrote into the mesh service config: {err:#}");
+                warn!(
+                    "Failed to update what Coyote wrote into the mesh service config: {}",
+                    redact_hashes(&format!("{err:#}"))
+                );
             }
         }
         Applied::Manual {
@@ -373,7 +379,10 @@ fn record_inserted(writes: &RnsdWrites, config: &Path, inserted: &[Setting]) {
         .map(|setting| (setting.key().to_string(), setting.value()))
         .collect();
     if let Err(err) = writes.record(config, keys) {
-        warn!("Failed to record what Coyote wrote into the mesh service config: {err:#}");
+        warn!(
+            "Failed to record what Coyote wrote into the mesh service config: {}",
+            redact_hashes(&format!("{err:#}"))
+        );
     }
 }
 

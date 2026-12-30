@@ -757,8 +757,8 @@ pub(crate) fn reply_code_waiting_tail() -> String {
     )
 }
 
-/// What follows the session's name in the note a send the session turned down carries
-/// while it still holds your reply code.
+/// What follows the session's name in the note a send or a fetch the session turned down
+/// carries while it still holds your reply code.
 pub(crate) fn reply_code_refused_tail() -> String {
     format!(
         " has not accepted your reply code yet, so they turn down what you send. {REPLY_CODE_AGAIN}"

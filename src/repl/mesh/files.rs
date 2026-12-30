@@ -450,6 +450,7 @@ pub(crate) async fn fetch_core(
             ),
         ));
     }
+    let mut refused = false;
     let fetched: Result<CoreOutcome> = async {
         let route = match route_to(&runtime, &destination, asked, abort_signal).await {
             Ok(route) => route,
@@ -529,20 +530,28 @@ pub(crate) async fn fetch_core(
             Err(FileShareError::Transport(RequestError::LinkDropped)) => {
                 return Err(fetch_link_dropped_failure(&named, &session, &shown, &path));
             }
-            Err(err) => return Err(quoted_fetch_failure(err, &who)),
+            Err(err) => {
+                refused = matches!(
+                    &err,
+                    FileShareError::Declined(decline)
+                        if decline.kind() == crate::mesh::decline::DeclineKind::Refused
+                );
+                return Err(quoted_fetch_failure(err, &who));
+            }
         };
         Ok(text_outcome(text))
     }
     .await;
     // A failure leaves as an `Err` with no outcome to carry the warning, so it prints here.
-    // An answer clears the row, so only a fetch that got none can still find one.
+    // An answer clears the row; a refusal does not, so it still finds one and says the
+    // session turns down what you send.
+    let tail = if refused {
+        crate::mesh::doctor::reply_code_refused_tail()
+    } else {
+        crate::mesh::doctor::reply_code_waiting_tail()
+    };
     if fetched.is_err()
-        && let Some(warning) = reply_code_waiting_warning(
-            &runtime,
-            &destination,
-            &who,
-            crate::mesh::doctor::reply_code_waiting_tail(),
-        )
+        && let Some(warning) = reply_code_waiting_warning(&runtime, &destination, &who, tail)
     {
         MeshOutput.warn(warning);
     }

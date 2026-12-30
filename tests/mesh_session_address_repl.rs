@@ -6,6 +6,9 @@
 //!   name it has the same address and the invite it made before still lists as open.
 //!   The exit asks nothing and prints no "saved to" line.
 //! - Under `save_session: false` no session file is written.
+//! - An invite made before the restart is still redeemable after it: its code names the
+//!   address the restarted session has, and a reply code for it from a seen session is
+//!   accepted, trusting that session and spending one use.
 //!
 //! No live mesh service is needed: the node joins through a loopback listener this test
 //! owns, held silent. Every wait is bounded.
@@ -21,8 +24,10 @@ use std::io::Read;
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::thread;
+use std::time::SystemTime;
 
 use expectrl::{Any, Eof, Expect, Regex};
+use sha2::{Digest, Sha256};
 
 use support::bin::{DryRunConfig, coyote_command};
 use support::pty::{
@@ -136,6 +141,161 @@ fn session_file(probe: &Probe) -> PathBuf {
         .join(format!("{SESSION}.yaml"))
 }
 
+// Invite and reply codes, from the code layout in `src/mesh/invite.rs` (version, 16-byte
+// session address, 10-byte token, base32 in groups of four, two GF(32) check symbols,
+// the reply offset folded into the check), as `mesh_invite_repl.rs` builds them.
+
+const NAME_HASH: &str = "ea4f596696414cef9e38";
+const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+const PAYLOAD_LEN: usize = 1 + 16 + 10;
+const DATA_SYMBOLS: usize = (PAYLOAD_LEN * 8).div_ceil(5);
+const REPLY_OFFSET: [u8; 2] = [1, 0b1_0010];
+
+fn gf_mul(mut a: u8, mut b: u8) -> u8 {
+    let mut product = 0;
+    while b != 0 {
+        if b & 1 != 0 {
+            product ^= a;
+        }
+        b >>= 1;
+        a <<= 1;
+        if a & 0b10_0000 != 0 {
+            a ^= 0b10_0101;
+        }
+    }
+    product
+}
+
+fn checksum(reply: bool, data: &[u8]) -> [u8; 2] {
+    let (mut c1, mut c2, mut weight) = (0, 0, 1);
+    for (i, &value) in data.iter().enumerate() {
+        if i % 30 == 0 {
+            weight = 1;
+        }
+        c1 ^= value;
+        c2 ^= gf_mul(weight, value);
+        weight = gf_mul(weight, 2);
+    }
+    if reply {
+        [c1 ^ REPLY_OFFSET[0], c2 ^ REPLY_OFFSET[1]]
+    } else {
+        [c1, c2]
+    }
+}
+
+fn encode(reply: bool, address: &[u8], token: &[u8]) -> String {
+    let mut payload = vec![1u8];
+    payload.extend_from_slice(address);
+    payload.extend_from_slice(token);
+    let bit = |i: usize| {
+        if i < PAYLOAD_LEN * 8 {
+            (payload[i / 8] >> (7 - i % 8)) & 1
+        } else {
+            0
+        }
+    };
+    let data: Vec<u8> = (0..DATA_SYMBOLS)
+        .map(|k| (0..5).fold(0, |acc, j| (acc << 1) | bit(k * 5 + j)))
+        .collect();
+    let symbols: Vec<char> = data
+        .iter()
+        .chain(&checksum(reply, &data))
+        .map(|&v| char::from(ALPHABET[usize::from(v)]))
+        .collect();
+    let groups: Vec<String> = symbols.chunks(4).map(|g| g.iter().collect()).collect();
+    format!("mesh-{}", groups.join("-"))
+}
+
+/// The payload an invite code carries, when it checks out as an invite code.
+fn invite_payload(code: &str) -> [u8; PAYLOAD_LEN] {
+    let values: Vec<u8> = code["mesh-".len()..]
+        .chars()
+        .filter(|&c| c != '-')
+        .map(|c| {
+            ALPHABET
+                .iter()
+                .position(|&s| char::from(s) == c)
+                .map(|v| v as u8)
+                .unwrap_or_else(|| panic!("not a code symbol {c:?} in {code}"))
+        })
+        .collect();
+    assert_eq!(values.len(), DATA_SYMBOLS + 2, "not a whole code: {code}");
+    let (data, sent) = values.split_at(DATA_SYMBOLS);
+    assert_eq!(
+        checksum(false, data),
+        [sent[0], sent[1]],
+        "not an invite code: {code}"
+    );
+    let mut payload = [0u8; PAYLOAD_LEN];
+    for i in 0..PAYLOAD_LEN * 8 {
+        let bit = (data[i / 5] >> (4 - i % 5)) & 1;
+        payload[i / 8] |= bit << (7 - i % 8);
+    }
+    payload
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn hex_bytes(text: &str) -> Vec<u8> {
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+/// The `mesh-...` code a create printed.
+fn code_in(text: &str) -> String {
+    text.split(|c: char| c.is_whitespace() || c == '`' || c == '"' || c == '\'')
+        .find(|t| t.starts_with("mesh-") && t.len() > 40)
+        .unwrap_or_else(|| panic!("no code in the create output:\n{text}"))
+        .to_string()
+}
+
+/// A peer session as another user's process would carry it: a user ID and the session
+/// address derived from it.
+struct Replier {
+    user: String,
+    session: String,
+}
+
+impl Replier {
+    fn new() -> Self {
+        let user = uuid::Uuid::new_v4().simple().to_string();
+        let mut hasher = Sha256::new();
+        hasher.update(hex_bytes(NAME_HASH));
+        hasher.update(hex_bytes(&user));
+        let session = hex(&hasher.finalize()[..16]);
+        Self { user, session }
+    }
+}
+
+/// Plants a peer-table row for `replier`, seen just now, before the session starts.
+fn plant_heard(probe: &Probe, replier: &Replier) {
+    use std::os::unix::fs::PermissionsExt;
+    let mesh = probe.dirs().cache.join("mesh");
+    fs::create_dir_all(&mesh).unwrap();
+    for dir in [probe.dirs().cache, mesh.clone()] {
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let row = format!(
+        r#"{{"destination_hash":"{}","identity_hash":"{}","name_hash":"{NAME_HASH}","public_key":null,"display_name":null,"protocol_version":1,"compatibility":"compatible","first_seen":{{"secs_since_epoch":{now},"nanos_since_epoch":0}},"last_seen":{{"secs_since_epoch":{now},"nanos_since_epoch":0}}}}"#,
+        replier.session, replier.user
+    );
+    let path = mesh.join("peers.json");
+    fs::write(&path, format!(r#"{{"version":2,"peers":[{row}]}}"#)).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+fn trust_file(probe: &Probe) -> String {
+    fs::read_to_string(probe.config_dir.join("mesh").join("trust.yaml")).unwrap_or_default()
+}
+
 #[test]
 fn mesh_on_in_a_named_session_keeps_its_address_across_a_restart() {
     let probe = probe_with("keeps", "");
@@ -173,5 +333,53 @@ fn mesh_on_under_save_session_false_writes_no_session_file() {
         !session_file(&probe).exists(),
         "{} was written",
         session_file(&probe).display()
+    );
+}
+
+/// An invite made, then `.exit` with no model turn, then a restart under the same name:
+/// the code still names this session's address, and another session's reply for it is
+/// accepted after the restart.
+#[test]
+fn an_invite_made_before_a_restart_is_redeemable_after_it() {
+    let replier = Replier::new();
+    let probe = probe_with("redeem", "");
+    plant_heard(&probe, &replier);
+    let mut session = start(&probe);
+    let before = address(&mut session);
+    let create = run(&mut session, ".mesh invite --uses 2 --label redeem");
+    let code = code_in(&create);
+    exit(&mut session);
+
+    let payload = invite_payload(&code);
+    let named = hex(&payload[1..17]);
+    let token = payload[17..].to_vec();
+
+    let mut session = start(&probe);
+    let after = address(&mut session);
+    let reply = encode(true, &hex_bytes(&replier.session), &token);
+    let accepted = run(&mut session, &format!(".mesh invite accept {reply}"));
+    let list = run(&mut session, ".mesh invite list");
+    exit(&mut session);
+
+    eprintln!("--- create\n{create}\n--- accept\n{accepted}\n--- list\n{list}");
+    assert_eq!(after, before);
+    assert!(
+        after.to_ascii_lowercase().contains(&named),
+        "the invite code names {named}, the restarted session is {after}"
+    );
+    assert!(!accepted.contains("Error"), "the accept failed: {accepted}");
+    assert!(
+        trust_file(&probe).contains(&replier.session),
+        "the replier was not trusted: {}",
+        trust_file(&probe)
+    );
+    let row = list
+        .lines()
+        .find(|l| l.contains("redeem"))
+        .unwrap_or_else(|| panic!("the invite is gone:\n{list}"));
+    assert_eq!(
+        row.split('\u{2506}').nth(2).map(str::trim),
+        Some("1"),
+        "the accept did not spend exactly one use:\n{list}"
     );
 }
