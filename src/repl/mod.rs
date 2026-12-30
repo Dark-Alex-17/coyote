@@ -16634,6 +16634,67 @@ mod steer_turn_tests {
         );
     }
 
+    /// The autonomous switch alone, with no turn ended on the watch and no steer epoch
+    /// moved, lets a waiting steer break on the next poll.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_autonomous_switch_alone_breaks_for_a_waiting_steer_on_the_next_poll() {
+        let (steering, ctx) = SteeringNode::start("repl-steer-switch-only").await;
+        let handle = steering.file_steer("s1", "switch-probe");
+        let ctx = Arc::new(RwLock::new(ctx));
+        let flag = Arc::new(AtomicBool::new(false));
+        let deferred = DeferredSteers::default();
+        let watch = SteerWatch::new(
+            Arc::clone(&ctx),
+            Arc::clone(&flag),
+            deferred.clone(),
+            draft_of("").1,
+        );
+        watch.poll();
+        watch.poll();
+        assert!(!flag.load(Ordering::Acquire), "autonomous turns are off");
+
+        autonomous(&mut ctx.write());
+        watch.poll();
+
+        assert!(
+            flag.load(Ordering::Acquire),
+            "the switch lets the steer break"
+        );
+        let turn = steer_turn_at_break(&ctx.read(), "", &deferred).expect("the steer turn");
+        assert_eq!(turn.handle, handle);
+        steering.stop().await;
+    }
+
+    /// `runs_autonomous_turns` is the single predicate, so a Cmd context with autonomous
+    /// turns configured never breaks for a steer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cmd_context_with_autonomous_turns_on_never_breaks_for_a_steer() {
+        let (steering, mut ctx) = SteeringNode::start("repl-steer-cmd").await;
+        ctx.working_mode = WorkingMode::Cmd;
+        autonomous(&mut ctx);
+        steering.file_steer("s1", "cmd-probe");
+        let ctx = Arc::new(RwLock::new(ctx));
+        let flag = Arc::new(AtomicBool::new(false));
+        let deferred = DeferredSteers::default();
+        let watch = SteerWatch::new(
+            Arc::clone(&ctx),
+            Arc::clone(&flag),
+            deferred.clone(),
+            draft_of("").1,
+        );
+        watch.poll();
+        watch.steers().lock().turn_ended();
+        watch.poll();
+
+        assert!(
+            !flag.load(Ordering::Acquire),
+            "a Cmd context runs no steer turn"
+        );
+        assert!(steer_turn_at_break(&ctx.read(), "", &deferred).is_none());
+        assert!(!steer_mark(&steering.mesh, "s1").turn_begun);
+        steering.stop().await;
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_break_on_a_typed_draft_holds_the_steer_back_and_claims_nothing() {
         let (steering, mut ctx) = SteeringNode::start("repl-steer-draft").await;

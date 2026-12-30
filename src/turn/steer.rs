@@ -181,4 +181,24 @@ mod tests {
             .expect("the open gate looks again");
         assert!(look.ready);
     }
+
+    /// Flipping autonomous turns on moves no epoch, yet an idle loop waiting on `moved`
+    /// wakes within one poll and looks again.
+    #[tokio::test(start_paused = true)]
+    async fn the_autonomous_switch_wakes_an_idle_loop_within_one_poll() {
+        let (_tmp, _store, mut ctx) = idle_context("steer-watch-switch");
+        let mut watch = SteerWatch::default();
+        assert!(watch.look(&ctx, true, SystemTime::now()).is_some());
+        assert!(watch.look(&ctx, true, SystemTime::now()).is_none());
+
+        ctx.update_app_config(|app| app.mesh.steering.autonomous_turns = true);
+
+        tokio::time::timeout(STEER_POLL * 2, watch.moved(Some(&ctx)))
+            .await
+            .expect("the switch woke no idle loop");
+        assert!(
+            watch.look(&ctx, true, SystemTime::now()).is_some(),
+            "the switch asks the slot again"
+        );
+    }
 }
