@@ -207,8 +207,11 @@ fn sigterm_with_stdin_held_open_exits_within_the_grace_and_stops_the_mesh() {
         "still running {SIGTERM_EXIT_LIMIT:?} after SIGTERM with stdin open\n{}",
         acp.transcript(&probe)
     );
+    let status = acp.child.try_wait().unwrap();
 
-    acp.wait_for_markers(&[MESH_STOPPED], &probe);
+    if let Err(why) = probe.wait_for_markers(&[MESH_STOPPED]) {
+        panic!("{why}\nexit: {status:?}\n{}", acp.transcript(&probe));
+    }
     let lines = acp.json_rpc_lines(&probe);
     assert_eq!(ids(&lines), [1, 2], "{}", acp.transcript(&probe));
     assert_eq!(probe.count(MESH_STARTED), 1, "{}", acp.transcript(&probe));
