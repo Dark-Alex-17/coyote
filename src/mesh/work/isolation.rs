@@ -8,6 +8,7 @@ use crate::mesh::mesh_cache_dir;
 use anyhow::{Result, bail};
 use rns_transport::hash::AddressHash;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 pub(crate) const WORKER_BOX_PREFIX: &str = "coyote-work-";
 
@@ -38,10 +39,10 @@ impl WorkerBoxName {
     }
 }
 
-impl TryFrom<&str> for WorkerBoxName {
-    type Error = anyhow::Error;
+impl FromStr for WorkerBoxName {
+    type Err = anyhow::Error;
 
-    fn try_from(name: &str) -> Result<Self> {
+    fn from_str(name: &str) -> Result<Self> {
         Self::parse(name)
     }
 }
@@ -126,7 +127,7 @@ mod tests {
         let valid = format!("{WORKER_BOX_PREFIX}{hex}");
         assert_eq!(WorkerBoxName::parse(&valid).unwrap().as_str(), valid);
         assert_eq!(
-            WorkerBoxName::try_from(valid.as_str()).unwrap().as_str(),
+            valid.parse::<WorkerBoxName>().unwrap().as_str(),
             valid
         );
 
@@ -144,7 +145,7 @@ mod tests {
         ] {
             let err = WorkerBoxName::parse(&invalid).unwrap_err().to_string();
             assert!(err.contains("24 lowercase hex"), "{invalid:?}: {err}");
-            assert!(WorkerBoxName::try_from(invalid.as_str()).is_err());
+            assert!(invalid.parse::<WorkerBoxName>().is_err());
         }
     }
 
