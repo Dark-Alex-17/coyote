@@ -59,6 +59,11 @@ impl RnsConfig {
         &self.path
     }
 
+    /// The file a write replaces: `path`, or the file it links to.
+    pub(crate) fn target(&self) -> &Path {
+        &self.target
+    }
+
     /// The names of the blocks Coyote added, without their `Coyote: ` prefix.
     pub(crate) fn added(&self) -> impl Iterator<Item = &str> {
         added_names(&self.blocks)
@@ -116,6 +121,7 @@ impl RnsConfig {
                 }
                 Change::Remove { name } => remove_block(&self.path, &text, &layout, name)?,
                 Change::Set(setting) => set_key(&text, &layout, *setting),
+                Change::Unset(setting) => unset_key(&text, &layout, setting.key()),
             };
         }
         self.check_read_back(changes, &text)?;
@@ -123,13 +129,14 @@ impl RnsConfig {
     }
 
     /// Refuses `text` unless parsing it gives what `changes` should leave: the added
-    /// blocks, each with exactly its settings in order, the set keys, and the served
-    /// endpoint unchanged.
+    /// blocks, each with exactly its settings in order, the set keys, no unset key, and
+    /// the served endpoint unchanged.
     fn check_read_back(&self, changes: &[Change], text: &str) -> Result<()> {
         let after = parse(&self.path, text).map_err(|_| self.not_read_back())?;
         let mut expected: BTreeSet<String> = self.added().map(str::to_string).collect();
         let mut blocks = BTreeMap::new();
         let mut keys = BTreeMap::new();
+        let mut unset = BTreeSet::new();
         for change in changes {
             match change {
                 Change::Add { name, settings } => {
@@ -143,6 +150,11 @@ impl RnsConfig {
                 }
                 Change::Set(setting) => {
                     keys.insert(setting.key(), setting.value());
+                    unset.remove(setting.key());
+                }
+                Change::Unset(setting) => {
+                    keys.remove(setting.key());
+                    unset.insert(setting.key());
                 }
             }
         }
@@ -160,12 +172,16 @@ impl RnsConfig {
                 .get(*key)
                 .is_some_and(|(_, read)| read == value)
         });
+        let unset_read_back = unset
+            .iter()
+            .all(|key| !after.reticulum_keys.contains_key(*key));
         let served = served_endpoint(&self.path, &after.reticulum_keys, self.abstract_sockets)
             .ok()
             .flatten();
         if added != expected
             || !blocks_read_back
             || !keys_read_back
+            || !unset_read_back
             || served.as_ref() != Some(&self.served)
         {
             return Err(self.not_read_back());
@@ -256,6 +272,9 @@ impl RnsConfig {
             Change::Set(setting) => ManualStep::SetKey {
                 line: setting.line(),
             },
+            Change::Unset(setting) => ManualStep::UnsetKey {
+                line: setting.line(),
+            },
         })
     }
 }
@@ -276,7 +295,8 @@ impl Setting {
         }
     }
 
-    fn value(self) -> String {
+    /// The value as Coyote writes it.
+    pub(crate) fn value(self) -> String {
         match self {
             Self::DiscoverInterfaces(true) => "Yes".to_string(),
             Self::DiscoverInterfaces(false) => "No".to_string(),
@@ -303,6 +323,9 @@ pub(crate) enum Change {
         name: String,
     },
     Set(Setting),
+    /// Deletes the `[reticulum]` line of the key `setting` sets; `setting` is the line
+    /// Coyote wrote, which the steps by hand spell. A key that is not there is left so.
+    Unset(Setting),
 }
 
 /// What to do by hand when Coyote cannot write the file.
@@ -314,6 +337,8 @@ pub(crate) enum ManualStep {
     RemoveBlock { name: String },
     /// A `key = value` line for `[reticulum]`, replacing the key's line if it has one.
     SetKey { line: String },
+    /// A `key = value` line to delete from `[reticulum]`.
+    UnsetKey { line: String },
 }
 
 /// What [`RnsConfig::apply`] did.
@@ -1125,6 +1150,15 @@ fn set_key(text: &str, layout: &Layout, setting: Setting) -> String {
             &[setting.line()],
         ),
     }
+}
+
+/// `text` without the top-level `[reticulum]` line of `key`, its line ending included.
+fn unset_key(text: &str, layout: &Layout, key: &str) -> String {
+    let Some((index, _)) = layout.reticulum_keys.get(key) else {
+        return text.to_string();
+    };
+    let span = &layout.lines[*index].span;
+    format!("{}{}", &text[..span.start], &text[span.end..])
 }
 
 /// `text` with `lines` inserted at byte `at`, each ended the way `text` ends its lines.
@@ -1976,6 +2010,47 @@ mod tests {
     }
 
     #[test]
+    fn an_unset_key_loses_only_its_line() {
+        let on = Setting::DiscoverInterfaces(true);
+        let unset = |text: &str| edited(text, &[Change::Unset(on)]);
+        let text = "[reticulum]\r\n  share_instance = Yes\r\n  # discovery\r\n  \
+                    discover_interfaces = Yes  # on\r\n  autoconnect_discovered_interfaces = 3\r\n\
+                    [interfaces]\r\n";
+        assert_eq!(
+            unset(text),
+            "[reticulum]\r\n  share_instance = Yes\r\n  # discovery\r\n  \
+             autoconnect_discovered_interfaces = 3\r\n[interfaces]\r\n"
+        );
+        let last = "[reticulum]\nshare_instance = Yes\ndiscover_interfaces = Yes";
+        assert_eq!(unset(last), "[reticulum]\nshare_instance = Yes\n");
+        for absent in [
+            TEMPLATE,
+            "",
+            "[interfaces]\n  [[a]]\n    discover_interfaces = Yes\n",
+        ] {
+            assert_eq!(unset(absent), absent, "{absent:?}");
+        }
+    }
+
+    #[test]
+    fn an_unset_key_must_read_back_gone() {
+        let text = "[reticulum]\ndiscover_interfaces = Yes\n";
+        let dir = config_dir(text);
+        let config = read(&dir.path, &tcp(DEFAULT_LOCAL_RNSD_PORT), false).unwrap();
+        let changes = [Change::Unset(Setting::DiscoverInterfaces(true))];
+        config.check_read_back(&changes, "[reticulum]\n").unwrap();
+        for still in [text, "[reticulum]\ndiscover_interfaces = No\n"] {
+            let err = config.check_read_back(&changes, still).unwrap_err();
+            assert_eq!(
+                format!("{err:#}").replace(&config.path().display().to_string(), "<path>"),
+                "Coyote's change to your mesh service config at <path> did not read back as \
+                 written; nothing was written",
+                "{still:?}"
+            );
+        }
+    }
+
+    #[test]
     fn the_instance_type_is_read_as_rnsd_reads_it() {
         for kind in ["unix", "UNIX", "foo"] {
             let text = format!(
@@ -2170,6 +2245,36 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), text);
         assert_eq!(fs::read_dir(&dir.path).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_step_by_hand_for_an_unset_key_is_the_line_to_delete() {
+        let text =
+            "[reticulum]\ndiscover_interfaces = Yes\nautoconnect_discovered_interfaces = 3\n";
+        let dir = config_dir(text);
+        let path = dir.path.join("config");
+        let _restore = crate::testing::RestoreMode::read_only(&path);
+        let config = read(&dir.path, &tcp(DEFAULT_LOCAL_RNSD_PORT), false).unwrap();
+        let changes = [
+            Change::Unset(Setting::DiscoverInterfaces(true)),
+            Change::Unset(Setting::AutoconnectDiscoveredInterfaces(3)),
+        ];
+        let Applied::Manual { steps, .. } = config.apply(&changes).unwrap() else {
+            panic!("a read-only file is changed by hand");
+        };
+        assert_eq!(
+            steps,
+            [
+                ManualStep::UnsetKey {
+                    line: "discover_interfaces = Yes".to_string()
+                },
+                ManualStep::UnsetKey {
+                    line: "autoconnect_discovered_interfaces = 3".to_string()
+                },
+            ]
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
     }
 
     #[test]

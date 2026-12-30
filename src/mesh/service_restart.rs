@@ -580,7 +580,7 @@ impl Expectation {
             match change {
                 Change::Add { name, .. } => expect.listed.push(Named::new(name)?),
                 Change::Remove { name } => expect.gone.push(Named::new(name)?),
-                Change::Set(_) => {}
+                Change::Set(_) | Change::Unset(_) => {}
             }
         }
         Ok(expect)

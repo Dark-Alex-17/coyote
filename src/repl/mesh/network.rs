@@ -10,9 +10,12 @@ use crate::mesh::public_nodes::{
     candidates, directory_client, entry_states, first_private, is_last_with_discovery, offerable,
     pick_for_me, plan_add, plan_remove, read_wider,
 };
+use crate::mesh::rnsd_writes::RnsdWrites;
 use crate::mesh::service_restart::{
     ConfigProbe, Detection, InterfaceProbe, ServiceTools, SystemTools, Unidentified, detect,
 };
+
+use log::warn;
 
 const LOOKING_UP: &str = "Looking up public entries...";
 const LIVE_LIST: &str = "Public entries from directory.rns.recipes, fetched just now.";
@@ -46,6 +49,7 @@ pub(super) async fn network_find(ctx: &mut RequestContext, rest: Option<&str>) -
     let locator = RnsdLocator::default();
     let rnsd = &ctx.app.config.mesh.rnsd;
     let probe = ConfigProbe::new(locator.clone(), rnsd);
+    let writes = RnsdWrites::new(&paths::config_dir());
     let deps = FindDeps {
         list_url: DIRECTORY_URL,
         platform: Platform::current(),
@@ -54,6 +58,7 @@ pub(super) async fn network_find(ctx: &mut RequestContext, rest: Option<&str>) -
         tools: &SystemTools,
         probe: &probe,
         resolver: &SystemResolver,
+        writes: &writes,
         start: rand::random::<u32>() as usize,
     };
     find_with(
@@ -75,6 +80,7 @@ pub(super) struct FindDeps<'a> {
     tools: &'a dyn ServiceTools,
     probe: &'a dyn InterfaceProbe,
     resolver: &'a dyn HostResolver,
+    writes: &'a RnsdWrites,
     /// Where "pick for me" starts walking the list.
     start: usize,
 }
@@ -136,7 +142,10 @@ pub(super) async fn find_with(
         }
         let applied = rns.apply(&plan.apply)?;
         match &applied {
-            Applied::Written { backup } => out_path_text(&written_text(rns.path(), backup)),
+            Applied::Written { backup } => {
+                out_path_text(&written_text(rns.path(), backup));
+                record_inserted(deps.writes, rns.target(), &plan.inserted);
+            }
             Applied::Manual {
                 path,
                 reason,
@@ -261,12 +270,14 @@ pub(super) async fn network_remove(ctx: &mut RequestContext, rest: Option<&str>)
     let locator = RnsdLocator::default();
     let rnsd = &ctx.app.config.mesh.rnsd;
     let probe = ConfigProbe::new(locator.clone(), rnsd);
+    let writes = RnsdWrites::new(&paths::config_dir());
     let deps = RemoveDeps {
         platform: Platform::current(),
         locator,
         rnsd,
         tools: &SystemTools,
         probe: &probe,
+        writes: &writes,
     };
     remove_with(ctx.prompter.as_ref(), deps, name.as_deref(), yes).await
 }
@@ -279,6 +290,7 @@ pub(super) struct RemoveDeps<'a> {
     rnsd: &'a MeshRnsd,
     tools: &'a dyn ServiceTools,
     probe: &'a dyn InterfaceProbe,
+    writes: &'a RnsdWrites,
 }
 
 /// Removes the entry `name` names once the human agrees, then offers the restart. When
@@ -301,7 +313,11 @@ pub(super) async fn remove_with(
     };
     let discovery_off = is_last_with_discovery(&rns, &entry)
         && confirm_yes_or_flag(prompter, &discovery_question(&entry.name), "--yes", yes)?;
-    let plan = plan_remove(&rns, &entry, discovery_off);
+    let written = deps.writes.written(rns.target()).unwrap_or_else(|err| {
+        warn!("Failed to read what Coyote wrote into the mesh service config: {err:#}");
+        BTreeMap::new()
+    });
+    let plan = plan_remove(&rns, &entry, discovery_off, &written);
     if let Detection::NotFound(Unidentified::OtherConfig(service)) =
         detect(deps.tools, deps.platform, rns.path()).await
     {
@@ -316,7 +332,14 @@ pub(super) async fn remove_with(
     }
     let applied = rns.apply(&plan.apply)?;
     match &applied {
-        Applied::Written { backup } => out_path_text(&written_text(rns.path(), backup)),
+        Applied::Written { backup } => {
+            out_path_text(&written_text(rns.path(), backup));
+            if !plan.forget.is_empty()
+                && let Err(err) = deps.writes.forget(rns.target(), &plan.forget)
+            {
+                warn!("Failed to update what Coyote wrote into the mesh service config: {err:#}");
+            }
+        }
         Applied::Manual {
             path,
             reason,
@@ -337,6 +360,21 @@ pub(super) async fn remove_with(
         yes,
     )
     .await
+}
+
+/// Records the discovery keys a written find inserted. A failed record costs only the
+/// cleanup a later remove would have done, so it is logged and the find goes on.
+fn record_inserted(writes: &RnsdWrites, config: &Path, inserted: &[Setting]) {
+    if inserted.is_empty() {
+        return;
+    }
+    let keys = inserted
+        .iter()
+        .map(|setting| (setting.key().to_string(), setting.value()))
+        .collect();
+    if let Err(err) = writes.record(config, keys) {
+        warn!("Failed to record what Coyote wrote into the mesh service config: {err:#}");
+    }
 }
 
 fn not_added_text(name: &str) -> NoticeText {
@@ -495,7 +533,9 @@ fn preview_text(path: &Path, rows: &[PreviewRow]) -> String {
     let width = rows
         .iter()
         .filter_map(|row| match row {
-            PreviewRow::Set { setting, .. } => Some(setting_line(*setting).len()),
+            PreviewRow::Set { setting, .. } | PreviewRow::Unset { setting } => {
+                Some(setting_line(*setting).len())
+            }
             PreviewRow::Add { .. } | PreviewRow::Remove { .. } => None,
         })
         .max()
@@ -525,6 +565,7 @@ fn preview_text(path: &Path, rows: &[PreviewRow]) -> String {
                 setting_line(*setting),
                 now.as_deref().unwrap_or(NOT_SET)
             ),
+            PreviewRow::Unset { setting } => format!("  {verb}  {}", setting_line(*setting)),
             PreviewRow::Remove { name, host, port } => {
                 format!("  {verb}  {name}  {}", address(host, *port))
             }
@@ -538,7 +579,7 @@ fn preview_verb(row: &PreviewRow) -> &'static str {
     match row {
         PreviewRow::Add { .. } => "add",
         PreviewRow::Set { .. } => "set",
-        PreviewRow::Remove { .. } => "remove",
+        PreviewRow::Remove { .. } | PreviewRow::Unset { .. } => "remove",
     }
 }
 
@@ -584,14 +625,16 @@ fn manual_text(path: &Path, reason: &str, steps: &[ManualStep], rows: &[PreviewR
         .iter()
         .filter_map(|step| match step {
             ManualStep::AddBlock { text } => Some(text.as_str()),
-            ManualStep::RemoveBlock { .. } | ManualStep::SetKey { .. } => None,
+            ManualStep::RemoveBlock { .. }
+            | ManualStep::SetKey { .. }
+            | ManualStep::UnsetKey { .. } => None,
         })
         .collect();
     let settings: Vec<String> = rows
         .iter()
         .filter_map(|row| match row {
             PreviewRow::Set { setting, .. } => Some(setting_line(*setting)),
-            PreviewRow::Add { .. } | PreviewRow::Remove { .. } => None,
+            PreviewRow::Add { .. } | PreviewRow::Remove { .. } | PreviewRow::Unset { .. } => None,
         })
         .collect();
     let mut text = format!(
@@ -616,7 +659,7 @@ fn manual_text(path: &Path, reason: &str, steps: &[ManualStep], rows: &[PreviewR
 }
 
 /// What to change by hand when Coyote cannot write the file for a remove: the block
-/// `steps` names, then the setting the preview listed.
+/// `steps` names, the lines it deletes, then the setting the preview listed.
 fn manual_remove_text(
     path: &Path,
     reason: &str,
@@ -632,6 +675,27 @@ fn manual_remove_text(
             text.push_str(&format!(
                 " delete the block [[{name}]] under [interfaces] and the comment line above it"
             ));
+        }
+    }
+    let unset: Vec<&str> = steps
+        .iter()
+        .filter_map(|step| match step {
+            ManualStep::UnsetKey { line } => Some(line.as_str()),
+            ManualStep::AddBlock { .. }
+            | ManualStep::RemoveBlock { .. }
+            | ManualStep::SetKey { .. } => None,
+        })
+        .collect();
+    match unset.as_slice() {
+        [] => {}
+        [line] => text.push_str(&format!(
+            "\nand delete this line under [reticulum]:\n  {line}"
+        )),
+        lines => {
+            text.push_str("\nand delete these lines under [reticulum]:");
+            for line in lines {
+                text.push_str(&format!("\n  {line}"));
+            }
         }
     }
     for row in rows {
@@ -793,6 +857,7 @@ mod tests {
 
     async fn find(run: Run<'_>, keep: bool, yes: bool) -> Result<()> {
         let rnsd = MeshRnsd::default();
+        let writes = writes(run.dir);
         let deps = FindDeps {
             list_url: run.url,
             platform: run.platform,
@@ -803,9 +868,19 @@ mod tests {
             tools: run.tools,
             probe: run.probe,
             resolver: run.resolver,
+            writes: &writes,
             start: 0,
         };
         find_with(&prompt_script::Scripted, deps, keep, yes).await
+    }
+
+    /// The record of what Coyote wrote into the config in `dir`, kept beside it.
+    fn writes(dir: &TempDir) -> RnsdWrites {
+        RnsdWrites::new(&dir.path.join("coyote-config"))
+    }
+
+    fn recorded(dir: &TempDir) -> BTreeMap<String, String> {
+        writes(dir).written(&config_path(dir)).unwrap()
     }
 
     fn selected(text: &str) -> PromptAnswer {
@@ -1281,6 +1356,51 @@ mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn a_written_find_records_the_discovery_keys_it_inserted() {
+        let dir = config_dir();
+        written_before(&dir).await;
+        assert_eq!(
+            recorded(&dir),
+            BTreeMap::from([
+                (
+                    "autoconnect_discovered_interfaces".to_string(),
+                    "3".to_string()
+                ),
+                ("discover_interfaces".to_string(), "Yes".to_string()),
+            ])
+        );
+
+        let dir = config_dir();
+        let path = config_path(&dir);
+        let with_discovery = TEMPLATE.replace(
+            "instance_name = default\n",
+            "instance_name = default\ndiscover_interfaces = No\n",
+        );
+        fs::write(&path, with_discovery).unwrap();
+        written_before(&dir).await;
+        assert_eq!(
+            recorded(&dir),
+            BTreeMap::from([(
+                "autoconnect_discovered_interfaces".to_string(),
+                "3".to_string()
+            )])
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial]
+    async fn a_find_made_by_hand_records_nothing() {
+        let dir = config_dir();
+        let _restore = crate::testing::RestoreMode::read_only(&config_path(&dir));
+        written_before(&dir).await;
+        assert_eq!(fs::read_to_string(config_path(&dir)).unwrap(), TEMPLATE);
+        assert!(recorded(&dir).is_empty());
+        assert!(!dir.path.join("coyote-config").exists());
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn writing_only_the_settings_does_not_claim_the_entries_were_loaded() {
         let dir = config_dir();
         written_before(&dir).await;
@@ -1519,12 +1639,14 @@ mod tests {
 
     async fn remove(run: Removal<'_>, name: Option<&str>, yes: bool) -> Result<()> {
         let rnsd = MeshRnsd::default();
+        let writes = writes(run.dir);
         let deps = RemoveDeps {
             platform: run.platform,
             locator: locator(run.dir),
             rnsd: &rnsd,
             tools: run.tools,
             probe: run.probe,
+            writes: &writes,
         };
         remove_with(&prompt_script::Scripted, deps, name, yes).await
     }
@@ -1595,6 +1717,92 @@ mod tests {
             fs::read_to_string(dir.path.join("config.bak")).unwrap(),
             before
         );
+    }
+
+    /// The config after find wrote `A` and the discovery settings, as find records them.
+    fn found_a() -> TempDir {
+        let dir = config_with(&[("A", "a.alpha.org", false)]);
+        let inserted = BTreeMap::from([
+            ("discover_interfaces".to_string(), "Yes".to_string()),
+            (
+                "autoconnect_discovered_interfaces".to_string(),
+                "3".to_string(),
+            ),
+        ]);
+        writes(&dir).record(&config_path(&dir), inserted).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn turning_discovery_off_deletes_the_keys_find_wrote_and_forgets_them() {
+        let _capture = capture::install();
+        let _script = prompt_script::install(&[]);
+        let dir = found_a();
+        let path = config_path(&dir);
+        let tools = agent_in(&dir.path);
+        let probe = Probe::new(Some(Vec::new()));
+        let run = Removal {
+            dir: &dir,
+            platform: Platform::MacOs,
+            tools: &tools,
+            probe: &probe,
+        };
+
+        remove(run, Some("A"), true).await.unwrap();
+
+        assert_eq!(
+            capture::stdout_lines()[0],
+            format!(
+                "Coyote will change the mesh service (rnsd) config at {}:\n  \
+                 remove  A  a.alpha.org:4242\n  \
+                 remove  discover_interfaces = yes\n  \
+                 remove  autoconnect_discovered_interfaces = 3\n\
+                 The old file is kept as config.bak.",
+                path.display()
+            )
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), TEMPLATE);
+        assert!(recorded(&dir).is_empty());
+        assert_eq!(
+            fs::read_to_string(dir.path.join("coyote-config/mesh/rnsd-writes.jsonl")).unwrap(),
+            ""
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial]
+    async fn a_remove_made_by_hand_keeps_the_record() {
+        let _capture = capture::install();
+        let _script = prompt_script::install(&[]);
+        let dir = found_a();
+        let path = config_path(&dir);
+        let before = fs::read_to_string(&path).unwrap();
+        let _restore = crate::testing::RestoreMode::read_only(&path);
+        let tools = agent_in(&dir.path);
+        let probe = Probe::new(Some(Vec::new()));
+        let run = Removal {
+            dir: &dir,
+            platform: Platform::MacOs,
+            tools: &tools,
+            probe: &probe,
+        };
+
+        remove(run, Some("A"), true).await.unwrap();
+
+        assert_eq!(
+            capture::stdout_lines()[1],
+            format!(
+                "Coyote cannot write {path} ({path} is read-only). To make the change \
+                 yourself, delete the block [[Coyote: A]] under [interfaces] and the comment \
+                 line above it\nand delete these lines under [reticulum]:\n  \
+                 discover_interfaces = Yes\n  autoconnect_discovered_interfaces = 3",
+                path = path.display()
+            )
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+        assert_eq!(recorded(&dir).len(), 2);
     }
 
     #[tokio::test]
@@ -1880,6 +2088,76 @@ mod tests {
         assert_eq!(
             manual_remove_text(path, "it is read-only", &steps[..1], &[remove]),
             lead
+        );
+    }
+
+    #[test]
+    fn a_key_to_delete_is_previewed_without_its_value_now_and_sets_the_column() {
+        let path = Path::new("/etc/reticulum/config");
+        let rows = [
+            PreviewRow::Remove {
+                name: "A".to_string(),
+                host: "a.alpha.org".to_string(),
+                port: Some(4242),
+            },
+            PreviewRow::Set {
+                setting: Setting::DiscoverInterfaces(false),
+                now: Some("yes".to_string()),
+            },
+            PreviewRow::Unset {
+                setting: Setting::AutoconnectDiscoveredInterfaces(3),
+            },
+        ];
+        assert_eq!(
+            preview_text(path, &rows),
+            format!(
+                "Coyote will change the mesh service (rnsd) config at /etc/reticulum/config:\n  \
+                 remove  A  a.alpha.org:4242\n  \
+                 set     {:37}  (now: yes)\n  \
+                 remove  autoconnect_discovered_interfaces = 3\n\
+                 The old file is kept as config.bak.",
+                "discover_interfaces = no"
+            )
+        );
+    }
+
+    #[test]
+    fn a_remove_made_by_hand_lists_the_lines_to_delete() {
+        let path = Path::new("/etc/reticulum/config");
+        let block = ManualStep::RemoveBlock {
+            name: "Coyote: A".to_string(),
+        };
+        let unset = |line: &str| ManualStep::UnsetKey {
+            line: line.to_string(),
+        };
+        let lead = "Coyote cannot write /etc/reticulum/config (it is read-only). To make the change yourself, delete the block [[Coyote: A]] under [interfaces] and the comment line above it";
+        let both = [
+            block.clone(),
+            unset("discover_interfaces = Yes"),
+            unset("autoconnect_discovered_interfaces = 3"),
+        ];
+        assert_eq!(
+            manual_remove_text(path, "it is read-only", &both, &[]),
+            format!(
+                "{lead}\nand delete these lines under [reticulum]:\n  discover_interfaces = Yes\n  autoconnect_discovered_interfaces = 3"
+            )
+        );
+        let one = [
+            block,
+            ManualStep::SetKey {
+                line: "discover_interfaces = No".to_string(),
+            },
+            unset("autoconnect_discovered_interfaces = 3"),
+        ];
+        let set = PreviewRow::Set {
+            setting: Setting::DiscoverInterfaces(false),
+            now: Some("yes".to_string()),
+        };
+        assert_eq!(
+            manual_remove_text(path, "it is read-only", &one, &[set]),
+            format!(
+                "{lead}\nand delete this line under [reticulum]:\n  autoconnect_discovered_interfaces = 3\nand set this under [reticulum]:\n  discover_interfaces = no"
+            )
         );
     }
 

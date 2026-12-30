@@ -500,24 +500,24 @@ pub(crate) fn diagnose_person(facts: &PersonFacts) -> DoctorReport {
     let last_refused = facts
         .last_failure
         .is_some_and(|failure| failure.kind == FailedContact::Refused);
+    let awaiting = facts.awaiting_reply.is_some();
+    let last_asks_for_reply_code = awaiting
+        && facts.last_failure.is_some_and(|failure| {
+            matches!(
+                failure.kind,
+                FailedContact::NoAnswer | FailedContact::Refused
+            )
+        });
     let mut checks = vec![
         trust(facts.row.as_ref()),
         last_seen(facts.row.as_ref()),
         coyote_version(facts.row.as_ref()),
         reachable(facts.path_known),
-        last_connection(
-            facts.last_failure,
-            incompatible,
-            facts.awaiting_reply.is_some(),
-        ),
-        refused_you(
-            facts.refused_us,
-            last_refused,
-            facts.awaiting_reply.is_some(),
-        ),
+        last_connection(facts.last_failure, incompatible, awaiting),
+        refused_you(facts.refused_us, last_refused, awaiting),
     ];
-    if facts.awaiting_reply.is_some() {
-        checks.push(awaiting_reply());
+    if awaiting {
+        checks.push(awaiting_reply(!last_asks_for_reply_code));
     }
     DoctorReport { checks }
 }
@@ -716,8 +716,8 @@ fn last_connection(
 const REFUSED_YOU: &str = "did they refuse you";
 
 /// `last_refused` means the last connection check already asks them for trust, so this
-/// one does not ask again. While `awaiting_reply`, the step is the reply code rather than
-/// trust, as in the last connection check.
+/// one does not ask again. While `awaiting_reply`, the reply code is the step and another
+/// check gives it, so this one gives none.
 fn refused_you(refused_us: bool, last_refused: bool, awaiting_reply: bool) -> Check {
     if !refused_us {
         return ok(
@@ -739,11 +739,7 @@ fn refused_you(refused_us: bool, last_refused: bool, awaiting_reply: bool) -> Ch
         what: REFUSED_YOU,
         detail: "they refused or did not answer a request for their status card; they may not have trusted you yet"
             .to_string(),
-        next_step: Some(if awaiting_reply {
-            REPLY_CODE_AGAIN
-        } else {
-            ASK_FOR_TRUST
-        }),
+        next_step: (!awaiting_reply).then_some(ASK_FOR_TRUST),
     }
 }
 
@@ -769,13 +765,14 @@ pub(crate) fn reply_code_refused_tail() -> String {
     )
 }
 
-fn awaiting_reply() -> Check {
+/// `with_step` is false when the last connection check already gives the reply code step.
+fn awaiting_reply(with_step: bool) -> Check {
     Check {
         status: CheckStatus::Warn,
         what: "reply code",
         detail: "waiting for them to accept your reply code; it clears once you message or check on them"
             .to_string(),
-        next_step: Some(REPLY_CODE_AGAIN),
+        next_step: with_step.then_some(REPLY_CODE_AGAIN),
     }
 }
 
@@ -1753,7 +1750,7 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_card_while_a_reply_code_waits_says_to_send_the_code_again() {
+    fn a_refused_card_while_a_reply_code_waits_leaves_the_step_to_the_reply_code_check() {
         let waiting = person_check(
             PersonFacts {
                 refused_us: true,
@@ -1762,7 +1759,11 @@ mod tests {
             },
             REFUSED_YOU,
         );
-        assert_eq!(waiting.next_step, Some(REPLY_CODE_AGAIN));
+        assert_eq!(
+            waiting.detail,
+            "they refused or did not answer a request for their status card; they may not have trusted you yet"
+        );
+        assert_eq!(waiting.next_step, None);
 
         let not_waiting = person_check(
             PersonFacts {
@@ -1772,6 +1773,42 @@ mod tests {
             REFUSED_YOU,
         );
         assert_eq!(not_waiting.next_step, Some(ASK_FOR_TRUST));
+    }
+
+    #[test]
+    fn the_reply_code_step_shows_once_whatever_else_failed() {
+        let failures = [
+            None,
+            failed(FailedContact::NoAnswer),
+            failed(FailedContact::NoConnection),
+            failed(FailedContact::Refused),
+            failed(FailedContact::VersionRefused),
+        ];
+        for last_failure in failures {
+            for refused_us in [false, true] {
+                for awaiting in [false, true] {
+                    let report = diagnose_person(&PersonFacts {
+                        last_failure,
+                        refused_us,
+                        awaiting_reply: awaiting.then_some(Duration::from_secs(5 * 60)),
+                        ..reachable_person()
+                    });
+                    let shown: usize = report
+                        .checks
+                        .iter()
+                        .map(|check| {
+                            check.detail.matches(REPLY_CODE_AGAIN).count()
+                                + usize::from(check.next_step == Some(REPLY_CODE_AGAIN))
+                        })
+                        .sum();
+                    assert_eq!(
+                        shown,
+                        usize::from(awaiting),
+                        "{last_failure:?} refused_us={refused_us} awaiting={awaiting}: {report:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

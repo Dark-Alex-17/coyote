@@ -17,7 +17,7 @@ use crate::mesh::service_restart::{InterfaceHosts, InterfaceProbe};
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -712,6 +712,8 @@ pub(crate) struct AddPlan {
     pub rows: Vec<PreviewRow>,
     /// The picked names Coyote already added to the file.
     pub already: Vec<String>,
+    /// The discovery settings the file has no key for, which `apply` inserts.
+    pub inserted: Vec<Setting>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -726,6 +728,8 @@ pub(crate) enum PreviewRow {
         setting: Setting,
         now: Option<String>,
     },
+    /// Deletes the key `setting` sets, which still holds what Coyote wrote.
+    Unset { setting: Setting },
     Remove {
         name: String,
         host: String,
@@ -749,6 +753,7 @@ pub(crate) fn plan_add(rns: &RnsConfig, picks: &[&Candidate], keep: bool) -> Res
         intended: Vec::new(),
         rows: Vec::new(),
         already: Vec::new(),
+        inserted: Vec::new(),
     };
     for pick in picks {
         block_name(&pick.name)?;
@@ -774,11 +779,12 @@ pub(crate) fn plan_add(rns: &RnsConfig, picks: &[&Candidate], keep: bool) -> Res
         if rns.has_setting(setting) {
             continue;
         }
+        let now = rns.setting_now(setting);
+        if now.is_none() {
+            plan.inserted.push(setting);
+        }
         plan.apply.push(Change::Set(setting));
-        plan.rows.push(PreviewRow::Set {
-            setting,
-            now: rns.setting_now(setting),
-        });
+        plan.rows.push(PreviewRow::Set { setting, now });
     }
     Ok(plan)
 }
@@ -971,10 +977,20 @@ pub(crate) struct RemovePlan {
     pub apply: Vec<Change>,
     /// The preview rows, in `apply` order.
     pub rows: Vec<PreviewRow>,
+    /// The keys to drop from the record of what Coyote wrote once `apply` is written: the
+    /// ones it deletes, and the ones no longer as Coyote wrote them.
+    pub forget: Vec<String>,
 }
 
 /// The plan for removing `entry` from `rns`; `discovery_off` also turns discovery off.
-pub(crate) fn plan_remove(rns: &RnsConfig, entry: &AddedEntry, discovery_off: bool) -> RemovePlan {
+/// Turning it off deletes each discovery key `written` says Coyote wrote while it still
+/// holds that value; otherwise `discover_interfaces` is set to No and the count is left.
+pub(crate) fn plan_remove(
+    rns: &RnsConfig,
+    entry: &AddedEntry,
+    discovery_off: bool,
+    written: &BTreeMap<String, String>,
+) -> RemovePlan {
     let mut plan = RemovePlan {
         apply: vec![Change::Remove {
             name: entry.name.clone(),
@@ -984,14 +1000,25 @@ pub(crate) fn plan_remove(rns: &RnsConfig, entry: &AddedEntry, discovery_off: bo
             host: entry.host.clone(),
             port: entry.port,
         }],
+        forget: Vec::new(),
     };
-    if discovery_off {
-        let setting = Setting::DiscoverInterfaces(false);
-        plan.apply.push(Change::Set(setting));
-        plan.rows.push(PreviewRow::Set {
-            setting,
-            now: rns.setting_now(setting),
-        });
+    if !discovery_off {
+        return plan;
+    }
+    for setting in DISCOVERY {
+        let now = rns.setting_now(setting);
+        let wrote = written.get(setting.key());
+        if wrote.is_some() {
+            plan.forget.push(setting.key().to_string());
+        }
+        if wrote.is_some_and(|wrote| now.as_ref() == Some(wrote) && *wrote == setting.value()) {
+            plan.apply.push(Change::Unset(setting));
+            plan.rows.push(PreviewRow::Unset { setting });
+        } else if let Setting::DiscoverInterfaces(_) = setting {
+            let off = Setting::DiscoverInterfaces(false);
+            plan.apply.push(Change::Set(off));
+            plan.rows.push(PreviewRow::Set { setting: off, now });
+        }
     }
     plan
 }
@@ -1775,6 +1802,7 @@ mod tests {
         assert_eq!(plan.apply, intended);
         assert_eq!(plan.intended, intended);
         assert!(plan.already.is_empty());
+        assert_eq!(plan.inserted, DISCOVERY);
         assert_eq!(
             plan.rows,
             [
@@ -1809,6 +1837,7 @@ mod tests {
         let again = plan_add(&rns, &[&a, &b], false).unwrap();
         assert!(again.apply.is_empty());
         assert!(again.rows.is_empty());
+        assert!(again.inserted.is_empty());
         assert_eq!(again.intended, intended);
         assert_eq!(again.already, ["A", "B"]);
 
@@ -1818,6 +1847,7 @@ mod tests {
         );
         let rns = rns_config(&dir, &text);
         let plan = plan_add(&rns, &[&a], true).unwrap();
+        assert_eq!(plan.inserted, [Setting::AutoconnectDiscoveredInterfaces(3)]);
         assert_eq!(
             plan.rows[1],
             PreviewRow::Set {
@@ -2040,7 +2070,7 @@ mod tests {
             port: Some(4242),
         };
         assert_eq!(
-            plan_remove(&rns, &entry, true),
+            plan_remove(&rns, &entry, true, &BTreeMap::new()),
             RemovePlan {
                 apply: vec![
                     remove.clone(),
@@ -2053,13 +2083,15 @@ mod tests {
                         now: Some("Yes".to_string()),
                     },
                 ],
+                forget: Vec::new(),
             }
         );
         assert_eq!(
-            plan_remove(&rns, &entry, false),
+            plan_remove(&rns, &entry, false, &BTreeMap::new()),
             RemovePlan {
                 apply: vec![remove],
                 rows: vec![row],
+                forget: Vec::new(),
             }
         );
 
@@ -2077,6 +2109,111 @@ mod tests {
             .unwrap(),
         );
         assert!(!is_last_with_discovery(&only_b_gone, &entry));
+    }
+
+    /// What `find` records after writing both discovery keys into the template.
+    fn both_written() -> BTreeMap<String, String> {
+        BTreeMap::from([
+            ("discover_interfaces".to_string(), "Yes".to_string()),
+            (
+                "autoconnect_discovered_interfaces".to_string(),
+                "3".to_string(),
+            ),
+        ])
+    }
+
+    #[test]
+    fn turning_discovery_off_deletes_the_keys_coyote_wrote_while_still_as_written() {
+        let dir = TempDir::new("public-nodes-remove-written");
+        let a = candidate("A", "a.example.org");
+        let rns = added(&dir, TEMPLATE, &[&a], false);
+        let entry = added_entry(&rns, "A").unwrap();
+        let remove = Change::Remove {
+            name: "A".to_string(),
+        };
+        let row = PreviewRow::Remove {
+            name: "A".to_string(),
+            host: "a.example.org".to_string(),
+            port: Some(4242),
+        };
+        let keys = vec![
+            "discover_interfaces".to_string(),
+            "autoconnect_discovered_interfaces".to_string(),
+        ];
+        assert_eq!(
+            plan_remove(&rns, &entry, true, &both_written()),
+            RemovePlan {
+                apply: vec![
+                    remove.clone(),
+                    Change::Unset(Setting::DiscoverInterfaces(true)),
+                    Change::Unset(Setting::AutoconnectDiscoveredInterfaces(3)),
+                ],
+                rows: vec![
+                    row.clone(),
+                    PreviewRow::Unset {
+                        setting: Setting::DiscoverInterfaces(true),
+                    },
+                    PreviewRow::Unset {
+                        setting: Setting::AutoconnectDiscoveredInterfaces(3),
+                    },
+                ],
+                forget: keys.clone(),
+            }
+        );
+        assert_eq!(
+            plan_remove(&rns, &entry, false, &both_written()),
+            RemovePlan {
+                apply: vec![remove.clone()],
+                rows: vec![row.clone()],
+                forget: Vec::new(),
+            }
+        );
+
+        let changed = std::fs::read_to_string(dir.path.join("config"))
+            .unwrap()
+            .replace("discover_interfaces = Yes", "discover_interfaces = yes");
+        let rns = rns_config(&dir, &changed);
+        assert_eq!(
+            plan_remove(&rns, &entry, true, &both_written()),
+            RemovePlan {
+                apply: vec![
+                    remove.clone(),
+                    Change::Set(Setting::DiscoverInterfaces(false)),
+                    Change::Unset(Setting::AutoconnectDiscoveredInterfaces(3)),
+                ],
+                rows: vec![
+                    row.clone(),
+                    PreviewRow::Set {
+                        setting: Setting::DiscoverInterfaces(false),
+                        now: Some("yes".to_string()),
+                    },
+                    PreviewRow::Unset {
+                        setting: Setting::AutoconnectDiscoveredInterfaces(3),
+                    },
+                ],
+                forget: keys.clone(),
+            }
+        );
+
+        let user_count = changed.replace(
+            "autoconnect_discovered_interfaces = 3",
+            "autoconnect_discovered_interfaces = 5",
+        );
+        let rns = rns_config(&dir, &user_count);
+        assert_eq!(
+            plan_remove(&rns, &entry, true, &both_written()),
+            RemovePlan {
+                apply: vec![remove, Change::Set(Setting::DiscoverInterfaces(false))],
+                rows: vec![
+                    row,
+                    PreviewRow::Set {
+                        setting: Setting::DiscoverInterfaces(false),
+                        now: Some("yes".to_string()),
+                    },
+                ],
+                forget: keys,
+            }
+        );
     }
 
     #[test]
