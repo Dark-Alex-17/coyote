@@ -16,6 +16,7 @@ use crate::mesh::work::area::{Artifact, WorkArea, confine_in};
 use crate::mesh::work::constants::{
     WORK_ARTIFACT_MAX_BYTES_PER_IDENTITY, WORK_ARTIFACT_MAX_PER_TASK,
 };
+use crate::mesh::work::fields::unix_secs;
 use crate::mesh::work::store::VersionedDoc;
 use crate::mesh::{decode_hex, hex_lower, mesh_cache_dir, redact_hashes};
 use crate::utils::fs::{EXCLUSIVE_LOCK_WAIT, ExclusiveLock, create_private_dir_all};
@@ -29,7 +30,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 const NOUN: &str = "work artifact index";
 
@@ -1060,11 +1061,6 @@ fn revoke_logged(grants: &GrantStore, id: &str, destination: &str) {
             redact_hashes(&format!("{err:#}"))
         );
     }
-}
-
-fn unix_secs(at: SystemTime) -> u64 {
-    at.duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs())
 }
 
 #[cfg(test)]

@@ -13,8 +13,9 @@ use crate::mesh::message::{
 use crate::mesh::trust::{TrustStore, parse_hash};
 use crate::mesh::work::area::WorkArea;
 use crate::mesh::work::budget::WorkBudget;
+use crate::mesh::work::constants::SECS_PER_DAY;
 use crate::mesh::work::fields::{
-    AcceptedFields, CancelNotice, FailureReason, FieldsRefusal, TaskFields, is_expired,
+    AcceptedFields, CancelNotice, FailureReason, FieldsRefusal, TaskFields, is_expired, unix_secs,
 };
 use crate::mesh::work::grant::{Acceptance, WorkGrant, work_acceptance};
 use crate::mesh::work::input::TaskInput;
@@ -31,13 +32,11 @@ use rns_transport::hash::AddressHash;
 use serde_json::{Map, Value};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 /// What either duplicate path logs. It names no id, so an id another requester holds never
 /// reaches a log line.
 const DUPLICATE_TASK: &str = "Work task id is already held; the task was not admitted again";
-
-const SECS_PER_DAY: u64 = 86_400;
 
 pub(crate) struct WorkIntake {
     trust: Arc<TrustStore>,
@@ -393,10 +392,7 @@ impl WorkInbox for WorkIntake {
         }
     }
 
-    /// Only the terminal reply a task still owes is settled; the accepted reply, a reply
-    /// already settled and a repeat call change nothing. The reply is marked sent and
-    /// then retired as its own commits, so a crash between the two leaves it sent and
-    /// not yet tombstoned.
+    /// The accepted reply, a reply already settled and a repeat call change nothing.
     fn reply_settled(&self, task_id: &str, reply_id: &str) {
         let now = unix_secs(SystemTime::now());
         let mut queue = self.queue();
@@ -405,13 +401,8 @@ impl WorkInbox for WorkIntake {
         else {
             return;
         };
-        let task = token.task_id();
-        if let Err(err) = queue.transition(task, TaskEvent::MarkSent, now) {
-            warn!("Work task {task} reply could not be marked sent: {err}");
-            return;
-        }
-        if let Err(err) = queue.tombstone(task, now) {
-            warn!("Work task {task} could not be retired after its reply: {err}");
+        if let Err(err) = queue.settle_reply(token, now) {
+            warn!("Work task {task_id} reply could not be settled: {err}");
         }
     }
 }
@@ -488,11 +479,6 @@ fn ended_with(queue: &WorkQueue, task: &str) -> Option<TerminalOutcome> {
         TaskState::Terminal { reply, .. } => Some(reply.clone()),
         _ => None,
     }
-}
-
-fn unix_secs(time: SystemTime) -> u64 {
-    time.duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs())
 }
 
 #[cfg(test)]

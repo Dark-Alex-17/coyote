@@ -2,12 +2,13 @@ use super::*;
 use crate::mesh::CorrelationOpen;
 use crate::mesh::pending::{DEFAULT_COLLECT_TIMEOUT, SentBy};
 use crate::mesh::work::constants::WORK_PROFILE_MAX_CHARS;
-use crate::mesh::work::fields::{FailureReason, FieldsRefusal, ParamDescriptor, ParamType};
+use crate::mesh::work::fields::{
+    FailureReason, FieldsRefusal, ParamDescriptor, ParamType, unix_secs,
+};
 use crate::mesh::work::requester::{
     CANCEL_TEXT, CancelDraft, DraftError, TaskDraft, described_params,
 };
 use serde_json::{Map, Value};
-use std::time::UNIX_EPOCH;
 
 const TASKS_TABLE_HEADER: [&str; 5] = ["task", "worker", "profile", "state", "last notice"];
 
@@ -102,10 +103,7 @@ pub(super) async fn task_send(
         .iter()
         .map(|attachment| attaching_notice(attachment, &destination))
         .collect();
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
+    let now = unix_secs(SystemTime::now());
     let out = TaskDraft {
         profile: args.profile.as_deref(),
         params: typed_params(&args.params, declared),

@@ -1,6 +1,7 @@
 use super::*;
-use crate::mesh::work::requester::{CANCEL_TEXT, CancelDraft, DraftError, TaskDraft};
 use crate::mesh::pending::SentBy;
+use crate::mesh::work::fields::unix_secs;
+use crate::mesh::work::requester::{CANCEL_TEXT, CancelDraft, DraftError, TaskDraft};
 
 /// Command hints in the result's top-level prose (`message`, `next_action`) are written
 /// in the session's prefix; nested values carry peer content and are never touched. Of
@@ -238,10 +239,7 @@ fn send_outbound(
         }
         SendKind::Reply => peer_outbound(PeerKind::Reply, message, in_reply_to, args),
         SendKind::Task => {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
+            let now = unix_secs(SystemTime::now());
             Ok(task_draft(message, args)?.build(card, now)?)
         }
         SendKind::Cancel => CancelDraft {

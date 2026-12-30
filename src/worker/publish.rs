@@ -11,6 +11,7 @@ use crate::mesh::work::area::{Collected, WorkArea};
 use crate::mesh::work::artifacts::{
     ArtifactIndex, Offered, Publication, PublishGate, content_tail,
 };
+use crate::mesh::work::constants::SECS_PER_DAY;
 use crate::mesh::work::task::TaskRecord;
 use crate::mesh::{display_text, read_capped_nofollow, write_atomically};
 use crate::worker_run::protocol::WorkerTaskId;
@@ -21,7 +22,6 @@ use std::io;
 use std::time::{Duration, SystemTime};
 
 const SUMMARY_NAME: &str = "summary.md";
-const SECS_PER_DAY: u64 = 86_400;
 
 /// A run that finished with an answer, and where its files are.
 pub(crate) struct FinishedRun<'a> {

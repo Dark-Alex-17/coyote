@@ -26,8 +26,8 @@ use crate::mesh::trust::{TrustStore, parse_hash};
 use crate::mesh::wire_path::WirePath;
 use crate::mesh::work::area::{TaskInputs, WorkArea};
 use crate::mesh::work::artifacts::{ArtifactIndex, PublishGate};
-use crate::mesh::work::constants::WORK_CANCEL_GRACE_SECS;
-use crate::mesh::work::fields::{FailureReason, FieldsRefusal, is_expired};
+use crate::mesh::work::constants::{SECS_PER_DAY, WORK_CANCEL_GRACE_SECS};
+use crate::mesh::work::fields::{FailureReason, FieldsRefusal, is_expired, unix_secs};
 use crate::mesh::work::grant::{UsdAmount, WorkGrant};
 use crate::mesh::work::input::{TaskInput, held_inputs, remove_input};
 use crate::mesh::work::isolation::{WorkSessionKey, WorkerBoxName};
@@ -55,8 +55,6 @@ const TICK_EVERY: Duration = Duration::from_secs(1);
 
 /// How often the scheduler expires idle work sessions and removes the ones that went.
 const SESSION_SWEEP_EVERY_SECS: u64 = 60;
-
-const SECS_PER_DAY: u64 = 86_400;
 
 /// How long one call to the runs queue may take before the tick gives up on it.
 const RUNS_CALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -442,7 +440,7 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
                 () = &mut stop => return,
                 _ = ticks.tick() => {}
             }
-            if let Err(err) = self.tick(unix_now()).await {
+            if let Err(err) = self.tick(unix_secs(SystemTime::now())).await {
                 warn!("Work scheduler tick failed: {err:#}");
             }
         }
@@ -993,12 +991,8 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
             return;
         }
         self.answers.remove(task);
-        if let Err(err) = self.queue.transition(task, TaskEvent::MarkSent, now) {
-            warn!("Work task {task} reply could not be marked sent: {err}");
-            return;
-        }
-        if let Err(err) = self.queue.tombstone(task, now) {
-            warn!("Work task {task} could not be retired after its reply: {err}");
+        if let Err(err) = self.queue.settle_reply(token, now) {
+            warn!("Work task {task} reply could not be settled: {err}");
         }
     }
 
@@ -1416,12 +1410,6 @@ pub(super) async fn bounded<T>(what: &str, call: impl Future<Output = Result<T>>
     tokio::time::timeout(RUNS_CALL_TIMEOUT, call)
         .await
         .map_err(|_| anyhow!("Timed out after {RUNS_CALL_TIMEOUT:?} trying to {what}"))?
-}
-
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs())
 }
 
 #[cfg(test)]

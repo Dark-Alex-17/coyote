@@ -16,7 +16,7 @@ use crate::mesh::notify::{
 use crate::mesh::periodic::{FirstTick, run_periodic};
 use crate::mesh::work::artifacts::{EarlyEviction, EvictionObserver};
 use crate::mesh::work::budget::tokens_in_window;
-use crate::mesh::work::fields::FailureReason;
+use crate::mesh::work::fields::{FailureReason, unix_secs};
 use crate::mesh::work::queue::{Committed, QueueSnapshot, TransitionObserver, WorkQueue};
 use crate::mesh::work::task::{TaskRecord, TaskState, TerminalOutcome, WorkEvent};
 use crate::mesh::{MeshPaths, MeshSlot, canonical_hash, display_text, short};
@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 use tokio_util::sync::CancellationToken;
 
 const WORK_WATCH_EVERY: Duration = Duration::from_secs(2);
@@ -307,7 +307,9 @@ impl WorkWatch {
             move || {
                 let watcher = Arc::clone(&watcher);
                 async move {
-                    let read = tokio::task::spawn_blocking(move || watcher.lock().tick(unix_now()));
+                    let read = tokio::task::spawn_blocking(move || {
+                        watcher.lock().tick(unix_secs(SystemTime::now()))
+                    });
                     if let Err(err) = read.await {
                         debug!("A work queue notice poll did not finish: {err}");
                     }
@@ -323,12 +325,6 @@ impl Drop for WorkWatch {
     fn drop(&mut self) {
         self.cancel.cancel();
     }
-}
-
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs())
 }
 
 /// How far a task had got at the last poll.

@@ -32,6 +32,9 @@ pub(crate) const WORK_HELD_MAX: usize = 4_096;
 /// The same bound for one requester identity, so one requester cannot fill the queue.
 pub(crate) const WORK_HELD_MAX_PER_IDENTITY: usize = 512;
 
+/// Not a spec value: the seconds in a day, for settings given in days.
+pub(crate) const SECS_PER_DAY: u64 = 86_400;
+
 #[cfg(test)]
 mod tests {
     use super::*;

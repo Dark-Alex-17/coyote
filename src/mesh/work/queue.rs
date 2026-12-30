@@ -154,6 +154,11 @@ pub(crate) enum QueueError {
     RequesterFull {
         limit: usize,
     },
+    /// A reply was settled that the task does not owe: it went out already, or the task
+    /// has not ended.
+    ReplyNotOwed {
+        task: String,
+    },
     /// The lock could not be taken or the file could not be written; nothing changed.
     Io(anyhow::Error),
 }
@@ -182,6 +187,9 @@ impl std::fmt::Display for QueueError {
                 f,
                 "this requester already holds {limit} records, as many as it keeps"
             ),
+            Self::ReplyNotOwed { task } => {
+                write!(f, "task `{task}` owes no such reply")
+            }
             Self::Io(err) => write!(f, "{err:#}"),
         }
     }
@@ -362,6 +370,27 @@ impl WorkQueue {
     pub(crate) fn tombstone(&mut self, task: &str, now: u64) -> Result<(), QueueError> {
         let until = now.saturating_add(WORK_TOMBSTONE_KEEP_SECS);
         self.transition(task, TaskEvent::Tombstone { until }, now)
+    }
+
+    /// Settles the terminal reply `token` stands for once it went out. Only the reply the
+    /// task still owes is settled; any other is refused with `ReplyNotOwed` and nothing
+    /// changes. The reply is marked sent and then retired as its own commits, so a crash
+    /// between the two leaves it sent and not yet tombstoned.
+    pub(crate) fn settle_reply(
+        &mut self,
+        token: TerminalReply,
+        now: u64,
+    ) -> Result<(), QueueError> {
+        let task = token.task_id();
+        self.commit_event(task, TaskEvent::MarkSent, now, |record| {
+            match record.pending_reply() {
+                Some(owed) if owed.reply_id() == token.reply_id() => Ok(()),
+                _ => Err(QueueError::ReplyNotOwed {
+                    task: record.id.clone(),
+                }),
+            }
+        })?;
+        self.tombstone(task, now)
     }
 
     /// Drops every task `requester` sent, its tombstones aside, in one commit. No task
@@ -1234,6 +1263,84 @@ mod tests {
             first.claim_reply("t9", NOW),
             Err(QueueError::NoSuchTask(_))
         ));
+    }
+
+    fn answered(queue: &mut WorkQueue, id: &str) {
+        queue.admit(task(id, &alice()), NOW).unwrap();
+        queue
+            .transition(id, TaskEvent::Finish(TerminalOutcome::Answered {}), NOW)
+            .unwrap();
+    }
+
+    #[test]
+    fn settling_a_claimed_reply_marks_it_sent_then_tombstones_the_task() {
+        let tmp = TempDir::new("work-queue-settle");
+        let (mut queue, seen) = recording(WorkQueue::open_in(&tmp.path).unwrap());
+        answered(&mut queue, "t1");
+        let token = queue.claim_reply("t1", NOW).unwrap().unwrap();
+        seen.lock().unwrap().clear();
+
+        queue.settle_reply(token, NOW + 5).unwrap();
+
+        let until = NOW + 5 + WORK_TOMBSTONE_KEEP_SECS;
+        assert_eq!(state_of(&queue, "t1"), TaskState::Tombstone { until });
+        let seen = seen.lock().unwrap();
+        let states: Vec<&TaskState> = seen.iter().map(|transition| &transition.to).collect();
+        assert_eq!(
+            states,
+            [
+                &TaskState::Terminal {
+                    reply: TerminalOutcome::Answered {},
+                    sent: true,
+                },
+                &TaskState::Tombstone { until },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_reply_already_settled_is_refused_and_nothing_changes() {
+        let tmp = TempDir::new("work-queue-settle-stale");
+        let mut queue = WorkQueue::open_in(&tmp.path).unwrap();
+        answered(&mut queue, "t1");
+        let first = record_of(&queue, "t1").pending_reply().unwrap();
+        let second = record_of(&queue, "t1").pending_reply().unwrap();
+        queue.settle_reply(first, NOW).unwrap();
+        let before = fs::read(queue.path()).unwrap();
+
+        let again = queue.settle_reply(second, NOW + 1);
+
+        assert!(
+            matches!(again, Err(QueueError::ReplyNotOwed { ref task }) if task == "t1"),
+            "{again:?}"
+        );
+        assert_eq!(fs::read(queue.path()).unwrap(), before);
+    }
+
+    #[test]
+    fn a_reply_this_queue_does_not_owe_is_refused() {
+        let other_dir = TempDir::new("work-queue-settle-other");
+        let mut other = WorkQueue::open_in(&other_dir.path).unwrap();
+        answered(&mut other, "t1");
+        answered(&mut other, "t9");
+        let tmp = TempDir::new("work-queue-settle-foreign");
+        let mut queue = WorkQueue::open_in(&tmp.path).unwrap();
+        queue.admit(task("t1", &alice()), NOW).unwrap();
+        let before = fs::read(queue.path()).unwrap();
+
+        let unheld = queue.settle_reply(other.claim_reply("t9", NOW).unwrap().unwrap(), NOW);
+        let unfinished = queue.settle_reply(other.claim_reply("t1", NOW).unwrap().unwrap(), NOW);
+
+        assert!(
+            matches!(unheld, Err(QueueError::NoSuchTask(ref id)) if id == "t9"),
+            "{unheld:?}"
+        );
+        assert!(
+            matches!(unfinished, Err(QueueError::ReplyNotOwed { ref task }) if task == "t1"),
+            "{unfinished:?}"
+        );
+        assert_eq!(fs::read(queue.path()).unwrap(), before);
+        assert_eq!(state_of(&queue, "t1"), TaskState::Admitted {});
     }
 
     #[test]
