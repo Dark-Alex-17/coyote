@@ -74,6 +74,9 @@ enum DetailLine {
     /// Text in one style, wrapped after a mark and a space, its later rows
     /// indented to sit under the text.
     Bulleted(Span<'static>, String, Style),
+    /// Styled text, wrapped after a lead, its later rows indented to sit
+    /// under the text.
+    Hanging(Span<'static>, Line<'static>),
     /// A dashed rule across the pane.
     Rule,
 }
@@ -172,6 +175,11 @@ impl Section {
     ) -> Self {
         self.lines
             .push(DetailLine::Bulleted(mark, text.into(), style));
+        self
+    }
+
+    pub(crate) fn hanging_line(mut self, lead: Span<'static>, value: Line<'static>) -> Self {
+        self.lines.push(DetailLine::Hanging(lead, value));
         self
     }
 
@@ -507,6 +515,22 @@ impl DetailPane {
                                 }),
                         );
                     }
+                    DetailLine::Hanging(lead, value) => {
+                        let indent = lead.width();
+                        lines.extend(
+                            wrap_spans(value, width.saturating_sub(indent))
+                                .into_iter()
+                                .enumerate()
+                                .map(|(row, spans)| {
+                                    let lead = if row == 0 {
+                                        lead.clone()
+                                    } else {
+                                        Span::raw(" ".repeat(indent))
+                                    };
+                                    Line::from([vec![lead], spans].concat())
+                                }),
+                        );
+                    }
                     DetailLine::Rule => {
                         lines.push(Line::styled(DASHED_RULE.repeat(width), theme.separator));
                     }
@@ -521,6 +545,45 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     textwrap::wrap(text, width.max(1))
         .into_iter()
         .map(|piece| piece.into_owned())
+        .collect()
+}
+
+/// `line` wrapped as `wrap` wraps its text, each row keeping the styles of
+/// the spans its text came from.
+fn wrap_spans(line: &Line<'static>, width: usize) -> Vec<Vec<Span<'static>>> {
+    let text: String = line
+        .spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect();
+    let mut ends = Vec::new();
+    let mut end = 0;
+    for span in &line.spans {
+        end += span.content.len();
+        ends.push((end, span.style));
+    }
+    let mut cursor = 0;
+    wrap(&text, width)
+        .into_iter()
+        .map(|piece| {
+            let start = cursor + text[cursor..].find(&piece).unwrap_or(0);
+            let stop = start + piece.len();
+            cursor = stop;
+            let mut from = start;
+            let mut spans = Vec::new();
+            for &(end, style) in &ends {
+                if end <= from {
+                    continue;
+                }
+                let to = end.min(stop);
+                if to <= from {
+                    break;
+                }
+                spans.push(Span::styled(text[from..to].to_string(), style));
+                from = to;
+            }
+            spans
+        })
         .collect()
 }
 
@@ -932,6 +995,28 @@ mod tests {
             lines(&mut pane, 7)[3..6],
             ["• the quick brown fox jumps", "  over the lazy dog", ""]
         );
+    }
+
+    #[test]
+    fn a_hanging_line_keeps_its_styles_and_hangs_its_later_rows_under_the_text() {
+        let bold = Style::new().add_modifier(Modifier::BOLD);
+        let value = Line::from(vec![
+            Span::styled("On", bold),
+            Span::raw(" the quick brown fox jumps over the lazy dog"),
+        ]);
+        let mut pane = DetailPane::new("note")
+            .section(Section::new("Said").hanging_line(Span::raw("Name  "), value));
+        assert_eq!(
+            lines(&mut pane, 7)[3..6],
+            [
+                "Name  On the quick brown fox",
+                "      jumps over the lazy dog",
+                ""
+            ]
+        );
+        let buf = coloured(&mut pane, Rect::new(0, 0, 32, 7));
+        assert!(buf[(6, 3)].modifier.contains(Modifier::BOLD));
+        assert!(!buf[(9, 3)].modifier.contains(Modifier::BOLD));
     }
 
     fn coloured(pane: &mut DetailPane, area: Rect) -> Buffer {

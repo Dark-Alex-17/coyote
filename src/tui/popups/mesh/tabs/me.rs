@@ -66,7 +66,7 @@ const NOT_OPTED_IN_NOTE: &str =
 /// Room for the longest setting's name, wider than a ruled pane's field names.
 const SETTING_NAME_COLUMNS: usize = 15;
 /// Room for `Autonomous` and `Your model` and two blanks before their values,
-/// narrow enough that the Opt-in row's source fits a two-pane popup.
+/// narrow enough that the Opt-in row's source fits a two-pane popup at 120x36.
 const STEERING_NAME_COLUMNS: usize = 12;
 /// How `mesh_settings_rows` shows a setting config.yaml leaves unset.
 const UNSET: &str = "null";
@@ -799,12 +799,8 @@ fn steering_pane(view: &MeshView, now: SystemTime, tone: &dyn Fn(Tone) -> Style)
     let fields = fields
         .into_iter()
         .fold(Section::new(""), |section, (name, value)| {
-            let mut line = Line::from(Span::styled(
-                format!("{name:<STEERING_NAME_COLUMNS$}"),
-                tone(Tone::Faded),
-            ));
-            line.spans.extend(value.spans);
-            section.line(line)
+            let name = Span::styled(format!("{name:<STEERING_NAME_COLUMNS$}"), tone(Tone::Faded));
+            section.hanging_line(name, value)
         });
     let mut settled: Vec<ListLine> = steering
         .settled
@@ -905,7 +901,7 @@ fn steering_lists(
         for line in lines {
             section = match line {
                 ListLine::Item(text) => section.bulleted(
-                    Span::styled(glyphs::BULLET, tone(Tone::Kind)),
+                    Span::styled(glyphs::BULLET, tone(Tone::Text)),
                     text,
                     tone(Tone::Text),
                 ),
@@ -2093,6 +2089,34 @@ mod tests {
             .unwrap_or_else(|| panic!("no {field} row:\n{screen}"))
     }
 
+    /// The value beside `field`, the rows it wraps to joined into one line.
+    fn field_value(screen: &str, field: &str) -> String {
+        let rows: Vec<&str> = screen.lines().collect();
+        let named = format!("{field} ");
+        let at = rows
+            .iter()
+            .position(|row| row.contains(&named))
+            .unwrap_or_else(|| panic!("no {field} row:\n{screen}"));
+        let column = rows[at][..rows[at].find(&named).unwrap()].chars().count();
+        let is_border =
+            |c: char| c == '"' || c.is_whitespace() || ('\u{2500}'..='\u{257f}').contains(&c);
+        let mut pieces = Vec::new();
+        for (index, row) in rows[at..].iter().enumerate() {
+            let name: String = row
+                .chars()
+                .skip(column)
+                .take(STEERING_NAME_COLUMNS)
+                .collect();
+            let value: String = row.chars().skip(column + STEERING_NAME_COLUMNS).collect();
+            let value = value.trim_end_matches(is_border).trim_start();
+            if index > 0 && (!name.trim().is_empty() || value.is_empty()) {
+                break;
+            }
+            pieces.push(value.to_string());
+        }
+        pieces.join(" ")
+    }
+
     #[test]
     fn the_steering_pane_keeps_its_fields_note_and_keys_at_every_size() {
         for (width, height) in [(120, 36), (80, 24), (160, 48)] {
@@ -2118,8 +2142,8 @@ mod tests {
                 ("Switch", format!("On{BETWEEN}this session's setting")),
                 ("Autonomous", format!("Off{BETWEEN}config")),
             ] {
-                let row = field_row(&screen, field);
-                assert!(row.contains(&value), "{width}x{height}: {row}");
+                let shown = field_value(&screen, field);
+                assert_eq!(shown, value, "{width}x{height}:\n{screen}");
             }
         }
         for (width, height) in [(120, 36), (160, 48)] {
@@ -2173,6 +2197,21 @@ mod tests {
             row.contains("not steering-capable (openai:gpt-4o)"),
             "{row}"
         );
+        assert!(!row.contains(MODEL_HINT_LABEL), "{row}");
+    }
+
+    /// A pane too narrow for the Opt-in row's source wraps it under the
+    /// value rather than cutting it at the edge.
+    #[test]
+    fn the_opt_in_row_keeps_its_whole_source_as_the_pane_narrows() {
+        for (width, height) in [(120, 36), (100, 30), (80, 24)] {
+            let screen = steering_screen(width, height, fixtures::steer_view());
+            assert_eq!(
+                field_value(&screen, "Opt-in"),
+                format!("On{BETWEEN}{OPT_IN_KEY}"),
+                "{width}x{height}:\n{screen}"
+            );
+        }
     }
 
     #[test]
