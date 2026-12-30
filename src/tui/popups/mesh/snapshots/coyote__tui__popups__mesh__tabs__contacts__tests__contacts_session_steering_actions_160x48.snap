@@ -23,7 +23,7 @@ expression: harness.draw()
 " │           │  n  New message to one of their sessions                                      .mesh messaging send a71c04d2a71c04d2a71c04d2a71c04d2 │          │ "
 " │           │  r  Rename: your name for them                                                                           .mesh people name Maki "…" │          │ "
 " │           │  i  Show what you know                                                           .mesh people info a71c04d2a71c04d2a71c04d2a71c04d2 │          │ "
-" │           │▸ o  Keep this session out of steering...                                                    .mesh steering exclude session a71c04d2 │          │ "
+" │           │▸ o  Keep ephemeris out of steering…                                                         .mesh steering exclude session a71c04d2 │          │ "
 " │           └ ↑↓ choose  key or Enter run  c command to composer  Esc close ──────────────────────────────────────────────────────────────────────┘          │ "
 " │                                                        │                                                                                                   │ "
 " │                                                        │                                                                                                   │ "

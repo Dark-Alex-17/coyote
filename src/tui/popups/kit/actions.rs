@@ -3,6 +3,7 @@
 
 use super::frame::{HintLadder, hint_line};
 use crate::config::live_prefix;
+use crate::tui::notices::cut;
 use crate::tui::popups::PopupKey;
 use crate::tui::theme::Theme;
 use ratatui::buffer::Buffer;
@@ -23,6 +24,8 @@ const BOX_GAP: u16 = 2;
 const DANGER_RULE: &str = "┄"; // debris-exempt: the glyph is drawn
 /// The mark before a boxed list's highlighted action.
 const HIGHLIGHT_MARK: &str = "▸"; // debris-exempt: the glyph is drawn
+/// Where `Action::name` goes in a label.
+const NAME_SLOT: &str = "{}";
 const CHOOSE: &str = "↑↓ choose"; // debris-exempt: the arrows are the keys
 /// A boxed list's bottom border. The `c` it names is the caller's to handle,
 /// with the highlighted action's command.
@@ -48,6 +51,9 @@ pub(crate) struct Action {
     /// it; a longer one only names keys the pop-up handles itself.
     pub(crate) key: &'static str,
     pub(crate) label: String,
+    /// What fills the label's `{}` when it is drawn; a label without one
+    /// shows as it is.
+    pub(crate) name: Option<String>,
     pub(crate) command: Option<String>,
     /// Why the action cannot run here; it is shown in place of the
     /// command and the action does not fire.
@@ -63,6 +69,7 @@ impl Action {
         Self {
             key,
             label: label.into(),
+            name: None,
             command: None,
             disabled: None,
             danger: false,
@@ -81,12 +88,37 @@ impl Action {
 
     fn text(&self) -> String {
         let prefix = live_prefix();
-        let label = prefix.render_hints(&self.label);
+        let label = self.named_label();
         match (&self.disabled, &self.command) {
             (Some(reason), _) => format!("{label}: {}", prefix.render_hints(reason)),
             (None, Some(command)) => format!("{label} ({})", prefix.spell(command)),
-            (None, None) => label.into_owned(),
+            (None, None) => label,
         }
+    }
+
+    /// The label as the user reads it, its name whole.
+    pub(crate) fn named_label(&self) -> String {
+        self.fitted_label(usize::MAX)
+    }
+
+    /// The label with its name filled in, the name alone cut so the label
+    /// fits `room` columns. When the rest of the label does not fit even
+    /// with no name, the name stays whole and the row cuts the label's end
+    /// as it does any other.
+    fn fitted_label(&self, room: usize) -> String {
+        let label = live_prefix().render_hints(&self.label).into_owned();
+        let Some(name) = &self.name else {
+            return label;
+        };
+        let Some((before, after)) = label.split_once(NAME_SLOT) else {
+            return label;
+        };
+        let words = before.width() + after.width();
+        let name = match room.checked_sub(words) {
+            Some(left) => cut(name, left),
+            None => name.clone(),
+        };
+        format!("{before}{name}{after}")
     }
 
     /// What a boxed row shows at its right: why the action is disabled,
@@ -412,7 +444,7 @@ impl Widget for BoxedActionsView<'_> {
                 0 => room,
                 columns => room.saturating_sub(columns + BOX_GAP),
             };
-            let label = live_prefix().render_hints(&action.label).into_owned();
+            let label = action.fitted_label(usize::from(label_room));
             buf.set_stringn(label_x, y, label, usize::from(label_room), label_style);
             buf.set_stringn(
                 right - right_columns,
@@ -710,6 +742,57 @@ mod tests {
         assert!(lines[1].starts_with("│▸ d  disable  "), "{lines:#?}");
         assert!(lines[2].starts_with("│  a  sign in  "), "{lines:#?}");
         assert!(lines[3].starts_with("│  D  remove  "), "{lines:#?}");
+    }
+
+    fn named(label: &str, name: Option<&str>) -> Action {
+        Action {
+            name: name.map(str::to_string),
+            ..Action::new("b", label)
+        }
+    }
+
+    #[test]
+    fn a_name_fills_the_slot_in_its_label() {
+        let action = named("Block {}…", Some("Maki")); // debris-exempt: the ellipsis is drawn
+        assert_eq!(action.named_label(), "Block Maki…"); // debris-exempt: the ellipsis is drawn
+        assert_eq!(action.text(), "Block Maki…"); // debris-exempt: the ellipsis is drawn
+    }
+
+    #[test]
+    fn a_narrow_row_cuts_only_the_name() {
+        let action = named("Take back {}'s steering grant", Some("Makiko Tanaka"));
+        assert_eq!(
+            action.fitted_label(40),
+            "Take back Makiko Tanaka's steering grant"
+        );
+        assert_eq!(action.fitted_label(32), "Take back Maki…'s steering grant"); // debris-exempt: the drawn cut mark
+        assert_eq!(action.fitted_label(27), "Take back 's steering grant");
+        assert_eq!(
+            action.fitted_label(10),
+            "Take back Makiko Tanaka's steering grant"
+        );
+    }
+
+    #[test]
+    fn a_label_without_a_slot_or_a_name_shows_as_it_is() {
+        assert_eq!(
+            named("Allow again", Some("Maki")).fitted_label(4),
+            "Allow again"
+        );
+        assert_eq!(named("Block {}", None).fitted_label(4), "Block {}");
+    }
+
+    #[test]
+    fn a_boxed_row_cuts_the_name_to_keep_the_rest_of_its_label() {
+        let actions = ActionList::new(vec![Action {
+            command: Some(".mesh access block user maki".to_string()),
+            ..named("Block {} for good", Some("Makiko Tanaka"))
+        }]);
+        let lines = boxed_lines(&actions, Rect::new(0, 0, 56, 3));
+        assert!(
+            lines[1].starts_with("│▸ b  Block Ma… for good  .mesh"), // debris-exempt: the border, mark and cut mark are drawn
+            "{lines:#?}"
+        );
     }
 
     #[test]

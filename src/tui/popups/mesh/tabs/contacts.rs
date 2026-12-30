@@ -3,6 +3,7 @@
 
 use super::super::MOVE;
 use super::super::actions::{ActionSpec, Target};
+use super::super::dialogs::OpenModal;
 use super::super::dialogs::compose::{
     message_form, settled, trust_session, trust_store, trust_user,
 };
@@ -142,10 +143,22 @@ static ACTIONS: &[ActionSpec] = &[
     ActionSpec {
         verb: Some(Verb::MessagingSend),
         key: "n",
+        label: "New message to one of {}'s sessions",
+        applies: |target, _| person(target).and_then(|_| message_to(target).map(drop)),
+        command: message_command,
+        opens: Some(open_message),
+        job: |_| None,
+        danger: false,
+        core_confirms: false,
+        call: |_| None,
+    },
+    ActionSpec {
+        verb: Some(Verb::MessagingSend),
+        key: "n",
         label: "New message to one of their sessions",
-        applies: |target, _| message_to(target).map(drop),
-        command: |target| Some(format!(".mesh messaging send {}", message_to(target).ok()?)),
-        opens: Some(|target| message_form(target.view, addressee(target))),
+        applies: |target, _| session_row(target).and_then(|()| message_to(target).map(drop)),
+        command: message_command,
+        opens: Some(open_message),
         job: |_| None,
         danger: false,
         core_confirms: false,
@@ -154,24 +167,35 @@ static ACTIONS: &[ActionSpec] = &[
     ActionSpec {
         verb: Some(Verb::PeopleName),
         key: "r",
-        label: "Rename: your name for them",
-        applies: |target, _| renamed(target).map(drop),
-        command: |target| {
-            let person = renamed(target).ok()?;
-            Some(format!(
-                ".mesh people name {} {RENAME_PLACEHOLDER}",
-                who(target.view, person)
-            ))
-        },
+        label: "Rename: your name for {}",
+        applies: |target, _| person(target).and_then(|_| renamed(target).map(drop)),
+        command: rename_command,
         opens: None,
-        job: |target| {
-            let person = renamed(target).ok()?;
-            let identity = person.id.as_str().to_string();
-            let name = printable(&person.name);
-            Some(Box::new(move |cx| {
-                Box::pin(async move { rename(&cx, &identity, &name).await })
-            }))
-        },
+        job: rename_job,
+        danger: false,
+        core_confirms: false,
+        call: |_| None,
+    },
+    ActionSpec {
+        verb: Some(Verb::PeopleName),
+        key: "r",
+        label: "Rename: your name for them",
+        applies: |target, _| session_row(target).and_then(|()| renamed(target).map(drop)),
+        command: rename_command,
+        opens: None,
+        job: rename_job,
+        danger: false,
+        core_confirms: false,
+        call: |_| None,
+    },
+    ActionSpec {
+        verb: Some(Verb::PeopleInfo),
+        key: "i",
+        label: "Show what you know about {}",
+        applies: |target, _| person(target).and_then(|_| described(target).map(drop)),
+        command: info_command,
+        opens: None,
+        job: info_job,
         danger: false,
         core_confirms: false,
         call: |_| None,
@@ -180,15 +204,10 @@ static ACTIONS: &[ActionSpec] = &[
         verb: Some(Verb::PeopleInfo),
         key: "i",
         label: "Show what you know",
-        applies: |target, _| described(target).map(drop),
-        command: |target| Some(format!(".mesh people info {}", described(target).ok()?.0)),
+        applies: |target, _| session_row(target).and_then(|()| described(target).map(drop)),
+        command: info_command,
         opens: None,
-        job: |target| {
-            let (_, subject) = described(target).ok()?;
-            Some(Box::new(move |cx| {
-                Box::pin(async move { people_info_core(&cx, &subject).await })
-            }))
-        },
+        job: info_job,
         danger: false,
         core_confirms: false,
         call: |_| None,
@@ -196,7 +215,7 @@ static ACTIONS: &[ActionSpec] = &[
     ActionSpec {
         verb: Some(Verb::FilesList),
         key: "w",
-        label: "What can they fetch from me?",
+        label: "What can {} fetch from me?",
         applies: |target, _| person(target).map(drop),
         command: |target| {
             let (person, _) = person(target).ok()?;
@@ -226,7 +245,7 @@ static ACTIONS: &[ActionSpec] = &[
     ActionSpec {
         verb: Some(Verb::EnvoyMemory),
         key: "e",
-        label: "Forget what your envoy remembers of them...",
+        label: "Forget what your envoy remembers of {}…", // debris-exempt: the ellipsis is drawn
         applies: |target, _| person(target).map(drop),
         command: |target| {
             let (person, _) = person(target).ok()?;
@@ -247,7 +266,7 @@ static ACTIONS: &[ActionSpec] = &[
     ActionSpec {
         verb: Some(Verb::SteeringGrant),
         key: "S",
-        label: "Change how often they may steer you...",
+        label: "Change how often {} may steer you…", // debris-exempt: the ellipsis is drawn
         applies: |target, _| match steerable(target)? {
             (_, true) => Ok(()),
             (_, false) => Err(NO_GRANT),
@@ -262,7 +281,7 @@ static ACTIONS: &[ActionSpec] = &[
     ActionSpec {
         verb: Some(Verb::SteeringGrant),
         key: "S",
-        label: "Let them steer you...",
+        label: "Let {} steer you…", // debris-exempt: the ellipsis is drawn
         applies: |target, _| match steerable(target)? {
             (_, false) => Ok(()),
             (_, true) => Err(GRANTED),
@@ -277,7 +296,7 @@ static ACTIONS: &[ActionSpec] = &[
     ActionSpec {
         verb: Some(Verb::SteeringRevoke),
         key: "s",
-        label: "Take back their steering grant",
+        label: "Take back {}'s steering grant",
         applies: |target, _| granted(target).map(drop),
         command: |target| {
             let person = granted(target).ok()?;
@@ -300,7 +319,7 @@ static ACTIONS: &[ActionSpec] = &[
     ActionSpec {
         verb: Some(Verb::SteeringExclude),
         key: "o",
-        label: "Keep this session out of steering...",
+        label: "Keep {} out of steering…", // debris-exempt: the ellipsis is drawn
         applies: |target, _| match excludable(target)?.kept_out {
             Some(_) => Err(KEPT_OUT),
             None => Ok(()),
@@ -373,7 +392,7 @@ static ACTIONS: &[ActionSpec] = &[
     ActionSpec {
         verb: Some(Verb::AccessRevoke),
         key: "v",
-        label: "Revoke trust for every session...",
+        label: "Revoke trust for every session of {}…", // debris-exempt: the ellipsis is drawn
         applies: |target, _| match person(target)? {
             (_, Standing::Trusted) => Ok(()),
             _ => Err(NOT_TRUSTED),
@@ -406,7 +425,7 @@ static ACTIONS: &[ActionSpec] = &[
     ActionSpec {
         verb: Some(Verb::AccessBlock),
         key: "b",
-        label: "Block them...",
+        label: "Block {}…", // debris-exempt: the ellipsis is drawn
         applies: |target, _| match person(target)? {
             (_, Standing::Blocked) => Err(BLOCKED),
             _ => Ok(()),
@@ -430,7 +449,7 @@ static ACTIONS: &[ActionSpec] = &[
     ActionSpec {
         verb: Some(Verb::AccessForget),
         key: "F",
-        label: "Forget everything about them...",
+        label: "Forget everything about {}…", // debris-exempt: the ellipsis is drawn
         applies: |target, _| person(target).map(drop),
         command: |target| {
             let (person, _) = person(target).ok()?;
@@ -592,6 +611,42 @@ fn renamed<'a>(target: &Target<'a>) -> Result<&'a Person, &'static str> {
     }
 }
 
+fn message_command(target: &Target<'_>) -> Option<String> {
+    Some(format!(".mesh messaging send {}", message_to(target).ok()?))
+}
+
+fn open_message(target: &Target<'_>) -> OpenModal {
+    message_form(target.view, addressee(target))
+}
+
+fn rename_command(target: &Target<'_>) -> Option<String> {
+    let person = renamed(target).ok()?;
+    Some(format!(
+        ".mesh people name {} {RENAME_PLACEHOLDER}",
+        who(target.view, person)
+    ))
+}
+
+fn rename_job(target: &Target<'_>) -> Option<CoreJob> {
+    let person = renamed(target).ok()?;
+    let identity = person.id.as_str().to_string();
+    let name = printable(&person.name);
+    Some(Box::new(move |cx| {
+        Box::pin(async move { rename(&cx, &identity, &name).await })
+    }))
+}
+
+fn info_command(target: &Target<'_>) -> Option<String> {
+    Some(format!(".mesh people info {}", described(target).ok()?.0))
+}
+
+fn info_job(target: &Target<'_>) -> Option<CoreJob> {
+    let (_, subject) = described(target).ok()?;
+    Some(Box::new(move |cx| {
+        Box::pin(async move { people_info_core(&cx, &subject).await })
+    }))
+}
+
 /// What `people info` is asked about, and how its command line names it.
 fn described(target: &Target<'_>) -> Result<(String, InfoSubject), &'static str> {
     match peer(target) {
@@ -613,6 +668,16 @@ fn person<'a>(target: &Target<'a>) -> Result<(&'a Person, Standing), &'static st
     match peer(target) {
         Some(Peer::User(person, standing)) => Ok((person, standing)),
         Some(Peer::Session(..)) => Err(NOT_A_PERSON),
+        None => Err(NOT_A_ROW),
+    }
+}
+
+/// Whether a session's row is highlighted, where an action that names the
+/// person on theirs keeps a label that names no one.
+fn session_row(target: &Target<'_>) -> Result<(), &'static str> {
+    match peer(target) {
+        Some(Peer::Session(..)) => Ok(()),
+        Some(Peer::User(..)) => Err(NOT_A_SESSION),
         None => Err(NOT_A_ROW),
     }
 }
@@ -1677,7 +1742,7 @@ mod tests {
         state.on_key(PopupKey::Space, &CX);
         let mut rows = Vec::new();
         while let Some(action) = state.actions.highlighted() {
-            let shown = (action.key, action.label.clone(), action.command.clone());
+            let shown = (action.key, action.named_label(), action.command.clone());
             if rows.contains(&shown) {
                 break;
             }
@@ -1729,6 +1794,40 @@ mod tests {
             line.as_deref(),
             Some(".mesh steering grant user Maki --max-per-hour N")
         );
+    }
+
+    #[test]
+    fn the_menu_labels_name_the_person_or_the_session() {
+        let labels = |rows: &[(&'static str, String, Option<String>)]| -> Vec<String> {
+            rows.iter().map(|(_, label, _)| label.clone()).collect()
+        };
+        let maki = user_key(Standing::Trusted, "Maki");
+        assert_eq!(
+            labels(&menu_rows(&mut contacts(fixtures::steer_view()), &maki)),
+            [
+                "New message to one of Maki's sessions",
+                "Rename: your name for Maki",
+                "Show what you know about Maki",
+                "What can Maki fetch from me?",
+                "Forget what your envoy remembers of Maki…", // debris-exempt: the ellipsis is drawn
+                "Change how often Maki may steer you…",      // debris-exempt: the ellipsis is drawn
+                "Take back Maki's steering grant",
+                "Revoke trust for every session of Maki…", // debris-exempt: the ellipsis is drawn
+                "Block Maki…",                             // debris-exempt: the ellipsis is drawn
+                "Forget everything about Maki…",           // debris-exempt: the ellipsis is drawn
+            ]
+        );
+        let ungranted = menu_rows(&mut contacts(fixtures::view()), &maki);
+        assert_eq!(row_of(&ungranted, "S").1, "Let Maki steer you…"); // debris-exempt: the ellipsis is drawn
+
+        let review = menu_rows(&mut contacts(fixtures::view()), &session_key("review"));
+        assert_eq!(row_of(&review, "o").1, "Keep review out of steering…"); // debris-exempt: the ellipsis is drawn
+        assert_eq!(
+            row_of(&review, "n").1,
+            "New message to one of their sessions"
+        );
+        assert_eq!(row_of(&review, "r").1, "Rename: your name for them");
+        assert_eq!(row_of(&review, "i").1, "Show what you know");
     }
 
     #[test]
@@ -2150,10 +2249,7 @@ mod tests {
     /// long label shows only its start here.
     #[test]
     fn the_session_steering_row_shows_on_a_small_screen() {
-        for (name, label) in [
-            ("ephemeris", "Keep this session"),
-            ("review", "Allow again"),
-        ] {
+        for (name, label) in [("ephemeris", "Keep ephe"), ("review", "Allow again")] {
             let mut harness = on_contacts(80, 24, fixtures::steer_view());
             session_steering_menu(&mut harness, name);
             let screen = harness.draw();
@@ -2176,7 +2272,7 @@ mod tests {
         assert!(state_of(&mut harness).menu);
         let screen = harness.draw();
         for (key, label, _) in &rows {
-            let start: String = label.chars().take(6).collect();
+            let start: String = label.chars().take(3).collect();
             let shown = format!(" {key}  {start}");
             assert!(
                 screen.lines().any(|line| line.contains(&shown)),

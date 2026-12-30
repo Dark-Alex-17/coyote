@@ -441,6 +441,7 @@ impl State {
         let actions = match &self.view {
             Some(data) => {
                 let target = data.target(key.as_ref());
+                let name = row_name(&target);
                 let menu = self.menu_spec();
                 let specs = self.action_specs();
                 specs
@@ -449,6 +450,7 @@ impl State {
                     .filter(|spec| !shadowed(specs, spec, &target, cx))
                     .map(|spec| Action {
                         rule_above: menu.is_some_and(|menu| (menu.rule_above)(spec)),
+                        name: name.clone(),
                         ..spec.to_action(&target, cx)
                     })
                     .collect()
@@ -1040,6 +1042,24 @@ fn shadowed(specs: &[ActionSpec], spec: &ActionSpec, target: &Target<'_>, cx: &P
         && specs
             .iter()
             .any(|other| other.key == spec.key && applies(other))
+}
+
+/// The name a menu label's `{}` shows: the highlighted person's or
+/// session's, as its row draws it.
+fn row_name(target: &Target<'_>) -> Option<String> {
+    match target.key? {
+        RowKey::User { id, .. } => target
+            .view
+            .people
+            .iter()
+            .find(|person| person.id == *id)
+            .map(|person| tree::printable(&person.name)),
+        RowKey::Session(id) => target
+            .view
+            .session(id)
+            .map(|(_, session)| tree::printable(&session.name)),
+        _ => None,
+    }
 }
 
 /// The form `form` held, an empty one left in its place until the dialog
