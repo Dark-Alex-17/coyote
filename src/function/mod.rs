@@ -4373,7 +4373,7 @@ fn polyfill_cmd_name<T: AsRef<Path>>(cmd_name: &str, bin_dir: &[T]) -> String {
 // The agent and job families are polled and waited on with identical arguments
 // by design; recording them would also break up detection of a real loop in the
 // calls they interleave with. The mesh polling tools (inbox checks, collect,
-// peer and session list views) repeat the same way.
+// wait, peer and session list views) repeat the same way.
 fn is_loop_tracker_exempt(name: &str) -> bool {
     name.starts_with(AGENT_FUNCTION_PREFIX)
         || name.starts_with(JOB_FUNCTION_PREFIX)
@@ -5865,6 +5865,7 @@ mod tests {
         let polling: HashSet<String> = [
             "mesh__check_inbox",
             "mesh__collect",
+            "mesh__wait",
             "mesh__peers",
             "mesh__list",
         ]

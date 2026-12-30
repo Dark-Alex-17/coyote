@@ -15,12 +15,13 @@ use rns_transport::destination::request::{
     RequestError as LibraryRequestError, RequestOptions as LibraryRequestOptions, RequestReceipt,
 };
 use rns_transport::error::RnsError;
+use rns_transport::hash::AddressHash;
 use rns_transport::identity::PrivateIdentity as TransportIdentity;
 use rns_transport::transport::{SendPacketOutcome, Transport};
 use std::collections::HashMap;
 use std::future::Future;
 use std::io::ErrorKind;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Weak};
 use std::time::Duration;
 use tokio::time::{Instant, timeout_at};
 
@@ -345,7 +346,7 @@ pub(crate) async fn open_link(
     // Boxed because the transport's link future is near 10 KB in a debug build; held
     // inline it makes this future about 30 KB, and every caller carries that on its stack.
     let link = match deadline
-        .bound_activation(path, Box::pin(transport.link(*destination)))
+        .bound_activation(path, Box::pin(link_serialized(transport, destination)))
         .await?
     {
         Ok(link) => link,
@@ -372,7 +373,12 @@ pub(crate) async fn open_link(
             }
             // The retry runs under the same deadline, and its expiry still reads as the
             // missing path it was waiting on rather than a link that never came up.
-            match timeout_at(deadline.at, Box::pin(transport.link(*destination))).await {
+            match timeout_at(
+                deadline.at,
+                Box::pin(link_serialized(transport, destination)),
+            )
+            .await
+            {
                 Ok(Ok(link)) => link,
                 Ok(Err(RnsError::NoPath)) | Err(_) => return Err(no_path()),
                 Ok(Err(err)) => return Err(no_link(err)),
@@ -435,6 +441,36 @@ pub(crate) async fn open_link(
         short(&destination_hex)
     );
     Ok(link)
+}
+
+/// One lock per destination, held across `Transport::link` alone. That call looks up the
+/// destination's out-link and inserts a new one without holding the transport's lock
+/// between the two, so concurrent opens would each send a link request; only the link
+/// inserted last is matched to its proof, and every request handed another one waits out
+/// its activation timeout. An entry whose lock nobody holds or waits on is pruned when
+/// the next new lock is made.
+static LINK_OPENS: LazyLock<
+    parking_lot::Mutex<HashMap<AddressHash, Weak<tokio::sync::Mutex<()>>>>,
+> = LazyLock::new(Default::default);
+
+async fn link_serialized(
+    transport: &Transport,
+    destination: &DestinationDesc,
+) -> Result<Arc<tokio::sync::Mutex<Link>>, RnsError> {
+    let open = {
+        let mut opens = LINK_OPENS.lock();
+        match opens.get(&destination.address_hash).and_then(Weak::upgrade) {
+            Some(open) => open,
+            None => {
+                opens.retain(|_, open| open.strong_count() > 0);
+                let open = Arc::new(tokio::sync::Mutex::new(()));
+                opens.insert(destination.address_hash, Arc::downgrade(&open));
+                open
+            }
+        }
+    };
+    let _serialized = open.lock().await;
+    transport.link(*destination).await
 }
 
 /// The deadline of every request waiting for each link to activate, keyed by the link's

@@ -456,16 +456,19 @@ const OPEN_LISTS: [(&str, &str); 3] = [
 /// Types the three list commands in turn and returns their sections one after another,
 /// each from its title through the indented entry rows under it, together with the
 /// whole transcript, which also holds whatever the sweep announced at the prompt.
+/// A listed access request opens the walk's menu, which Esc closes deciding nothing.
 fn open_lists(session: &mut Target, prompt: &str) -> (String, String) {
     let mut sections = Vec::new();
     let mut transcript = String::new();
     for (line, title) in OPEN_LISTS {
-        let (_, text) = command_row_and_transcript(
-            session,
-            line,
-            &format!(r"{title}(: none| \(\d+\))"),
-            prompt,
-        );
+        session.send(format!("{line}\r")).expect("type the command");
+        let (before, matched) = wait_for_match(session, &format!(r"{title}(: none| \(\d+\))"));
+        let title_line = strip_escapes(&matched);
+        let mut text = strip_escapes(&before) + &title_line;
+        if line == ".mesh files requests" && !title_line.ends_with(": none") {
+            text.push_str(&end_access_walk(session));
+        }
+        text.push_str(&strip_escapes(&wait_for(session, prompt)));
         let lines = transcript_lines(&text);
         let at = lines
             .iter()
@@ -481,6 +484,23 @@ fn open_lists(session: &mut Target, prompt: &str) -> (String, String) {
         transcript.push_str(&text);
     }
     (sections.join("\n"), transcript)
+}
+
+/// The hint the `.mesh files requests` menu prints once it takes keys.
+const ACCESS_WALK_READY: &str = "type to filter";
+
+/// Waits for the first question of the `.mesh files requests` walk and presses Esc,
+/// which ends the walk with every request left pending. Returns the text through the
+/// menu.
+fn end_access_walk(session: &mut Target) -> String {
+    let (before, matched) = wait_for_match(session, ACCESS_WALK_READY);
+    let menu = strip_escapes(&before) + &strip_escapes(&matched);
+    assert!(
+        menu.contains("Access request from "),
+        "a listed request opens its question: {menu:?}"
+    );
+    session.send("\x1b").expect("press Esc");
+    menu
 }
 
 /// Cold start, mesh off, no session: the verbs renamed before the release answer
@@ -3913,11 +3933,15 @@ fn dismiss_at_a_cold_prompt_refuses_tells_or_stays_silent_and_pending_sweeps_the
     for id in [&q1, &q2, &acc] {
         assert!(filed.contains(id), "{filed:?}");
     }
-    let (_, requests) = command_row_and_transcript(
-        &mut session,
-        ".mesh files requests",
-        &literally(access_header),
-        SESSION_PROMPT,
+    // The fresh access request is asked about after the listing; Esc keeps it pending.
+    session.send(".mesh files requests\r").unwrap();
+    let (before, matched) = wait_for_match(&mut session, &literally(access_header));
+    let mut requests = strip_escapes(&before) + &strip_escapes(&matched);
+    requests.push_str(&end_access_walk(&mut session));
+    requests.push_str(&strip_escapes(&wait_for(&mut session, SESSION_PROMPT)));
+    assert!(
+        fs::read_to_string(&store).unwrap().contains(&acc),
+        "Esc at the request's question decides nothing"
     );
     assert!(
         !requests.contains(&old_q[..8]) && !requests.contains(&old_a[..8]),
