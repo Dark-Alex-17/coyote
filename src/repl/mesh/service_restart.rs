@@ -1,13 +1,14 @@
 use super::*;
 use crate::config::rns_block::{Applied, Change};
+use crate::mesh::RnsdLocator;
 use crate::mesh::platform::Platform;
 pub(super) use crate::mesh::quoted_names;
 use crate::mesh::service_restart::{
-    Detection, Expectation, InterfaceProbe, RestartFailed, Service, ServiceTools, TOOL_TIMEOUT,
-    Unidentified, VERIFY_WAIT, Verified, detect, restart, verify,
+    ConfigProbe, Detection, Expectation, InterfaceProbe, RestartFailed, Service, ServiceTools,
+    SystemTools, TOOL_TIMEOUT, Unidentified, VERIFY_WAIT, Verified, detect, restart, verify,
 };
 
-pub(super) const RESTART_QUESTION: &str = "Restart the mesh service now?";
+pub(crate) const RESTART_QUESTION: &str = "Restart the mesh service now?";
 
 const NO_SERVICE: &str = "Coyote did not restart the mesh service: it found no service set up by the Coyote relay script, so it cannot tell how yours was started. The change waits until the mesh service restarts; restart it the way you started it.";
 const UNSUPPORTED_PLATFORM: &str = "Coyote restarts the mesh service only on Linux, macOS and Windows. The change waits until the mesh service restarts; restart it the way you started it.";
@@ -34,6 +35,41 @@ pub(super) async fn offer_restart(
     req: RestartRequest<'_>,
     yes: bool,
 ) -> Result<()> {
+    let check = restart_check(tools, probe, platform, req).await?;
+    say_restart(prompter, tools, probe, check, yes).await
+}
+
+/// The restart Coyote can run: the relay-script service found, the preview shown before
+/// it, and what the mesh service must show once restarted.
+pub(crate) struct RestartOffer {
+    pub(crate) service: Service,
+    pub(crate) preview: String,
+    expect: Expectation,
+}
+
+/// What follows a config change: a restart to offer, or the one line said instead.
+pub(crate) enum RestartCheck {
+    Offer(RestartOffer),
+    Said(String),
+}
+
+impl RestartCheck {
+    #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1952: a screen runs it"))]
+    pub(crate) fn offer(&self) -> Option<&RestartOffer> {
+        match self {
+            RestartCheck::Offer(offer) => Some(offer),
+            RestartCheck::Said(_) => None,
+        }
+    }
+}
+
+/// What `offer_restart` would say or offer for `req`, found without printing.
+pub(super) async fn restart_check(
+    tools: &dyn ServiceTools,
+    probe: &dyn InterfaceProbe,
+    platform: Platform,
+    req: RestartRequest<'_>,
+) -> Result<RestartCheck> {
     let expect = Expectation::from_changes(req.changes)?;
     match req.applied {
         Applied::Manual { .. } => {
@@ -41,45 +77,86 @@ pub(super) async fn offer_restart(
                 Detection::Found(service) => Some(service),
                 Detection::NotFound(_) => None,
             };
-            out_path_text(&manual_restart_text(service.as_ref()));
-            return Ok(());
+            return Ok(RestartCheck::Said(manual_restart_text(service.as_ref())));
         }
         Applied::Unchanged => {
             if let Some(states) = probe.interface_states().await
                 && expect.met_by(&states)
             {
                 let listed = expect.listed();
-                if listed.is_empty() {
-                    out_path_text(&no_longer_has_text(&expect.gone()));
+                let line = if listed.is_empty() {
+                    no_longer_has_text(&expect.gone())
                 } else {
-                    out_path_text(&already_loaded_text(&listed));
-                }
-                return Ok(());
+                    already_loaded_text(&listed)
+                };
+                return Ok(RestartCheck::Said(line));
             }
         }
         Applied::Written { .. } => {}
     }
-    let service = match detect(tools, platform, req.config_path).await {
-        Detection::Found(service) => service,
-        Detection::NotFound(why) => {
-            out_path_text(&unidentified_text(&why, req.config_path));
+    Ok(match detect(tools, platform, req.config_path).await {
+        Detection::Found(service) => RestartCheck::Offer(RestartOffer {
+            preview: restart_preview(&service, req.config_path),
+            service,
+            expect,
+        }),
+        Detection::NotFound(why) => RestartCheck::Said(unidentified_text(&why, req.config_path)),
+    })
+}
+
+/// Prints the line `check` came to, or offers its restart (`yes` skips the question) and
+/// runs it.
+pub(super) async fn say_restart(
+    prompter: &dyn Prompter,
+    tools: &dyn ServiceTools,
+    probe: &dyn InterfaceProbe,
+    check: RestartCheck,
+    yes: bool,
+) -> Result<()> {
+    let offer = match check {
+        RestartCheck::Said(line) => {
+            out_path_text(&line);
             return Ok(());
         }
+        RestartCheck::Offer(offer) => offer,
     };
-    let preview = restart_preview(&service, req.config_path);
-    out_path_text(&preview);
-    if !confirm_preview_or_flag(prompter, &preview, RESTART_QUESTION, "--yes", yes)? {
-        out_path_text(&declined_text(&service));
+    out_path_text(&offer.preview);
+    if !confirm_preview_or_flag(prompter, &offer.preview, RESTART_QUESTION, "--yes", yes)? {
+        out_path_text(&declined_text(&offer.service));
         return Ok(());
     }
-    out_path_text(&progress_text(&service));
-    if let Err(failed) = restart(tools, &service).await {
-        out_path_text(&failed_text(&service, &failed));
-        return Ok(());
-    }
-    let verified = verify(probe, &expect).await;
-    out_path_text(&verified_text(&service, &verified));
+    say_outcome_skipping_default(restart_with(tools, probe, &offer).await);
     Ok(())
+}
+
+/// Restarts the service `offer` found and checks that it loaded the change. Only the
+/// progress line prints while it runs; the result is the outcome.
+pub(super) async fn restart_with(
+    tools: &dyn ServiceTools,
+    probe: &dyn InterfaceProbe,
+    offer: &RestartOffer,
+) -> CoreOutcome {
+    out_path_text(&progress_text(&offer.service));
+    let line = match restart(tools, &offer.service).await {
+        Err(failed) => failed_text(&offer.service, &failed),
+        Ok(()) => verified_text(&offer.service, &verify(probe, &offer.expect).await),
+    };
+    CoreOutcome {
+        text: NoticeText::default().peer(line),
+        warnings: Vec::new(),
+    }
+}
+
+/// Runs the restart `offer` names through the system's service manager. Being called is
+/// the agreement, so any consent will do.
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1952: a screen runs it"))]
+pub(crate) async fn restart_core(
+    cx: &CoreCx<'_>,
+    offer: &RestartOffer,
+    _consent: Consent,
+) -> Result<CoreOutcome> {
+    let probe = ConfigProbe::new(RnsdLocator::default(), &cx.app.config.mesh.rnsd);
+    Ok(restart_with(&SystemTools, &probe, offer).await)
 }
 
 pub(super) fn restart_preview(service: &Service, config_path: &Path) -> String {
@@ -93,7 +170,7 @@ pub(super) fn restart_preview(service: &Service, config_path: &Path) -> String {
     )
 }
 
-pub(super) fn declined_text(service: &Service) -> String {
+pub(crate) fn declined_text(service: &Service) -> String {
     format!(
         "The mesh service was not restarted, so the change waits until it restarts. To restart it yourself, run:\n  {}",
         service.restart_command()
@@ -935,5 +1012,165 @@ mod tests {
                 NOT_CHECKABLE.to_string(),
             ]
         );
+    }
+
+    async fn check(
+        tools: &Tools,
+        probe: &Probe,
+        changes: &[Change],
+        applied: &Applied,
+    ) -> RestartCheck {
+        let req = RestartRequest {
+            config_path: Path::new(CONFIG),
+            changes,
+            applied,
+        };
+        restart_check(tools, probe, Platform::MacOs, req)
+            .await
+            .unwrap()
+    }
+
+    fn said(check: RestartCheck) -> String {
+        match check {
+            RestartCheck::Said(line) => line,
+            RestartCheck::Offer(_) => panic!("a restart was offered"),
+        }
+    }
+
+    fn offer_of(service: Service, changes: &[Change]) -> RestartOffer {
+        RestartOffer {
+            preview: restart_preview(&service, Path::new(CONFIG)),
+            service,
+            expect: Expectation::from_changes(changes).unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn the_restart_check_says_the_line_that_replaces_the_offer() {
+        let _capture = capture::install();
+        let manual = Applied::Manual {
+            path: PathBuf::from(CONFIG),
+            reason: "owned by root".to_string(),
+            steps: Vec::new(),
+        };
+        let online = Probe::new(hub_online());
+
+        let no_service = check(&Tools::new(agent_missing), &online, &add_hub(), &written()).await;
+        let loaded = check(
+            &Tools::new(agent_running),
+            &online,
+            &add_hub(),
+            &Applied::Unchanged,
+        )
+        .await;
+        let by_hand = check(&Tools::new(agent_running), &online, &add_hub(), &manual).await;
+
+        assert_eq!(said(no_service), NO_SERVICE);
+        assert_eq!(
+            said(loaded),
+            "Nothing changed: the mesh service already has 'Hub'."
+        );
+        assert_eq!(said(by_hand), manual_restart_text(Some(&agent())));
+        assert!(capture::stdout_lines().is_empty());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn the_restart_check_offers_the_service_it_found_without_asking() {
+        let _capture = capture::install();
+        let _script = prompt_script::install(&[]);
+        let tools = Tools::new(agent_running);
+        let probe = Probe::new(hub_online());
+
+        let found = check(&tools, &probe, &add_hub(), &written()).await;
+
+        let offer = found.offer().expect("a restart is offered");
+        assert_eq!(offer.service, agent());
+        assert_eq!(offer.preview, restart_preview(&agent(), Path::new(CONFIG)));
+        assert_eq!(tools.calls(), ["id -u", LAUNCHCTL_PRINT]);
+        assert_eq!(probe.polls(), 0);
+        assert_eq!(prompt_script::prompts_asked(), 0);
+        assert!(capture::stdout_lines().is_empty());
+        assert!(RestartCheck::Said(NO_SERVICE.to_string()).offer().is_none());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_restart_prints_only_its_progress_and_returns_what_it_found() {
+        let tools = Tools::new(agent_running);
+        let probe = Probe::new(hub_online());
+        let offer = offer_of(agent(), &add_hub());
+
+        let (printed, outcome) = capture_core(restart_with(&tools, &probe, &offer)).await;
+
+        assert_eq!(printed, format!("{}\n", progress_text(&agent())));
+        assert_eq!(
+            outcome.text.plain(),
+            "The mesh service restarted and loaded the change: 'Hub' is online."
+        );
+        assert!(outcome.warnings.is_empty());
+        assert_eq!(tools.calls(), [KICKSTART]);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_restart_that_fails_returns_how_to_check_the_service() {
+        let tools = Tools::new(|call| match call {
+            KICKSTART => (5, String::new()),
+            _ => agent_running(call),
+        });
+        let probe = Probe::new(hub_online());
+        let offer = offer_of(agent(), &add_hub());
+
+        let (_, outcome) = capture_core(restart_with(&tools, &probe, &offer)).await;
+
+        let text = outcome.text.plain();
+        assert!(
+            text.starts_with("The `com.coyote.rnsd` launchd agent did not restart ("),
+            "{text}"
+        );
+        assert!(text.ends_with(&agent().restart_command()), "{text}");
+        assert_eq!(probe.polls(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[serial]
+    async fn a_restart_for_settings_only_returns_that_they_cannot_be_checked() {
+        let tools = Tools::new(agent_running);
+        let probe = Probe::new(hub_online());
+        let offer = offer_of(agent(), &[Change::Set(Setting::DiscoverInterfaces(true))]);
+
+        let (_, outcome) = capture_core(restart_with(&tools, &probe, &offer)).await;
+
+        assert_eq!(outcome.text.plain(), NOT_CHECKABLE);
+    }
+
+    /// The agent's domain names no launchd domain, so the system's service manager
+    /// restarts nothing, or is not there to run at all.
+    #[tokio::test]
+    #[serial]
+    async fn the_restart_core_runs_the_system_service_manager_and_reports_its_failure() {
+        let app = AppState::test_default();
+        let abort = crate::utils::create_abort_signal();
+        let prompter = crate::prompt::ScriptedPrompter::refusing();
+        let cx = CoreCx {
+            app: &app,
+            abort: &abort,
+            prompter: &prompter,
+        };
+        let service = Service {
+            kind: ServiceKind::LaunchdAgent {
+                domain: "coyote-test-no-such-domain".to_string(),
+            },
+            config_dir: PathBuf::from("/nonexistent/coyote-test"),
+        };
+        let offer = offer_of(service.clone(), &add_hub());
+
+        let (printed, outcome) = capture_core(restart_core(&cx, &offer, Consent::Yes)).await;
+
+        assert_eq!(printed, format!("{}\n", progress_text(&service)));
+        let text = outcome.unwrap().text.plain();
+        assert!(text.ends_with(&service.restart_command()), "{text}");
     }
 }
