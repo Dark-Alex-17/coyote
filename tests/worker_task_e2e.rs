@@ -33,7 +33,7 @@ use support::pty::{
     spawn_repl_with_columns, strip_escapes, wait_for,
 };
 use support::rnsd::RnsdRelay;
-use support::sbx::SbxEnv;
+use support::sbx::{SbxEnv, stub_stock_kits};
 
 const SESSION_PROMPT: &str = r"dry-model\)(\x1b\[[0-9;]*m)*probe(\x1b\[[0-9;]*m)*\)";
 const UP_LINE: &str = "Worker node up as ";
@@ -86,6 +86,7 @@ impl Node {
 
     fn write_config(&self, mesh: &str) {
         let config = self.dirs().config;
+        stub_stock_kits(&config);
         DryRunConfig::default()
             .vault_password_file(&config.join("vault-pass"))
             .setting("function_calling_support: true")
@@ -483,21 +484,33 @@ fn recorded_argv(path: &Path) -> Vec<String> {
     }
 }
 
-/// The id in the first column of the one row of a `.mesh task list` table whose state
-/// is `accepted`.
-fn accepted_task_id(listed: &str) -> String {
-    // The async `[mesh:work] ... accepted task ...` notice can land in the same
-    // output as the task table, so only table rows count.
-    let row = listed
-        .lines()
-        .find(|line| line.contains(" accepted ") && !line.trim_start().starts_with("[mesh:work]"))
-        .unwrap_or_else(|| panic!("no accepted task: {listed}"));
+/// Runs `.mesh task list` until a row of its table reads `accepted`, for up to
+/// `BOX_WAIT`, and returns the id in that row's first column.
+fn accepted_task_id(session: &mut Target) -> String {
+    let deadline = Instant::now() + BOX_WAIT;
+    loop {
+        let listed = command(session, ".mesh task list");
+        if let Some(id) = accepted_row_id(&listed) {
+            return id;
+        }
+        assert!(Instant::now() < deadline, "no accepted task: {listed}");
+        thread::sleep(Duration::from_secs(1));
+    }
+}
+
+fn accepted_row_id(listed: &str) -> Option<String> {
+    // The footer names every state, so only the state column's cell counts. The async
+    // `[mesh:work] ... accepted task ...` notice can land in the output with or without
+    // the task table, so only table rows count.
+    let row = listed.lines().find(|line| {
+        line.contains(" accepted ") && !line.trim_start().starts_with("[mesh:work]")
+    })?;
     let id = row
         .split(|c: char| !(c.is_ascii_alphanumeric() || "_.-".contains(c)))
         .find(|cell| !cell.is_empty())
         .unwrap();
     assert!(id.len() >= 8, "no task id in {row:?}");
-    id.to_string()
+    Some(id.to_string())
 }
 
 /// Lists the sender's inbox for `REPLY_SETTLE`, failing as soon as it holds anything
@@ -672,9 +685,7 @@ fn a_granted_task_is_accepted_and_queued_in_the_senders_work_group() {
     sender.write_trust(&trust_list(&worker_identity, None));
     let mut session = sender_repl(&sender);
     send_task(&mut session, &worker_destination, TASK_TEXT);
-    // The footer names every state, so only the state column's cell counts.
-    let listed = command_until(&mut session, ".mesh task list", " accepted ", WAIT);
-    let task_id = accepted_task_id(&listed);
+    let task_id = accepted_task_id(&mut session);
 
     let report = listed_runs(&worker);
     let group = format!("work-{}", &sender_identity[..8]);
@@ -978,8 +989,7 @@ fn a_run_killed_from_the_runs_cli_ends_its_task_failed_cancelled_with_one_reply(
     sender.write_trust(&trust_list(&worker_identity, None));
     let mut session = sender_repl(&sender);
     send_task(&mut session, &worker_destination, TASK_TEXT);
-    let listed = command_until(&mut session, ".mesh task list", " accepted ", WAIT);
-    let task_id = accepted_task_id(&listed);
+    let task_id = accepted_task_id(&mut session);
     // Killing only once the run has started makes the started notice part of every
     // run of this test, so the inbox it ends with is the same each time.
     command_until(

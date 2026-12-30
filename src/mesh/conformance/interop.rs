@@ -24,7 +24,7 @@ use crate::mesh::node::{
 use crate::mesh::notify::{NotificationSink, RenderedNotification};
 use crate::mesh::propagation_nodes::PROPAGATION_NODE_TABLE_FILE;
 use crate::mesh::request::{FETCH_PATH, MESSAGE_PATH};
-use crate::mesh::test_support::sbx::SbxEnv;
+use crate::mesh::test_support::sbx::{SbxEnv, stub_stock_kits};
 use crate::mesh::test_support::{
     Compatibility, OriginName, TempDir, TrustList, disable_ingress_control, mesh_paths,
     rnsd_config, snapshot_fixture, wait_past_the_second_of, wait_until,
@@ -2458,6 +2458,7 @@ impl WorkerProcess {
         }
         let vault_pass = config.join("vault-pass");
         fs::write(&vault_pass, "test-password\n").unwrap();
+        stub_stock_kits(&config);
         fs::write(
             config.join("config.yaml"),
             format!(

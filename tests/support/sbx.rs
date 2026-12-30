@@ -17,8 +17,31 @@ const KIT_ENV: &str = "COYOTE_SANDBOX_KIT";
 const BOX_PREFIX: &str = "coyote-work-";
 /// Where a worker box's coyote reads its config: the kit sets `COYOTE_CONFIG_DIR` to it.
 pub const BOX_CONFIG_DIR: &str = "/home/agent/.config/coyote";
+/// The mixin kits coyote installs into a config dir with its built-in agents and
+/// functions, which a worker attaches to every box it creates.
+const STOCK_KIT_DIRS: [&str; 3] = [
+    "functions/kits/built-in-tools",
+    "agents/probe/kits/agent-probe",
+    "agents/sisyphus/kits/sisyphus-ddg",
+];
 
 static NEXT_BOX: AtomicU16 = AtomicU16::new(0);
+
+/// Puts an empty mixin kit where each stock kit goes in `config`. The installer keeps a
+/// file that already exists, so a box made from this config dir installs and downloads
+/// nothing for those kits, whose download steps fail when GitHub rate-limits the host.
+pub fn stub_stock_kits(config: &Path) {
+    for dir in STOCK_KIT_DIRS {
+        let dir = config.join(dir);
+        let handle = dir.file_name().unwrap().to_string_lossy().into_owned();
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(format!("{handle}.yaml")),
+            "# syntax=docker/sandbox-kit:3\nschemaVersion: \"3\"\nkind: mixin\n",
+        )
+        .unwrap();
+    }
+}
 
 /// A signed-in sbx and the dev kit `COYOTE_SANDBOX_KIT` names. The tests point a
 /// child's HOME, TMPDIR and XDG dirs at throwaway dirs, but sbx keeps its login and
