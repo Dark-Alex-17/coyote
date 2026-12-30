@@ -1263,7 +1263,6 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
         tokio::task::spawn_blocking(move || boxes.remove(&name))
             .await
             .context("The box removal did not finish")??;
-        // No worker creates this dir now; an older worker left one behind per session.
         let dir = gone.key.state_dir(&self.setup.cache_dir);
         remove_entry(&dir).with_context(|| format!("Failed to remove '{}'", dir.display()))
     }
