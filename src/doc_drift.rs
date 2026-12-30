@@ -2455,22 +2455,23 @@ fn text_samples(section: &str) -> Vec<&str> {
         .collect()
 }
 
-/// `label: ...` unless the `last announce` sentence of `section` names the start
-/// announce, a reconnect and the heartbeat and no `.mesh` path the REPL refuses, and the
-/// section quotes the row a node with announce off shows.
+/// `label: ...` unless the sentence of `section` explaining the `LAST_ANNOUNCE_KEY` row
+/// says the session `joined`, `reconnected` and sent its `heartbeat` and names no `.mesh`
+/// path the REPL refuses, and the section quotes the row a session with announce off shows.
 fn last_announce_hits(label: &str, section: &str) -> Vec<String> {
     let flattened = flat(section);
+    let lead = format!("`{LAST_ANNOUNCE_KEY}` is how long ago");
     let Some(sentence) = flattened
         .split(". ")
-        .find(|sentence| sentence.contains("`last announce` is how long ago"))
+        .find(|sentence| sentence.contains(&lead))
     else {
-        return vec![format!("{label}: does not explain `last announce`")];
+        return vec![format!("{label}: does not explain `{LAST_ANNOUNCE_KEY}`")];
     };
     let mut hits = Vec::new();
-    for cause in ["start announce", "reconnect", "heartbeat"] {
+    for cause in ["joined", "reconnected", "heartbeat"] {
         if !sentence.contains(cause) {
             hits.push(format!(
-                "{label}: the `last announce` sentence does not name the {cause}"
+                "{label}: the `{LAST_ANNOUNCE_KEY}` sentence does not name {cause:?}"
             ));
         }
     }
@@ -2479,7 +2480,7 @@ fn last_announce_hits(label: &str, section: &str) -> Vec<String> {
             && !mesh_dispatches(&path)
         {
             hits.push(format!(
-                "{label}: the `last announce` sentence names `{code}`, a command the REPL refuses"
+                "{label}: the `{LAST_ANNOUNCE_KEY}` sentence names `{code}`, a command the REPL refuses"
             ));
         }
     }
@@ -3922,7 +3923,7 @@ fn the_pages_state_the_heartbeat_period_the_constants_set() {
         (
             "Mesh-Commands.md",
             vec![
-                "an hour (one peer heartbeat)".to_string(),
+                "an hour (one session heartbeat)".to_string(),
                 format!("ticks every {} minutes", HEARTBEAT_PERIOD_SECS / 60),
                 slack.clone(),
             ],
@@ -3930,7 +3931,7 @@ fn the_pages_state_the_heartbeat_period_the_constants_set() {
         (
             "Mesh.md",
             vec![
-                "one peer heartbeat (an hour)".to_string(),
+                "one session heartbeat (an hour)".to_string(),
                 new_sessions.clone(),
                 known_sessions.clone(),
             ],
@@ -4098,13 +4099,14 @@ fn the_configuration_page_quotes_the_rnsd_refusals_as_the_code_bails() {
     );
 }
 
-/// The `.mesh config show` section explains `last announce` by the announces the node
-/// sends, names no `.mesh` path the REPL refuses there, and quotes the announce-off row.
+/// The `.mesh config show` section explains the `LAST_ANNOUNCE_KEY` row by the times the
+/// session shows itself online, names no `.mesh` path the REPL refuses there, and quotes
+/// the announce-off row.
 #[test]
-fn the_config_show_section_explains_last_announce_by_the_announces_the_node_sends() {
+fn the_config_show_section_explains_last_seen_by_the_times_the_session_shows_itself_online() {
     let dot = ".mesh";
     let fixture = format!(
-        "`last announce` is how long ago this node announced: the start announce, a reconnect or the heartbeat, `{dot} off` then `{dot} on` sends a new one. A node with announce off shows {ANNOUNCE_OFF_ROW}.\n"
+        "`{LAST_ANNOUNCE_KEY}` is how long ago your session last showed itself online (when it joined, when it reconnected, or at the heartbeat), `{dot} off` then `{dot} on` shows it again. A session with announce off shows {ANNOUNCE_OFF_ROW}.\n"
     );
     assert_eq!(
         last_announce_hits("fixture", &fixture),
@@ -4113,12 +4115,12 @@ fn the_config_show_section_explains_last_announce_by_the_announces_the_node_send
     assert_eq!(
         last_announce_hits(
             "fixture",
-            &fixture.replace("a reconnect", &format!("`{dot} announce`"))
+            &fixture.replace("when it reconnected", &format!("`{dot} announce`"))
         ),
         [
-            "fixture: the `last announce` sentence does not name the reconnect".to_string(),
+            format!("fixture: the `{LAST_ANNOUNCE_KEY}` sentence does not name \"reconnected\""),
             format!(
-                "fixture: the `last announce` sentence names `{dot} announce`, a command the REPL refuses"
+                "fixture: the `{LAST_ANNOUNCE_KEY}` sentence names `{dot} announce`, a command the REPL refuses"
             ),
         ]
     );
@@ -4128,7 +4130,7 @@ fn the_config_show_section_explains_last_announce_by_the_announces_the_node_send
     let show = section(&wiki_page(&wiki, label), "### `.mesh config show`")
         .expect("Mesh-Commands.md has a `.mesh config show` section");
     report(
-        "`last announce` statements that differ from the code",
+        "`last seen` statements that differ from the code",
         &last_announce_hits(label, &show),
     );
 }
@@ -6946,7 +6948,7 @@ fn the_deployment_page_rung_one_and_the_two_laptop_walk_run_through_the_local_rn
         "This walkthrough is stage 1 of the mesh test plan; re-run it after changing `mesh.rnsd`.",
         "Both sessions attach to their host's rnsd over its shared instance, so neither dials the daemon's 4242 listener.",
         "With `enabled: true` the REPL joins by itself and prints one line:",
-        "`.mesh config show` lists your whole user hash, session hash and session id and the local rnsd's `rnsd` row (`127.0.0.1:37428 connected`; on Linux and Android `@rns/default`, the abstract socket, in place of the address).",
+        "`.mesh config show` lists your whole user ID, session address and session id and the local rnsd's `rnsd` row (`127.0.0.1:37428 connected`; on Linux and Android `@rns/default`, the abstract socket, in place of the address).",
         "`The mesh service at 127.0.0.1:37428 is not reachable`",
     ]
     .map(String::from);
@@ -13526,7 +13528,7 @@ mod mesh_docs {
         let Some(wiki) = wiki_dir() else { return };
         let page = flat(&read(wiki.join("Mesh.md")));
         for needle in [
-            "a `to` or `peer` that is a name or a short prefix is refused with `kind: not_a_session_hash`, asking for the full session hash, and nothing is sent, listed, fetched or requested",
+            "a `to` or `peer` that is a name or a short prefix is refused with `kind: not_a_session_hash`, asking for the full session address, and nothing is sent, listed, fetched or requested",
             "a full hash the trust list rules out is `not_trusted`, whichever rule ruled it out",
             "one of these kinds: `not_a_session_hash`, `unknown_thread`, `not_trusted`",
             "one this session sent returns `status: message` with the `thread` its reply lands in",
