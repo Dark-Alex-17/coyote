@@ -74,8 +74,8 @@ use crate::repl::{
 use crate::runs::model::RunRecord;
 use anyhow::Result;
 use bottom_pane::{
-    PaletteSnapshot, PaletteState, PaletteView, RewindTarget, RewindView, SearchState, SearchView,
-    View,
+    ArgumentSource, MeshArgumentCache, PaletteSnapshot, PaletteState, PaletteView, RewindTarget,
+    RewindView, SearchState, SearchView, View,
 };
 use cells::{AgentStatus, Cell, JobStatus, LineCache, TaskRow, elapsed_text};
 use child_live::{ChildLive, ChildThread, ToolEnd};
@@ -722,6 +722,9 @@ pub(crate) struct App {
     view: View,
     /// What the palette lists while the context is away on a turn.
     palette_snapshot: PaletteSnapshot,
+    /// The `.mesh` argument rows the palette offers while the context is
+    /// away on a turn.
+    mesh_arguments: MeshArgumentCache,
     /// Set by every edit of the composer; the next `refresh_palette`
     /// rebuilds the palette's rows and clears it. A palette closed by
     /// Esc stays closed until the draft changes again.
@@ -890,6 +893,7 @@ impl App {
             macros: Vec::new(),
             view: View::Composer,
             palette_snapshot: PaletteSnapshot::EMPTY,
+            mesh_arguments: MeshArgumentCache::default(),
             palette_dirty: false,
             history: load_history(history_file.as_deref()),
             history_file,
@@ -1072,6 +1076,7 @@ impl App {
             .map(|(name, description)| (name, description.unwrap_or_default()))
             .collect();
         self.palette_snapshot = PaletteSnapshot::from_ctx(ctx);
+        self.mesh_arguments = MeshArgumentCache::from_ctx(ctx);
         if !Arc::ptr_eq(&self.config, &ctx.app.config) {
             let config = &ctx.app.config;
             match config.render_options().and_then(Renderer::new) {
@@ -1770,19 +1775,23 @@ impl App {
     /// Opens, refreshes or closes the palette after an edit of the
     /// composer; an edit under another band closes that band. With the
     /// context in hand the rows include arguments and macros; mid-turn
-    /// they are the commands the snapshot allows.
+    /// they are the commands the snapshot allows and the cached `.mesh`
+    /// arguments.
     pub(crate) fn refresh_palette(&mut self, ctx: Option<&RequestContext>) {
         if !self.palette_dirty {
             return;
         }
         self.palette_dirty = false;
         let palette = match self.command_line() {
-            Some(line) if self.prompts.is_empty() => PaletteState::build(
+            Some(line) if self.prompts.is_empty() => PaletteState::build_from(
                 line,
                 self.config.command_prefix,
                 self.palette_snapshot,
                 &self.macros,
-                ctx,
+                ctx.map_or(
+                    ArgumentSource::Cached(&self.mesh_arguments),
+                    ArgumentSource::Live,
+                ),
             ),
             _ => None,
         };

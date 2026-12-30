@@ -9,11 +9,12 @@ use super::history::ComposerHistory;
 use super::theme::{DIM, PLAIN_ROWS, RowStyles, Theme};
 use crate::config::{CommandPrefix, RequestContext, StateFlags};
 use crate::repl::{command_candidates, macro_candidates, split_line};
+use crate::utils::fuzzy_filter;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use unicode_width::UnicodeWidthStr;
 
@@ -93,6 +94,42 @@ impl PaletteSnapshot {
     }
 }
 
+/// The `.mesh` argument lists as they stood when the context was last in
+/// hand, so the palette can offer them while it is away on a turn.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct MeshArgumentCache(HashMap<Vec<String>, Vec<(String, Option<String>)>>);
+
+impl MeshArgumentCache {
+    pub(super) fn from_ctx(ctx: &RequestContext) -> Self {
+        Self(ctx.mesh_completion_table())
+    }
+
+    /// The rows `repl_complete` gives `.mesh` for `args`, the last of
+    /// them the token being typed; nothing for a list the table does not
+    /// hold.
+    fn rows(&self, args: &[&str]) -> Vec<(String, Option<String>, Option<&'static str>)> {
+        let Some((typed, before)) = args.split_last() else {
+            return Vec::new();
+        };
+        let key: Vec<String> = before.iter().map(|word| word.to_string()).collect();
+        let values = self
+            .0
+            .get(&key)
+            .into_iter()
+            .flatten()
+            .map(|(value, description)| (value.clone(), description.clone(), None))
+            .collect();
+        fuzzy_filter(values, |v| v.0.as_str(), typed)
+    }
+}
+
+/// Where the palette's argument rows come from: the context itself, or
+/// the `.mesh` lists cached from it while it is away.
+pub(super) enum ArgumentSource<'a> {
+    Live(&'a RequestContext),
+    Cached(&'a MeshArgumentCache),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PaletteRow {
     /// The text that replaces the typed token when the row is accepted.
@@ -112,22 +149,37 @@ pub(super) struct PaletteState {
 }
 
 impl PaletteState {
-    /// The rows for a composer line, or None when the line is not a
-    /// command under `prefix` or nothing matches it. Argument rows need
-    /// the context, so a line typed mid-turn gets command and macro rows
-    /// only. `.prompt` arguments are never offered: listing them
-    /// blocks on an MCP round trip. A leading `:::` token opens a fence
-    /// and is skipped, as the completer skips it. Once the first token
-    /// is a command on its own and a space follows it, the palette is at
-    /// the argument position: the command rows are not offered again,
-    /// and the group's sub-verbs (`.info tools` after `.info `) come as
-    /// argument rows.
+    /// `build_from` with the context's argument rows, or with none
+    /// without it.
+    #[cfg(test)]
     pub(super) fn build(
         line: &str,
         prefix: CommandPrefix,
         snapshot: PaletteSnapshot,
         macros: &[(String, String)],
         ctx: Option<&RequestContext>,
+    ) -> Option<Self> {
+        let empty = MeshArgumentCache::default();
+        let arguments = ctx.map_or(ArgumentSource::Cached(&empty), ArgumentSource::Live);
+        Self::build_from(line, prefix, snapshot, macros, arguments)
+    }
+
+    /// The rows for a composer line, or None when the line is not a
+    /// command under `prefix` or nothing matches it. Argument rows come
+    /// from the context, so a line typed mid-turn gets command and macro
+    /// rows, plus the `.mesh` arguments cached from the context.
+    /// `.prompt` arguments are never offered: listing them blocks on an
+    /// MCP round trip. A leading `:::` token opens a fence and is skipped,
+    /// as the completer skips it. Once the first token is a command on its
+    /// own and a space follows it, the palette is at the argument
+    /// position: the command rows are not offered again, and the group's
+    /// sub-verbs (`.info tools` after `.info `) come as argument rows.
+    pub(super) fn build_from(
+        line: &str,
+        prefix: CommandPrefix,
+        snapshot: PaletteSnapshot,
+        macros: &[(String, String)],
+        arguments: ArgumentSource<'_>,
     ) -> Option<Self> {
         let mut parts = split_line(line);
         if parts.first().is_some_and(|(token, _)| *token == ":::") {
@@ -152,18 +204,22 @@ impl PaletteState {
         } else {
             cmd_start..line.len()
         };
-        if parts.len() > 1
-            && let Some(ctx) = ctx
-        {
-            let args_line = &line[parts[1].1..];
+        if parts.len() > 1 {
             let args: Vec<&str> = parts.iter().skip(1).map(|(v, _)| *v).collect();
-            rows.extend(ctx.repl_complete(cmd, &args, args_line).into_iter().map(
-                |(value, description, kind)| PaletteRow {
-                    value,
-                    kind,
-                    description: description.unwrap_or_default(),
-                },
-            ));
+            let completions = match arguments {
+                ArgumentSource::Live(ctx) => ctx.repl_complete(cmd, &args, &line[parts[1].1..]),
+                ArgumentSource::Cached(cache) if cmd == ".mesh" => cache.rows(&args),
+                ArgumentSource::Cached(_) => Vec::new(),
+            };
+            rows.extend(
+                completions
+                    .into_iter()
+                    .map(|(value, description, kind)| PaletteRow {
+                        value,
+                        kind,
+                        description: description.unwrap_or_default(),
+                    }),
+            );
             if !rows.is_empty() {
                 token_range = parts[parts.len() - 1].1..line.len();
             }
@@ -442,7 +498,7 @@ pub(super) fn render_rows(
 /// Draws rows of name, kind and description, each column padded to its
 /// widest entry; the kind column is left out when no row has one.
 /// Given fewer rows than the list has, the band keeps the highlight in
-/// view and ends with how many rows are not shown.
+/// view and ends with how many rows are hidden above and below it.
 fn render_columns(
     rows: &[(&str, &str, &str)],
     styles: &RowStyles,
@@ -492,11 +548,25 @@ fn render_columns(
         }
     }
     if clipped {
-        let hidden = rows.len() - visible.len();
+        let above = start;
+        let below = rows.len() - (start + visible.len());
         let y = area.y + u16::try_from(shown).unwrap_or(u16::MAX);
-        Paragraph::new(Line::from(Span::styled(format!("(+{hidden} more)"), DIM)))
-            .render(Rect::new(area.x, y, area.width, 1), buf);
+        if let Some(label) = hidden_label(above, below) {
+            Paragraph::new(Line::from(Span::styled(label, DIM)))
+                .render(Rect::new(area.x, y, area.width, 1), buf);
+        }
     }
+}
+
+/// The last row of a clipped band: `(+3 above, +2 more)`, a side with
+/// nothing hidden left out, None when nothing is.
+fn hidden_label(above: usize, below: usize) -> Option<String> {
+    let parts: Vec<String> = [(above, "above"), (below, "more")]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, side)| format!("+{count} {side}"))
+        .collect();
+    (!parts.is_empty()).then(|| format!("({})", parts.join(", ")))
 }
 
 /// A one-row header over the rows under it; the rest of the area is
@@ -749,7 +819,7 @@ mod tests {
     /// alone once the space puts the palette at a group's sub-verbs), every
     /// command row the palette lists bare or while a name is typed is a
     /// completer candidate or one of the TUI's own palette commands, and the
-    /// bare band's rows shown plus its `(+N more)` tail add up to the
+    /// bare band's rows hidden above, shown and hidden below add up to the
     /// completer's count plus those.
     #[test]
     #[serial]
@@ -785,18 +855,18 @@ mod tests {
                 let bare = palette_for(&ctx, sigil).expect("the bare sigil lists rows");
                 note_strangers(&bare);
                 let (_, lines) = rendered(&bare, bare.band_rows());
-                let more: usize = lines
-                    .iter()
-                    .find_map(|line| {
-                        line.strip_prefix("(+")?
-                            .strip_suffix(" more)")?
-                            .parse()
-                            .ok()
-                    })
-                    .unwrap_or(0);
+                let hidden = |side: &str| -> usize {
+                    lines
+                        .iter()
+                        .filter_map(|line| line.strip_prefix('(')?.strip_suffix(')'))
+                        .flat_map(|label| label.split(", "))
+                        .find_map(|part| part.strip_prefix('+')?.strip_suffix(side)?.parse().ok())
+                        .unwrap_or(0)
+                };
+                let (above, below) = (hidden(" above"), hidden(" more"));
                 let shown = lines.iter().filter(|line| line.starts_with(sigil)).count();
                 assert_eq!(
-                    shown + more,
+                    above + shown + below,
                     listed.len() + UI_PALETTE_COMMANDS.len(),
                     "{prefix} fc={function_calling} {sigil:?}: {lines:?}"
                 );
@@ -1209,6 +1279,38 @@ mod tests {
             .expect("the cached macro is a row");
         assert_eq!(away.rows[0].value, ".mymacro ");
         assert_eq!(away.rows[0].description, "mine");
+
+        let ctx = ctx_with(CommandPrefix::Dot, false);
+        let snapshot = PaletteSnapshot::from_ctx(&ctx);
+        let cache = MeshArgumentCache::from_ctx(&ctx);
+        let away = |line: &str| {
+            PaletteState::build_from(
+                line,
+                CommandPrefix::Dot,
+                snapshot,
+                &[],
+                ArgumentSource::Cached(&cache),
+            )
+        };
+        for line in [
+            ".mesh ",
+            ".mesh st",
+            ".mesh people ",
+            ".mesh session ",
+            ".mesh status ",
+            ".mesh access trust ",
+            ".mesh access revoke --stale --d",
+            ".mesh envoy brief ",
+        ] {
+            let live = PaletteState::build(line, CommandPrefix::Dot, snapshot, &[], Some(&ctx))
+                .expect("the live line has rows");
+            assert_eq!(away(line), Some(live), "{line:?}");
+        }
+        assert_eq!(away(".mesh session ").unwrap().rows[0].value, "name ");
+        assert!(
+            away(".role ").is_none(),
+            "only `.mesh` arguments are cached"
+        );
     }
 
     /// A fence opened on the command line (`::: .he`) gets the rows the
@@ -1416,9 +1518,28 @@ mod tests {
             palette.move_highlight(1);
         }
         let (buf, lines) = rendered(&palette, 4);
+        assert_eq!(lines[0], ".c03  about .c03");
         assert_eq!(lines[2], ".c05  about .c05");
         assert!(buf[(0, 2)].modifier.contains(Modifier::REVERSED));
-        assert_eq!(lines[3], "(+9 more)");
+        assert_eq!(lines[3], "(+3 above, +6 more)");
+        for _ in 0..6 {
+            palette.move_highlight(1);
+        }
+        let (_, lines) = rendered(&palette, 4);
+        assert_eq!(lines[2], ".c11  about .c11");
+        assert_eq!(lines[3], "(+9 above)");
+
+        let (_, lines) = rendered(&rows(&names[..3]), 4);
+        assert_eq!(lines[2], ".c02  about .c02");
+        assert_eq!(lines[3], "");
+    }
+
+    #[test]
+    fn the_hidden_label_drops_a_side_with_nothing_hidden() {
+        assert_eq!(hidden_label(0, 0), None);
+        assert_eq!(hidden_label(0, 2).as_deref(), Some("(+2 more)"));
+        assert_eq!(hidden_label(3, 0).as_deref(), Some("(+3 above)"));
+        assert_eq!(hidden_label(3, 2).as_deref(), Some("(+3 above, +2 more)"));
     }
 
     fn history(entries: &[&str]) -> ComposerHistory {
@@ -1491,6 +1612,26 @@ mod tests {
         SearchView(&search).render(area, &mut buf);
         assert_eq!(buffer_lines(&buf, 30, 3), ["history: oq", NO_MATCHES, ""]);
         assert!(buf[(0, 1)].modifier.contains(Modifier::DIM));
+    }
+
+    #[test]
+    fn a_clipped_search_band_counts_the_matches_hidden_on_each_side() {
+        let history = history(&["e0", "e1", "e2", "e3", "e4", "e5"]);
+        let mut search = SearchState::new(&history);
+        let area = Rect::new(0, 0, 30, 4);
+        let lines = |search: &SearchState| {
+            let mut buf = Buffer::empty(area);
+            SearchView(search).render(area, &mut buf);
+            buffer_lines(&buf, 30, 4)
+        };
+        assert_eq!(lines(&search), ["history:", "e5", "e4", "(+4 more)"]);
+        search.move_highlight(3);
+        assert_eq!(
+            lines(&search),
+            ["history:", "e3", "e2", "(+2 above, +2 more)"]
+        );
+        search.move_highlight(2);
+        assert_eq!(lines(&search), ["history:", "e1", "e0", "(+4 above)"]);
     }
 
     fn opened(mut cell: Cell) -> Cell {
