@@ -2200,6 +2200,51 @@ mod tests {
         assert!(!row.contains(MODEL_HINT_LABEL), "{row}");
     }
 
+    /// Only a session kept out in every session of yours is listed: one kept
+    /// out of this session alone, or kept out nowhere, is not.
+    #[test]
+    fn the_kept_out_list_names_only_the_sessions_kept_out_everywhere() {
+        let mut view = fixtures::steer_view();
+        let this = view.me.this.as_ref().map(|this| this.id.clone());
+        let mut others = view
+            .people
+            .iter_mut()
+            .flat_map(|person| person.sessions.iter_mut())
+            .filter(|session| session.kept_out.is_none() && Some(&session.id) != this.as_ref());
+        let here_only = others.next().expect("a second session to keep out here");
+        here_only.kept_out = Some(KeptOut::ThisSession);
+        let here_only = here_only.name.clone();
+        let nowhere = others.next().expect("a third session kept out nowhere");
+        let nowhere = nowhere.name.clone();
+        let everywhere: Vec<String> = view
+            .people
+            .iter()
+            .flat_map(|person| &person.sessions)
+            .filter(|session| session.kept_out == Some(KeptOut::EverySession))
+            .map(|session| session.name.clone())
+            .collect();
+        assert_eq!(everywhere, ["review"]);
+        let screen = steering_screen(160, 48, view);
+        let list: Vec<&str> = screen
+            .lines()
+            .skip_while(|line| !line.contains("Kept out of steering in every session of yours"))
+            .skip(1)
+            .take_while(|line| !line.contains("Steers settled in the last seven days"))
+            .filter(|line| line.contains(glyphs::BULLET))
+            .collect();
+        assert_eq!(list.len(), 1, "{screen}");
+        assert!(
+            list[0].contains(&format!("{} review (Maki)", glyphs::BULLET)),
+            "{screen}"
+        );
+        for absent in [&here_only, &nowhere] {
+            assert!(
+                !list.iter().any(|line| line.contains(absent.as_str())),
+                "{absent}:\n{screen}"
+            );
+        }
+    }
+
     /// A pane too narrow for the Opt-in row's source wraps it under the
     /// value rather than cutting it at the edge.
     #[test]
