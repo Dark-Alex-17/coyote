@@ -8,6 +8,7 @@ mod glob;
 mod html_to_md;
 mod image_prep;
 mod input;
+mod line_editor;
 mod loader;
 mod logs;
 pub mod native;
@@ -34,6 +35,7 @@ pub(crate) use self::glob::glob_matches;
 pub use self::html_to_md::*;
 pub use self::image_prep::*;
 pub use self::input::*;
+pub use self::line_editor::{LineEditorGuard, line_editor_reading};
 pub use self::loader::*;
 pub use self::logs::*;
 pub use self::path::*;
@@ -228,7 +230,8 @@ pub fn drain_stale_tty_input() {
     // answers in its place, so this branch guards the next caller.
     // A piped stdin does not stop the drain: crossterm then reads keys from
     // /dev/tty, which is where the inquire widget reads its answer too.
-    if crate::tui::active() || !*IS_STDOUT_TERMINAL {
+    // The REPL's line editor owns both the queue and raw mode while it reads.
+    if crate::tui::active() || line_editor_reading() || !*IS_STDOUT_TERMINAL {
         return;
     }
 

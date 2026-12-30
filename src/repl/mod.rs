@@ -59,11 +59,11 @@ use crate::supervisor::Supervisor;
 use crate::turn::driver::{PreflightError, autoname_with_notice, emit_pause_banner};
 use crate::turn::{TurnDriver, TurnMode};
 use crate::utils::{
-    AbortSignal, ClipboardContent, IMAGE_SLOT, IS_STDOUT_TERMINAL, SHELL, UserInterrupt,
-    abortable_run_with_spinner, abortable_run_with_spinner_on, create_abort_signal, dimmed_text,
-    drain_stale_tty_input, hex_encode, image_marker, is_supported_image_path, read_for_paste,
-    resolve_home_dir, resync_cursor_queries, run_command, run_shell_captured, set_text,
-    sniff_supported_image, strip_image_slots, temp_file,
+    AbortSignal, ClipboardContent, IMAGE_SLOT, IS_STDOUT_TERMINAL, LineEditorGuard, SHELL,
+    UserInterrupt, abortable_run_with_spinner, abortable_run_with_spinner_on, create_abort_signal,
+    dimmed_text, drain_stale_tty_input, hex_encode, image_marker, is_supported_image_path,
+    read_for_paste, resolve_home_dir, resync_cursor_queries, run_command, run_shell_captured,
+    set_text, sniff_supported_image, strip_image_slots, temp_file,
 };
 
 use crate::sandbox::SANDBOX_ENV_FLAG;
@@ -861,7 +861,10 @@ impl Repl {
             // Drain stale ESC[6n replies so reedline anchors the prompt on the real row.
             resync_cursor_queries();
             self.macro_names.refresh(&self.ctx.read());
-            let sig = self.editor.read_line(&self.prompt);
+            let sig = {
+                let _keyboard = LineEditorGuard::hold();
+                self.editor.read_line(&self.prompt)
+            };
             match sig {
                 Ok(Signal::Success(line)) => {
                     self.abort_signal.reset();
@@ -10632,7 +10635,13 @@ local_hello() {\n\
         let run_start = strip(&["pub async fn run(", "&mut self)"].concat());
         let autostart = strip(&["mesh::auto", "start(&mut ctx).await"].concat());
         let seed = strip(&["digest.lock().", "observe_session(&self.ctx.read());"].concat());
-        let first_turn = strip(&["let sig = self.editor.", "read_line(&self.prompt);"].concat());
+        let first_turn = strip(
+            &[
+                "let sig = { let _keyboard = LineEditorGuard::hold(); self.editor.",
+                "read_line(&self.prompt) };",
+            ]
+            .concat(),
+        );
 
         let position = |needle: &str| {
             let first = source
