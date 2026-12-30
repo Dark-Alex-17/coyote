@@ -19,6 +19,13 @@ use tokio::sync::mpsc;
 #[cfg(test)]
 static AFTER_TURN_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Bytes the stdin thread reads at a time.
+const STDIN_CHUNK_BYTES: usize = 8192;
+
+/// Chunks the stdin thread may read ahead of the server: about 128 KiB, room for any
+/// burst of requests while a turn runs, after which the pipe pushes back on the client.
+const STDIN_CHUNKS_AHEAD: usize = 16;
+
 pub(crate) struct AcpServerState {
     ctx: Option<RequestContext>,
     abort: AbortSignal,
@@ -55,14 +62,15 @@ pub async fn run_acp_server(ctx: RequestContext, abort: AbortSignal) -> Result<(
 
 /// Stdin, read on a detached thread. A read pending on `tokio::io::stdin()` holds up
 /// runtime shutdown, so a signal would end the server but not the process for as long
-/// as the client keeps stdin open.
+/// as the client keeps stdin open. A thread waiting on a full channel is let go when
+/// the server drops its reader.
 fn spawn_stdin_reader() -> Result<ChannelReader> {
-    let (chunks, received) = mpsc::unbounded_channel();
+    let (chunks, received) = mpsc::channel(STDIN_CHUNKS_AHEAD);
     std::thread::Builder::new()
         .name("acp-stdin".into())
         .spawn(move || {
             let mut stdin = std::io::stdin().lock();
-            let mut buf = vec![0; 8192];
+            let mut buf = vec![0; STDIN_CHUNK_BYTES];
             loop {
                 let chunk = match stdin.read(&mut buf) {
                     Ok(0) => return,
@@ -71,7 +79,7 @@ fn spawn_stdin_reader() -> Result<ChannelReader> {
                     Err(err) => Err(err),
                 };
                 let failed = chunk.is_err();
-                if chunks.send(chunk).is_err() || failed {
+                if chunks.blocking_send(chunk).is_err() || failed {
                     return;
                 }
             }
@@ -85,7 +93,7 @@ fn spawn_stdin_reader() -> Result<ChannelReader> {
 
 /// The read half of a channel of byte chunks; the channel closing is end of file.
 struct ChannelReader {
-    chunks: mpsc::UnboundedReceiver<std::io::Result<Vec<u8>>>,
+    chunks: mpsc::Receiver<std::io::Result<Vec<u8>>>,
     pending: Vec<u8>,
 }
 
@@ -860,9 +868,9 @@ mod tests {
 
     #[tokio::test]
     async fn channel_reader_joins_chunks_into_one_stream_until_the_channel_closes() {
-        let (chunks, received) = mpsc::unbounded_channel();
-        chunks.send(Ok(b"{\"a\":".to_vec())).unwrap();
-        chunks.send(Ok(b"1}\nsecond\n".to_vec())).unwrap();
+        let (chunks, received) = mpsc::channel(STDIN_CHUNKS_AHEAD);
+        chunks.send(Ok(b"{\"a\":".to_vec())).await.unwrap();
+        chunks.send(Ok(b"1}\nsecond\n".to_vec())).await.unwrap();
         drop(chunks);
         let reader = ChannelReader {
             chunks: received,
@@ -880,9 +888,10 @@ mod tests {
 
     #[tokio::test]
     async fn channel_reader_passes_a_read_error_on() {
-        let (chunks, received) = mpsc::unbounded_channel();
+        let (chunks, received) = mpsc::channel(STDIN_CHUNKS_AHEAD);
         chunks
             .send(Err(std::io::Error::other("stdin went away")))
+            .await
             .unwrap();
         let reader = ChannelReader {
             chunks: received,
@@ -896,6 +905,46 @@ mod tests {
             .unwrap_err();
 
         assert_eq!(err.to_string(), "stdin went away");
+    }
+
+    /// The stdin thread blocks once it is a full channel ahead of the server, and a
+    /// server that drops its reader lets it go, so it never outlives the server stuck.
+    #[tokio::test]
+    async fn a_stdin_thread_a_full_channel_ahead_waits_until_the_reader_is_dropped() {
+        let (chunks, received) = mpsc::channel(STDIN_CHUNKS_AHEAD);
+        let (sent, counted) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let mut n = 0;
+            loop {
+                if chunks.blocking_send(Ok(vec![0])).is_err() {
+                    return n;
+                }
+                sent.send(n).unwrap();
+                n += 1;
+            }
+        });
+        for _ in 0..STDIN_CHUNKS_AHEAD {
+            counted
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+        }
+        assert!(
+            counted
+                .recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "the thread read past a full channel"
+        );
+        let reader = ChannelReader {
+            chunks: received,
+            pending: Vec::new(),
+        };
+
+        drop(reader);
+
+        let written = tokio::task::spawn_blocking(move || writer.join().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(written, STDIN_CHUNKS_AHEAD);
     }
 
     /// A prompt turn on a context over a live node that a trusted peer,
