@@ -86,6 +86,7 @@ tests/mesh_relay_script.rs comment-hygiene
 tests/mesh_relay_task.rs comment-hygiene
 tests/mesh_relay_windows_probe.rs comment-hygiene
 tests/mesh_send_reply_code_repl.rs comment-hygiene
+tests/mesh_session_address_repl.rs comment-hygiene
 tests/mesh_setup_repl.rs comment-hygiene
 tests/mesh_who_picker_messaging_repl.rs comment-hygiene
 tests/mesh_who_picker_repl.rs comment-hygiene
