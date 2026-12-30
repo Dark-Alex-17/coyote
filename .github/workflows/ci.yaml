@@ -165,7 +165,7 @@ jobs:
       if: env.SBX_SECRETS != 'true'
       run: |
         msg="No DOCKER_USERNAME and DOCKER_PASSWORD secrets, so sbx is not signed in and the boxed worker round trip skips."
-        echo "$msg"
+        echo "::notice::$msg"
         echo "$msg" >> "$GITHUB_STEP_SUMMARY"
 
     - name: Install Rust Toolchain Components
@@ -200,9 +200,15 @@ jobs:
     - name: Install sbx
       if: env.SBX_SECRETS == 'true'
       run: |
-        curl -fsSL https://get.docker.com -o /tmp/get-docker.sh
-        sudo REPO_ONLY=1 sh /tmp/get-docker.sh
-        sudo apt-get install -y docker-sbx
+        curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /tmp/docker.asc
+        fpr=$(gpg --show-keys --with-colons /tmp/docker.asc | awk -F: '$1 == "fpr" { print $10; exit }')
+        [ "$fpr" = 9DC858229FC7DD38854AE2D88D81803C0EBFCD88 ] || { echo "::error::Docker's apt key has fingerprint '$fpr', not the pinned one"; exit 1; }
+        sudo install -m 0755 -d /etc/apt/keyrings
+        sudo gpg --dearmor --yes -o /etc/apt/keyrings/docker.gpg /tmp/docker.asc
+        . /etc/os-release
+        echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu ${VERSION_CODENAME} stable" | sudo tee /etc/apt/sources.list.d/docker.list
+        sudo apt-get update
+        sudo apt-get install -y 'docker-sbx=0.57.*'
         sbx version
         sbx policy init balanced
 
@@ -289,7 +295,7 @@ jobs:
       if: env.SBX_SECRETS != 'true'
       run: |
         msg="No DOCKER_USERNAME and DOCKER_PASSWORD secrets, so sbx cannot sign in and the worker suite was skipped."
-        echo "$msg"
+        echo "::notice::$msg"
         echo "$msg" >> "$GITHUB_STEP_SUMMARY"
 
     - name: Install Rust Toolchain Components
@@ -323,9 +329,15 @@ jobs:
     - name: Install sbx
       if: env.SBX_SECRETS == 'true'
       run: |
-        curl -fsSL https://get.docker.com -o /tmp/get-docker.sh
-        sudo REPO_ONLY=1 sh /tmp/get-docker.sh
-        sudo apt-get install -y docker-sbx
+        curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /tmp/docker.asc
+        fpr=$(gpg --show-keys --with-colons /tmp/docker.asc | awk -F: '$1 == "fpr" { print $10; exit }')
+        [ "$fpr" = 9DC858229FC7DD38854AE2D88D81803C0EBFCD88 ] || { echo "::error::Docker's apt key has fingerprint '$fpr', not the pinned one"; exit 1; }
+        sudo install -m 0755 -d /etc/apt/keyrings
+        sudo gpg --dearmor --yes -o /etc/apt/keyrings/docker.gpg /tmp/docker.asc
+        . /etc/os-release
+        echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu ${VERSION_CODENAME} stable" | sudo tee /etc/apt/sources.list.d/docker.list
+        sudo apt-get update
+        sudo apt-get install -y 'docker-sbx=0.57.*'
         sbx version
         sbx policy init balanced
 

@@ -512,6 +512,42 @@ fn sbx_job<'a>(ci: &'a Value, name: &str) -> &'a [Value] {
         "GITHUB_STEP_SUMMARY",
         "a run without the secrets says in its summary why the boxed tests did not run",
     );
+    assert_runs(
+        skipped,
+        "::notice::",
+        "a run without the secrets says on the run page why the boxed tests did not run",
+    );
+    let install = only_step(steps, "installing sbx", |step| {
+        run(step).contains("docker-sbx")
+    });
+    assert!(
+        needs_sbx_secrets(install),
+        "the `{name}` job installs sbx only with the secrets"
+    );
+    for (needle, why) in [
+        (
+            "apt-get install -y 'docker-sbx=0.57.*'",
+            "sbx is pinned to the version the boxed tests were proven on",
+        ),
+        (
+            "gpg --show-keys --with-colons",
+            "the downloaded apt key is checked before apt trusts it",
+        ),
+        (
+            "9DC858229FC7DD38854AE2D88D81803C0EBFCD88",
+            "the apt key must be Docker's published release key",
+        ),
+        (
+            "signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu",
+            "apt trusts only the checked key, and only for Docker's repo",
+        ),
+    ] {
+        assert_runs(install, needle, why);
+    }
+    assert!(
+        !run(install).contains("get.docker.com"),
+        "the `{name}` job sets up Docker's apt repo itself rather than running a fetched script"
+    );
     steps
 }
 
