@@ -297,10 +297,11 @@ pub(crate) enum EnvoyOutcome {
     /// The envoy refused the request through `envoy__refuse`, with its reason as the
     /// words; a refusal that is not a run-time limit.
     Declined(String),
-    /// The question was handed to the human; `cut_short` when the run ceiling or a
-    /// shutdown ended the hold rather than the configured wait.
+    /// The question was filed for whoever `to` names; `cut_short` when the run ceiling
+    /// or a shutdown ended the hold rather than the configured wait.
     Escalated {
         cut_short: bool,
+        to: EscalatedTo,
     },
     TimedOut,
     Interrupted,
@@ -323,10 +324,16 @@ impl EnvoyOutcome {
     /// interrupt or shutdown, or a hold cut short.
     fn cut_off(&self) -> bool {
         match self {
-            Self::TimedOut | Self::Interrupted | Self::Escalated { cut_short: true } => true,
+            Self::TimedOut
+            | Self::Interrupted
+            | Self::Escalated {
+                cut_short: true, ..
+            } => true,
             Self::Answered(_)
             | Self::Declined(_)
-            | Self::Escalated { cut_short: false }
+            | Self::Escalated {
+                cut_short: false, ..
+            }
             | Self::Unavailable(_)
             | Self::Failed(_)
             | Self::ProviderFailed(_)
@@ -401,10 +408,7 @@ impl EnvoyOutcome {
     fn peer_text_and_error(&self, id: &str) -> (String, Option<String>) {
         match self {
             Self::Answered(text) | Self::Declined(text) => (text.clone(), None),
-            Self::Escalated { .. } => (
-                format!("escalated to the human; no answer yet (ref {id})"),
-                None,
-            ),
+            Self::Escalated { to, .. } => (to.interim(id), None),
             Self::TimedOut => (
                 TIMED_OUT_REPLY_TEXT.to_string(),
                 Some(format!("timed out after {ENVOY_RUN_TIMEOUT_SECS} s")),
@@ -689,6 +693,52 @@ enum SteerFiling {
 impl SteerFiling {
     fn is_steer(self) -> bool {
         matches!(self, Self::Kept | Self::New)
+    }
+}
+
+/// Who an escalated question now waits on, which is what the peer is told. With no
+/// human at the session, a steer is taken up by the session's model at its next
+/// request, and a question filed plain waits for the session's user to come back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EscalatedTo {
+    Human,
+    SessionModel,
+    AbsentOwner,
+}
+
+impl EscalatedTo {
+    fn of(filing: SteerFiling) -> Self {
+        if human_present() {
+            Self::Human
+        } else if filing.is_steer() {
+            Self::SessionModel
+        } else {
+            Self::AbsentOwner
+        }
+    }
+
+    pub(crate) fn notice(self, id: &str) -> String {
+        match self {
+            Self::Human => format!("a human has been asked; the answer will follow (ref {id})"),
+            Self::SessionModel => format!(
+                "filed as a steer for this session's model, which takes it up at its next request; the answer will follow (ref {id})"
+            ),
+            Self::AbsentOwner => {
+                format!("no one is at this session now; it is filed for its user (ref {id})")
+            }
+        }
+    }
+
+    fn interim(self, id: &str) -> String {
+        match self {
+            Self::Human => format!("escalated to the human; no answer yet (ref {id})"),
+            Self::SessionModel => {
+                format!("filed as a steer for this session's model; no answer yet (ref {id})")
+            }
+            Self::AbsentOwner => {
+                format!("filed for this session's user, who is not here; no answer yet (ref {id})")
+            }
+        }
     }
 }
 
@@ -1104,8 +1154,9 @@ impl EnvoyRunner {
 
     /// Runs the envoy to an outcome, watching for the run's deadline, a cancellation
     /// (`interrupt` or a shutdown) and the first escalation; the flag says whether the
-    /// run escalated. A run cut off while a hold is or was open is still an escalation, so
-    /// the peer's correlation stays open for the human's answer. A run that finishes
+    /// run tried to escalate, even if the escalation failed. A run cut off while a hold
+    /// is or was open is still an escalation, so the peer's correlation stays open for
+    /// the human's answer. A run that finishes
     /// with no outcome of its own and never escalated is escalated here, with no hold.
     /// A run that may not escalate is declined instead, and a `user__` call it makes
     /// anyway is answered with an instruction to refuse, never filed.
@@ -1137,7 +1188,8 @@ impl EnvoyRunner {
         tokio::pin!(deadline);
         let mut poll = tokio::time::interval(ENVOY_ESCALATION_POLL);
         let mut hold_until: Option<Pin<Box<Sleep>>> = None;
-        let mut escalated = false;
+        let mut escalated_to: Option<EscalatedTo> = None;
+        let mut attempted_escalation = false;
         let outcome = loop {
             tokio::select! {
                 // Biased so a cancellation racing the run's own end is read as the
@@ -1146,10 +1198,9 @@ impl EnvoyRunner {
                 biased;
                 _ = cancel.cancelled() => {
                     abort.set_ctrlc();
-                    break if escalated {
-                        EnvoyOutcome::Escalated { cut_short: true }
-                    } else {
-                        EnvoyOutcome::Interrupted
+                    break match escalated_to {
+                        Some(to) => EnvoyOutcome::Escalated { cut_short: true, to },
+                        None => EnvoyOutcome::Interrupted,
                     };
                 }
                 res = &mut run => {
@@ -1178,42 +1229,44 @@ impl EnvoyRunner {
                         RunClass::Unclassified if !may_escalate => {
                             EnvoyOutcome::Declined(DECLINED_FALLBACK_TEXT.into())
                         }
-                        // The question the run escalated is on file already.
-                        RunClass::Unclassified if escalated => {
-                            EnvoyOutcome::Escalated { cut_short: false }
-                        }
-                        RunClass::Unclassified => {
-                            escalated = true;
-                            let bound = NoticeBound {
-                                first: true,
-                                cancel: &cancel,
-                                remaining: ceiling.saturating_sub(started.elapsed()),
-                                session_thread: &session_thread,
-                            };
-                            match self
-                                .escalate(message, Escalation::Unclassified, None, &mut hold_until, bound)
-                                .await
-                            {
-                                Ok(_) => EnvoyOutcome::Escalated { cut_short: false },
-                                Err(err) => EnvoyOutcome::Failed(err),
+                        RunClass::Unclassified => match escalated_to {
+                            // The question the run escalated is on file already.
+                            Some(to) => EnvoyOutcome::Escalated { cut_short: false, to },
+                            None => {
+                                attempted_escalation = true;
+                                let bound = NoticeBound {
+                                    first: true,
+                                    cancel: &cancel,
+                                    remaining: ceiling.saturating_sub(started.elapsed()),
+                                    session_thread: &session_thread,
+                                };
+                                match self
+                                    .escalate(message, Escalation::Unclassified, None, &mut hold_until, bound)
+                                    .await
+                                {
+                                    Ok((_, to)) => EnvoyOutcome::Escalated { cut_short: false, to },
+                                    Err(err) => EnvoyOutcome::Failed(err),
+                                }
                             }
-                        }
+                        },
                     };
                 }
                 _ = &mut deadline => {
                     abort.set_ctrlc();
-                    break if escalated {
-                        EnvoyOutcome::Escalated { cut_short: true }
-                    } else {
-                        EnvoyOutcome::TimedOut
+                    break match escalated_to {
+                        Some(to) => EnvoyOutcome::Escalated { cut_short: true, to },
+                        None => EnvoyOutcome::TimedOut,
                     };
                 }
-                _ = async {
-                    match hold_until.as_mut() {
-                        Some(hold) => hold.await,
-                        None => std::future::pending().await,
+                to = async {
+                    match (hold_until.as_mut(), escalated_to) {
+                        (Some(hold), Some(to)) => {
+                            hold.await;
+                            to
+                        }
+                        _ => std::future::pending().await,
                     }
-                } => break EnvoyOutcome::Escalated { cut_short: false },
+                } => break EnvoyOutcome::Escalated { cut_short: false, to },
                 _ = poll.tick() => {
                     // A hold the human has answered is over; the run goes on.
                     if hold_until.is_some() && !self.holding() {
@@ -1232,18 +1285,18 @@ impl EnvoyRunner {
                             continue;
                         }
                         let bound = NoticeBound {
-                            first: !escalated,
+                            first: escalated_to.is_none(),
                             cancel: &cancel,
                             remaining: ceiling.saturating_sub(started.elapsed()),
                             session_thread: &session_thread,
                         };
-                        escalated = true;
+                        attempted_escalation = true;
                         let hold = (timeout_secs > 0).then(|| {
                             Duration::from_secs(timeout_secs).min(bound.remaining)
                         });
                         let question = strip_tool_tag(&request.question);
                         let held = hold.map(|hold| (request.reply_tx, hold));
-                        let held = match self
+                        let (held, to) = match self
                             .escalate(
                                 message,
                                 Escalation::Proposal { question },
@@ -1253,15 +1306,16 @@ impl EnvoyRunner {
                             )
                             .await
                         {
-                            Ok(held) => held,
+                            Ok(escalated) => escalated,
                             Err(err) => break EnvoyOutcome::Failed(err),
                         };
+                        escalated_to = Some(to);
                         // The answer may have arrived while the notice was in flight.
                         if hold_until.is_some() && !self.holding() {
                             hold_until = None;
                         }
                         if !held {
-                            break EnvoyOutcome::Escalated { cut_short: false };
+                            break EnvoyOutcome::Escalated { cut_short: false, to };
                         }
                     }
                 }
@@ -1271,7 +1325,7 @@ impl EnvoyRunner {
             run.held.take();
         }
         self.debit(&message.source_identity, &usage, prompt_estimate, &outcome);
-        (outcome, escalated)
+        (outcome, attempted_escalation)
     }
 
     fn holding(&self) -> bool {
@@ -1324,10 +1378,11 @@ impl EnvoyRunner {
 
     /// Files the question, tells the human, holds the run open for the answer when `hold`
     /// carries the channel the answer goes back on and how long to wait, and then tells
-    /// the peer its question has gone to the human. A `Proposal` carries the question the
+    /// the peer who its question now waits on. A `Proposal` carries the question the
     /// envoy put through a `user__` tool, and is filed as a steer when the sender may
     /// steer; an `Unclassified` run came to no outcome of its own, so the human's line
-    /// shows the peer's own words, marked as unclassified. Returns whether the run holds.
+    /// shows the peer's own words, marked as unclassified. Returns whether the run holds
+    /// and who the question now waits on.
     ///
     /// A new steer stays out of `open_steers` until the peer has been told, or the send
     /// has failed or been skipped, so the model never answers one its sender has not
@@ -1348,7 +1403,7 @@ impl EnvoyRunner {
         hold: Option<(oneshot::Sender<String>, Duration)>,
         hold_until: &mut Option<Pin<Box<Sleep>>>,
         bound: NoticeBound<'_>,
-    ) -> Result<bool, String> {
+    ) -> Result<(bool, EscalatedTo), String> {
         // A full load: the notice send below can wait out the run's whole ceiling, too
         // long to hold a swap guard.
         let app = self.app.load_full();
@@ -1391,6 +1446,7 @@ impl EnvoyRunner {
             }
             Escalation::Unclassified => SteerFiling::Plain,
         };
+        let to = EscalatedTo::of(filing);
         let hold = hold.filter(|_| !filing.is_steer() || steer_may_be_answered(&app.mesh));
         let _announcing =
             (filing == SteerFiling::New).then(|| app.mesh.steer_announcing(&message.message_id));
@@ -1463,13 +1519,13 @@ impl EnvoyRunner {
         // The asker's correlation is one-shot: a second `escalated` reply to the same
         // question would be refused on the far side, so only the first is sent.
         if bound.first {
-            self.tell_peer_escalated(&app, message, bound).await;
+            self.tell_peer_escalated(&app, message, to, bound).await;
         }
-        Ok(held)
+        Ok((held, to))
     }
 
-    /// The immediate `escalated` reply: the peer hears at once that its question went
-    /// to the human, whether or not the run then waits for the answer. A send that fails,
+    /// The immediate `escalated` reply: the peer hears at once who its question went
+    /// to, whether or not the run then waits for the answer. A send that fails,
     /// or is cut off by the run's cancellation or ceiling, is told to the human and does
     /// not stop the escalation. A failed send fires `mesh.message.failed` itself; a
     /// cut-off one is dropped before it can, so that hook is fired here for it.
@@ -1477,9 +1533,10 @@ impl EnvoyRunner {
         &self,
         app: &AppState,
         message: &PeerMessage,
+        to: EscalatedTo,
         bound: NoticeBound<'_>,
     ) {
-        let unsent = match (app.mesh.get(), escalated_notice(message)) {
+        let unsent = match (app.mesh.get(), escalated_notice(message, to)) {
             (Some(runtime), Ok(out)) => {
                 let sent = bounded_send(
                     runtime.send_peer_reply(
@@ -2376,14 +2433,14 @@ impl fmt::Display for BoundedSendError {
     }
 }
 
-/// The reply sent the moment a question goes to the human, in the asker's thread and
+/// The reply sent the moment a question is filed for `to`, in the asker's thread and
 /// worded as escalated so its correlation stays open. Fixed words plus the asker's id,
 /// which the wire-id grammar keeps out of free text.
-pub(crate) fn escalated_notice(message: &PeerMessage) -> Result<OutboundPeer, SendError> {
-    let text = format!(
-        "a human has been asked; the answer will follow (ref {})",
-        message.message_id
-    );
+pub(crate) fn escalated_notice(
+    message: &PeerMessage,
+    to: EscalatedTo,
+) -> Result<OutboundPeer, SendError> {
+    let text = to.notice(&message.message_id);
     OutboundPeer::new(
         PeerKind::Reply,
         &text,
@@ -2922,10 +2979,19 @@ mod tests {
         let outcomes = [
             ("answered", EnvoyOutcome::Answered("x".into())),
             ("declined", EnvoyOutcome::Declined("ask via /access".into())),
-            ("escalated", EnvoyOutcome::Escalated { cut_short: false }),
+            (
+                "escalated",
+                EnvoyOutcome::Escalated {
+                    cut_short: false,
+                    to: EscalatedTo::Human,
+                },
+            ),
             (
                 "escalated cut short",
-                EnvoyOutcome::Escalated { cut_short: true },
+                EnvoyOutcome::Escalated {
+                    cut_short: true,
+                    to: EscalatedTo::SessionModel,
+                },
             ),
             ("timed out", EnvoyOutcome::TimedOut),
             ("interrupted", EnvoyOutcome::Interrupted),
@@ -5030,15 +5096,12 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn assert_escalated_notice(body: &PeerBody, id: &str) {
+    fn assert_escalated_notice(body: &PeerBody, id: &str, to: EscalatedTo) {
         assert_eq!(body.kind, PeerKind::Reply, "{body:?}");
         assert_eq!(body.disposition, Some(Disposition::Escalated), "{body:?}");
         assert_eq!(body.retry_after, None, "{body:?}");
         assert_eq!(body.thread.as_deref(), Some(id), "{body:?}");
-        assert_eq!(
-            body.content,
-            format!("a human has been asked; the answer will follow (ref {id})")
-        );
+        assert_eq!(body.content, to.notice(id));
     }
 
     const FILE_REFUSAL: &str =
@@ -5169,7 +5232,11 @@ mod tests {
             idle.has("`.mesh envoy answer live-held \"<text>\"`")
         })
         .await;
-        assert_escalated_notice(&link.heard_for("live-held")[0], "live-held");
+        assert_escalated_notice(
+            &link.heard_for("live-held")[0],
+            "live-held",
+            EscalatedTo::Human,
+        );
         assert!(store.get("live-held").unwrap().is_some());
 
         assert!(hand_answer(&runner, "live-held", "yes"));
@@ -5181,7 +5248,7 @@ mod tests {
 
         let heard = link.heard_for("live-held");
         assert_eq!(heard.len(), 2, "{heard:?}");
-        assert_escalated_notice(&heard[0], "live-held");
+        assert_escalated_notice(&heard[0], "live-held", EscalatedTo::Human);
         assert_eq!(heard[1].kind, PeerKind::Reply);
         assert_eq!(heard[1].disposition, Some(Disposition::Answered));
         assert_eq!(heard[1].retry_after, None);
@@ -5276,7 +5343,7 @@ mod tests {
 
         let heard = link.heard_for(id);
         assert_eq!(heard.len(), 2, "{heard:?}");
-        assert_escalated_notice(&heard[0], id);
+        assert_escalated_notice(&heard[0], id, EscalatedTo::Human);
         assert_eq!(heard[1].kind, PeerKind::Reply);
         assert_eq!(heard[1].disposition, Some(Disposition::Answered));
         assert_eq!(heard[1].retry_after, None);
@@ -5503,7 +5570,7 @@ mod tests {
 
             let heard = link.heard_for("in-hold");
             assert_eq!(heard.len(), 2, "{heard:?}");
-            assert_escalated_notice(&heard[0], "in-hold");
+            assert_escalated_notice(&heard[0], "in-hold", EscalatedTo::Human);
             assert_eq!(heard[1].kind, PeerKind::Reply);
             assert_eq!(heard[1].content, "Denied.");
             assert_eq!(heard[1].disposition, Some(Disposition::Answered));
@@ -5554,7 +5621,7 @@ mod tests {
 
         let heard = link.heard_for("live-nowait");
         assert_eq!(heard.len(), 2, "{heard:?}");
-        assert_escalated_notice(&heard[0], "live-nowait");
+        assert_escalated_notice(&heard[0], "live-nowait", EscalatedTo::Human);
         assert_eq!(heard[1].kind, PeerKind::Message);
         assert_eq!(heard[1].disposition, None);
         assert_eq!(
@@ -5602,7 +5669,7 @@ mod tests {
 
         let heard = link.heard_for("live-blank");
         assert_eq!(heard.len(), 2, "{heard:?}");
-        assert_escalated_notice(&heard[0], "live-blank");
+        assert_escalated_notice(&heard[0], "live-blank", EscalatedTo::Human);
         assert_eq!(heard[1].kind, PeerKind::Message);
         assert_eq!(heard[1].disposition, None);
         assert_eq!(
@@ -5697,7 +5764,7 @@ mod tests {
         let held = runner
             .escalate(message, escalation, hold, &mut hold_until, bound)
             .await;
-        (held, hold_until.is_some())
+        (held.map(|(held, _)| held), hold_until.is_some())
     }
 
     #[cfg(unix)]
@@ -5780,7 +5847,7 @@ mod tests {
 
         let heard = link.heard_for("live-steer");
         assert_eq!(heard.len(), 1, "{heard:?}");
-        assert_escalated_notice(&heard[0], "live-steer");
+        assert_escalated_notice(&heard[0], "live-steer", EscalatedTo::Human);
         assert_eq!(open_steer_ids(&app), ["live-steer"]);
         assert!(app.mesh.steer_epoch() > epoch);
         let record = store
@@ -5834,7 +5901,11 @@ mod tests {
             escalate_directly(&runner, &message, Escalation::Unclassified, None, true).await;
         assert_eq!(held, Ok(false));
 
-        assert_escalated_notice(&link.heard_for("live-unclassified")[0], "live-unclassified");
+        assert_escalated_notice(
+            &link.heard_for("live-unclassified")[0],
+            "live-unclassified",
+            EscalatedTo::Human,
+        );
         let record = store.get("live-unclassified").unwrap().unwrap();
         assert_eq!(record.class, EscalationClass::Unclassified);
         assert_eq!(record.steer, None);
@@ -5870,7 +5941,7 @@ mod tests {
 
         let heard = link.heard_for("live-bound");
         assert_eq!(heard.len(), 1, "{heard:?}");
-        assert_escalated_notice(&heard[0], "live-bound");
+        assert_escalated_notice(&heard[0], "live-bound", EscalatedTo::Human);
         let record = store.get("live-bound").unwrap().unwrap();
         assert_eq!(record.class, EscalationClass::Unclassified);
         assert_eq!(record.steer, None);
@@ -5967,6 +6038,7 @@ mod tests {
         let (source, _source) = stub_envoy_source();
         let app = test_app();
         let link = steering_link(&format!("envoy-{id}"), &app, None).await;
+        let idle = RecordingIdleSink::attach(&app);
         let store = app.mesh.inbound_store().expect("install opens the store");
         let seen = Arc::new(Mutex::new(RunSeen::default()));
         let runner = EnvoyRunner::start_with(
@@ -5993,7 +6065,18 @@ mod tests {
             "{}",
             seen.prompt
         );
-        assert_escalated_notice(&link.heard_for(&id)[0], &id);
+        let heard = link.heard_for(&id);
+        assert_escalated_notice(&heard[0], &id, EscalatedTo::SessionModel);
+        assert_eq!(
+            heard[1].content,
+            format!("filed as a steer for this session's model; no answer yet (ref {id})")
+        );
+        assert!(
+            idle.has("envoy filed it for this session"),
+            "{:?}",
+            idle.texts()
+        );
+        assert!(!idle.has("escalated to the human"), "{:?}", idle.texts());
         let record = store.get(&id).unwrap().expect("the proposal is filed");
         assert_eq!(record.class, EscalationClass::Proposal);
         assert!(record.steer.is_some(), "the proposal is filed as a steer");
@@ -6218,7 +6301,18 @@ mod tests {
                 .iter()
                 .any(|name| name.starts_with("user__"))
         );
-        assert_escalated_notice(&link.heard_for("headless-bound")[0], "headless-bound");
+        let heard = link.heard_for("headless-bound");
+        assert_escalated_notice(&heard[0], "headless-bound", EscalatedTo::AbsentOwner);
+        assert_eq!(
+            heard[1].content,
+            "filed for this session's user, who is not here; no answer yet (ref headless-bound)"
+        );
+        assert!(
+            idle.has("envoy filed it for this session"),
+            "{:?}",
+            idle.texts()
+        );
+        assert!(!idle.has("escalated to the human"), "{:?}", idle.texts());
         let record = store
             .get("headless-bound")
             .unwrap()
@@ -6256,7 +6350,11 @@ mod tests {
         let (held, _) = escalate_directly(&runner, &message, PROPOSAL, None, true).await;
         assert_eq!(held, Ok(false));
 
-        assert_escalated_notice(&link.heard_for("live-oversize")[0], "live-oversize");
+        assert_escalated_notice(
+            &link.heard_for("live-oversize")[0],
+            "live-oversize",
+            EscalatedTo::Human,
+        );
         let record = store.get("live-oversize").unwrap().unwrap();
         assert_eq!(record.class, EscalationClass::Unclassified);
         assert_eq!(record.steer, None);
@@ -6827,7 +6925,7 @@ mod tests {
         let without_ids = |id: &str| {
             let heard = link.heard_for(id);
             assert_eq!(heard.len(), 1, "{heard:?}");
-            assert_escalated_notice(&heard[0], id);
+            assert_escalated_notice(&heard[0], id, EscalatedTo::Human);
             PeerBody {
                 id: String::new(),
                 in_reply_to: None,
@@ -7205,6 +7303,31 @@ mod tests {
         let (envelopes, _) = app.mesh.peer_inbox().drain();
         assert_eq!(envelopes.len(), 1, "{envelopes:?}");
         assert_eq!(peer_of(&envelopes[0]).message_id, "msg-off");
+        source.remove_dir();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn a_refused_escalation_files_the_original_for_the_owner_alone() {
+        let _cfg = TestConfigDirGuard::new("mesh-envoy-refused-owner-only");
+        let (source, _source) = stub_envoy_source();
+        let app = test_app();
+
+        refused_escalation(&app, "msg-refused").await;
+
+        let (model_reads, _) = app.mesh.peer_inbox().read_for_model();
+        assert!(
+            model_reads
+                .iter()
+                .all(|envelope| peer_of(envelope).message_id != "msg-refused"),
+            "{model_reads:?}"
+        );
+        assert!(app.mesh.take_model_notes().is_empty());
+        let owner_ids = owner_held_ids(&app);
+        assert!(
+            owner_ids.iter().any(|held| held == "msg-refused"),
+            "{owner_ids:?}"
+        );
         source.remove_dir();
     }
 
@@ -10900,7 +11023,7 @@ mod tests {
 
         let heard = link.heard_for("live-twice");
         assert_eq!(heard.len(), 2, "{heard:?}");
-        assert_escalated_notice(&heard[0], "live-twice");
+        assert_escalated_notice(&heard[0], "live-twice", EscalatedTo::Human);
         assert_eq!(heard[1].kind, PeerKind::Reply);
         assert_eq!(heard[1].disposition, Some(Disposition::Answered));
         assert_eq!(heard[1].content, "yes / main");
@@ -10928,7 +11051,8 @@ mod tests {
         .message;
         message.thread = Some("notice-root".to_string());
         message.title = Some("pineapple".to_string());
-        let out = escalated_notice(&message).expect("the notice is well-formed");
+        let out =
+            escalated_notice(&message, EscalatedTo::Human).expect("the notice is well-formed");
         assert_eq!(out.kind, PeerKind::Reply);
         assert_eq!(out.disposition, Some(Disposition::Escalated));
         assert_eq!(out.retry_after, None);
@@ -10965,6 +11089,31 @@ mod tests {
                 .any(|(name, _)| name.as_str() == Some("retry_after")),
             "{body:?}"
         );
+    }
+
+    #[test]
+    fn each_escalation_target_has_its_own_notice_and_interim_words() {
+        let cases = [
+            (
+                EscalatedTo::Human,
+                "a human has been asked; the answer will follow (ref q-1)",
+                "escalated to the human; no answer yet (ref q-1)",
+            ),
+            (
+                EscalatedTo::SessionModel,
+                "filed as a steer for this session's model, which takes it up at its next request; the answer will follow (ref q-1)",
+                "filed as a steer for this session's model; no answer yet (ref q-1)",
+            ),
+            (
+                EscalatedTo::AbsentOwner,
+                "no one is at this session now; it is filed for its user (ref q-1)",
+                "filed for this session's user, who is not here; no answer yet (ref q-1)",
+            ),
+        ];
+        for (to, notice, interim) in cases {
+            assert_eq!(to.notice("q-1"), notice, "{to:?}");
+            assert_eq!(to.interim("q-1"), interim, "{to:?}");
+        }
     }
 
     /// A refusal's reason is capped like any reply content; an over-long decline still
@@ -11116,7 +11265,7 @@ mod tests {
 
         let heard = peer.arrived_for("live-stall");
         assert_eq!(heard.len(), 2, "{heard:?}");
-        assert_escalated_notice(&heard[0], "live-stall");
+        assert_escalated_notice(&heard[0], "live-stall", EscalatedTo::Human);
         assert_eq!(heard[1].kind, PeerKind::Reply);
         assert_eq!(heard[1].disposition, Some(Disposition::Answered));
         assert_eq!(heard[1].thread.as_deref(), Some("live-stall"));
@@ -11198,7 +11347,7 @@ mod tests {
 
         let heard = peer.arrived_for("live-stall-cut");
         assert_eq!(heard.len(), 2, "{heard:?}");
-        assert_escalated_notice(&heard[0], "live-stall-cut");
+        assert_escalated_notice(&heard[0], "live-stall-cut", EscalatedTo::Human);
         assert_eq!(heard[1].kind, PeerKind::Message);
         assert_eq!(heard[1].disposition, None);
         assert_eq!(heard[1].thread.as_deref(), Some("live-stall-cut"));
@@ -11440,7 +11589,7 @@ mod tests {
 
         let heard = peer.arrived_for("stall-lapse");
         assert_eq!(heard.len(), 2, "{heard:?}");
-        assert_escalated_notice(&heard[0], "stall-lapse");
+        assert_escalated_notice(&heard[0], "stall-lapse", EscalatedTo::Human);
         assert_eq!(heard[1].kind, PeerKind::Reply, "{heard:?}");
         assert_eq!(heard[1].disposition, Some(Disposition::Answered));
         assert_eq!(heard[1].thread.as_deref(), Some("stall-lapse"));
@@ -11533,7 +11682,7 @@ mod tests {
 
         let heard = peer.arrived_for("stall-handoff");
         assert_eq!(heard.len(), 2, "{heard:?}");
-        assert_escalated_notice(&heard[0], "stall-handoff");
+        assert_escalated_notice(&heard[0], "stall-handoff", EscalatedTo::Human);
         assert_eq!(heard[1].kind, PeerKind::Message, "{heard:?}");
         assert_eq!(heard[1].disposition, None);
         assert_eq!(heard[1].thread.as_deref(), Some("stall-handoff"));

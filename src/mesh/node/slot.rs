@@ -1434,22 +1434,26 @@ impl MeshSlot {
         self.push_idle(IdleNotify::from_peer(Source::Message, id8, text));
     }
 
-    /// The envoy asked the human about `original` and the answer will go out through
+    /// The envoy filed a question about `original` and the answer will go out through
     /// `answer_inbound`. The original is filed for the person at the keyboard alone:
     /// an escalated message may be written to steer whoever reads it, so the model
-    /// neither reads it nor gets a note. The person at the keyboard gets one line
-    /// saying the envoy escalated.
+    /// neither reads it nor gets a note. The log gets one line saying the envoy
+    /// escalated to the human, or, with no human present, that it filed the question
+    /// for this session.
     pub(crate) fn record_envoy_escalated(&self, original: PeerMessage) {
         let summary = original.summary_line(self.who_of(&original).as_deref());
         let id8 = short(&original.source_identity).to_string();
         self.peer_inbox.deliver_owner_only(original);
-        // The envoy's own escalation line already asked the human.
+        let frame = if crate::prompt::human_present() {
+            "envoy escalated to the human; "
+        } else {
+            "envoy filed it for this session; "
+        };
+        // With a human present, the envoy's own escalation line already asked them.
         self.push_idle_log_only(IdleNotify::from_peer(
             Source::Message,
             id8,
-            NoticeText::default()
-                .frame("envoy escalated to the human; ")
-                .then(summary),
+            NoticeText::default().frame(frame).then(summary),
         ));
     }
 
