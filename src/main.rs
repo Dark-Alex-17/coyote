@@ -921,11 +921,20 @@ async fn end_one_shot_run<T>(
     if let Some(mesh) = mesh {
         mesh.finish(ctx, cause).await;
     }
-    // After the mesh's stop, so an instance id a late join minted is saved with
-    // the session.
-    let result = result.and_then(|outcome| ctx.exit_session().map(|()| outcome));
+    let result = match cause {
+        // A turn that still finished inside the abort wait was asked to stop, so the
+        // run ends as an aborted turn and saves nothing.
+        StopCause::Signal => result.and_then(|_| Err(aborted_turn())),
+        // After the mesh's stop, so an instance id a late join minted is saved with
+        // the session.
+        StopCause::EndOfRun => result.and_then(|outcome| ctx.exit_session().map(|()| outcome)),
+    };
     ctx.top_level_agent_finished(result.as_ref().err(), Some(abort_signal));
     result
+}
+
+fn aborted_turn() -> anyhow::Error {
+    anyhow!("Aborted.")
 }
 
 /// Runs `work` to its end unless `signal` resolves first. Then the work is aborted
@@ -945,7 +954,7 @@ async fn run_until_signal<T>(
             abort_signal.set_ctrlc();
             let result = tokio::time::timeout(abort_wait, work)
                 .await
-                .unwrap_or_else(|_| Err(anyhow!("Aborted.")));
+                .unwrap_or_else(|_| Err(aborted_turn()));
             (result, StopCause::Signal)
         }
     }
@@ -1591,6 +1600,16 @@ mod tests {
             bracket_a_joined_run(StopCause::Signal, Err(anyhow!("the turn was aborted"))).await;
 
         assert_eq!(result.unwrap_err().to_string(), "the turn was aborted");
+        assert_the_mesh_runs_inside_the_agent_bracket(&events);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn one_shot_run_that_finishes_after_a_signal_still_ends_aborted() {
+        let (result, events) = bracket_a_joined_run(StopCause::Signal, Ok("reply")).await;
+
+        assert_eq!(result.unwrap_err().to_string(), "Aborted.");
         assert_the_mesh_runs_inside_the_agent_bracket(&events);
     }
 
