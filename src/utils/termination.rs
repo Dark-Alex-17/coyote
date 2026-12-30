@@ -59,7 +59,6 @@ pub(crate) enum Termination {
 
 #[cfg(windows)]
 impl Termination {
-    #[cfg_attr(windows, expect(dead_code, reason = "the headless hosts call it"))]
     pub(crate) fn arm() -> std::io::Result<Self> {
         use tokio::signal::windows::{ctrl_break, ctrl_c};
         Ok(Self::Armed {
