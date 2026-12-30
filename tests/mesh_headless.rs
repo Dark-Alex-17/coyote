@@ -442,11 +442,11 @@ fn usage_probe_an_execute_run_with_a_session_never_joins() {
         .unwrap();
 
     let text = transcript(&output, &probe);
+    assert!(output.status.success(), "{text}");
     probe
-        .wait_for_markers(&[AGENT_STARTED])
+        .wait_for_markers(&[AGENT_COMPLETED])
         .unwrap_or_else(|why| panic!("{why}\n{text}"));
-    assert_eq!(probe.count(MESH_STARTED), 0, "{text}");
-    assert_eq!(probe.count(MESH_STOPPED), 0, "{text}");
+    assert_eq!(probe.markers(), [AGENT_STARTED, AGENT_COMPLETED], "{text}");
 }
 
 #[test]
@@ -465,11 +465,11 @@ fn usage_probe_a_macro_run_with_a_session_never_joins() {
         .unwrap();
 
     let text = transcript(&output, &probe);
+    assert!(output.status.success(), "{text}");
     probe
-        .wait_for_markers(&[AGENT_STARTED])
+        .wait_for_markers(&[AGENT_COMPLETED])
         .unwrap_or_else(|why| panic!("{why}\n{text}"));
-    assert_eq!(probe.count(MESH_STARTED), 0, "{text}");
-    assert_eq!(probe.count(MESH_STOPPED), 0, "{text}");
+    assert_eq!(probe.markers(), [AGENT_STARTED, AGENT_COMPLETED], "{text}");
 }
 
 #[test]
