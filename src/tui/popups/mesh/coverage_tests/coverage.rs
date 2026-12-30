@@ -127,6 +127,10 @@ fn exclusion(verb: Verb) -> Option<Excluded> {
         | Verb::FilesGrant
         | Verb::FilesRefuse
         | Verb::ConfigRotateIdentity
+        | Verb::SteeringGrant
+        | Verb::SteeringRevoke
+        | Verb::SteeringExclude
+        | Verb::SteeringInclude
         | Verb::SteeringOn
         | Verb::SteeringOff
         | Verb::SteeringAutonomous => None,
@@ -158,10 +162,6 @@ fn exclusion(verb: Verb) -> Option<Excluded> {
         Verb::ConfigShow => Some(Excluded::EnterOn(Tab::Me)),
         Verb::SteeringLog => Some(Excluded::ShownAs(Tab::Steers)),
         Verb::SteeringList => Some(Excluded::ShownAs(Tab::Me)),
-        Verb::SteeringGrant
-        | Verb::SteeringRevoke
-        | Verb::SteeringExclude
-        | Verb::SteeringInclude => Some(Excluded::NotOnScreen),
     }
 }
 

@@ -3,12 +3,14 @@
 
 use super::super::MOVE;
 use super::super::actions::{ActionSpec, Target};
+use super::super::dialogs::OpenModal;
 use super::super::dialogs::compose::{
     message_form, settled, trust_session, trust_store, trust_user,
 };
+use super::super::dialogs::steer::keep_out;
 use super::super::tree::{self, PeopleOptions, RowKey, Segment, Tone, Tree, printable};
 use super::super::view::{
-    Activity, Card, MeshView, Person, Presence, Session, SessionId, Standing,
+    Activity, Card, KeptOut, MeshView, Person, Presence, Session, SessionId, Standing,
 };
 use super::me::forget_memory;
 use super::{MenuSpec, Rows, TabSpec};
@@ -17,7 +19,7 @@ use crate::repl::mesh::{
     Ask, Confirmation, Consent, CoreCx, CoreOutcome, FilesListArgs, ForgetScope, InfoSubject,
     UserTarget, Verb, asked_text, block_user_confirm, block_user_core, capture_core, confirmed,
     forget_confirm, forget_core, list_core, people_info_core, people_name_core, people_status_core,
-    untrust_user_confirm, untrust_user_core,
+    steering_include_apply, steering_revoke_core, untrust_user_confirm, untrust_user_core,
 };
 use crate::tui::popups::kit::detail::{DetailPane, Section};
 use crate::tui::popups::kit::frame::HintLadder;
@@ -46,9 +48,23 @@ const PINS_UNREADABLE: &str = "The pin file could not be read, so pins stay as t
 const TRUSTED: &str = "They are trusted already";
 const NOT_TRUSTED: &str = "They are not trusted";
 const BLOCKED: &str = "They are blocked already";
+const NO_GRANT: &str = "They hold no steering grant";
+const GRANTED: &str = "They hold a steering grant already";
+const UNSTEERABLE: &str = "Steering is granted only to someone on your trust list, not blocked";
+const KEPT_OUT: &str = "It is kept out of steering already";
+const NOT_KEPT_OUT: &str = "It is not kept out of steering";
 const RENAME_PLACEHOLDER: &str = "\"…\""; // debris-exempt: the glyph is drawn
 const HEADER: &str = "People";
 const MENU_TITLE: &str = "actions";
+const PERSON_FOOTER: &[&str] = &["S steering…", "n message", "Space all actions"]; // debris-exempt: the ellipsis is drawn
+const UNSTEERABLE_FOOTER: &[&str] = &["n message", "Space all actions"];
+const PERSON_DETAILS: &str = "Details (d shows the full addresses)";
+/// Where a ruled pane's field values start, so the hanging steering lines
+/// line up with the fields drawn by `field_line` and `field_styled`.
+const RULED_VALUE_COLUMN: usize = 11;
+/// Every pane's title is drawn in this one colour, whoever it names; the
+/// tree carries presence and standing.
+const TITLE_TONE: Tone = Tone::Presence(Presence::Online);
 
 pub(super) static SPEC: TabSpec = TabSpec {
     actions,
@@ -59,6 +75,7 @@ pub(super) static SPEC: TabSpec = TabSpec {
     menu: Some(MenuSpec {
         title: menu_title,
         shown,
+        rule_above: |spec| spec.verb == Some(Verb::SteeringGrant),
     }),
     header: Some(HEADER),
     folded: &[RowKey::Group(Standing::Blocked)],
@@ -129,10 +146,22 @@ static ACTIONS: &[ActionSpec] = &[
     ActionSpec {
         verb: Some(Verb::MessagingSend),
         key: "n",
+        label: "New message to one of {}'s sessions",
+        applies: |target, _| person(target).and_then(|_| message_to(target).map(drop)),
+        command: message_command,
+        opens: Some(open_message),
+        job: |_| None,
+        danger: false,
+        core_confirms: false,
+        call: |_| None,
+    },
+    ActionSpec {
+        verb: Some(Verb::MessagingSend),
+        key: "n",
         label: "New message to one of their sessions",
-        applies: |target, _| message_to(target).map(drop),
-        command: |target| Some(format!(".mesh messaging send {}", message_to(target).ok()?)),
-        opens: Some(|target| message_form(target.view, addressee(target))),
+        applies: |target, _| session_row(target).and_then(|()| message_to(target).map(drop)),
+        command: message_command,
+        opens: Some(open_message),
         job: |_| None,
         danger: false,
         core_confirms: false,
@@ -141,24 +170,35 @@ static ACTIONS: &[ActionSpec] = &[
     ActionSpec {
         verb: Some(Verb::PeopleName),
         key: "r",
-        label: "Rename: your name for them",
-        applies: |target, _| renamed(target).map(drop),
-        command: |target| {
-            let person = renamed(target).ok()?;
-            Some(format!(
-                ".mesh people name {} {RENAME_PLACEHOLDER}",
-                who(target.view, person)
-            ))
-        },
+        label: "Rename: your name for {}",
+        applies: |target, _| person(target).and_then(|_| renamed(target).map(drop)),
+        command: rename_command,
         opens: None,
-        job: |target| {
-            let person = renamed(target).ok()?;
-            let identity = person.id.as_str().to_string();
-            let name = printable(&person.name);
-            Some(Box::new(move |cx| {
-                Box::pin(async move { rename(&cx, &identity, &name).await })
-            }))
-        },
+        job: rename_job,
+        danger: false,
+        core_confirms: false,
+        call: |_| None,
+    },
+    ActionSpec {
+        verb: Some(Verb::PeopleName),
+        key: "r",
+        label: "Rename: your name for them",
+        applies: |target, _| session_row(target).and_then(|()| renamed(target).map(drop)),
+        command: rename_command,
+        opens: None,
+        job: rename_job,
+        danger: false,
+        core_confirms: false,
+        call: |_| None,
+    },
+    ActionSpec {
+        verb: Some(Verb::PeopleInfo),
+        key: "i",
+        label: "Show what you know about {}",
+        applies: |target, _| person(target).and_then(|_| described(target).map(drop)),
+        command: info_command,
+        opens: None,
+        job: info_job,
         danger: false,
         core_confirms: false,
         call: |_| None,
@@ -167,15 +207,10 @@ static ACTIONS: &[ActionSpec] = &[
         verb: Some(Verb::PeopleInfo),
         key: "i",
         label: "Show what you know",
-        applies: |target, _| described(target).map(drop),
-        command: |target| Some(format!(".mesh people info {}", described(target).ok()?.0)),
+        applies: |target, _| session_row(target).and_then(|()| described(target).map(drop)),
+        command: info_command,
         opens: None,
-        job: |target| {
-            let (_, subject) = described(target).ok()?;
-            Some(Box::new(move |cx| {
-                Box::pin(async move { people_info_core(&cx, &subject).await })
-            }))
-        },
+        job: info_job,
         danger: false,
         core_confirms: false,
         call: |_| None,
@@ -183,7 +218,7 @@ static ACTIONS: &[ActionSpec] = &[
     ActionSpec {
         verb: Some(Verb::FilesList),
         key: "w",
-        label: "What can they fetch from me?",
+        label: "What can {} fetch from me?",
         applies: |target, _| person(target).map(drop),
         command: |target| {
             let (person, _) = person(target).ok()?;
@@ -213,7 +248,7 @@ static ACTIONS: &[ActionSpec] = &[
     ActionSpec {
         verb: Some(Verb::EnvoyMemory),
         key: "e",
-        label: "Forget what your envoy remembers of them...",
+        label: "Forget what your envoy remembers of {}…", // debris-exempt: the ellipsis is drawn
         applies: |target, _| person(target).map(drop),
         command: |target| {
             let (person, _) = person(target).ok()?;
@@ -230,6 +265,106 @@ static ACTIONS: &[ActionSpec] = &[
         danger: false,
         core_confirms: true,
         call: |_| None,
+    },
+    ActionSpec {
+        verb: Some(Verb::SteeringGrant),
+        key: "S",
+        label: "Change how often {} may steer you…", // debris-exempt: the ellipsis is drawn
+        applies: |target, _| match steerable(target)? {
+            (_, true) => Ok(()),
+            (_, false) => Err(NO_GRANT),
+        },
+        command: grant_command,
+        opens: None,
+        job: |_| None,
+        danger: false,
+        core_confirms: false,
+        call: |_| None,
+    },
+    ActionSpec {
+        verb: Some(Verb::SteeringGrant),
+        key: "S",
+        label: "Let {} steer you…", // debris-exempt: the ellipsis is drawn
+        applies: |target, _| match steerable(target)? {
+            (_, false) => Ok(()),
+            (_, true) => Err(GRANTED),
+        },
+        command: grant_command,
+        opens: None,
+        job: |_| None,
+        danger: false,
+        core_confirms: false,
+        call: |_| None,
+    },
+    ActionSpec {
+        verb: Some(Verb::SteeringRevoke),
+        key: "s",
+        label: "Take back {}'s steering grant",
+        applies: |target, _| granted(target).map(drop),
+        command: |target| {
+            let person = granted(target).ok()?;
+            Some(format!(
+                ".mesh steering revoke user {}",
+                who(target.view, person)
+            ))
+        },
+        opens: None,
+        job: |target| {
+            let identity = granted(target).ok()?.id.as_str().to_string();
+            Some(Box::new(move |cx| {
+                Box::pin(async move { steering_revoke_core(&cx, &identity) })
+            }))
+        },
+        danger: false,
+        core_confirms: false,
+        call: |_| None,
+    },
+    ActionSpec {
+        verb: Some(Verb::SteeringExclude),
+        key: "o",
+        label: "Keep {} out of steering…", // debris-exempt: the ellipsis is drawn
+        applies: |target, _| match excludable(target)?.kept_out {
+            Some(_) => Err(KEPT_OUT),
+            None => Ok(()),
+        },
+        command: |target| {
+            let session = excludable(target).ok()?;
+            Some(format!(
+                ".mesh steering exclude session {}",
+                session.id.short()
+            ))
+        },
+        opens: Some(keep_out),
+        job: |_| None,
+        danger: false,
+        core_confirms: false,
+        call: |_| None,
+    },
+    ActionSpec {
+        verb: Some(Verb::SteeringInclude),
+        key: "o",
+        label: "Allow again",
+        applies: |target, _| kept_out(target).map(drop),
+        command: |target| {
+            let session = kept_out(target).ok()?;
+            Some(format!(
+                ".mesh steering include session {}",
+                session.id.short()
+            ))
+        },
+        opens: None,
+        job: |_| None,
+        danger: false,
+        core_confirms: false,
+        call: |target| {
+            let destination = kept_out(target).ok()?.id.as_str().to_string();
+            Some(Box::new(move |ctx| {
+                Box::pin(async move {
+                    let outcome = steering_include_apply(ctx, &destination)?;
+                    Ok(outcome.text.render(ctx.command_prefix()))
+                })
+            }))
+        },
     },
     ActionSpec {
         verb: Some(Verb::AccessTrust),
@@ -260,7 +395,7 @@ static ACTIONS: &[ActionSpec] = &[
     ActionSpec {
         verb: Some(Verb::AccessRevoke),
         key: "v",
-        label: "Revoke trust for every session...",
+        label: "Revoke trust for every session of {}…", // debris-exempt: the ellipsis is drawn
         applies: |target, _| match person(target)? {
             (_, Standing::Trusted) => Ok(()),
             _ => Err(NOT_TRUSTED),
@@ -293,7 +428,7 @@ static ACTIONS: &[ActionSpec] = &[
     ActionSpec {
         verb: Some(Verb::AccessBlock),
         key: "b",
-        label: "Block them...",
+        label: "Block {}…", // debris-exempt: the ellipsis is drawn
         applies: |target, _| match person(target)? {
             (_, Standing::Blocked) => Err(BLOCKED),
             _ => Ok(()),
@@ -317,7 +452,7 @@ static ACTIONS: &[ActionSpec] = &[
     ActionSpec {
         verb: Some(Verb::AccessForget),
         key: "F",
-        label: "Forget everything about them...",
+        label: "Forget everything about {}…", // debris-exempt: the ellipsis is drawn
         applies: |target, _| person(target).map(drop),
         command: |target| {
             let (person, _) = person(target).ok()?;
@@ -479,6 +614,42 @@ fn renamed<'a>(target: &Target<'a>) -> Result<&'a Person, &'static str> {
     }
 }
 
+fn message_command(target: &Target<'_>) -> Option<String> {
+    Some(format!(".mesh messaging send {}", message_to(target).ok()?))
+}
+
+fn open_message(target: &Target<'_>) -> OpenModal {
+    message_form(target.view, addressee(target))
+}
+
+fn rename_command(target: &Target<'_>) -> Option<String> {
+    let person = renamed(target).ok()?;
+    Some(format!(
+        ".mesh people name {} {RENAME_PLACEHOLDER}",
+        who(target.view, person)
+    ))
+}
+
+fn rename_job(target: &Target<'_>) -> Option<CoreJob> {
+    let person = renamed(target).ok()?;
+    let identity = person.id.as_str().to_string();
+    let name = printable(&person.name);
+    Some(Box::new(move |cx| {
+        Box::pin(async move { rename(&cx, &identity, &name).await })
+    }))
+}
+
+fn info_command(target: &Target<'_>) -> Option<String> {
+    Some(format!(".mesh people info {}", described(target).ok()?.0))
+}
+
+fn info_job(target: &Target<'_>) -> Option<CoreJob> {
+    let (_, subject) = described(target).ok()?;
+    Some(Box::new(move |cx| {
+        Box::pin(async move { people_info_core(&cx, &subject).await })
+    }))
+}
+
 /// What `people info` is asked about, and how its command line names it.
 fn described(target: &Target<'_>) -> Result<(String, InfoSubject), &'static str> {
     match peer(target) {
@@ -501,6 +672,69 @@ fn person<'a>(target: &Target<'a>) -> Result<(&'a Person, Standing), &'static st
         Some(Peer::User(person, standing)) => Ok((person, standing)),
         Some(Peer::Session(..)) => Err(NOT_A_PERSON),
         None => Err(NOT_A_ROW),
+    }
+}
+
+/// Whether a session's row is highlighted, where an action that names the
+/// person on theirs keeps a label that names no one.
+fn session_row(target: &Target<'_>) -> Result<(), &'static str> {
+    match peer(target) {
+        Some(Peer::Session(..)) => Ok(()),
+        Some(Peer::User(..)) => Err(NOT_A_SESSION),
+        None => Err(NOT_A_ROW),
+    }
+}
+
+/// The highlighted person when they may be granted steering, and whether
+/// they hold a grant now.
+fn steerable<'a>(target: &Target<'a>) -> Result<(&'a Person, bool), &'static str> {
+    let (person, standing) = person(target)?;
+    if !may_steer(standing) {
+        return Err(UNSTEERABLE);
+    }
+    Ok((person, target.view.grant(person).is_some()))
+}
+
+/// Whether a person of `standing` can be granted steering: the core refuses
+/// anyone blocked or off the trust list.
+fn may_steer(standing: Standing) -> bool {
+    matches!(standing, Standing::Trusted | Standing::Known)
+}
+
+/// The highlighted person when they hold a steering grant.
+fn granted<'a>(target: &Target<'a>) -> Result<&'a Person, &'static str> {
+    let (person, _) = person(target)?;
+    match target.view.grant(person) {
+        Some(_) => Ok(person),
+        None => Err(NO_GRANT),
+    }
+}
+
+fn grant_command(target: &Target<'_>) -> Option<String> {
+    let (person, _) = steerable(target).ok()?;
+    Some(format!(
+        ".mesh steering grant user {} --max-per-hour N",
+        who(target.view, person)
+    ))
+}
+
+/// The highlighted session when it can be kept out of steering: anyone's
+/// but the user's own.
+fn excludable<'a>(target: &Target<'a>) -> Result<&'a Session, &'static str> {
+    match peer(target) {
+        Some(Peer::Session(_, session)) if session.standing == Standing::Me => Err(YOURS),
+        Some(Peer::Session(_, session)) => Ok(session),
+        _ => Err(NOT_A_SESSION),
+    }
+}
+
+/// The highlighted session when it is kept out of steering, here or in
+/// every session of the user's.
+fn kept_out<'a>(target: &Target<'a>) -> Result<&'a Session, &'static str> {
+    let session = excludable(target)?;
+    match session.kept_out {
+        Some(_) => Ok(session),
+        None => Err(NOT_KEPT_OUT),
     }
 }
 
@@ -649,28 +883,137 @@ fn detail(target: &Target<'_>, tone: &dyn Fn(Tone) -> Style) -> Option<DetailPan
             let (person, session) = find_session(view, id)?;
             Some(card_pane(view, person, session, target.now, tone))
         }
-        RowKey::User { id, .. } => {
+        RowKey::User { id, standing } => {
             let person = view.people.iter().find(|person| person.id == *id)?;
-            let pane = DetailPane::new(format!("{TITLE_MARK} {}", printable(&person.name))).ruled();
-            let online = person
-                .sessions
-                .iter()
-                .any(|session| session.presence == Presence::Online);
-            Some(if online {
-                pane.title_style(
-                    tone(Tone::Presence(Presence::Online)).add_modifier(Modifier::BOLD),
-                )
-            } else {
-                pane
-            })
+            Some(person_pane(view, person, *standing, target.now, tone))
         }
         _ => None,
     }
 }
 
+/// A person's pane: how far they are trusted, whether they may steer the
+/// user and which of their sessions are kept out of it, their sessions, and
+/// what a grant lets them do.
+fn person_pane(
+    view: &MeshView,
+    person: &Person,
+    standing: Standing,
+    now: SystemTime,
+    tone: &dyn Fn(Tone) -> Style,
+) -> DetailPane {
+    let name = printable(&person.name);
+    let count = match person.sessions.len() {
+        1 => "1 session".to_string(),
+        n => format!("{n} sessions"),
+    };
+    let (trust, why) = person_trust(person, standing);
+    let mut fields = Section::new("").field_line(
+        "Trust",
+        toned_value(trust, Tone::Standing(standing), why, tone),
+    );
+    let grant = view.grant(person);
+    let kept_out: Vec<(&Session, KeptOut)> = person
+        .sessions
+        .iter()
+        .filter_map(|session| session.kept_out.map(|place| (session, place)))
+        .collect();
+    if grant.is_some() || !kept_out.is_empty() {
+        let steering = match grant {
+            Some(grant) => Line::from(vec![
+                Span::styled(
+                    "Granted",
+                    tone(Tone::Delegated).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("{BETWEEN}{}", printable(&grant.bound_text)),
+                    tone(Tone::Faded),
+                ),
+            ]),
+            None => toned_value("Not granted".to_string(), Tone::Faded, None, tone),
+        };
+        let lead =
+            |name: &str| Span::styled(format!("{name:<RULED_VALUE_COLUMN$}"), tone(Tone::Faded));
+        fields = fields.hanging_line(lead("Steering"), steering);
+        for (session, place) in kept_out {
+            let place = match place {
+                KeptOut::EverySession => "in every session of yours",
+                KeptOut::ThisSession => "in this session",
+            };
+            fields = fields.hanging_line(
+                lead(""),
+                toned_value(
+                    "Kept out".to_string(),
+                    Tone::Name,
+                    Some(format!("{}, {place}", printable(&session.name))),
+                    tone,
+                ),
+            );
+        }
+    }
+    if !person.sessions.is_empty() {
+        let sessions: Vec<String> = person
+            .sessions
+            .iter()
+            .map(|session| format!("{} ({})", printable(&session.name), heard(session, now)))
+            .collect();
+        fields = fields.field_styled("Sessions", sessions.join(", "), tone(Tone::Name));
+    }
+    let details = person.sessions.iter().fold(
+        Section::collapsible(PERSON_DETAILS).field("User", printable(person.id.as_str())),
+        |details, session| details.field(printable(&session.name), printable(session.id.as_str())),
+    );
+    let mut pane = DetailPane::new(format!("{TITLE_MARK} {name}"))
+        .ruled()
+        .title_style(tone(TITLE_TONE).add_modifier(Modifier::BOLD))
+        .status(Span::styled(count, tone(Tone::Faded)))
+        .footer(if may_steer(standing) {
+            PERSON_FOOTER
+        } else {
+            UNSTEERABLE_FOOTER
+        })
+        .section(fields)
+        .section(details);
+    if grant.is_some() {
+        pane = pane.section(Section::new("").rule().wrapped(
+            Span::raw("  "),
+            format!(
+                "Steering: a proposal from any session of {name} is put to the model working \
+                 for you, which may answer it and act on it without asking you first."
+            ),
+            tone(Tone::Faded),
+        ));
+    }
+    pane
+}
+
+/// How a person stands with the user, and the scope of that trust.
+fn person_trust(person: &Person, standing: Standing) -> (String, Option<String>) {
+    match standing {
+        Standing::Trusted if !person.every_session => (
+            "Trusted".to_string(),
+            Some("some of their sessions".to_string()),
+        ),
+        _ => trust_text(person, standing),
+    }
+}
+
+/// Whether a session is online, else since when it has been quiet or gone.
+fn heard(session: &Session, now: SystemTime) -> String {
+    let since = |lead: &str, at: Option<SystemTime>| match at {
+        Some(at) => format!("{lead} {}", elapsed(at, now)),
+        None => lead.to_string(),
+    };
+    match session.presence {
+        Presence::ThisSession => "this session".to_string(),
+        Presence::Online => "online".to_string(),
+        Presence::Quiet => since("quiet", session.last_heard),
+        Presence::Left => since("left", session.left_at),
+        Presence::Unheard => "never seen".to_string(),
+    }
+}
+
 /// A session's last card, how it stands with the user and when it was last
-/// heard, and whether it is pinned; only what the mesh holds is shown. The
-/// title takes the session's presence colour.
+/// heard, and whether it is pinned; only what the mesh holds is shown.
 fn card_pane(
     view: &MeshView,
     person: &Person,
@@ -685,7 +1028,7 @@ fn card_pane(
         printable(&person.name)
     ))
     .ruled()
-    .title_style(tone(Tone::Presence(session.presence)).add_modifier(Modifier::BOLD))
+    .title_style(tone(TITLE_TONE).add_modifier(Modifier::BOLD))
     .footer(card_footer(session, pinned));
     let mut fields = Section::new("");
     if let Some(card) = &session.card {
@@ -697,7 +1040,7 @@ fn card_pane(
         }
         fields = card_fields(fields, card, tone);
     }
-    let (trust, why) = trust_text(person, session);
+    let (trust, why) = trust_text(person, session.standing);
     fields = fields.field_line(
         "Trust",
         toned_value(trust, Tone::Standing(session.standing), why, tone),
@@ -801,9 +1144,10 @@ fn card_fields(mut fields: Section, card: &Card, tone: &dyn Fn(Tone) -> Style) -
     fields
 }
 
-/// How the session stands with the user, and the scope of that trust.
-fn trust_text(person: &Person, session: &Session) -> (String, Option<String>) {
-    match session.standing {
+/// How a session of `person` stands with the user, and the scope of that
+/// trust.
+fn trust_text(person: &Person, standing: Standing) -> (String, Option<String>) {
+    match standing {
         Standing::Me => ("You".to_string(), None),
         Standing::Trusted if person.every_session => (
             "Trusted".to_string(),
@@ -850,6 +1194,7 @@ mod tests {
     use crate::prompt::{PromptAction, PromptAnswer, ScriptedPrompter};
     use crate::testing::TestConfigDirGuard;
     use crate::tui::control::TurnOutcome;
+    use crate::tui::notice_center::side_by_side;
     use crate::tui::popups::kit::actions::{Action, command_line};
     use crate::tui::popups::run::{PopupJob, RunId};
     use crate::tui::popups::{PopupId, PopupKey, RunResult};
@@ -1203,6 +1548,8 @@ mod tests {
             ("i", maki.clone()),
             ("w", maki.clone()),
             ("e", maki.clone()),
+            ("S", maki.clone()),
+            ("o", session_key("ephemeris")),
             ("t", session_key("build-bot")),
             ("t", user_key(Standing::Known, "Jo")),
             ("v", maki.clone()),
@@ -1229,6 +1576,19 @@ mod tests {
                         Some(Modal::Compose),
                         "{key} on {row:?}"
                     );
+                }
+                "o" => {
+                    assert!(matches!(outcome, PopupOutcome::None), "{key} on {row:?}");
+                    assert_eq!(
+                        state.modal.as_ref().map(|open| open.kind),
+                        Some(Modal::KeepOut),
+                        "{key} on {row:?}"
+                    );
+                }
+                "S" => {
+                    assert!(matches!(outcome, PopupOutcome::None), "{key} on {row:?}");
+                    assert!(state.modal.is_none(), "{key} on {row:?}");
+                    assert!(state.banner.is_some(), "{key} on {row:?}");
                 }
                 _ => {
                     core_of(outcome);
@@ -1354,17 +1714,17 @@ mod tests {
     }
 
     /// The keys the menu lists, each firing its action, once the highlight
-    /// has moved down to `row`.
+    /// has moved down to `row`; a key two actions share is listed once.
     fn menu_keys(state: &mut State, row: &RowKey) -> Vec<&'static str> {
         select(state, row);
-        actions()
-            .iter()
-            .filter(|spec| {
-                let c = spec.key.chars().next().unwrap();
-                state.actions.fire(PopupKey::Act(c)).is_some()
-            })
-            .map(|spec| spec.key)
-            .collect()
+        let mut keys = Vec::new();
+        for spec in actions() {
+            let c = spec.key.chars().next().unwrap();
+            if state.actions.fire(PopupKey::Act(c)).is_some() && !keys.contains(&spec.key) {
+                keys.push(spec.key);
+            }
+        }
+        keys
     }
 
     #[test]
@@ -1373,11 +1733,256 @@ mod tests {
         assert!(menu_keys(&mut state, &session_key("parser-fix")).is_empty());
         let maki = user_key(Standing::Trusted, "Maki");
         let person = menu_keys(&mut state, &maki);
-        assert_eq!(person, ["n", "r", "i", "w", "e", "v", "b", "F"]);
+        assert_eq!(person, ["n", "r", "i", "w", "e", "S", "v", "b", "F"]);
         let session = menu_keys(&mut state, &session_key("ephemeris"));
-        assert_eq!(session, ["s", "p", "n", "r", "i"]);
+        assert_eq!(session, ["s", "p", "n", "r", "i", "o"]);
         let known = menu_keys(&mut state, &session_key("build-bot"));
         assert!(known.contains(&"t"), "{known:?}");
+    }
+
+    /// The menu's rows top to bottom, each its key, label and command, read
+    /// by walking the highlight down from the first.
+    fn menu_rows(state: &mut State, row: &RowKey) -> Vec<(&'static str, String, Option<String>)> {
+        select(state, row);
+        state.on_key(PopupKey::Space, &CX);
+        let mut rows = Vec::new();
+        while let Some(action) = state.actions.highlighted() {
+            let shown = (action.key, action.named_label(), action.command.clone());
+            if rows.contains(&shown) {
+                break;
+            }
+            rows.push(shown);
+            state.on_key(PopupKey::Down, &CX);
+        }
+        state.on_key(PopupKey::Esc, &CX);
+        rows
+    }
+
+    fn keys_of(rows: &[(&'static str, String, Option<String>)]) -> Vec<&'static str> {
+        rows.iter().map(|(key, ..)| *key).collect()
+    }
+
+    fn row_of<'a>(
+        rows: &'a [(&'static str, String, Option<String>)],
+        key: &str,
+    ) -> &'a (&'static str, String, Option<String>) {
+        rows.iter()
+            .find(|(shown, ..)| *shown == key)
+            .unwrap_or_else(|| panic!("no row takes {key} in {rows:?}"))
+    }
+
+    #[test]
+    fn the_person_menu_offers_steering_by_whether_they_hold_a_grant() {
+        let maki = user_key(Standing::Trusted, "Maki");
+        let granted = menu_rows(&mut contacts(fixtures::steer_view()), &maki);
+        assert_eq!(
+            keys_of(&granted),
+            ["n", "r", "i", "w", "e", "S", "s", "v", "b", "F"]
+        );
+        let (_, change, line) = row_of(&granted, "S");
+        assert_eq!(
+            line.as_deref(),
+            Some(".mesh steering grant user Maki --max-per-hour N")
+        );
+        let (_, take_back, line) = row_of(&granted, "s");
+        assert_eq!(line.as_deref(), Some(".mesh steering revoke user Maki"));
+        assert!(!take_back.ends_with("..."));
+
+        let ungranted = menu_rows(&mut contacts(fixtures::view()), &maki);
+        assert_eq!(
+            keys_of(&ungranted),
+            ["n", "r", "i", "w", "e", "S", "v", "b", "F"]
+        );
+        let (_, let_steer, line) = row_of(&ungranted, "S");
+        assert_ne!(let_steer, change);
+        assert_eq!(
+            line.as_deref(),
+            Some(".mesh steering grant user Maki --max-per-hour N")
+        );
+    }
+
+    #[test]
+    fn the_menu_labels_name_the_person_or_the_session() {
+        let labels = |rows: &[(&'static str, String, Option<String>)]| -> Vec<String> {
+            rows.iter().map(|(_, label, _)| label.clone()).collect()
+        };
+        let maki = user_key(Standing::Trusted, "Maki");
+        assert_eq!(
+            labels(&menu_rows(&mut contacts(fixtures::steer_view()), &maki)),
+            [
+                "New message to one of Maki's sessions",
+                "Rename: your name for Maki",
+                "Show what you know about Maki",
+                "What can Maki fetch from me?",
+                "Forget what your envoy remembers of Maki…", // debris-exempt: the ellipsis is drawn
+                "Change how often Maki may steer you…",      // debris-exempt: the ellipsis is drawn
+                "Take back Maki's steering grant",
+                "Revoke trust for every session of Maki…", // debris-exempt: the ellipsis is drawn
+                "Block Maki…",                             // debris-exempt: the ellipsis is drawn
+                "Forget everything about Maki…",           // debris-exempt: the ellipsis is drawn
+            ]
+        );
+        let ungranted = menu_rows(&mut contacts(fixtures::view()), &maki);
+        assert_eq!(row_of(&ungranted, "S").1, "Let Maki steer you…"); // debris-exempt: the ellipsis is drawn
+
+        let review = menu_rows(&mut contacts(fixtures::view()), &session_key("review"));
+        assert_eq!(row_of(&review, "o").1, "Keep review out of steering…"); // debris-exempt: the ellipsis is drawn
+        assert_eq!(
+            row_of(&review, "n").1,
+            "New message to one of their sessions"
+        );
+        assert_eq!(row_of(&review, "r").1, "Rename: your name for them");
+        assert_eq!(row_of(&review, "i").1, "Show what you know");
+    }
+
+    #[test]
+    fn no_one_blocked_or_off_the_trust_list_is_offered_steering() {
+        let mut state = contacts(fixtures::steer_view());
+        state.folds.clear();
+        let rows: Vec<RowKey> = state
+            .tree
+            .visible(&state.folds)
+            .map(|row| row.key.clone())
+            .collect();
+        for row in rows {
+            let RowKey::User { standing, .. } = row else {
+                continue;
+            };
+            let keys = keys_of(&menu_rows(&mut state, &row));
+            assert_eq!(
+                keys.contains(&"S"),
+                may_steer(standing),
+                "{row:?}: {keys:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_session_menu_keeps_it_out_of_steering_or_allows_it_again() {
+        let mut state = contacts(fixtures::steer_view());
+        let short = |name: &str| session_id(name).short().to_string();
+
+        let own = menu_rows(&mut state, &session_key("docs-rewrite"));
+        assert!(!keys_of(&own).contains(&"o"), "{own:?}");
+
+        let ephemeris = menu_rows(&mut state, &session_key("ephemeris"));
+        let (_, keep, line) = row_of(&ephemeris, "o");
+        assert_eq!(
+            line.as_deref(),
+            Some(format!(".mesh steering exclude session {}", short("ephemeris")).as_str())
+        );
+
+        let review = menu_rows(&mut state, &session_key("review"));
+        let (_, allow, line) = row_of(&review, "o");
+        assert_ne!(allow, keep);
+        assert_eq!(
+            line.as_deref(),
+            Some(format!(".mesh steering include session {}", short("review")).as_str())
+        );
+        assert_eq!(review.iter().filter(|(key, ..)| *key == "o").count(), 1);
+    }
+
+    #[test]
+    fn o_on_a_session_opens_the_keep_out_choice_on_it() {
+        let mut state = contacts(fixtures::view());
+        let ephemeris = session_key("ephemeris");
+        select(&mut state, &ephemeris);
+        assert!(matches!(
+            state.on_key(PopupKey::Act('o'), &CX),
+            PopupOutcome::None
+        ));
+        let open = state.modal.as_ref().expect("the keep-out choice is open");
+        assert_eq!(open.kind, Modal::KeepOut);
+        assert_eq!(open.row.as_deref(), Some(&ephemeris));
+    }
+
+    #[test]
+    fn allow_again_runs_as_a_call_and_s_on_a_grant_as_a_core() {
+        let mut state = contacts(fixtures::steer_view());
+        select(&mut state, &user_key(Standing::Trusted, "Maki"));
+        core_of(state.on_key(PopupKey::Act('s'), &CX));
+        select(&mut state, &session_key("review"));
+        assert!(matches!(
+            state.on_key(PopupKey::Act('o'), &CX),
+            PopupOutcome::Run(PopupJob::Call(_))
+        ));
+    }
+
+    #[test]
+    fn the_person_pane_shows_trust_steering_what_is_kept_out_and_their_sessions() {
+        let maki = user_key(Standing::Trusted, "Maki");
+        let drawn = |view: MeshView| {
+            let mut harness = on_contacts(120, 36, view);
+            select(state_of(&mut harness), &maki);
+            harness.draw()
+        };
+        let steering = drawn(fixtures::steer_view());
+        for shown in [
+            "◆ Maki", // debris-exempt: the glyph is drawn
+            "2 sessions",
+            "Trusted",
+            "every session of Maki",
+            "Granted",
+            "6 per hour (your default)",
+            "Kept out",
+            "review, in every session of yours",
+            "ephemeris (online)",
+            "review (quiet 3 h)",
+            PERSON_DETAILS,
+            "Steering: a proposal from any session of Maki",
+            "S steering",
+            "n message",
+            "Space all actions",
+        ] {
+            assert!(steering.contains(shown), "{shown}:\n{steering}");
+        }
+        for hidden in ["Work", "sends work", "Health", " W ", " w "] {
+            let pane: String = steering
+                .lines()
+                .map(|row| row.chars().skip(58).collect::<String>())
+                .collect();
+            assert!(!pane.contains(hidden), "{hidden}:\n{steering}");
+        }
+
+        let plain = drawn(fixtures::view());
+        assert!(plain.contains("every session of Maki"), "{plain}");
+        for hidden in ["Granted", "Kept out", "Steering: a proposal"] {
+            assert!(!plain.contains(hidden), "{hidden}:\n{plain}");
+        }
+    }
+
+    #[test]
+    fn every_contacts_pane_is_titled_in_one_colour_whoever_it_names() {
+        let title_token = |key: &RowKey| {
+            let mut harness = on_contacts(120, 36, fixtures::steer_view());
+            select(state_of(&mut harness), key);
+            let screen = harness.draw();
+            let tokens = token_screen(&mut harness, 120, 36);
+            let (row, column) = screen
+                .lines()
+                .enumerate()
+                .find_map(|(at, row)| {
+                    let cells: Vec<char> = row.chars().collect();
+                    let column = (60..cells.len()).find(|&x| cells[x] == '◆')?; // debris-exempt: the glyph is drawn
+                    Some((at, column - 1))
+                })
+                .unwrap_or_else(|| panic!("no pane title in {screen}"));
+            tokens
+                .lines()
+                .nth(row)
+                .unwrap()
+                .chars()
+                .nth(column)
+                .unwrap()
+        };
+        let maki = title_token(&user_key(Standing::Trusted, "Maki"));
+        for key in [
+            user_key(Standing::Trusted, "Bea"),
+            session_key("review"),
+            session_key("laptop"),
+        ] {
+            assert_eq!(title_token(&key), maki, "{key:?}");
+        }
     }
 
     #[test]
@@ -1492,10 +2097,28 @@ mod tests {
     /// Snapshots `state` drawn on `view` at both sizes, and its colour tokens
     /// at the wide one, after `arrange` has set the shown area up.
     fn snapshot(state: &str, view: &MeshView, arrange: impl Fn(&mut Harness)) {
+        snapshot_at(state, view, &[(120, 36), (80, 24)], |harness, _| {
+            arrange(harness);
+        });
+    }
+
+    /// The sizes a screen is checked at: the reference size, the smallest
+    /// supported and a wide one.
+    const SIZES: [(u16, u16); 3] = [(120, 36), (80, 24), (160, 48)];
+
+    /// Snapshots `state` drawn on `view` at each of `sizes`, and its colour
+    /// tokens at 120x36, after `arrange` has set the shown area up for the
+    /// width it is drawn at.
+    fn snapshot_at(
+        state: &str,
+        view: &MeshView,
+        sizes: &[(u16, u16)],
+        arrange: impl Fn(&mut Harness, u16),
+    ) {
         insta::with_settings!({ snapshot_path => "../snapshots" }, {
-            for (width, height) in [(120, 36), (80, 24)] {
+            for &(width, height) in sizes {
                 let mut harness = on_contacts(width, height, view.clone());
-                arrange(&mut harness);
+                arrange(&mut harness, width);
                 insta::assert_snapshot!(format!("{state}_{width}x{height}"), harness.draw());
                 if width == 120 {
                     insta::assert_snapshot!(
@@ -1520,11 +2143,522 @@ mod tests {
 
     #[test]
     fn the_person_actions_menu_snapshots() {
-        snapshot("contacts_person_actions", &fixtures::view(), |harness| {
-            select(state_of(harness), &user_key(Standing::Trusted, "Maki"));
-            press(harness, KeyCode::Char(' '));
-            assert!(state_of(harness).menu);
+        snapshot_at(
+            "contacts_person_actions",
+            &fixtures::view(),
+            &SIZES,
+            |harness, _| {
+                select(state_of(harness), &user_key(Standing::Trusted, "Maki"));
+                press(harness, KeyCode::Char(' '));
+                assert!(state_of(harness).menu);
+                press(harness, KeyCode::Down);
+            },
+        );
+    }
+
+    /// Folds the groups of people known and untrusted, as the steering
+    /// screens are drawn.
+    fn fold_strangers(harness: &mut Harness) {
+        let state = state_of(harness);
+        state.folds.insert(RowKey::Group(Standing::Known));
+        state.folds.insert(RowKey::Group(Standing::Untrusted));
+    }
+
+    /// Maki's pane where Maki may steer you and one of Maki's sessions is
+    /// kept out; on a narrow screen the pane is given the screen.
+    #[test]
+    fn the_person_steering_pane_snapshots() {
+        snapshot_at(
+            "contacts_person_steering",
+            &fixtures::steer_view(),
+            &SIZES,
+            |harness, width| {
+                fold_strangers(harness);
+                select(state_of(harness), &user_key(Standing::Trusted, "Maki"));
+                if !side_by_side(width) {
+                    state_of(harness).hub.get_mut().set_detail_open(true);
+                }
+            },
+        );
+    }
+
+    /// The menu on a person who may steer you, its highlight on the grant.
+    #[test]
+    fn the_person_steering_actions_menu_snapshots() {
+        snapshot_at(
+            "contacts_person_steering_actions",
+            &fixtures::steer_view(),
+            &SIZES,
+            |harness, _| {
+                fold_strangers(harness);
+                select(state_of(harness), &user_key(Standing::Trusted, "Maki"));
+                press(harness, KeyCode::Char(' '));
+                highlight(harness, "S");
+            },
+        );
+    }
+
+    /// Moves the open menu's highlight down onto the action keyed `key`.
+    fn highlight(harness: &mut Harness, key: &str) {
+        let on_key = |harness: &mut Harness| {
+            state_of(harness)
+                .actions
+                .highlighted()
+                .map(|action| action.key)
+                == Some(key)
+        };
+        for _ in 0..actions().len() {
+            if on_key(harness) {
+                break;
+            }
             press(harness, KeyCode::Down);
-        });
+        }
+        assert!(on_key(harness), "no action keyed {key}");
+    }
+
+    /// Opens the menu on the session `name` with its highlight on the
+    /// steering row.
+    fn session_steering_menu(harness: &mut Harness, name: &str) {
+        fold_strangers(harness);
+        select(state_of(harness), &session_key(name));
+        press(harness, KeyCode::Char(' '));
+        assert!(state_of(harness).menu);
+        highlight(harness, "o");
+    }
+
+    /// The menu on a session that may steer you, its highlight on keeping
+    /// it out.
+    #[test]
+    fn the_session_steering_actions_menu_snapshots() {
+        snapshot_at(
+            "contacts_session_steering_actions",
+            &fixtures::steer_view(),
+            &SIZES,
+            |harness, _| session_steering_menu(harness, "ephemeris"),
+        );
+    }
+
+    /// The menu on a session kept out of steering, its highlight on
+    /// allowing it again.
+    #[test]
+    fn the_session_kept_out_actions_menu_snapshots() {
+        snapshot_at(
+            "contacts_session_kept_out_actions",
+            &fixtures::steer_view(),
+            &SIZES,
+            |harness, _| session_steering_menu(harness, "review"),
+        );
+    }
+
+    /// A boxed menu lets a command take up to two thirds of a row, so a
+    /// long label shows only its start here.
+    #[test]
+    fn the_session_steering_row_shows_on_a_small_screen() {
+        for (name, label) in [("ephemeris", "Keep ephe"), ("review", "Allow again")] {
+            let mut harness = on_contacts(80, 24, fixtures::steer_view());
+            session_steering_menu(&mut harness, name);
+            let screen = harness.draw();
+            let row = screen
+                .lines()
+                .find(|line| line.contains(label))
+                .unwrap_or_else(|| panic!("{label}:\n{screen}"));
+            assert!(row.contains(" o "), "{row}");
+        }
+    }
+
+    /// The keys of the menu on `row`, each asserted to show beside the start
+    /// of its label once the menu is open at 80x24.
+    fn keys_on_small_screen(view: MeshView, row: &RowKey) -> Vec<&'static str> {
+        let rows = menu_rows(&mut contacts(view.clone()), row);
+        let mut harness = on_contacts(80, 24, view);
+        fold_strangers(&mut harness);
+        select(state_of(&mut harness), row);
+        press(&mut harness, KeyCode::Char(' '));
+        assert!(state_of(&mut harness).menu);
+        let screen = harness.draw();
+        for (key, label, _) in &rows {
+            let start: String = label.chars().take(3).collect();
+            let shown = format!(" {key}  {start}");
+            assert!(
+                screen.lines().any(|line| line.contains(&shown)),
+                "{shown:?} is not on screen:\n{screen}"
+            );
+        }
+        keys_of(&rows)
+    }
+
+    #[test]
+    fn every_person_menu_key_shows_on_a_small_screen() {
+        let maki = user_key(Standing::Trusted, "Maki");
+        assert_eq!(
+            keys_on_small_screen(fixtures::view(), &maki),
+            ["n", "r", "i", "w", "e", "S", "v", "b", "F"]
+        );
+        assert_eq!(
+            keys_on_small_screen(fixtures::steer_view(), &maki),
+            ["n", "r", "i", "w", "e", "S", "s", "v", "b", "F"]
+        );
+    }
+
+    #[test]
+    fn every_session_menu_key_shows_on_a_small_screen() {
+        for name in ["docs-rewrite", "ephemeris", "review"] {
+            let keys = keys_on_small_screen(fixtures::steer_view(), &session_key(name));
+            assert!(!keys.is_empty(), "{name}");
+        }
+    }
+
+    /// Each steering line, field and footer key of the person pane still
+    /// shows on the smallest screen once the pane is given the screen, and
+    /// the note is a scroll away.
+    #[test]
+    fn the_person_pane_loses_nothing_essential_on_a_small_screen() {
+        let mut harness = on_contacts(80, 24, fixtures::steer_view());
+        select(state_of(&mut harness), &user_key(Standing::Trusted, "Maki"));
+        state_of(&mut harness).hub.get_mut().set_detail_open(true);
+        let screen = harness.draw();
+        for shown in [
+            "Trust",
+            "Granted",
+            "Kept out",
+            "Sessions",
+            "S steering",
+            "n message",
+            "Space all actions",
+        ] {
+            assert!(screen.contains(shown), "{shown}:\n{screen}");
+        }
+        let mut screen = screen;
+        for _ in 0..24 {
+            if screen.contains("first.") {
+                break;
+            }
+            press(&mut harness, KeyCode::Down);
+            screen = harness.draw();
+        }
+        assert!(screen.contains("Steering: a proposal"), "{screen}");
+        assert!(screen.contains("first."), "{screen}");
+    }
+
+    #[test]
+    fn long_steering_lines_wrap_under_the_value_column_on_a_small_screen() {
+        let bound = "12 per hour while the parser rewrite is under review and none at weekends";
+        let session = "review of the deterministic parser test harness for the nightly build";
+        let mut view = fixtures::steer_view();
+        for grant in view.steering.grants.values_mut() {
+            grant.bound_text = bound.to_string();
+        }
+        for found in view
+            .people
+            .iter_mut()
+            .flat_map(|person| &mut person.sessions)
+        {
+            if found.id == session_id("review") {
+                found.name = session.to_string();
+            }
+        }
+        let mut harness = on_contacts(80, 24, view);
+        select(state_of(&mut harness), &user_key(Standing::Trusted, "Maki"));
+        state_of(&mut harness).hub.get_mut().set_detail_open(true);
+        let screen = harness.draw();
+        let rows: Vec<Vec<char>> = screen.lines().map(|row| row.chars().collect()).collect();
+        let start = rows
+            .iter()
+            .position(|row| String::from_iter(row).contains("Steering   Granted"))
+            .expect("the steering line is drawn");
+        let end = rows
+            .iter()
+            .position(|row| String::from_iter(row).contains("Sessions   "))
+            .expect("the sessions line is drawn");
+        let lead = rows[start]
+            .windows(8)
+            .position(|cells| String::from_iter(cells) == "Steering")
+            .unwrap();
+        let value = lead + RULED_VALUE_COLUMN;
+        assert!(end - start > 3, "both lines wrap:\n{screen}");
+        let mut text = String::new();
+        for row in &rows[start..end] {
+            if row[lead..value].iter().all(|c| *c == ' ') {
+                assert_ne!(
+                    row[value], ' ',
+                    "a continuation starts at the value column:\n{screen}"
+                );
+            }
+            let tail: String = row[value..]
+                .iter()
+                .map(|c| {
+                    if ('\u{2500}'..='\u{257f}').contains(c) {
+                        ' '
+                    } else {
+                        *c
+                    }
+                })
+                .collect();
+            text.push_str(&tail);
+            text.push(' ');
+        }
+        let words: Vec<&str> = text
+            .split_whitespace()
+            .map(|word| word.trim_end_matches(','))
+            .collect();
+        for word in bound.split(' ').chain(session.split(' ')) {
+            assert!(words.contains(&word), "{word}:\n{screen}");
+        }
+    }
+
+    /// The steering actions run against the trust list of a running node.
+    /// Test nodes run on unix only.
+    #[cfg(unix)]
+    mod live {
+        use super::super::super::super::view::{
+            Announced, PeerSighting, TempDir, TrustStore, UserId, announced, started_runtime,
+        };
+        use super::*;
+        use crate::config::{RequestContext, WorkingMode};
+        use crate::repl::mesh::{steering_grant_confirm, trust_user_core};
+        use crate::tui::popups::kit::detail::BannerKind;
+        use crate::utils::create_abort_signal;
+        use std::sync::Arc;
+        use tokio::task::JoinHandle;
+
+        /// A running node, installed in an app, whose trust list trusts one
+        /// user that the steering fixture's Maki stands for, with review as
+        /// that user's session.
+        struct Node {
+            app: Arc<AppState>,
+            relay: JoinHandle<()>,
+            _session: crate::config::Session,
+            _tmp: TempDir,
+            identity: String,
+            destination: String,
+        }
+
+        impl Node {
+            async fn start(tag: &str) -> Self {
+                let started = started_runtime(tag).await;
+                let app = AppState::test_with(|_| {});
+                app.mesh.install(started.runtime.clone()).unwrap();
+                let Announced {
+                    destination_hash,
+                    identity_hash,
+                    name_hash,
+                } = announced(tag);
+                started.runtime.peers().observe(
+                    PeerSighting {
+                        destination_hash: destination_hash.clone(),
+                        identity_hash: identity_hash.clone(),
+                        name_hash,
+                        public_key: None,
+                        display_name: None,
+                        protocol_version: 1,
+                    },
+                    SystemTime::now(),
+                );
+                let abort = create_abort_signal();
+                let prompter = ScriptedPrompter::refusing();
+                let cx = CoreCx {
+                    app: &app,
+                    abort: &abort,
+                    prompter: &prompter,
+                };
+                trust_user_core(&cx, &identity_hash, Consent::Yes)
+                    .await
+                    .unwrap();
+                Self {
+                    app,
+                    relay: started.relay_handle,
+                    _session: started.session,
+                    _tmp: started.tmp,
+                    identity: identity_hash,
+                    destination: destination_hash,
+                }
+            }
+
+            fn trust(&self) -> Arc<TrustStore> {
+                self.app.mesh.get().unwrap().trust()
+            }
+
+            fn maki(&self) -> RowKey {
+                RowKey::User {
+                    standing: Standing::Trusted,
+                    id: UserId::new(&self.identity),
+                }
+            }
+
+            fn review(&self) -> RowKey {
+                RowKey::Session(SessionId::new(&self.destination))
+            }
+
+            /// Contacts on the steering fixture, edited by `edit`, with
+            /// Maki's ID and review's address the ones this node knows, and
+            /// the area holding this node's app.
+            fn contacts(&self, edit: impl FnOnce(&mut MeshView)) -> State {
+                let mut view = fixtures::steer_view();
+                let maki = UserId::new(&self.identity);
+                if let Some(grant) = view.steering.grants.remove(&user_id("Maki")) {
+                    view.steering.grants.insert(maki.clone(), grant);
+                }
+                for person in &mut view.people {
+                    if person.id == user_id("Maki") {
+                        person.id = maki.clone();
+                    }
+                    for session in &mut person.sessions {
+                        if session.id == session_id("review") {
+                            session.id = SessionId::new(&self.destination);
+                        }
+                    }
+                }
+                edit(&mut view);
+                let mut state = contacts(view);
+                state.view.as_mut().unwrap().app = Some(Arc::clone(&self.app));
+                state
+            }
+
+            async fn run(&self, job: PopupJob) -> Result<String> {
+                match job {
+                    PopupJob::Core(job) => {
+                        let abort = create_abort_signal();
+                        let prompter = ScriptedPrompter::refusing();
+                        let cx = CoreCx {
+                            app: &self.app,
+                            abort: &abort,
+                            prompter: &prompter,
+                        };
+                        Ok(job(cx).await?.text.plain())
+                    }
+                    PopupJob::Call(job) => {
+                        let mut ctx = RequestContext::new(Arc::clone(&self.app), WorkingMode::Repl);
+                        job(&mut ctx).await
+                    }
+                    _ => panic!("neither a core nor a call"),
+                }
+            }
+
+            async fn stop(self) {
+                assert!(self.app.mesh.stop().await.unwrap());
+                self.relay.abort();
+            }
+        }
+
+        fn kept_in(view: &mut MeshView) {
+            for session in view
+                .people
+                .iter_mut()
+                .flat_map(|person| &mut person.sessions)
+            {
+                session.kept_out = None;
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn s_takes_back_the_grant_of_the_person_highlighted() {
+            let _guard = TestConfigDirGuard::new("contacts-steer-revoke");
+            let node = Node::start("contacts-steer-revoke").await;
+            let trust = node.trust();
+            trust
+                .grant_steering(&node.identity, Some(6), SystemTime::now())
+                .unwrap();
+            let mut state = node.contacts(|_| {});
+            select(&mut state, &node.maki());
+
+            node.run(core_of(state.on_key(PopupKey::Act('s'), &CX)))
+                .await
+                .unwrap();
+
+            assert!(trust.steering_grant(&node.identity).is_none());
+            node.stop().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn o_keeps_the_session_out_everywhere_and_o_again_allows_it() {
+            let _guard = TestConfigDirGuard::new("contacts-steer-keep-out");
+            let node = Node::start("contacts-steer-keep-out").await;
+            let trust = node.trust();
+            let mut state = node.contacts(kept_in);
+            select(&mut state, &node.review());
+            assert!(matches!(
+                state.on_key(PopupKey::Act('o'), &CX),
+                PopupOutcome::None
+            ));
+            assert_eq!(
+                state.modal.as_ref().map(|open| open.kind),
+                Some(Modal::KeepOut)
+            );
+            let PopupOutcome::Run(job) = state.on_key(PopupKey::Enter, &CX) else {
+                panic!("Enter on the keep-out choice runs nothing");
+            };
+            node.run(job).await.unwrap();
+            assert!(trust.is_excluded(&node.identity, &node.destination));
+
+            let mut state = node.contacts(|_| {});
+            select(&mut state, &node.review());
+            let PopupOutcome::Run(job @ PopupJob::Call(_)) = state.on_key(PopupKey::Act('o'), &CX)
+            else {
+                panic!("o on a session kept out runs no call");
+            };
+            node.run(job).await.unwrap();
+            assert!(!trust.is_excluded(&node.identity, &node.destination));
+            node.stop().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn s_opens_the_grant_form_whether_or_not_they_hold_a_grant() {
+            let _guard = TestConfigDirGuard::new("contacts-steer-grant");
+            let node = Node::start("contacts-steer-grant").await;
+            let ungranted = |view: &mut MeshView| view.steering.grants.clear();
+            for mut state in [node.contacts(|_| {}), node.contacts(ungranted)] {
+                select(&mut state, &node.maki());
+                assert!(matches!(
+                    state.on_key(PopupKey::Act('S'), &CX),
+                    PopupOutcome::None
+                ));
+                assert_eq!(
+                    state.modal.as_ref().map(|open| open.kind),
+                    Some(Modal::SteerGrant)
+                );
+            }
+            node.stop().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn s_on_someone_the_core_refuses_says_why_and_opens_nothing() {
+            let _guard = TestConfigDirGuard::new("contacts-steer-refused");
+            let node = Node::start("contacts-steer-refused").await;
+            let abort = create_abort_signal();
+            let prompter = ScriptedPrompter::refusing();
+            let cx = CoreCx {
+                app: &node.app,
+                abort: &abort,
+                prompter: &prompter,
+            };
+            block_user_core(&cx, &node.identity, None, Consent::Yes)
+                .await
+                .unwrap();
+            let mut state = node.contacts(|_| {});
+            select(&mut state, &node.maki());
+
+            assert!(matches!(
+                state.on_key(PopupKey::Act('S'), &CX),
+                PopupOutcome::None
+            ));
+
+            assert!(state.modal.is_none());
+            let banner = state
+                .banner
+                .as_ref()
+                .expect("the refusal is on the status line");
+            assert_eq!(banner.kind, BannerKind::Error);
+            let Err(refusal) =
+                steering_grant_confirm(&node.app, &node.trust(), &node.identity, None, None)
+            else {
+                panic!("the core asks about a grant to someone blocked");
+            };
+            assert_eq!(banner.paragraphs, [refusal.to_string()]);
+            node.stop().await;
+        }
     }
 }
