@@ -757,6 +757,10 @@ impl ProfileSet {
         self.profiles.iter().find(|profile| profile.name == name)
     }
 
+    pub(crate) fn contains(&self, name: &str) -> bool {
+        self.get(name).is_some()
+    }
+
     /// The profile a task naming none runs, when `default_profile` is set.
     pub(crate) fn default_profile(&self) -> Option<&CompiledProfile> {
         self.profiles.iter().find(|profile| profile.default)

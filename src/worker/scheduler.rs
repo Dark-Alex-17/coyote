@@ -823,7 +823,9 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
     /// A task whose profile left the config is not placed, so while it holds a run every
     /// session counts as in use (`session_in_use`).
     fn placement_of(&self, record: &TaskRecord) -> Option<Placement> {
-        self.setup.profiles.get(&record.profile)?;
+        if !self.setup.profiles.contains(&record.profile) {
+            return None;
+        }
         self.place(record).ok()
     }
 
