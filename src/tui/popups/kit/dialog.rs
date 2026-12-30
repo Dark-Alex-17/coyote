@@ -1,6 +1,6 @@
 //! A confirmation asked over a pop-up.
 
-use super::frame::{HintLadder, hint_line};
+use super::frame::{HintLadder, hint_line, share_width};
 use crate::tui::help::MARGIN;
 use crate::tui::new_field;
 use crate::tui::notices::cut;
@@ -88,7 +88,16 @@ pub(crate) struct Dialog {
     hints: HintLadder<'static>,
     /// Boxed so a plain dialog stays small.
     menu: Option<Box<Menu>>,
-    width: Option<u16>,
+    width: Option<Width>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Width {
+    /// At most this many columns.
+    Columns(u16),
+    /// The columns the box takes on a 120-column screen, kept as its share
+    /// of any other.
+    Share(u16),
 }
 
 /// What a dialog drawn as a menu shows beyond its options.
@@ -108,6 +117,9 @@ struct Menu {
     /// The options marked as radio buttons, the highlighted one filled,
     /// rather than numbered.
     radio: bool,
+    /// Words of the body drawn in bold where they first stand as whole
+    /// words.
+    bold_span: Option<String>,
 }
 
 impl Dialog {
@@ -218,13 +230,28 @@ impl Dialog {
                 option_notes: vec![None; options],
                 plain_frame: false,
                 radio: false,
+                bold_span: None,
             })
         })
     }
 
     /// At most `width` columns wide, for a dialog whose lines are longer.
     pub(crate) fn width(mut self, width: u16) -> Self {
-        self.width = Some(width);
+        self.width = Some(Width::Columns(width));
+        self
+    }
+
+    /// As wide as `reference` columns are of a 120-column screen, in the
+    /// same share of the screen it is drawn over.
+    pub(crate) fn width_share(mut self, reference: u16) -> Self {
+        self.width = Some(Width::Share(reference));
+        self
+    }
+
+    /// Draws `span` in bold where it first stands as whole words in the
+    /// body, such as the name the question is about; only a menu shows it.
+    pub(crate) fn bold_span(mut self, span: impl Into<String>) -> Self {
+        self.drawn_as_menu().bold_span = Some(span.into());
         self
     }
 
@@ -513,7 +540,8 @@ impl Widget for DialogView<'_> {
     fn render(self, upper: Rect, buf: &mut Buffer) {
         let dialog = self.dialog;
         let width = match (dialog.width, &dialog.preview) {
-            (Some(width), _) => width,
+            (Some(Width::Share(reference)), _) => share_width(reference, upper.width),
+            (Some(Width::Columns(width)), _) => width,
             (None, Some(_)) => WIDE_WIDTH,
             (None, None) => WIDTH,
         };
@@ -528,6 +556,10 @@ impl Widget for DialogView<'_> {
             asides: dialog.menu.as_ref().map_or(&[], |menu| &menu.asides),
             option_notes: dialog.has_option_notes(),
             option_note: dialog.highlighted_note(),
+            bold_span: dialog
+                .menu
+                .as_ref()
+                .and_then(|menu| menu.bold_span.as_deref()),
         };
         render_frame(upper, buf, self.theme, &framing, |width, height| {
             dialog.rows(width, height)
@@ -555,6 +587,7 @@ impl Widget for TypedConfirmView<'_> {
             asides: &[],
             option_notes: false,
             option_note: None,
+            bold_span: None,
         };
         render_frame(upper, buf, self.theme, &framing, |width, height| {
             confirm.rows(width, height)
@@ -579,6 +612,8 @@ struct Framing<'a> {
     option_notes: bool,
     /// Drawn under a rule after the rows when there is room for it.
     option_note: Option<(&'a str, &'a str)>,
+    /// Drawn in bold where it first stands as whole words in a text row.
+    bold_span: Option<&'a str>,
 }
 
 impl Framing<'_> {
@@ -650,11 +685,22 @@ fn render_frame<'a>(
     let x = area.x + 2;
     let room = usize::from(text_width);
     let mut number = 0;
+    let mut bold = framing.bold_span;
     for (y, row) in (area.y + 1 + inset..area.bottom() - 1).zip(&rows) {
         let line = Rect::new(x, y, text_width, 1);
         match row {
             Row::Text(text) => {
                 buf.set_stringn(x, y, text, room, Style::new());
+                if let Some((at, span)) =
+                    bold.and_then(|span| Some((whole_word(text, span)?, span)))
+                {
+                    bold = None;
+                    let before = text[..at].width();
+                    let from = x.saturating_add(u16::try_from(before).unwrap_or(u16::MAX));
+                    let left = room.saturating_sub(before);
+                    let style = Style::new().add_modifier(Modifier::BOLD);
+                    buf.set_stringn(from, y, span, left, style);
+                }
             }
             Row::Rule => {
                 buf.set_stringn(x, y, RULE.repeat(room), room, theme.separator);
@@ -689,6 +735,19 @@ fn render_frame<'a>(
             buf.set_stringn(after, y + 1, cut(text, left), left, theme.your_turn);
         }
     }
+}
+
+/// Where `span` first stands in `text` as whole words, not inside a
+/// longer word.
+fn whole_word(text: &str, span: &str) -> Option<usize> {
+    if span.is_empty() {
+        return None;
+    }
+    text.match_indices(span).map(|(at, _)| at).find(|&at| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + span.len()..].chars().next();
+        !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
+    })
 }
 
 fn draw_option(buf: &mut Buffer, area: Rect, option: &DialogOption, selected: bool, theme: &Theme) {
@@ -1263,6 +1322,62 @@ mod tests {
         assert_ne!(corner(&plain), red);
         let (x, y) = found(&plain, "Drop").unwrap();
         assert_eq!(plain[(x, y)].fg, red);
+    }
+
+    #[test]
+    fn a_dialog_sized_by_share_keeps_its_share_of_the_screen_within_the_room() {
+        let theme = dark_truecolor_theme();
+        let box_width = |dialog: &Dialog, width: u16, height: u16| {
+            let area = Rect::new(0, 0, width, height);
+            let mut buf = Buffer::empty(area);
+            DialogView {
+                dialog,
+                theme: &theme,
+            }
+            .render(area, &mut buf);
+            let (x, y) = found(&buf, "Send it?").unwrap();
+            let right = (x..width).find(|&at| buf[(at, y)].symbol() == "┐").unwrap(); // debris-exempt: the box's drawn corner
+            right + 1 - (x - 2)
+        };
+        let shared = three_way_menu().width_share(80);
+        assert_eq!(box_width(&shared, 120, 36), 80);
+        assert_eq!(box_width(&shared, 160, 48), 106);
+        assert_eq!(box_width(&shared, 80, 24), 76);
+        let fixed = three_way_menu().width(60);
+        assert_eq!(box_width(&fixed, 160, 48), 60);
+        assert_eq!(box_width(&fixed.width_share(80), 160, 48), 106);
+    }
+
+    #[test]
+    fn a_bold_span_is_bold_only_where_it_first_stands_as_whole_words() {
+        let theme = dark_truecolor_theme();
+        let dialog = Dialog::new(
+            "Send it?",
+            vec!["Ann reviews review now and review later.".to_string()],
+            vec![DialogOption {
+                label: "Send".to_string(),
+                danger: false,
+            }],
+            DIALOG_HINTS,
+        )
+        .menu()
+        .bold_span("review");
+        let buf = drawn_menu(&dialog, &theme);
+        let bold = |x: u16, y: u16| buf[(x, y)].modifier.contains(Modifier::BOLD);
+        let (x, y) = found(&buf, "Ann reviews").unwrap();
+        let word = |at: usize| x + u16::try_from(at).unwrap();
+        assert!(!bold(word(4), y), "inside a longer word");
+        assert!((12..18).all(|at| bold(word(at), y)));
+        assert!(!bold(word(18), y));
+        assert!(!bold(word(27), y), "past its first stand");
+        assert!(!bold(x, y));
+    }
+
+    #[test]
+    fn a_bold_span_found_nowhere_leaves_the_body_plain() {
+        assert_eq!(whole_word("reviews and previews", "review"), None);
+        assert_eq!(whole_word("a review", ""), None);
+        assert_eq!(whole_word("(review)", "review"), Some(1));
     }
 
     #[test]

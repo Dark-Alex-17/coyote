@@ -55,11 +55,12 @@ const KEEP_OUT_HINTS: HintLadder = &[
     ],
     &["Enter keep out", "c command to composer", "Esc cancel"],
 ];
-/// Room for the warning's long user ID and the field's note at its right.
-const GRANT_WIDTH: u16 = 84;
-const GRANT_LABEL_WIDTH: u16 = 16;
+/// The columns the grant box takes on a 120-column screen, kept as its
+/// share of any other: room for the warning's long user ID and the field's
+/// note at its right.
+const GRANT_SHARE: u16 = 84;
 const NOTE_INDENT: u16 = 2;
-const KEEP_OUT_WIDTH: u16 = 80;
+const KEEP_OUT_SHARE: u16 = 80;
 const AT_MOST: &str = "At most";
 /// The grant form's hidden field holding the user ID it grants steering to.
 const USER: &str = "User";
@@ -134,10 +135,10 @@ fn grant_form(target: &Target<'_>, app: &AppState) -> Result<OpenModal, String> 
         at_most,
         Field::note(&note).indent(NOTE_INDENT),
     ])
-    .well_label_width(GRANT_LABEL_WIDTH)
+    .fit_well_labels()
     .submit_on_enter();
     let mut form = FormDialog::new(question, "", state, GRANT_HINTS)
-        .width(GRANT_WIDTH)
+        .width_share(GRANT_SHARE)
         .above_centre();
     show_grant(&mut form, &confirm.text().plain(), &named, None);
     Ok(granting(Box::new(form)))
@@ -309,7 +310,8 @@ pub(in crate::tui::popups::mesh) fn keep_out(target: &Target<'_>) -> OpenModal {
             )
             .menu()
             .radio()
-            .width(KEEP_OUT_WIDTH)
+            .width_share(KEEP_OUT_SHARE)
+            .bold_span(name.clone())
             .detail(
                 EVERYWHERE,
                 format!("now and after a restart; kept if {user}'s grant is taken back"),
@@ -397,6 +399,7 @@ mod tests {
     use crossterm::event::{KeyCode, KeyEvent};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use ratatui::style::Modifier;
 
     const WIDTH: u16 = 120;
     const HEIGHT: u16 = 36;
@@ -441,6 +444,50 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(WIDTH, HEIGHT)).unwrap();
         terminal.draw(|frame| harness.app.render(frame)).unwrap();
         token_grid(terminal.backend().buffer(), &theme)
+    }
+
+    /// The text inside the box whose top border starts with `title`, row by
+    /// row, from the blank by its left border to its right border.
+    fn box_rows(screen: &str, title: &str) -> Vec<String> {
+        let rows: Vec<Vec<char>> = screen.lines().map(|row| row.chars().collect()).collect();
+        let corner: Vec<char> = format!("┌ {title}").chars().collect(); // debris-exempt: the box's drawn corner
+        let (top, left) = rows
+            .iter()
+            .enumerate()
+            .find_map(|(at, row)| {
+                let left = row.windows(corner.len()).position(|run| run == corner)?;
+                Some((at, left))
+            })
+            .unwrap_or_else(|| panic!("no box titled {title} in {screen}"));
+        let right = (left..rows[top].len())
+            .find(|&at| rows[top][at] == '┐') // debris-exempt: the box's drawn corner
+            .unwrap_or_else(|| panic!("the box titled {title} has no right corner"));
+        rows[top + 1..]
+            .iter()
+            .take_while(|row| row[left] != '└') // debris-exempt: the box's drawn corner
+            .map(|row| row[left + 1..right].iter().collect())
+            .collect()
+    }
+
+    /// Whether every cell of the word that opens the first `needle` on a
+    /// screen `size` columns by rows is bold.
+    fn is_bold(harness: &mut Harness, size: (u16, u16), needle: &str) -> bool {
+        let word = needle.split(' ').next().unwrap_or(needle);
+        let screen = harness.draw();
+        // Each printed row opens with a quote mark.
+        let (x, y) = screen
+            .lines()
+            .zip(0u16..)
+            .find_map(|(row, y)| {
+                let at = row.find(needle)?;
+                Some((u16::try_from(row[..at].chars().count()).unwrap() - 1, y))
+            })
+            .unwrap_or_else(|| panic!("no {needle} in {screen}"));
+        let mut terminal = Terminal::new(TestBackend::new(size.0, size.1)).unwrap();
+        terminal.draw(|frame| harness.app.render(frame)).unwrap();
+        let buf = terminal.backend().buffer();
+        (x..x + u16::try_from(word.len()).unwrap())
+            .all(|at| buf[(at, y)].modifier.contains(Modifier::BOLD))
     }
 
     /// The keep-out choice open on Maki's review session over Contacts.
@@ -502,6 +549,8 @@ mod tests {
         assert_eq!(modal_kind(&mut harness), Some(Modal::KeepOut));
         insta::assert_snapshot!("steer_keep_out_120x36", harness.draw());
         insta::assert_snapshot!("steer_keep_out_tokens_120x36", token_screen(&mut harness));
+        assert!(is_bold(&mut harness, (WIDTH, HEIGHT), "review will"));
+        assert!(!is_bold(&mut harness, (WIDTH, HEIGHT), "Proposals"));
     }
 
     #[test]
@@ -515,19 +564,26 @@ mod tests {
     }
 
     #[test]
-    fn the_keep_out_choice_keeps_its_question_options_and_keys_at_every_size() {
+    fn the_keep_out_choice_keeps_its_title_marked_options_line_and_keys_at_every_size() {
+        let title = "Keep review (Maki) out of steering";
         for (width, height) in [(80, 24), (WIDTH, HEIGHT), (160, 48)] {
-            let screen = keeping_out_at(width, height).draw();
-            for essential in [
-                "Keep review (Maki) out of steering",
-                "Proposals from review",
-                "every session of yours",
-                "this session only (parser-fix)",
-                ".mesh steering exclude session 5be0e913",
-                "Enter keep out",
-                "Esc cancel",
-            ] {
+            let mut harness = keeping_out_at(width, height);
+            let screen = harness.draw();
+            for essential in [title, "Proposals from", "Enter keep out", "Esc cancel"] {
                 assert!(screen.contains(essential), "{width}x{height}: {screen}");
+            }
+            let rows = box_rows(&screen, title);
+            let shown = |text: &str| rows.iter().any(|row| row.contains(text));
+            for marked in [
+                "▸ ●  every session of yours".to_string(), // debris-exempt: the drawn radio marks
+                "  ○  this session only (parser-fix)".to_string(), // debris-exempt: the drawn radio mark
+                "Same as .mesh steering exclude session 5be0e913".to_string(),
+            ] {
+                assert!(shown(&marked), "{width}x{height}: {marked} in {rows:#?}");
+            }
+            assert!(is_bold(&mut harness, (width, height), "review will"));
+            if (width, height) != (WIDTH, HEIGHT) {
+                insta::assert_snapshot!(format!("steer_keep_out_{width}x{height}"), screen);
             }
         }
     }
@@ -848,8 +904,33 @@ mod tests {
                 let screen = node.granting_at(width, height).draw();
                 assert!(screen.contains(&question), "{width}x{height}: {screen}");
                 assert_eq!(warning_shown(&screen), node.warning(None), "{screen}");
-                for essential in [AT_MOST, NO_LIMIT, "Enter grant", "Esc cancel"] {
+                for essential in ["Enter grant", "Esc cancel"] {
                     assert!(screen.contains(essential), "{width}x{height}: {screen}");
+                }
+                let rows = box_rows(&screen, &question);
+                let warned = rows.iter().take_while(|row| row.starts_with(" ! ")).count();
+                assert!(warned > 0, "{width}x{height}: {rows:#?}");
+                let after = rows[warned].trim();
+                assert!(
+                    after.is_empty() || after.starts_with(AT_MOST),
+                    "{width}x{height}: {rows:#?}"
+                );
+                let field = rows
+                    .iter()
+                    .find(|row| row.trim_start().starts_with(AT_MOST))
+                    .unwrap_or_else(|| panic!("{width}x{height}: no field in {rows:#?}"));
+                assert!(
+                    field.trim_end().ends_with(NO_LIMIT),
+                    "{width}x{height}: {rows:#?}"
+                );
+                let line = grant_line(bea_id().as_str(), None);
+                assert_eq!(
+                    accent_shown(&screen),
+                    format!("Same as {line}"),
+                    "{width}x{height}: {screen}"
+                );
+                if (width, height) != (WIDTH, HEIGHT) {
+                    insta::assert_snapshot!(format!("steer_grant_{width}x{height}"), screen);
                 }
             }
             node.stop().await;

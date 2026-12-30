@@ -1,0 +1,28 @@
+---
+source: src/tui/popups/mesh/dialogs/steer.rs
+expression: screen
+---
+"> make the parser tests deterministic                                           "
+"  ┌ Let every session of Bea steer your working model? ──────────────────────┐  "
+"I │ ! This lets Bea (user ID c41d77a0e5b2f19c03d8a6e7f4b21c90) steer your    │  "
+"  │ ! working model. A proposal from any session of Bea, whatever model      │  "
+"P │ ! drives it and however it was prompted, is put to the model working for │  "
+"• │ ! you here, which answers it and acts on it without asking you first.    │  "
+"• │ ! Your own instructions to that model are the only limit on what it may  │  "
+"  │ ! agree to. The grant's bound is 6 per hour (your default).              │  "
+"  │ At most         ▏6 per hour (your default)                 0 = no limit  │  "
+"  │                                                                          │  "
+"R │   Your model only takes steers in a session where steering is on (Me ▸   │  "
+"  │   Steering). Keeping one of Bea's sessions out refuses just that one.    │  "
+"  │ ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄ │  "
+"  │ Same as .mesh steering grant user c41d77a0e5b2f19c03d8a6e7f4b21c90       │  "
+"  └ Tab next field  Enter grant  c command to composer  Esc cancel ──────────┘  "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"Alt+M = close mesh  ? = keys  Alt+A = notifications                             "
+"───────────────────────────────────────────────────────────────────── your turn "
+" Type a prompt or a .command; Enter sends                                       "
+"                                                                                "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"openai:test-model . no session . agents 0 . jobs 0                              "

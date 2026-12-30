@@ -1,6 +1,6 @@
 //! A form of text, secret, select, list, several-line and pick fields.
 
-use super::frame::{HintLadder, hint_line};
+use super::frame::{HintLadder, hint_line, share_width};
 use crate::tui::help::MARGIN;
 use crate::tui::new_field;
 use crate::tui::notices::cut;
@@ -38,6 +38,9 @@ const RULE: &str = "┄"; // debris-exempt: the glyph draws the rule over a box'
 const FORM_WIDTH: u16 = 76;
 /// The columns a label takes in a form asked in a box, before its well.
 const WELL_LABEL_WIDTH: u16 = 10;
+/// The fewest blank columns between the longest label and the wells in a
+/// box whose labels are fitted to their text.
+const WELL_LABEL_GAP: u16 = 3;
 /// The empty rows a several-line field shows past its text, and the most
 /// rows it grows to.
 const LINES_SPARE: usize = 2;
@@ -525,8 +528,9 @@ pub(crate) struct FormState {
     focus: Option<Stop>,
     banner: Option<String>,
     label_width: u16,
-    /// The columns a label takes before its well in a box.
-    well_label_width: u16,
+    /// The label column in a box is fitted to the longest label rather than
+    /// fixed.
+    fit_well_labels: bool,
     /// Enter saves as Ctrl+S does.
     submit_on_enter: bool,
     /// The first row shown while no input has the focus, as in a form
@@ -549,7 +553,7 @@ impl FormState {
             focus: None,
             banner: None,
             label_width: LABEL_WIDTH,
-            well_label_width: WELL_LABEL_WIDTH,
+            fit_well_labels: false,
             submit_on_enter: false,
             scroll: 0,
             page: Cell::new(0),
@@ -565,10 +569,11 @@ impl FormState {
         self
     }
 
-    /// The columns a label takes before its well when the form is asked in
-    /// a box, for labels longer than the usual.
-    pub(crate) fn well_label_width(mut self, width: u16) -> Self {
-        self.well_label_width = width;
+    /// In a box, the wells start past the longest label by an eighth of the
+    /// room the label leaves, at least three columns, so they line up and
+    /// the gap grows with the box.
+    pub(crate) fn fit_well_labels(mut self) -> Self {
+        self.fit_well_labels = true;
         self
     }
 
@@ -1306,7 +1311,7 @@ impl FormView<'_> {
             WellRow::Error(text) => {
                 let x = line
                     .x
-                    .saturating_add(self.state.well_label_width.saturating_add(1))
+                    .saturating_add(self.state.well_label_column(line.width).saturating_add(1))
                     .min(line.right());
                 let room = usize::from(line.right() - x);
                 buf.set_stringn(x, line.y, text, room, self.error_style());
@@ -1380,7 +1385,7 @@ impl FormView<'_> {
     /// its room from the value's, and is left out of a well too narrow for
     /// both.
     fn draw_well_value(&self, field: usize, line: Rect, buf: &mut Buffer) {
-        let label_width = self.state.well_label_width.min(line.width);
+        let label_width = self.state.well_label_column(line.width).min(line.width);
         let label = Rect::new(line.x, line.y, label_width.saturating_sub(1), 1);
         self.draw_well_label(field, label, buf);
         let well = Rect::new(line.x + label_width, line.y, line.width - label_width, 1);
@@ -1514,8 +1519,9 @@ pub(crate) struct FormDialog {
     /// A note after the form's own, made from what the form holds each
     /// time the box is drawn.
     live_note: Option<LiveNote>,
-    /// The widest the box grows.
-    width: u16,
+    /// The columns the box takes on a 120-column screen, kept as its share
+    /// of any other; without it the box grows to `FORM_WIDTH`.
+    width_share: Option<u16>,
     /// Paragraphs over the fields in the warning colour, each line marked,
     /// the box framed in the same colour while there are any.
     warning: Vec<String>,
@@ -1542,7 +1548,7 @@ impl FormDialog {
             hints,
             rule_above_notes: false,
             live_note: None,
-            width: FORM_WIDTH,
+            width_share: None,
             warning: Vec::new(),
             accent_note: None,
             above_centre: false,
@@ -1562,9 +1568,11 @@ impl FormDialog {
         self
     }
 
-    /// At most `width` columns wide, for a form whose lines are longer.
-    pub(crate) fn width(mut self, width: u16) -> Self {
-        self.width = width;
+    /// As wide as `reference` columns are of a 120-column screen, in the
+    /// same share of the screen it is drawn over, for a form whose lines are
+    /// longer.
+    pub(crate) fn width_share(mut self, reference: u16) -> Self {
+        self.width_share = Some(reference);
         self
     }
 
@@ -1589,7 +1597,10 @@ impl FormDialog {
 
     /// `rows` after the warning and a blank, with the live note after them,
     /// the rule over the notes they end with and the accent note last.
-    fn with_notes(&self, mut rows: Vec<WellRow>, width: u16) -> Vec<WellRow> {
+    /// The blank after the warning goes when the rows would not fit in
+    /// `height`, so a short box gives up that gap before its last rows.
+    fn with_notes(&self, mut rows: Vec<WellRow>, width: u16, height: usize) -> Vec<WellRow> {
+        let mut warning_gap = None;
         if !self.warning.is_empty() {
             let room = usize::from(width).saturating_sub(WARNING_MARK.width());
             let mut warning: Vec<WellRow> = self
@@ -1598,6 +1609,7 @@ impl FormDialog {
                 .flat_map(|paragraph| wrapped(paragraph, room))
                 .map(WellRow::Warning)
                 .collect();
+            warning_gap = Some(warning.len());
             warning.push(WellRow::Blank);
             rows.splice(0..0, warning);
         }
@@ -1627,6 +1639,9 @@ impl FormDialog {
                 text: lines.next().unwrap_or_default(),
             });
             rows.extend(lines.map(|text| WellRow::AccentMore { indent, text }));
+        }
+        if let Some(gap) = warning_gap.filter(|_| rows.len() > height) {
+            rows.remove(gap);
         }
         rows
     }
@@ -1672,6 +1687,24 @@ enum WellRow {
 }
 
 impl FormState {
+    /// The columns before the wells in a box whose text is `text_width`
+    /// wide: the labels drawn beside a well and the gap after them.
+    fn well_label_column(&self, text_width: u16) -> u16 {
+        if !self.fit_well_labels {
+            return WELL_LABEL_WIDTH;
+        }
+        let longest = self
+            .fields
+            .iter()
+            .filter(|entry| entry.is_input() && !matches!(entry.kind, Kind::Lines(_)))
+            .map(|entry| entry.label.width())
+            .max()
+            .unwrap_or(0);
+        let longest = u16::try_from(longest).unwrap_or(u16::MAX);
+        let gap = (text_width.saturating_sub(longest) / 8).max(WELL_LABEL_GAP);
+        longest.saturating_add(gap)
+    }
+
     /// Lays the form out as a box shows it, `width` columns wide: each
     /// input a blank row from the next, a focused pick field with the rows
     /// its query finds under it instead, as many as fit under the field in
@@ -1849,30 +1882,31 @@ impl Widget for FormDialogView<'_> {
         let dialog = self.dialog;
         let theme = self.theme;
         let room = upper.inner(MARGIN).intersection(*buf.area());
-        let width = dialog.width.min(room.width.saturating_sub(2));
+        let width = dialog
+            .width_share
+            .map_or(FORM_WIDTH, |reference| share_width(reference, upper.width))
+            .min(room.width.saturating_sub(2));
         if width <= BOX_CHROME || room.height < 3 {
             return;
         }
         let text_width = width - BOX_CHROME;
         dialog.state.wrap.set(wrap_width(text_width));
-        let rows = dialog.with_notes(
-            dialog
-                .state
-                .well_rows(text_width, usize::from(room.height - 2)),
-            text_width,
-        );
+        let inner = usize::from(room.height - 2);
+        let rows = dialog.with_notes(dialog.state.well_rows(text_width, inner), text_width, inner);
         let height = u16::try_from(rows.len())
             .unwrap_or(u16::MAX)
             .saturating_add(2)
             .min(room.height);
         let top = dialog.state.well_top(&rows, usize::from(height - 2));
-        let first_row = room.y.saturating_sub(u16::from(dialog.above_centre));
+        let spare = room.height - height;
+        // Above centre only by a row the room has spare, never out of it.
+        let below = (spare / 2)
+            .max(1)
+            .min(spare)
+            .saturating_sub(u16::from(dialog.above_centre));
         let area = Rect {
             x: upper.x + (upper.width - width) / 2,
-            y: first_row
-                + ((room.height - height) / 2)
-                    .max(1)
-                    .min(room.height - height),
+            y: room.y + below,
             width,
             height,
         };
@@ -2847,11 +2881,11 @@ mod tests {
         let field = Field::text("At most", "")
             .placeholder("6 per hour")
             .aside("0 = no limit");
-        let mut state = FormState::new(vec![field]).well_label_width(16);
+        let mut state = FormState::new(vec![field]).fit_well_labels();
         if submit_on_enter {
             state = state.submit_on_enter();
         }
-        let mut dialog = FormDialog::new("Grant", "", state, &[&["Esc cancel"]]).width(84);
+        let mut dialog = FormDialog::new("Grant", "", state, &[&["Esc cancel"]]).width_share(84);
         dialog.set_warning(vec!["This lets Bea steer.".to_string()]);
         dialog.set_accent_note("Same as ", ".grant bea");
         dialog
@@ -2954,6 +2988,35 @@ mod tests {
     }
 
     #[test]
+    fn a_short_warned_box_drops_the_gap_under_its_warning_not_its_accent_note() {
+        const SIDE: char = '│'; // debris-exempt: the box's drawn border
+        const BOTTOM_LEFT: char = '└'; // debris-exempt: the box's drawn corner
+        let dialog = warned_box(true);
+        let shown = |height: u16| {
+            let rows = rows_of(&draw_box(&dialog, 120, height));
+            let top = rows
+                .iter()
+                .position(|row| row.contains("! This lets Bea steer."))
+                .unwrap_or_else(|| panic!("{rows:#?}"));
+            rows[top..]
+                .iter()
+                .map(|row| row.trim().trim_matches(SIDE).trim().to_string())
+                .take_while(|row| !row.starts_with(BOTTOM_LEFT))
+                .collect::<Vec<_>>()
+        };
+
+        let roomy = shown(10);
+        assert!(
+            roomy[1].is_empty() && roomy[2].starts_with("At most"),
+            "{roomy:#?}"
+        );
+        let short = shown(9);
+        assert!(short[1].starts_with("At most"), "{short:#?}");
+        assert_eq!(short.last().unwrap(), "Same as .grant bea", "{short:#?}");
+        assert!(short[short.len() - 2].starts_with(RULE), "{short:#?}");
+    }
+
+    #[test]
     fn enter_saves_only_a_form_that_saves_on_it() {
         assert_eq!(
             warned_box(true).state.on_key(PopupKey::Enter),
@@ -2986,27 +3049,75 @@ mod tests {
     #[test]
     fn an_aside_too_wide_for_its_well_is_left_out() {
         let field = Field::text("At most", "5").aside("0 = no limit");
-        let state = FormState::new(vec![field]).well_label_width(16);
-        let dialog = FormDialog::new("Grant", "", state, &[&["Esc cancel"]]).width(32);
+        let state = FormState::new(vec![field]).fit_well_labels();
+        let dialog = FormDialog::new("Grant", "", state, &[&["Esc cancel"]]).width_share(84);
 
-        let rows = rows_of(&draw_box(&dialog, 120, 36));
+        let rows = rows_of(&draw_box(&dialog, 32, 20));
 
         assert!(rows.iter().any(|row| row.contains("At most")), "{rows:#?}");
         assert!(!rows.iter().any(|row| row.contains("limit")), "{rows:#?}");
     }
 
     #[test]
-    fn a_box_draws_at_either_extreme_of_label_width() {
-        for width in [0, u16::MAX] {
-            let mut state =
-                FormState::new(vec![Field::text("At most", "5")]).well_label_width(width);
-            state.set_error("At most", Some("Too many".to_string()));
+    fn a_box_draws_with_labels_fitted_at_either_extreme_of_label_length() {
+        for label in [String::new(), "label ".repeat(40)] {
+            let mut state = FormState::new(vec![Field::text(&label, "5")]).fit_well_labels();
+            state.set_error(&label, Some("Too many".to_string()));
             let dialog = FormDialog::new("Grant", "", state, &[&["Esc cancel"]]);
 
             let rows = rows_of(&draw_box(&dialog, 80, 20));
 
             assert!(rows.iter().any(|row| row.contains(" Grant ")), "{rows:#?}");
         }
+    }
+
+    /// The column a row's `needle` starts at.
+    fn column_of(rows: &[String], needle: &str) -> usize {
+        rows.iter()
+            .find_map(|row| row.find(needle).map(|at| row[..at].chars().count()))
+            .unwrap_or_else(|| panic!("no {needle} in {rows:#?}"))
+    }
+
+    #[test]
+    fn fitted_labels_line_the_wells_up_past_the_longest_with_a_gap_that_grows_with_the_box() {
+        let form = || {
+            let state = FormState::new(vec![
+                Field::text("Name", "ann"),
+                Field::text("Longest label", "bea"),
+            ])
+            .fit_well_labels();
+            FormDialog::new("Grant", "", state, &[&["Esc cancel"]]).width_share(84)
+        };
+        let wells = |width: u16, height: u16| {
+            let rows = rows_of(&draw_box(&form(), width, height));
+            let label = column_of(&rows, "Longest label");
+            let ann = column_of(&rows, "ann");
+            assert_eq!(column_of(&rows, "bea"), ann, "{rows:#?}");
+            ann - label
+        };
+        let reference = wells(120, 36);
+        assert_eq!(reference, 13 + (80 - 13) / 8 + 1);
+        assert!(wells(80, 24) > 13 + usize::from(WELL_LABEL_GAP));
+        assert!(wells(80, 24) < reference);
+        assert!(wells(160, 48) > reference);
+    }
+
+    #[test]
+    fn a_box_sized_by_share_keeps_its_share_of_the_screen_within_the_room() {
+        let box_width = |dialog: &FormDialog, width: u16, height: u16| {
+            boxed(draw_box(dialog, width, height).backend().buffer(), "Grant").width
+        };
+        let shared = warned_box(true);
+        assert_eq!(box_width(&shared, 120, 36), 84);
+        assert_eq!(box_width(&shared, 160, 48), 112);
+        assert_eq!(box_width(&shared, 80, 24), 76);
+        let plain = FormDialog::new(
+            "Grant",
+            "",
+            FormState::new(vec![Field::text("At most", "")]),
+            &[&["Esc cancel"]],
+        );
+        assert_eq!(box_width(&plain, 160, 48), FORM_WIDTH);
     }
 
     #[test]
@@ -3033,6 +3144,14 @@ mod tests {
     }
 
     #[test]
+    fn a_box_asked_above_centre_with_no_row_to_spare_stays_in_the_room() {
+        let dialog = warned_box(true).above_centre();
+        let terminal = draw_box(&dialog, 120, 10);
+        let area = boxed(terminal.backend().buffer(), "Grant");
+        assert_eq!((area.y, area.height), (1, 8));
+    }
+
+    #[test]
     fn an_indented_note_in_a_box_starts_further_in_and_wraps_narrower() {
         let theme = crate::tui::tests::grid::dark_truecolor_theme();
         let text = (1..=20)
@@ -3044,7 +3163,7 @@ mod tests {
                 Field::text("At most", ""),
                 Field::note(&text).indent(indent),
             ]);
-            let dialog = FormDialog::new("Grant", "", state, &[&["Esc cancel"]]).width(84);
+            let dialog = FormDialog::new("Grant", "", state, &[&["Esc cancel"]]).width_share(84);
             let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
             terminal
                 .draw(|frame| {
