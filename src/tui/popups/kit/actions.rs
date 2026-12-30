@@ -18,7 +18,8 @@ const KEY_COLUMNS: u16 = 8;
 const BOX_PAD: u16 = 2;
 /// Blanks between a boxed row's key, label and command.
 const BOX_GAP: u16 = 2;
-/// The rule a boxed list draws above its dangerous actions.
+/// The rule a boxed list draws above its dangerous actions and between its
+/// groups.
 const DANGER_RULE: &str = "┄"; // debris-exempt: the glyph is drawn
 /// The mark before a boxed list's highlighted action.
 const HIGHLIGHT_MARK: &str = "▸"; // debris-exempt: the glyph is drawn
@@ -52,6 +53,9 @@ pub(crate) struct Action {
     /// command and the action does not fire.
     pub(crate) disabled: Option<String>,
     pub(crate) danger: bool,
+    /// Whether the action starts a group a boxed list sets apart with a
+    /// dashed rule above it.
+    pub(crate) rule_above: bool,
 }
 
 impl Action {
@@ -62,6 +66,7 @@ impl Action {
             command: None,
             disabled: None,
             danger: false,
+            rule_above: false,
         }
     }
 
@@ -196,7 +201,7 @@ impl ActionList {
     pub(crate) fn boxed_area(&self, within: Rect) -> Rect {
         let rows = match self.actions.len() {
             0 => 0,
-            actions => actions + usize::from(self.danger_rule_at().is_some()) + 2,
+            actions => actions + self.rules() + 2,
         };
         let width = u16::try_from(u32::from(within.width) * 7 / 8).unwrap_or(within.width);
         let height = u16::try_from(rows).unwrap_or(u16::MAX).min(within.height);
@@ -215,6 +220,18 @@ impl ActionList {
             .iter()
             .position(|action| action.danger)
             .filter(|&at| at > 0)
+    }
+
+    /// Whether a boxed list draws a dashed rule above the action at `at`:
+    /// the first dangerous one or one starting a group, past the first row.
+    fn rule_above(&self, at: usize) -> bool {
+        at > 0 && (self.danger_rule_at() == Some(at) || self.actions[at].rule_above)
+    }
+
+    fn rules(&self) -> usize {
+        (0..self.actions.len())
+            .filter(|&at| self.rule_above(at))
+            .count()
     }
 }
 
@@ -290,7 +307,7 @@ fn boxed_styles(action: &Action, highlighted: bool, theme: &Theme) -> (Style, St
 
 /// The list as a box titled `title`, each command or disabled reason at
 /// the right of its action's row, a dashed rule above the dangerous ones
-/// and the highlighted action marked.
+/// and above each group, and the highlighted action marked.
 pub(crate) struct BoxedActionsView<'a> {
     pub(crate) actions: &'a ActionList,
     pub(crate) title: &'a str,
@@ -330,10 +347,9 @@ impl Widget for BoxedActionsView<'_> {
         let label_x = key_x + key_columns + BOX_GAP;
         let right = inner.right().saturating_sub(1);
         let room = right.saturating_sub(label_x);
-        let rule_at = list.danger_rule_at();
         let mut y = inner.y;
         for (at, action) in list.actions.iter().enumerate() {
-            if rule_at == Some(at) && y < inner.bottom() {
+            if list.rule_above(at) && y < inner.bottom() {
                 let width = usize::from(inner.width.saturating_sub(2));
                 buf.set_stringn(
                     inner.x + 1,
@@ -560,6 +576,43 @@ mod tests {
             "{lines:#?}"
         );
         assert_eq!(actions.fire(PopupKey::Act('a')), None);
+    }
+
+    #[test]
+    fn a_boxed_list_sets_each_group_apart_with_a_rule_and_counts_it_in_its_height() {
+        let mut actions = boxed();
+        actions.actions.insert(
+            2,
+            Action {
+                rule_above: true,
+                ..Action::new("g", "grouped")
+            },
+        );
+        actions.actions[0].rule_above = true;
+        let within = Rect::new(0, 0, 48, 12);
+        let area = actions.boxed_area(within);
+        assert_eq!(area.height, 8);
+        let mut buf = Buffer::empty(within);
+        BoxedActionsView {
+            actions: &actions,
+            title: "filesystem: actions",
+            theme: &Theme::fallback(true),
+        }
+        .render(area, &mut buf);
+        let rule = format!("│ {} │", DANGER_RULE.repeat(usize::from(area.width) - 4));
+        let lines: Vec<String> = (area.y..area.bottom())
+            .map(|y| {
+                (area.x..area.right())
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect()
+            })
+            .collect();
+        assert!(lines[1].starts_with("│▸ d  disable  "), "{lines:#?}");
+        assert!(lines[2].starts_with("│  a  sign in  "), "{lines:#?}");
+        assert_eq!(lines[3], rule, "{lines:#?}");
+        assert!(lines[4].starts_with("│  g  grouped"), "{lines:#?}");
+        assert_eq!(lines[5], rule, "{lines:#?}");
+        assert!(lines[6].starts_with("│  D  remove  "), "{lines:#?}");
     }
 
     #[test]

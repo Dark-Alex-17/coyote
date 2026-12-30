@@ -438,7 +438,10 @@ impl State {
                     .iter()
                     .filter(|spec| menu.is_none_or(|menu| (menu.shown)(&target, spec, cx)))
                     .filter(|spec| !shadowed(specs, spec, &target, cx))
-                    .map(|spec| spec.to_action(&target, cx))
+                    .map(|spec| Action {
+                        rule_above: menu.is_some_and(|menu| (menu.rule_above)(spec)),
+                        ..spec.to_action(&target, cx)
+                    })
                     .collect()
             }
             None => Vec::new(),
@@ -857,6 +860,12 @@ impl State {
     /// of job a mesh action runs, else its command line, asked about first
     /// when it cannot be undone and its core does not ask itself.
     fn run(&mut self, spec: &'static ActionSpec, cx: &PopupCx) -> PopupOutcome {
+        // The grant form is built from the core's question, read with the
+        // app, which a `Target` does not carry.
+        if spec.verb == Some(crate::repl::mesh::Verb::SteeringGrant) {
+            self.open_steer_grant(cx);
+            return PopupOutcome::None;
+        }
         let key = self.selected_key();
         let Some(data) = &self.view else {
             return PopupOutcome::None;
