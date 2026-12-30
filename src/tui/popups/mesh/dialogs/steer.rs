@@ -191,7 +191,7 @@ fn bound(text: &str) -> Result<Option<u32>, String> {
     }
     text.parse()
         .map(Some)
-        .map_err(|_| format!("'{text}' is not a whole number; 0 is no limit."))
+        .map_err(|_| format!("'{text}' is not a whole number from 0 up; 0 is no limit."))
 }
 
 fn hidden(form: &FormDialog, field: &str) -> Option<String> {
@@ -587,6 +587,14 @@ mod tests {
             assert!(bound(refused).is_err(), "{refused}");
         }
         assert!(!bound("abc").unwrap_err().contains('\n'));
+        for refused in ["-1", "99999999999"] {
+            assert_eq!(
+                bound(refused),
+                Err(format!(
+                    "'{refused}' is not a whole number from 0 up; 0 is no limit."
+                ))
+            );
+        }
     }
 
     #[test]
@@ -768,6 +776,30 @@ mod tests {
             spaced(&lines.join(" "))
         }
 
+        /// The accent note from "Same as" on, its wrapped rows joined.
+        fn accent_shown(screen: &str) -> String {
+            const SIDE: char = '│'; // debris-exempt: the box's drawn border
+            const LEAD: &str = "Same as ";
+            let rows: Vec<Vec<char>> = screen.lines().map(|row| row.chars().collect()).collect();
+            let lead: Vec<char> = LEAD.chars().collect();
+            let Some((first, column)) = rows.iter().enumerate().find_map(|(at, row)| {
+                let column = row.windows(lead.len()).position(|run| run == lead)?;
+                Some((at, column))
+            }) else {
+                return String::new();
+            };
+            let parts: Vec<String> = rows[first..]
+                .iter()
+                .map(|row| {
+                    let rest: String = row.iter().skip(column).collect();
+                    let inside = &rest[..rest.find(SIDE).unwrap_or(rest.len())];
+                    inside.trim().to_string()
+                })
+                .take_while(|part| !part.is_empty() && !part.contains('─')) // debris-exempt: the box's drawn border
+                .collect();
+            spaced(&parts.join(" "))
+        }
+
         fn type_into(harness: &mut Harness, text: &str) {
             for c in text.chars() {
                 press(harness, KeyCode::Char(c));
@@ -856,10 +888,9 @@ mod tests {
             assert!(warning_shown(&screen).contains("3 per hour"), "{screen}");
             assert_eq!(warning_shown(&screen), node.warning(Some(3)));
             // "Bea" is all hex digits, which the REPL reads as an ID prefix, so
-            // the line names her by her whole hash; the box cuts the bound off.
-            let shown = grant_line(bea_id().as_str(), None);
-            assert!(screen.contains(&format!("Same as {shown}")), "{screen}");
+            // the line names her by her whole hash.
             let line = grant_line(bea_id().as_str(), Some(3));
+            assert_eq!(accent_shown(&screen), format!("Same as {line}"), "{screen}");
             let outcome = state_of(&mut harness).on_key(text_key('c'), &CX);
             assert!(matches!(outcome, PopupOutcome::ToComposer(sent) if sent == line));
 

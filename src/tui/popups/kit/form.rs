@@ -430,6 +430,18 @@ fn wrapped(text: &str, width: usize) -> Vec<String> {
         .collect()
 }
 
+/// `text` in rows `width` wide, broken only at spaces so a flag such as
+/// `--max-per-hour` stays whole; a word wider than a row is still split.
+fn command_rows(text: &str, width: usize) -> Vec<String> {
+    let options = textwrap::Options::new(width.max(1))
+        .word_separator(textwrap::WordSeparator::AsciiSpace)
+        .word_splitter(textwrap::WordSplitter::NoHyphenation);
+    textwrap::wrap(text, &options)
+        .into_iter()
+        .map(|line| line.into_owned())
+        .collect()
+}
+
 /// A row of a several-line field's text as a box shows it: the line it is
 /// part of and the characters of that line it holds, `start..end`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1315,6 +1327,14 @@ impl FormView<'_> {
                 let room = usize::from(line.right().saturating_sub(x));
                 buf.set_stringn(x, line.y, cut(text, room), room, self.theme.your_turn);
             }
+            WellRow::AccentMore { indent, text } => {
+                let x = line
+                    .x
+                    .saturating_add(u16::try_from(*indent).unwrap_or(u16::MAX))
+                    .min(line.right());
+                let room = usize::from(line.right() - x);
+                buf.set_stringn(x, line.y, cut(text, room), room, self.theme.your_turn);
+            }
             WellRow::Label(field) => self.draw_lines_label(*field, line, buf),
             WellRow::Value(field) => self.draw_well_value(*field, line, buf),
             WellRow::Line { field, row: at } => self.draw_well_line(*field, *at, line, buf),
@@ -1561,7 +1581,8 @@ impl FormDialog {
     }
 
     /// Ends the box with a dashed rule over `lead` faded and `text` in the
-    /// accent, such as the command line the form stands for.
+    /// accent, such as the command line the form stands for. Text too long
+    /// for its row wraps onto rows indented under its start.
     pub(crate) fn set_accent_note(&mut self, lead: impl Into<String>, text: impl Into<String>) {
         self.accent_note = Some((lead.into(), text.into()));
     }
@@ -1597,11 +1618,15 @@ impl FormDialog {
             rows.insert(rows.len() - notes, WellRow::Rule);
         }
         if let Some((lead, text)) = &self.accent_note {
+            let indent = lead.width();
+            let mut lines =
+                command_rows(text, usize::from(width).saturating_sub(indent)).into_iter();
             rows.push(WellRow::Rule);
             rows.push(WellRow::Accent {
                 lead: lead.clone(),
-                text: text.clone(),
+                text: lines.next().unwrap_or_default(),
             });
+            rows.extend(lines.map(|text| WellRow::AccentMore { indent, text }));
         }
         rows
     }
@@ -1619,7 +1644,13 @@ enum WellRow {
     Accent {
         /// Words that introduce the note, such as "Same as ".
         lead: String,
-        /// What the note stands for, cut to the row.
+        /// The first row of what the note stands for.
+        text: String,
+    },
+    /// A further row of the accent note's text, `indent` columns in so it
+    /// lines up under the first.
+    AccentMore {
+        indent: usize,
         text: String,
     },
     /// A field's label, and its value in a well beside it.
@@ -2888,6 +2919,38 @@ mod tests {
         assert_eq!(buf[(20, y(foot + 1))].fg, theme.faded.fg.unwrap());
         assert_eq!(buf[(28, y(foot + 1))].fg, theme.your_turn.fg.unwrap());
         assert!(rows[foot + 2].contains(BOTTOM_LEFT), "{rows:#?}");
+    }
+
+    #[test]
+    fn an_accent_note_too_long_for_its_row_wraps_under_its_start() {
+        const SIDE: char = '│'; // debris-exempt: the box's drawn border
+        const BOTTOM_LEFT: char = '└'; // debris-exempt: the box's drawn corner
+        let mut dialog = warned_box(true);
+        let words = (0..20).map(|n| format!("word{n}")).collect::<Vec<_>>();
+        let text = format!(".grant {}", words.join(" "));
+        dialog.set_accent_note("Same as ", text.clone());
+
+        let terminal = draw_box(&dialog, 120, 36);
+        let rows = rows_of(&terminal);
+
+        let first = rows
+            .iter()
+            .position(|row| row.contains("Same as .grant"))
+            .unwrap_or_else(|| panic!("{rows:#?}"));
+        let start = rows[first].chars().position(|c| c == '.').unwrap();
+        let more = rows[first + 1].chars().collect::<Vec<_>>();
+        assert!(more[start - 1] == ' ' && more[start] != ' ', "{rows:#?}");
+        let tail = |at: usize| {
+            let cells = rows[at].chars().skip(start).collect::<String>();
+            cells.trim_end_matches([' ', SIDE]).to_string()
+        };
+        let joined = format!("{} {}", tail(first), tail(first + 1));
+        assert_eq!(joined, text, "{rows:#?}");
+        let y = u16::try_from(first + 1).unwrap();
+        let x = u16::try_from(start).unwrap();
+        let buf = terminal.backend().buffer();
+        assert_eq!(buf[(x, y)].fg, Theme::fallback(false).your_turn.fg.unwrap());
+        assert!(rows[first + 2].contains(BOTTOM_LEFT), "{rows:#?}");
     }
 
     #[test]
