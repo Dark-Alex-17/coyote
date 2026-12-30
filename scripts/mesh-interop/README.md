@@ -33,7 +33,7 @@ spec.
 
 ### Verification record
 
-Last verified 2026-12-30, with the Rust side at
+Last verified 2026-12-13 (row 1 refreshed 2026-12-30), with the Rust side at
 [`coyote-rns-transport`](https://github.com/Dark-Alex-17/coyote-rns-transport) `0.19.1`
 (Coyote's fork of `reticulum-rs-transport`), `lxmf-wire` `0.14.0` and `reticulum-rs-core`
 `0.14.0`, and the Python side at RNS `1.6.2` / LXMF `1.3.2` (the two commits pinned above):
@@ -43,6 +43,15 @@ Last verified 2026-12-30, with the Rust side at
 | `COYOTE_MESH_INTEROP=1 cargo test --all mesh::conformance -- --include-ignored` (vectors + interop) | 97 passed, 0 ignored |
 | `cargo test --all mesh::fuzz` | 20 passed |
 | `cargo test --all --no-fail-fast` | 12800 passed, 0 failed, 34 ignored in the unit binary; 1559 passed, 0 failed, 1 ignored across the integration binaries |
+
+The conformance slice counted 89 on 2026-12-13 and 86 since: TASK-1158 (c0cb8737e) removed
+`a_listing_does_not_ask_rnsd_when_another_interface_bypasses_it` and
+`two_sessions_of_one_user_dialing_a_transport_relay_directly_over_tcp`, TASK-1161
+(e90fc80c6) removed `a_rejoined_node_gets_back_the_paths_rnsd_holds_without_a_listing` and
+`a_second_listing_inside_the_refresh_gap_does_not_ask_rnsd_again`, and TASK-1720
+(06e4fd53e) added
+`a_reference_proposal_is_escalated_and_the_model_s_answer_reaches_it_as_answered`. Row 1's
+97 is those 86 plus the 11 netns rows.
 
 Rows 2 and 3 also run on all three legs of the CI matrix, and row 1 runs only in the Linux
 `Mesh Interop` job; none of those runs is part of this record.
