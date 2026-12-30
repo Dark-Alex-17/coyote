@@ -34,7 +34,9 @@ pub(crate) use crate::mesh::notify::command_error_text;
 #[cfg(test)]
 pub(crate) use crate::mesh::say_progress;
 #[cfg(all(test, unix))]
-pub(crate) use crate::mesh::test_support::{TempDir, snapshot_fixture, started_runtime};
+pub(crate) use crate::mesh::test_support::{
+    Announced, PeerSighting, TempDir, announced, snapshot_fixture, started_runtime,
+};
 use rns_transport::hash::AddressHash;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;

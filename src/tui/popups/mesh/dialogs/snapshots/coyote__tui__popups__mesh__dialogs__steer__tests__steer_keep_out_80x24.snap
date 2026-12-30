@@ -1,0 +1,28 @@
+---
+source: src/tui/popups/mesh/dialogs/steer.rs
+expression: screen
+---
+"> make the parser tests deterministic                                           "
+"  ┌ Keep review (Maki) out of steering ──────────────────────────────────────┐  "
+"I │ Maki may steer you. Proposals from review will come to you as ordinary   │  "
+"  │ questions, never to your model.                                          │  "
+"P │                                                                          │  "
+"• │▸ ●  every session of yours                                               │  "
+"• │     now and after a restart; kept if Maki's grant is taken back          │  "
+"  │  ○  this session only (parser-fix)                                       │  "
+"  │     saved with this session; your other sessions still take review's     │  "
+"  │     steers                                                               │  "
+"R │ ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄ │  "
+"  │ Same as .mesh steering exclude session 5be0e913                          │  "
+"  └ ↑↓ choose  Enter keep out  c command to composer  Esc cancel ────────────┘  "
+" │   ▾ Bea c41d77a0                                                 1 session │ "
+" └ Tab next tab  Enter card  Space actions  Esc close ────────────────────────┘ "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"Alt+M = close mesh  ? = keys  Alt+A = notifications                             "
+"───────────────────────────────────────────────────────────────────── your turn "
+" Type a prompt or a .command; Enter sends                                       "
+"                                                                                "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"openai:test-model . no session . agents 0 . jobs 0                              "

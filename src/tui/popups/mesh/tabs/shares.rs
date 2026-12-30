@@ -802,6 +802,7 @@ mod tests {
         state.set_data(super::super::super::Data {
             view: Box::new(fixtures::view()),
             read_at: fixtures::now(),
+            app: None,
         });
         let held = &state.view.as_ref().unwrap().view.share_matches;
         assert!(held.contains_key(PARSER));
@@ -818,6 +819,7 @@ mod tests {
         state.set_data(super::super::super::Data {
             view: Box::new(fixtures::view()),
             read_at: fixtures::now(),
+            app: None,
         });
         let held = &state.view.as_ref().unwrap().view.share_matches;
         assert!(held.contains_key(PARSER));

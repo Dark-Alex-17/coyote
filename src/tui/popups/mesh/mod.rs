@@ -41,7 +41,7 @@ use super::kit::list::{Column, StyledRow};
 use super::kit::tabs::{Tabs, tab_strip};
 use super::run::{PopupJob, core_job, result_banner};
 use super::{OpenOpts, PopupCx, PopupFocus, PopupKey, PopupOutcome, RunResult};
-use crate::config::RequestContext;
+use crate::config::{AppState, RequestContext};
 use crate::prompt::{PromptAnswer, PromptRequest};
 use crate::repl::mesh::{ShareMatches, share_matches};
 use crate::tui::fold::{fold, toggle, unfold};
@@ -58,6 +58,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::fmt;
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::SystemTime;
@@ -110,11 +111,23 @@ const LIST_COLUMNS: u16 = 55;
 const BORDER: [&str; 6] = ["─", "│", "┌", "┐", "└", "┘"]; // debris-exempt: drawn glyphs
 const CANCEL: &str = "Cancel";
 
-#[derive(Debug)]
 pub(crate) struct Data {
     view: Box<MeshView>,
     /// When the view was read: what its rows' ages count back from.
     read_at: SystemTime,
+    /// The app the view was read from, which a dialog asks a core's
+    /// confirmation of as it opens and as its form changes; `None` in the
+    /// tests that draw a made-up view.
+    app: Option<Arc<AppState>>,
+}
+
+impl fmt::Debug for Data {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Data")
+            .field("view", &self.view)
+            .field("read_at", &self.read_at)
+            .finish_non_exhaustive()
+    }
 }
 
 #[cfg(test)]
@@ -123,6 +136,7 @@ impl Default for Data {
         Self {
             view: Box::default(),
             read_at: SystemTime::UNIX_EPOCH,
+            app: None,
         }
     }
 }
@@ -149,6 +163,7 @@ pub(crate) async fn load(ctx: &RequestContext) -> anyhow::Result<Data> {
     Ok(Data {
         view: Box::new(view::load(&ctx.app).await?),
         read_at: SystemTime::now(),
+        app: Some(Arc::clone(&ctx.app)),
     })
 }
 
@@ -887,6 +902,7 @@ impl State {
     /// note of fires the dialog's action of that key; `c` asks the dialog
     /// for the highlighted option's command line, unless a core asked it.
     fn modal_key(&mut self, key: PopupKey, cx: &PopupCx) -> PopupOutcome {
+        let app = self.view.as_ref().and_then(|data| data.app.clone());
         let Some(open) = self.modal.as_mut() else {
             return PopupOutcome::None;
         };
@@ -912,14 +928,24 @@ impl State {
                 Some(TypedAnswer::Dismissed) => Answer::Dismissed,
                 None => return PopupOutcome::None,
             },
-            Body::Form(form) => match form.state.on_key(key) {
-                FormEvent::Submit if form.state.submit() => Answer::Submitted(taken(form)),
-                FormEvent::Picked => Answer::Picked(taken(form)),
-                FormEvent::Unused if key == PopupKey::Esc => Answer::Dismissed,
-                FormEvent::Submit | FormEvent::Taken | FormEvent::Unused => {
-                    return PopupOutcome::None;
+            Body::Form(form) => {
+                let edits = kind.form_edits();
+                if let Some(outcome) = edits.and_then(|edits| (edits.key)(form, key)) {
+                    return outcome;
                 }
-            },
+                match form.state.on_key(key) {
+                    FormEvent::Submit if form.state.submit() => Answer::Submitted(taken(form)),
+                    FormEvent::Picked => Answer::Picked(taken(form)),
+                    FormEvent::Unused if key == PopupKey::Esc => Answer::Dismissed,
+                    FormEvent::Taken => {
+                        if let (Some(edits), Some(app)) = (edits, &app) {
+                            (edits.changed)(form, app);
+                        }
+                        return PopupOutcome::None;
+                    }
+                    FormEvent::Submit | FormEvent::Unused => return PopupOutcome::None,
+                }
+            }
         };
         let Some(open) = self.modal.take() else {
             return PopupOutcome::None;

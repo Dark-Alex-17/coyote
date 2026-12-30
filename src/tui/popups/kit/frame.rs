@@ -20,6 +20,19 @@ pub(crate) type HintLadder<'a> = &'a [&'a [&'static str]];
 const DIVIDER: &str = "│";
 /// The corners and a blank inside each of them.
 const HINT_CHROME: usize = 4;
+/// The screen width a dialog's share of the screen is measured against.
+const REFERENCE_COLUMNS: u16 = 120;
+/// The narrowest a dialog sized by its share is drawn, so a small screen
+/// still gives its lines room; the area it is drawn in caps it.
+const SHARE_FLOOR: u16 = 78;
+
+/// The width of a dialog `reference` columns wide on a 120-column screen,
+/// taken in the same share of a screen `columns` wide and no narrower than
+/// 78 columns. The caller caps it at the room it draws in.
+pub(crate) fn share_width(reference: u16, columns: u16) -> u16 {
+    let share = u32::from(reference) * u32::from(columns) / u32::from(REFERENCE_COLUMNS);
+    u16::try_from(share).unwrap_or(u16::MAX).max(SHARE_FLOOR)
+}
 
 /// The bottom border's hint for a box `width` columns wide: the first
 /// row of `ladder` that fits whole, else the leading entries of the last
@@ -517,6 +530,16 @@ mod tests {
         assert_eq!(text(60), " ↑↓ move  Enter open  ? keys  Esc close "); // debris-exempt: the arrows are the keys
         assert_eq!(text(30), " ↑↓ move  Enter open "); // debris-exempt: the arrows are the keys
         assert_eq!(text(4), "");
+    }
+
+    #[test]
+    fn a_dialog_takes_its_share_of_the_screen_but_no_less_than_the_floor() {
+        assert_eq!(share_width(84, 120), 84);
+        assert_eq!(share_width(84, 160), 112);
+        assert_eq!(share_width(80, 240), 160);
+        assert_eq!(share_width(84, 100), SHARE_FLOOR);
+        assert_eq!(share_width(84, 80), SHARE_FLOOR);
+        assert_eq!(share_width(240, u16::MAX), u16::MAX);
     }
 
     /// With colour the selected row is painted in the selection colour

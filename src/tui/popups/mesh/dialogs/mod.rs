@@ -4,13 +4,15 @@ pub(super) mod answer;
 pub(super) mod compose;
 pub(super) mod confirm;
 pub(super) mod grant;
+pub(super) mod steer;
 
 use super::DIALOG_HINTS;
 use super::actions::{ActionSpec, Target};
 use super::tree::RowKey;
-use crate::tui::popups::PopupOutcome;
+use crate::config::AppState;
 use crate::tui::popups::kit::dialog::{Dialog, DialogOption, TypedConfirm};
 use crate::tui::popups::kit::form::FormDialog;
+use crate::tui::popups::{PopupKey, PopupOutcome};
 
 /// A dialog open over the tab, which takes the keys until it closes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,6 +24,10 @@ pub(super) enum Modal {
     Confirm,
     /// How to answer a session's request for files.
     Grant,
+    /// Letting every session of a person steer the working model.
+    SteerGrant,
+    /// Keeping one session out of steering.
+    KeepOut,
 }
 
 impl Modal {
@@ -32,6 +38,8 @@ impl Modal {
             Modal::Untrusted => "Not trusted",
             Modal::Confirm => "Run this?",
             Modal::Grant => "Grant files",
+            Modal::SteerGrant => "Grant steering",
+            Modal::KeepOut => "Keep out of steering",
         }
     }
 
@@ -42,6 +50,22 @@ impl Modal {
             Modal::Untrusted => &compose::UNTRUSTED,
             Modal::Confirm => &confirm::SPEC,
             Modal::Grant => &grant::SPEC,
+            Modal::SteerGrant => &steer::GRANT,
+            Modal::KeepOut => &steer::KEEP_OUT,
+        }
+    }
+
+    /// What the dialog's form does beyond taking the keys typed into it;
+    /// `None` for a dialog whose form only takes them.
+    pub(super) fn form_edits(self) -> Option<&'static FormEdits> {
+        match self {
+            Modal::SteerGrant => Some(&steer::GRANT_EDITS),
+            Modal::Answer
+            | Modal::Compose
+            | Modal::Untrusted
+            | Modal::Confirm
+            | Modal::Grant
+            | Modal::KeepOut => None,
         }
     }
 }
@@ -53,6 +77,17 @@ pub(super) struct DialogSpec {
     /// outcome held for a yes stands for, given the dialog set aside under
     /// this one, if any.
     pub(super) on_answer: fn(Answer, &Target<'_>, Option<Box<OpenModal>>) -> Next,
+}
+
+/// The keys a dialog's form leaves to the dialog and what the dialog
+/// redraws as the form changes.
+pub(super) struct FormEdits {
+    /// The outcome of a key the dialog takes before its form sees it, as a
+    /// letter that names one of its keys; `None` leaves the key to the form.
+    pub(super) key: fn(&FormDialog, PopupKey) -> Option<PopupOutcome>,
+    /// Rebuilds what the form shows from what it holds, after each key it
+    /// takes, given the app the view was read from.
+    pub(super) changed: fn(&mut FormDialog, &AppState),
 }
 
 /// The dialog open over the tab and the outcome confirming it releases.

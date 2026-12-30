@@ -1,6 +1,7 @@
 //! A confirmation asked over a pop-up.
 
-use super::frame::{HintLadder, hint_line};
+use super::form::command_rows;
+use super::frame::{HintLadder, hint_line, share_width};
 use crate::tui::help::MARGIN;
 use crate::tui::new_field;
 use crate::tui::notices::cut;
@@ -17,6 +18,9 @@ use ratatui_textarea::TextArea;
 use unicode_width::UnicodeWidthStr;
 
 const SELECTED_MARK: &str = "▸";
+/// A radio menu's mark on the highlighted option and on each other one.
+const RADIO_ON: &str = "●"; // debris-exempt: the glyph is drawn
+const RADIO_OFF: &str = "○"; // debris-exempt: the glyph is drawn
 const CUT_MARK: &str = "…"; // debris-exempt: the glyph marks a body cut short
 const RULE: &str = "┄"; // debris-exempt: the glyph draws the preview's rules
 const CURSOR: &str = "▏"; // debris-exempt: the glyph is the typed field's cursor
@@ -33,6 +37,8 @@ const CHROME: u16 = 4;
 const DETAIL_INDENT: &str = "    ";
 /// The rows the highlighted option's note takes: a rule and the note.
 const OPTION_NOTE_ROWS: usize = 2;
+/// Where a name set by `Dialog::title_names` goes in the title.
+const TITLE_SLOT: &str = "{}";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DialogOption {
@@ -85,7 +91,16 @@ pub(crate) struct Dialog {
     hints: HintLadder<'static>,
     /// Boxed so a plain dialog stays small.
     menu: Option<Box<Menu>>,
-    width: Option<u16>,
+    width: Option<Width>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Width {
+    /// At most this many columns.
+    Columns(u16),
+    /// The columns the box takes on a 120-column screen, kept as its share
+    /// of any other.
+    Share(u16),
 }
 
 /// What a dialog drawn as a menu shows beyond its options.
@@ -102,6 +117,19 @@ struct Menu {
     option_notes: Vec<Option<(String, String)>>,
     /// Framed as any other dialog even with a dangerous option.
     plain_frame: bool,
+    /// The options marked as radio buttons, the highlighted one filled,
+    /// rather than numbered.
+    radio: bool,
+    /// Details and option notes too long for a row carried onto further
+    /// rows, broken at spaces so a hyphenated name stays whole, rather than
+    /// cut short.
+    wrap_details: bool,
+    /// Words of the body drawn in bold where they first stand as whole
+    /// words.
+    bold_span: Option<String>,
+    /// The names filling the title's `{}` slots in turn, shortened to the
+    /// width the box is drawn at.
+    title_names: Vec<String>,
 }
 
 impl Dialog {
@@ -194,6 +222,21 @@ impl Dialog {
         self
     }
 
+    /// The menu's options marked as radio buttons, the highlighted one
+    /// filled, in place of their numbers; their digits still choose them.
+    pub(crate) fn radio(mut self) -> Self {
+        self.drawn_as_menu().radio = true;
+        self
+    }
+
+    /// The menu's details and option notes wrapped onto further rows where
+    /// a row cannot hold them; the note's rows are those of the tallest
+    /// note, so the box keeps its height as the highlight moves.
+    pub(crate) fn wrap_details(mut self) -> Self {
+        self.drawn_as_menu().wrap_details = true;
+        self
+    }
+
     fn drawn_as_menu(&mut self) -> &mut Menu {
         let options = self.options.len();
         debug_assert!(options <= 9, "a menu's options are keyed by one digit each");
@@ -204,13 +247,39 @@ impl Dialog {
                 asides: vec![None; options],
                 option_notes: vec![None; options],
                 plain_frame: false,
+                radio: false,
+                wrap_details: false,
+                bold_span: None,
+                title_names: Vec::new(),
             })
         })
     }
 
     /// At most `width` columns wide, for a dialog whose lines are longer.
     pub(crate) fn width(mut self, width: u16) -> Self {
-        self.width = Some(width);
+        self.width = Some(Width::Columns(width));
+        self
+    }
+
+    /// As wide as `reference` columns are of a 120-column screen, in the
+    /// same share of the screen it is drawn over.
+    pub(crate) fn width_share(mut self, reference: u16) -> Self {
+        self.width = Some(Width::Share(reference));
+        self
+    }
+
+    /// Draws `span` in bold where it first stands as whole words in the
+    /// body, such as the name the question is about; only a menu shows it.
+    pub(crate) fn bold_span(mut self, span: impl Into<String>) -> Self {
+        self.drawn_as_menu().bold_span = Some(span.into());
+        self
+    }
+
+    /// Fills each `{}` in the title with the next of `names` once the box's
+    /// width is known, shortening the names only where the whole title
+    /// cannot fit and never the title's own words; only a menu fills them.
+    pub(crate) fn title_names(mut self, names: Vec<String>) -> Self {
+        self.drawn_as_menu().title_names = names;
         self
     }
 
@@ -252,12 +321,6 @@ impl Dialog {
         Some((lead, text))
     }
 
-    fn has_option_notes(&self) -> bool {
-        self.menu
-            .as_ref()
-            .is_some_and(|menu| menu.option_notes.iter().any(Option::is_some))
-    }
-
     /// The body and any preview section `width` columns wide, then a row
     /// per option, at most `height` rows of them. The body is cut before
     /// the section and the section before any option, and options that do
@@ -296,7 +359,17 @@ impl Dialog {
             note.push(Row::Text(String::new()));
             note.extend(wrapped(&menu.note, width).into_iter().map(Row::Note));
         }
-        let with_details = self.options.len() + menu.details.iter().flatten().count();
+        let detail_width = usize::from(width).saturating_sub(DETAIL_INDENT.len());
+        let detail_rows: Vec<Vec<String>> = menu
+            .details
+            .iter()
+            .map(|detail| match detail {
+                Some(detail) if menu.wrap_details => command_rows(detail, detail_width),
+                Some(detail) => vec![detail.clone()],
+                None => Vec::new(),
+            })
+            .collect();
+        let with_details = self.options.len() + detail_rows.iter().map(Vec::len).sum::<usize>();
         let details = with_details <= height;
         if with_details + note.len() > height {
             note.clear();
@@ -306,14 +379,18 @@ impl Dialog {
         for (index, (option, detail)) in self
             .options
             .iter()
-            .zip(&menu.details)
+            .zip(&detail_rows)
             .enumerate()
             .skip(window_start(self.selected, options))
             .take(options)
         {
             tail.push(Row::Option(option, index == self.selected));
-            if let Some(detail) = detail.as_ref().filter(|_| details) {
-                tail.push(Row::Note(format!("{DETAIL_INDENT}{detail}")));
+            if details {
+                tail.extend(
+                    detail
+                        .iter()
+                        .map(|piece| Row::Note(format!("{DETAIL_INDENT}{piece}"))),
+                );
             }
         }
         tail.extend(note);
@@ -499,7 +576,8 @@ impl Widget for DialogView<'_> {
     fn render(self, upper: Rect, buf: &mut Buffer) {
         let dialog = self.dialog;
         let width = match (dialog.width, &dialog.preview) {
-            (Some(width), _) => width,
+            (Some(Width::Share(reference)), _) => share_width(reference, upper.width),
+            (Some(Width::Columns(width)), _) => width,
             (None, Some(_)) => WIDE_WIDTH,
             (None, None) => WIDTH,
         };
@@ -509,10 +587,17 @@ impl Widget for DialogView<'_> {
             danger: dialog.danger(),
             width,
             menu: dialog.menu.is_some(),
+            radio: dialog.menu.as_ref().is_some_and(|menu| menu.radio),
             options: &dialog.options,
             asides: dialog.menu.as_ref().map_or(&[], |menu| &menu.asides),
-            option_notes: dialog.has_option_notes(),
+            option_notes: dialog.menu.as_ref().map_or(&[], |menu| &menu.option_notes),
+            wrap_notes: dialog.menu.as_ref().is_some_and(|menu| menu.wrap_details),
             option_note: dialog.highlighted_note(),
+            bold_span: dialog
+                .menu
+                .as_ref()
+                .and_then(|menu| menu.bold_span.as_deref()),
+            title_names: dialog.menu.as_ref().map_or(&[], |menu| &menu.title_names),
         };
         render_frame(upper, buf, self.theme, &framing, |width, height| {
             dialog.rows(width, height)
@@ -535,10 +620,14 @@ impl Widget for TypedConfirmView<'_> {
             danger: true,
             width: WIDE_WIDTH,
             menu: false,
+            radio: false,
             options: &[],
             asides: &[],
-            option_notes: false,
+            option_notes: &[],
+            wrap_notes: false,
             option_note: None,
+            bold_span: None,
+            title_names: &[],
         };
         render_frame(upper, buf, self.theme, &framing, |width, height| {
             confirm.rows(width, height)
@@ -553,14 +642,22 @@ struct Framing<'a> {
     width: u16,
     /// No blank rows inside the border, and the options numbered.
     menu: bool,
+    /// The menu's options marked as radio buttons rather than numbered.
+    radio: bool,
     /// The options the rows show, which `asides` follows index for index.
     options: &'a [DialogOption],
     asides: &'a [Option<String>],
-    /// Whether any option has a note, which keeps the note's rows under
-    /// the options whichever is highlighted, so the box keeps its height.
-    option_notes: bool,
+    /// Every option's note: any one keeps the note's rows under the options
+    /// whichever is highlighted, so the box keeps its height.
+    option_notes: &'a [Option<(String, String)>],
+    /// The note wrapped onto as many rows as the tallest note takes.
+    wrap_notes: bool,
     /// Drawn under a rule after the rows when there is room for it.
     option_note: Option<(&'a str, &'a str)>,
+    /// Drawn in bold where it first stands as whole words in a text row.
+    bold_span: Option<&'a str>,
+    /// The names filling the title's `{}` slots.
+    title_names: &'a [String],
 }
 
 impl Framing<'_> {
@@ -592,8 +689,21 @@ fn render_frame<'a>(
     }
     let text_width = width - CHROME;
     let fits = usize::from(room.height - chrome_rows);
-    let noted = framing.option_notes && fits >= framing.options.len() + OPTION_NOTE_ROWS;
-    let note_rows = if noted { OPTION_NOTE_ROWS } else { 0 };
+    let note_lines = |lead: &str, text: &str| {
+        command_rows(text, usize::from(text_width).saturating_sub(lead.width()))
+    };
+    let note_rows = if framing.wrap_notes {
+        let tallest = framing.option_notes.iter().flatten();
+        1 + tallest
+            .map(|(lead, text)| note_lines(lead, text).len())
+            .max()
+            .unwrap_or(0)
+    } else {
+        OPTION_NOTE_ROWS
+    };
+    let noted = framing.option_notes.iter().any(Option::is_some)
+        && fits >= framing.options.len() + note_rows;
+    let note_rows = if noted { note_rows } else { 0 };
     let rows = rows(text_width, fits - note_rows);
     let height = u16::try_from(rows.len() + note_rows).unwrap_or(u16::MAX) + chrome_rows;
     // A menu sits one row above centre, its hint row clear of the area's foot.
@@ -623,7 +733,10 @@ fn render_frame<'a>(
     let block = Block::bordered()
         .border_style(frame_style)
         .title(Span::styled(
-            format!(" {} ", framing.title),
+            format!(
+                " {} ",
+                fit_title(framing.title, framing.title_names, usize::from(text_width))
+            ),
             theme.heading.patch(frame_style),
         ))
         .title_bottom(hint_line(framing.hints, width, theme));
@@ -632,11 +745,22 @@ fn render_frame<'a>(
     let x = area.x + 2;
     let room = usize::from(text_width);
     let mut number = 0;
+    let mut bold = framing.bold_span;
     for (y, row) in (area.y + 1 + inset..area.bottom() - 1).zip(&rows) {
         let line = Rect::new(x, y, text_width, 1);
         match row {
             Row::Text(text) => {
                 buf.set_stringn(x, y, text, room, Style::new());
+                if let Some((at, span)) =
+                    bold.and_then(|span| Some((whole_word(text, span)?, span)))
+                {
+                    bold = None;
+                    let before = text[..at].width();
+                    let from = x.saturating_add(u16::try_from(before).unwrap_or(u16::MAX));
+                    let left = room.saturating_sub(before);
+                    let style = Style::new().add_modifier(Modifier::BOLD);
+                    buf.set_stringn(from, y, span, left, style);
+                }
             }
             Row::Rule => {
                 buf.set_stringn(x, y, RULE.repeat(room), room, theme.separator);
@@ -650,6 +774,7 @@ fn render_frame<'a>(
                 let marks = OptionMarks {
                     number,
                     selected: *selected,
+                    radio: framing.radio,
                     aside: framing.aside(option),
                 };
                 draw_menu_option(buf, inner, option, &marks, theme);
@@ -662,14 +787,65 @@ fn render_frame<'a>(
         }
     }
     if noted {
-        let y = area.bottom() - 1 - inset - u16::try_from(OPTION_NOTE_ROWS).unwrap_or(u16::MAX);
+        let y = area.bottom() - 1 - inset - u16::try_from(note_rows).unwrap_or(u16::MAX);
         buf.set_stringn(x, y, RULE.repeat(room), room, theme.separator);
         if let Some((lead, text)) = framing.option_note {
             let (after, _) = buf.set_stringn(x, y + 1, lead, room, theme.faded);
             let left = usize::from(text_width.saturating_sub(after - x));
-            buf.set_stringn(after, y + 1, cut(text, left), left, theme.your_turn);
+            if framing.wrap_notes {
+                let lines = note_lines(lead, text).into_iter().take(note_rows - 1);
+                for (y, line) in (y + 1..).zip(lines) {
+                    buf.set_stringn(after, y, line, left, theme.your_turn);
+                }
+            } else {
+                buf.set_stringn(after, y + 1, cut(text, left), left, theme.your_turn);
+            }
         }
     }
+}
+
+/// `template` with each `{}` filled by the next of `names`, the names
+/// sharing what `room` leaves after the template's own words: the shortest
+/// takes all it needs from an even share, so only a name longer than what
+/// remains for it is cut.
+fn fit_title(template: &str, names: &[String], room: usize) -> String {
+    if names.is_empty() {
+        return template.to_string();
+    }
+    let words: Vec<&str> = template.split(TITLE_SLOT).collect();
+    let mut left = room.saturating_sub(words.iter().map(|word| word.width()).sum());
+    let mut shortest_first: Vec<usize> = (0..names.len()).collect();
+    shortest_first.sort_by_key(|&at| names[at].width());
+    let mut widths = vec![0; names.len()];
+    for (taken, &at) in shortest_first.iter().enumerate() {
+        let share = left / (names.len() - taken);
+        widths[at] = names[at].width().min(share);
+        left -= widths[at];
+    }
+    let mut title = String::new();
+    for (at, word) in words.iter().enumerate() {
+        if at > 0 {
+            match names.get(at - 1) {
+                Some(name) => title.push_str(&cut(name, widths[at - 1])),
+                None => title.push_str(TITLE_SLOT),
+            }
+        }
+        title.push_str(word);
+    }
+    title
+}
+
+/// Where `span` first stands in `text` as whole words, not inside a
+/// longer word.
+fn whole_word(text: &str, span: &str) -> Option<usize> {
+    if span.is_empty() {
+        return None;
+    }
+    text.match_indices(span).map(|(at, _)| at).find(|&at| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + span.len()..].chars().next();
+        !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
+    })
 }
 
 fn draw_option(buf: &mut Buffer, area: Rect, option: &DialogOption, selected: bool, theme: &Theme) {
@@ -691,12 +867,13 @@ fn draw_option(buf: &mut Buffer, area: Rect, option: &DialogOption, selected: bo
 struct OptionMarks<'a> {
     number: usize,
     selected: bool,
+    radio: bool,
     aside: Option<&'a str>,
 }
 
 /// A menu's option across the whole inside of the frame: the mark in the
-/// blank by the border, then its number and its label, and its aside
-/// against the text's right edge, the label cut short of it.
+/// blank by the border, then its number or radio mark and its label, and
+/// its aside against the text's right edge, the label cut short of it.
 fn draw_menu_option(
     buf: &mut Buffer,
     inner: Rect,
@@ -707,6 +884,7 @@ fn draw_menu_option(
     let &OptionMarks {
         number,
         selected,
+        radio,
         aside,
     } = marks;
     let mut style = if option.danger {
@@ -714,20 +892,24 @@ fn draw_menu_option(
     } else {
         Style::new()
     };
+    let mark_style = if radio {
+        theme.your_turn
+    } else {
+        theme.option_highlight
+    };
     if selected {
         buf.set_style(inner, theme.selection);
-        buf.set_stringn(inner.x, inner.y, SELECTED_MARK, 1, theme.option_highlight);
+        buf.set_stringn(inner.x, inner.y, SELECTED_MARK, 1, mark_style);
         style = style.add_modifier(Modifier::BOLD);
     }
     let room = |x: u16| usize::from(inner.right().saturating_sub(x));
     let number_x = inner.x + 2;
-    buf.set_stringn(
-        number_x,
-        inner.y,
-        number.to_string(),
-        room(number_x),
-        theme.option_highlight,
-    );
+    let mark = match (radio, selected) {
+        (false, _) => number.to_string(),
+        (true, true) => RADIO_ON.to_string(),
+        (true, false) => RADIO_OFF.to_string(),
+    };
+    buf.set_stringn(number_x, inner.y, mark, room(number_x), mark_style);
     let label_x = number_x + 3;
     let text_end = inner.right().saturating_sub(1);
     let aside = aside.map(|aside| {
@@ -1185,6 +1367,34 @@ mod tests {
     }
 
     #[test]
+    fn wrapped_details_and_notes_carry_on_under_themselves_and_keep_the_box_height() {
+        let detail = "a detail far too long for one row of a box this narrow, so it goes on";
+        let note = "/share grant --once --for-everyone-who-asks --until-revoked --quietly";
+        let mut menu = noted_menu()
+            .detail(0, detail)
+            .option_note(0, "Same as ", note)
+            .wrap_details();
+        let theme = dark_truecolor_theme();
+        let buf = drawn_menu(&menu, &theme);
+        let screen = screen_of(&buf);
+        assert!(!screen.contains(CUT_MARK), "{screen}");
+        let (detail_x, detail_y) = found(&buf, "a detail far").unwrap();
+        let (more_x, _) = found(&buf, "so it goes on").unwrap();
+        assert_eq!(more_x, detail_x);
+        assert!(found(&buf, "so it goes on").unwrap().1 > detail_y);
+        let (note_x, note_y) = found(&buf, "/share grant --once").unwrap();
+        let (rest_x, rest_y) = found(&buf, "--until-revoked --quietly").unwrap();
+        assert_eq!((rest_x, rest_y), (note_x, note_y + 1));
+        assert_eq!(buf[(rest_x, rest_y)].fg, theme.your_turn.fg.unwrap());
+        let wrapped_box = box_rows(&buf);
+
+        menu.on_key(PopupKey::Down);
+        let buf = drawn_menu(&menu, &theme);
+        assert!(found(&buf, "/share grant --always").is_some());
+        assert_eq!(box_rows(&buf), wrapped_box);
+    }
+
+    #[test]
     fn a_menu_too_short_for_the_note_keeps_every_option() {
         let menu = noted_menu();
         let area = Rect::new(0, 0, 80, 8);
@@ -1238,6 +1448,123 @@ mod tests {
         assert_ne!(corner(&plain), red);
         let (x, y) = found(&plain, "Drop").unwrap();
         assert_eq!(plain[(x, y)].fg, red);
+    }
+
+    #[test]
+    fn a_dialog_sized_by_share_keeps_its_share_of_the_screen_within_the_room() {
+        let theme = dark_truecolor_theme();
+        let box_width = |dialog: &Dialog, width: u16, height: u16| {
+            let area = Rect::new(0, 0, width, height);
+            let mut buf = Buffer::empty(area);
+            DialogView {
+                dialog,
+                theme: &theme,
+            }
+            .render(area, &mut buf);
+            let (x, y) = found(&buf, "Send it?").unwrap();
+            let right = (x..width).find(|&at| buf[(at, y)].symbol() == "┐").unwrap(); // debris-exempt: the box's drawn corner
+            right + 1 - (x - 2)
+        };
+        let shared = three_way_menu().width_share(80);
+        assert_eq!(box_width(&shared, 120, 36), 80);
+        assert_eq!(box_width(&shared, 160, 48), 106);
+        assert_eq!(box_width(&shared, 80, 24), 76);
+        let fixed = three_way_menu().width(60);
+        assert_eq!(box_width(&fixed, 160, 48), 60);
+        assert_eq!(box_width(&fixed.width_share(80), 160, 48), 106);
+    }
+
+    #[test]
+    fn a_bold_span_is_bold_only_where_it_first_stands_as_whole_words() {
+        let theme = dark_truecolor_theme();
+        let dialog = Dialog::new(
+            "Send it?",
+            vec!["Ann reviews review now and review later.".to_string()],
+            vec![DialogOption {
+                label: "Send".to_string(),
+                danger: false,
+            }],
+            DIALOG_HINTS,
+        )
+        .menu()
+        .bold_span("review");
+        let buf = drawn_menu(&dialog, &theme);
+        let bold = |x: u16, y: u16| buf[(x, y)].modifier.contains(Modifier::BOLD);
+        let (x, y) = found(&buf, "Ann reviews").unwrap();
+        let word = |at: usize| x + u16::try_from(at).unwrap();
+        assert!(!bold(word(4), y), "inside a longer word");
+        assert!((12..18).all(|at| bold(word(at), y)));
+        assert!(!bold(word(18), y));
+        assert!(!bold(word(27), y), "past its first stand");
+        assert!(!bold(x, y));
+    }
+
+    #[test]
+    fn a_bold_span_found_nowhere_leaves_the_body_plain() {
+        assert_eq!(whole_word("reviews and previews", "review"), None);
+        assert_eq!(whole_word("a review", ""), None);
+        assert_eq!(whole_word("(review)", "review"), Some(1));
+    }
+
+    #[test]
+    fn title_names_are_whole_with_room_and_only_the_longer_is_cut_without() {
+        let names = ["a-rather-long-name".to_string(), "Bo".to_string()];
+        let template = "Keep {} ({}) out";
+        assert_eq!(
+            fit_title(template, &names, 40),
+            "Keep a-rather-long-name (Bo) out"
+        );
+        assert_eq!(fit_title(template, &names, 20), "Keep a-rat… (Bo) out"); // debris-exempt: the drawn cut mark
+        assert_eq!(fit_title(template, &names, 16), "Keep a… (Bo) out"); // debris-exempt: the drawn cut mark
+        assert_eq!(fit_title(template, &[], 4), template);
+    }
+
+    #[test]
+    fn a_menu_fills_its_title_names_at_the_width_it_is_drawn() {
+        let theme = dark_truecolor_theme();
+        let dialog = Dialog::new(
+            "Keep {} out",
+            Vec::new(),
+            vec![DialogOption {
+                label: "Keep".to_string(),
+                danger: false,
+            }],
+            DIALOG_HINTS,
+        )
+        .menu()
+        .title_names(vec!["review".to_string()]);
+        let buf = drawn_menu(&dialog, &theme);
+        assert!(found(&buf, " Keep review out ").is_some());
+    }
+
+    #[test]
+    fn a_radio_menu_fills_the_mark_of_the_highlighted_option_only() {
+        let theme = dark_truecolor_theme();
+        let mut menu = three_way_menu().radio();
+        let marks = |menu: &Dialog| {
+            let buf = drawn_menu(menu, &theme);
+            ["Send", "Edit", "Cancel"].map(|label| {
+                let (x, y) = found(&buf, &format!("{label}  ")).unwrap();
+                buf[(x - 3, y)].symbol().to_string()
+            })
+        };
+        assert_eq!(marks(&menu), [RADIO_ON, RADIO_OFF, RADIO_OFF]);
+        menu.on_key(PopupKey::Down);
+        assert_eq!(marks(&menu), [RADIO_OFF, RADIO_ON, RADIO_OFF]);
+        let radios = drawn_menu(&menu, &theme);
+        let (x, y) = found(&radios, "Edit  ").unwrap();
+        assert_eq!(radios[(x - 5, y)].symbol(), SELECTED_MARK);
+        for mark in [x - 5, x - 3] {
+            assert_eq!(radios[(mark, y)].fg, theme.your_turn.fg.unwrap());
+        }
+        assert_eq!(
+            menu.on_key(PopupKey::Act('3')),
+            Some(DialogAnswer::Chose(2))
+        );
+
+        let numbered = drawn_menu(&three_way_menu(), &theme);
+        let (x, y) = found(&numbered, "Edit").unwrap();
+        assert_eq!(numbered[(x - 3, y)].symbol(), "2");
     }
 
     #[test]

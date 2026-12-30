@@ -162,6 +162,7 @@ async fn opening_a_message_from_another_session_clears_only_the_users_mark() {
     state.set_data(Data {
         view: Box::new(load(&node.app).await.unwrap()),
         read_at: fixtures::now(),
+        app: None,
     });
     assert_eq!(marks(&state, &key), (false, true));
     let flags: Vec<(bool, bool)> = (node.app.mesh.peer_inbox().peek().iter())

@@ -405,7 +405,7 @@ fn find_session<'a>(view: &'a MeshView, id: &SessionId) -> Option<(&'a Person, &
 /// it to them alone, as one shell word, else their whole identity hash.
 /// Session names share the namespace, so a clash with one also rules the
 /// name out.
-fn who(view: &MeshView, person: &Person) -> String {
+pub(in crate::tui::popups::mesh) fn who(view: &MeshView, person: &Person) -> String {
     let name = person.name.as_str();
     let one_word = !name.is_empty()
         && !name.starts_with('-')

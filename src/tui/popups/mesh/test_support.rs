@@ -30,6 +30,7 @@ pub(super) fn loaded(view: MeshView) -> State {
     state.set_data(Data {
         view: Box::new(view),
         read_at: fixtures::now(),
+        app: None,
     });
     state.on_context(&CX);
     state
@@ -53,6 +54,7 @@ pub(super) fn open_on(width: u16, height: u16, view: MeshView) -> Harness {
     popup.set_data(PopupData::Mesh(Data {
         view: Box::new(view),
         read_at: fixtures::now(),
+        app: None,
     }));
     harness.draw();
     harness
