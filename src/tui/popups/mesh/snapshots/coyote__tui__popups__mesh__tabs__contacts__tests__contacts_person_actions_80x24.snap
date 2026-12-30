@@ -10,7 +10,7 @@ expression: harness.draw()
 "•│──────│  i  Show what you know about Maki      .mesh people info Maki │─────│ "
 "•│ ▾ ME │  w  What can Maki fet  .mesh files list --effective --peer Ma │     │ "
 " │     ◆│  e  Forget what your envoy re  .mesh envoy memory forget Maki │     │ "
-" │     ●│  S  Let Ma… steer you  .mesh steering grant user Maki --max-p │     │ "
+" │     ●│  S  Let M… steer you…  .mesh steering grant user Maki --max-p │     │ "
 " │ ▾ TRU│ ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄ │     │ "
 "R│▸  ▾ M│  v  Revoke trust for every ses  .mesh access revoke user Maki │sion │ "
 " │      │  b  Block Maki…                  .mesh access block user Maki │  1m │ "
