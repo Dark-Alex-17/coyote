@@ -1,4 +1,7 @@
-use super::service_restart::{RestartRequest, offer_restart, other_config_refusal, quoted_names};
+use super::service_restart::{
+    RestartCheck, RestartRequest, offer_restart, other_config_refusal, quoted_names, restart_check,
+    say_restart,
+};
 use super::*;
 use crate::config::mesh_config::MeshRnsd;
 use crate::config::rns_block::{self, Applied, ManualStep, Setting};
@@ -19,22 +22,24 @@ use log::warn;
 
 const LOOKING_UP: &str = "Looking up public entries...";
 const LIVE_LIST: &str = "Public entries from directory.rns.recipes, fetched just now.";
-const EMPTY_LIST: &str = "No public entry in the list works on this machine. Nothing was changed.";
+pub(crate) const EMPTY_LIST: &str =
+    "No public entry in the list works on this machine. Nothing was changed.";
 
-const CHOOSE_QUESTION: &str = "How do you want to choose?";
-const PICK_FOR_ME: &str = "Pick for me: 2 entries run by different operators";
-const PICK_UP_TO_THREE: &str = "Let me pick 1 to 3";
-const PICK_FROM_ALL: &str = "Let me pick from all, I2P and Yggdrasil entries included";
-const DONE: &str = "Done";
-const MAX_PICKS: usize = 3;
+pub(crate) const CHOOSE_QUESTION: &str = "How do you want to choose?";
+pub(crate) const PICK_FOR_ME: &str = "Pick for me: 2 entries run by different operators";
+pub(crate) const PICK_UP_TO_THREE: &str = "Let me pick 1 to 3";
+pub(crate) const PICK_FROM_ALL: &str = "Let me pick from all, I2P and Yggdrasil entries included";
+pub(crate) const DONE: &str = "Done";
+pub(crate) const MAX_PICKS: usize = 3;
 
-const PRIVACY_NOTICE: &str = "Before you add a public entry:\n  \
+pub(crate) const PRIVACY_NOTICE: &str = "Before you add a public entry:\n  \
      - Everyone on the public network can see this session when it is seen online, its display name included.\n  \
      - Strangers can send this session a request to be trusted. Only sessions you trust get in.\n  \
      - This machine passes other people's traffic along on the public network.\n  \
      - Messages stay end-to-end encrypted.";
 
-const WRITE_QUESTION: &str = "Write this change?";
+pub(crate) const WRITE_QUESTION: &str = "Write this change?";
+const STALE_FIND: &str = "The mesh service config changed while the question was open; nothing was changed. Run `.mesh network find` again.";
 const NOT_SET: &str = "not set";
 
 const WAITS_FOR_RESTART: &str =
@@ -46,28 +51,104 @@ const NO_ANSWER: &str =
 /// restart the mesh service so it loads them.
 pub(super) async fn network_find(ctx: &mut RequestContext, rest: Option<&str>) -> Result<()> {
     let args = parse_args(rest, &["--keep", "--yes"], "network", "find")?;
-    let locator = RnsdLocator::default();
     let rnsd = &ctx.app.config.mesh.rnsd;
-    let probe = ConfigProbe::new(locator.clone(), rnsd);
+    let probe = ConfigProbe::new(RnsdLocator::default(), rnsd);
     let writes = RnsdWrites::new(&paths::config_dir());
-    let deps = FindDeps {
-        list_url: DIRECTORY_URL,
-        platform: Platform::current(),
-        locator,
-        rnsd,
-        tools: &SystemTools,
-        probe: &probe,
-        resolver: &SystemResolver,
-        writes: &writes,
-        start: rand::random::<u32>() as usize,
-    };
     find_with(
         ctx.prompter.as_ref(),
-        deps,
+        system_deps(rnsd, &probe, &writes),
         args.has("--keep"),
         args.has("--yes"),
     )
     .await
+}
+
+/// The public entries `.mesh network find` offers and how to choose among them. Prints the
+/// lookup line while the directory is asked.
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1952: a screen runs it"))]
+pub(crate) async fn network_find_candidates(cx: &CoreCx<'_>) -> Result<Candidates> {
+    let rnsd = &cx.app.config.mesh.rnsd;
+    let probe = ConfigProbe::new(RnsdLocator::default(), rnsd);
+    let writes = RnsdWrites::new(&paths::config_dir());
+    candidates_with(&system_deps(rnsd, &probe, &writes)).await
+}
+
+/// What writing `choice` asks first: the preview of the change and its question, `None`
+/// when the config has every pick already, or the refusal that ends the command.
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1952: a screen runs it"))]
+pub(crate) async fn network_find_confirm(
+    cx: &CoreCx<'_>,
+    choice: &FindChoice,
+) -> Result<Confirmation<Option<Ask>>> {
+    let rnsd = &cx.app.config.mesh.rnsd;
+    let probe = ConfigProbe::new(RnsdLocator::default(), rnsd);
+    let writes = RnsdWrites::new(&paths::config_dir());
+    find_confirm_with(&system_deps(rnsd, &probe, &writes), choice).await
+}
+
+/// Writes `choice` into the mesh service config and finds what follows: a restart to offer
+/// or the line said instead. `consent` must be the token of the preview as it is now.
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1952: a screen runs it"))]
+pub(crate) async fn network_find_core(
+    cx: &CoreCx<'_>,
+    choice: FindChoice,
+    consent: Consent,
+) -> Result<FindDone> {
+    let rnsd = &cx.app.config.mesh.rnsd;
+    let probe = ConfigProbe::new(RnsdLocator::default(), rnsd);
+    let writes = RnsdWrites::new(&paths::config_dir());
+    find_core_with(&system_deps(rnsd, &probe, &writes), choice, consent).await
+}
+
+fn system_deps<'a>(
+    rnsd: &'a MeshRnsd,
+    probe: &'a ConfigProbe,
+    writes: &'a RnsdWrites,
+) -> FindDeps<'a> {
+    FindDeps {
+        list_url: DIRECTORY_URL,
+        platform: Platform::current(),
+        locator: RnsdLocator::default(),
+        rnsd,
+        tools: &SystemTools,
+        probe,
+        resolver: &SystemResolver,
+        writes,
+        start: rand::random::<u32>() as usize,
+    }
+}
+
+/// The public entry list `.mesh network find` offers from.
+pub(crate) struct Candidates {
+    pub(crate) list: CandidateList,
+    /// Where the list came from, as the line above it says.
+    pub(crate) source: String,
+    /// The answers to `CHOOSE_QUESTION`; empty when no entry works on this machine, which
+    /// `EMPTY_LIST` says.
+    pub(crate) options: Vec<String>,
+    start: usize,
+}
+
+impl Candidates {
+    /// The entries `PICK_FOR_ME` adds.
+    pub(crate) fn picked_for_me(&self) -> Vec<Candidate> {
+        pick_for_me(&self.list.entries, self.start)
+            .into_iter()
+            .cloned()
+            .collect()
+    }
+}
+
+/// The entries to add and whether the mesh service keeps them for good.
+pub(crate) struct FindChoice {
+    pub(crate) picks: Vec<Candidate>,
+    pub(crate) keep: bool,
+}
+
+/// What a find came to: its outcome line, then what follows it about the restart.
+pub(crate) struct FindDone {
+    pub(crate) outcome: CoreOutcome,
+    pub(crate) restart: RestartCheck,
 }
 
 /// What `find_with` reads from and acts on, so a test can stand in for the directory, the
@@ -94,7 +175,49 @@ pub(super) async fn find_with(
     keep: bool,
     yes: bool,
 ) -> Result<()> {
-    let rns = rns_block::locate(&deps.locator, deps.rnsd)?;
+    let candidates = candidates_with(&deps).await?;
+    // The reason the directory gave can hold a URL, which a hint rewrite must not touch.
+    out_path_text(&candidates.source);
+    if candidates.options.is_empty() {
+        out_text(EMPTY_LIST);
+        return Ok(());
+    }
+    let Some(picks) = ask_picks(prompter, &candidates)? else {
+        // With no terminal the first question has printed the usage instead.
+        if can_ask() {
+            out_text(NOTHING_CHANGED);
+        }
+        return Ok(());
+    };
+    out_text(PRIVACY_NOTICE);
+    let choice = FindChoice { picks, keep };
+    let consent = match find_confirm_with(&deps, &choice).await? {
+        Confirmation::Settled(lines) => {
+            for line in lines {
+                MeshOutput.say(line);
+            }
+            return Ok(());
+        }
+        Confirmation::Needed(Some(ask)) => {
+            let preview = ask.confirm.text().plain();
+            out_path_text(&preview);
+            if !confirm_preview_or_flag(prompter, &preview, &ask.question, "--yes", yes)? {
+                out_text(NOTHING_CHANGED);
+                return Ok(());
+            }
+            ask.confirm.consent_for(None)
+        }
+        Confirmation::Needed(None) => Consent::Yes,
+    };
+    let done = find_core_with(&deps, choice, consent).await?;
+    say_outcome_skipping_default(done.outcome);
+    say_restart(prompter, deps.tools, deps.probe, done.restart, yes).await
+}
+
+/// Locates the config first, so a config that cannot be found fails before the lookup
+/// line, then asks the directory, falling back to the list shipped with Coyote.
+async fn candidates_with(deps: &FindDeps<'_>) -> Result<Candidates> {
+    rns_block::locate(&deps.locator, deps.rnsd)?;
     out_text(LOOKING_UP);
     let list = match directory_client() {
         Ok(client) => candidates(&client, deps.list_url, deps.platform).await,
@@ -103,60 +226,103 @@ pub(super) async fn find_with(
             ..bundled(deps.platform)
         },
     };
-    // The reason the directory gave can hold a URL, which a hint rewrite must not touch.
-    out_path_text(&source_text(&list));
-    if !list.entries.iter().any(|entry| offerable(entry, false)) {
-        out_text(EMPTY_LIST);
-        return Ok(());
-    }
-    let Some(picks) = ask_picks(prompter, &list.entries, deps.start)? else {
-        // With no terminal the first question has printed the usage instead.
-        if can_ask() {
-            out_text(NOTHING_CHANGED);
-        }
-        return Ok(());
-    };
-    out_text(PRIVACY_NOTICE);
+    Ok(Candidates {
+        source: source_text(&list),
+        options: choose_options(&list.entries),
+        list,
+        start: deps.start,
+    })
+}
 
-    let plan = plan_add(&rns, &picks, keep)?;
+/// Every answer to `CHOOSE_QUESTION`, the hidden entries' only when one of them works here;
+/// none when no shown entry does.
+fn choose_options(entries: &[Candidate]) -> Vec<String> {
+    if !entries.iter().any(|entry| offerable(entry, false)) {
+        return Vec::new();
+    }
+    let mut options = vec![PICK_FOR_ME.to_string(), PICK_UP_TO_THREE.to_string()];
+    if entries
+        .iter()
+        .any(|entry| entry.hidden_reason.is_some() && offerable(entry, true))
+    {
+        options.push(PICK_FROM_ALL.to_string());
+    }
+    options
+}
+
+/// The token a find's preview is agreed to with: a digest of the preview, which the core
+/// rebuilds from the config as it is when it writes.
+fn preview_token(preview: &str) -> String {
+    hex_lower(&Sha256::digest(preview.as_bytes()))
+}
+
+async fn find_confirm_with(
+    deps: &FindDeps<'_>,
+    choice: &FindChoice,
+) -> Result<Confirmation<Option<Ask>>> {
+    let rns = rns_block::locate(&deps.locator, deps.rnsd)?;
+    let picks: Vec<&Candidate> = choice.picks.iter().collect();
+    let plan = plan_add(&rns, &picks, choice.keep)?;
+    if plan.rows.is_empty() {
+        return Ok(Confirmation::Needed(None));
+    }
+    if let Detection::NotFound(Unidentified::OtherConfig(service)) =
+        detect(deps.tools, deps.platform, rns.path()).await
+    {
+        return Ok(Confirmation::Settled(vec![
+            NoticeText::default().peer(other_config_refusal(&service, rns.path())),
+        ]));
+    }
+    if let Some(private) = first_private(deps.resolver, &picks).await {
+        return Ok(Confirmation::Settled(vec![
+            NoticeText::default().peer(private_refusal(private)),
+        ]));
+    }
+    let preview = preview_text(rns.path(), &plan.rows);
+    Ok(Confirmation::Needed(Some(Ask {
+        confirm: Confirm::Preview {
+            token: preview_token(&preview),
+            text: NoticeText::default().peer(preview),
+        },
+        question: WRITE_QUESTION.to_string(),
+    })))
+}
+
+/// The service manager is not asked again here: the confirmation checked the service
+/// before the preview, and the restart check asks once more after the write.
+async fn find_core_with(
+    deps: &FindDeps<'_>,
+    choice: FindChoice,
+    consent: Consent,
+) -> Result<FindDone> {
+    let rns = rns_block::locate(&deps.locator, deps.rnsd)?;
+    let picks: Vec<&Candidate> = choice.picks.iter().collect();
+    let plan = plan_add(&rns, &picks, choice.keep)?;
     // An unchanged file is checked against every pick, a written one against what was written.
-    let (applied, changes) = if plan.rows.is_empty() {
-        out_path_text(&already_text(rns.path(), &plan.already));
-        (Applied::Unchanged, &plan.intended)
+    let (line, applied, changes) = if plan.rows.is_empty() {
+        let line = NoticeText::default().peer(already_text(rns.path(), &plan.already));
+        (line, Applied::Unchanged, &plan.intended)
     } else {
-        if let Detection::NotFound(Unidentified::OtherConfig(service)) =
-            detect(deps.tools, deps.platform, rns.path()).await
-        {
-            out_path_text(&other_config_refusal(&service, rns.path()));
-            return Ok(());
-        }
-        if let Some(private) = first_private(deps.resolver, &picks).await {
-            out_path_text(&private_refusal(private));
-            return Ok(());
-        }
-        let preview = preview_text(rns.path(), &plan.rows);
-        out_path_text(&preview);
-        if !confirm_preview_or_flag(prompter, &preview, WRITE_QUESTION, "--yes", yes)? {
-            out_text(NOTHING_CHANGED);
-            return Ok(());
+        let token = preview_token(&preview_text(rns.path(), &plan.rows));
+        if !matches!(&consent, Consent::Token(given) if *given == token) {
+            bail!(STALE_FIND);
         }
         let applied = rns.apply(&plan.apply)?;
-        match &applied {
+        let line = match &applied {
             Applied::Written { backup } => {
-                out_path_text(&written_text(rns.path(), backup));
                 record_inserted(deps.writes, rns.target(), &plan.inserted);
+                NoticeText::default().peer(written_text(rns.path(), backup))
             }
             Applied::Manual {
                 path,
                 reason,
                 steps,
-            } => out_path_text(&manual_text(path, reason, steps, &plan.rows)),
-            Applied::Unchanged => {}
-        }
-        (applied, &plan.apply)
+            } => NoticeText::default().peer(manual_text(path, reason, steps, &plan.rows)),
+            Applied::Unchanged => NoticeText::default(),
+        };
+        (line, applied, &plan.apply)
     };
-    offer_restart(
-        prompter,
+    let restart = restart_check(
         deps.tools,
         deps.probe,
         deps.platform,
@@ -165,9 +331,15 @@ pub(super) async fn find_with(
             changes,
             applied: &applied,
         },
-        yes,
     )
-    .await
+    .await?;
+    Ok(FindDone {
+        outcome: CoreOutcome {
+            text: line,
+            warnings: Vec::new(),
+        },
+        restart,
+    })
 }
 
 /// `.mesh network list`: the public entries Coyote added and whether each is connected.
@@ -431,33 +603,23 @@ fn source_text(list: &CandidateList) -> String {
 }
 
 /// The picks, `None` when a question went unanswered.
-fn ask_picks<'a>(
-    prompter: &dyn Prompter,
-    entries: &'a [Candidate],
-    start: usize,
-) -> Result<Option<Vec<&'a Candidate>>> {
-    let mut options = vec![PICK_FOR_ME.to_string(), PICK_UP_TO_THREE.to_string()];
-    if entries
-        .iter()
-        .any(|entry| entry.hidden_reason.is_some() && offerable(entry, true))
-    {
-        options.push(PICK_FROM_ALL.to_string());
-    }
-    let Some(choice) = pick(prompter, CHOOSE_QUESTION, options)? else {
+fn ask_picks(prompter: &dyn Prompter, candidates: &Candidates) -> Result<Option<Vec<Candidate>>> {
+    let Some(choice) = pick(prompter, CHOOSE_QUESTION, candidates.options.clone())? else {
         return Ok(None);
     };
+    let entries = &candidates.list.entries;
     match choice.as_str() {
-        PICK_FOR_ME => Ok(Some(pick_for_me(entries, start))),
+        PICK_FOR_ME => Ok(Some(candidates.picked_for_me())),
         PICK_UP_TO_THREE => pick_by_hand(prompter, entries, false),
         _ => pick_by_hand(prompter, entries, true),
     }
 }
 
-fn pick_by_hand<'a>(
+fn pick_by_hand(
     prompter: &dyn Prompter,
-    entries: &'a [Candidate],
+    entries: &[Candidate],
     show_all: bool,
-) -> Result<Option<Vec<&'a Candidate>>> {
+) -> Result<Option<Vec<Candidate>>> {
     let mut picked: Vec<&Candidate> = Vec::new();
     while picked.len() < MAX_PICKS {
         let left: Vec<&Candidate> = entries
@@ -473,11 +635,7 @@ fn pick_by_hand<'a>(
             options.push(DONE.to_string());
         }
         options.extend(left.iter().map(|entry| option_text(entry)));
-        let question = format!(
-            "Pick public entry {} of up to {MAX_PICKS}",
-            picked.len() + 1
-        );
-        let Some(choice) = pick(prompter, &question, options)? else {
+        let Some(choice) = pick(prompter, &pick_question(picked.len() + 1), options)? else {
             return Ok(None);
         };
         if choice == DONE {
@@ -485,7 +643,12 @@ fn pick_by_hand<'a>(
         }
         picked.extend(left.into_iter().find(|entry| option_text(entry) == choice));
     }
-    Ok(Some(picked))
+    Ok(Some(picked.into_iter().cloned().collect()))
+}
+
+/// The question that picks the `n`th entry by hand.
+pub(crate) fn pick_question(n: usize) -> String {
+    format!("Pick public entry {n} of up to {MAX_PICKS}")
 }
 
 fn pick(prompter: &dyn Prompter, question: &str, options: Vec<String>) -> Result<Option<String>> {
@@ -501,7 +664,7 @@ fn pick(prompter: &dyn Prompter, question: &str, options: Vec<String>) -> Result
     )
 }
 
-fn option_text(entry: &Candidate) -> String {
+pub(crate) fn option_text(entry: &Candidate) -> String {
     let marked = match entry.hidden_reason {
         Some(Hidden::I2p) => " (I2P)",
         Some(Hidden::Yggdrasil) => " (Yggdrasil)",
@@ -2308,5 +2471,442 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    static UNRESOLVED: FakeResolver = NO_NAMES;
+
+    fn mac<'a>(dir: &'a TempDir, url: &'a str, tools: &'a Tools, probe: &'a Probe) -> Run<'a> {
+        Run {
+            dir,
+            url,
+            platform: Platform::MacOs,
+            tools,
+            probe,
+            resolver: &UNRESOLVED,
+        }
+    }
+
+    fn deps<'a>(run: &Run<'a>, rnsd: &'a MeshRnsd, writes: &'a RnsdWrites) -> FindDeps<'a> {
+        FindDeps {
+            list_url: run.url,
+            platform: run.platform,
+            locator: locator(run.dir),
+            rnsd,
+            tools: run.tools,
+            probe: run.probe,
+            resolver: run.resolver,
+            writes,
+            start: 0,
+        }
+    }
+
+    async fn candidates_of(run: &Run<'_>) -> Result<Candidates> {
+        let rnsd = MeshRnsd::default();
+        let writes = writes(run.dir);
+        candidates_with(&deps(run, &rnsd, &writes)).await
+    }
+
+    async fn confirm_of(run: &Run<'_>, choice: &FindChoice) -> Confirmation<Option<Ask>> {
+        let rnsd = MeshRnsd::default();
+        let writes = writes(run.dir);
+        find_confirm_with(&deps(run, &rnsd, &writes), choice)
+            .await
+            .unwrap()
+    }
+
+    async fn core_of(run: &Run<'_>, choice: FindChoice, consent: Consent) -> Result<FindDone> {
+        let rnsd = MeshRnsd::default();
+        let writes = writes(run.dir);
+        find_core_with(&deps(run, &rnsd, &writes), choice, consent).await
+    }
+
+    fn both(keep: bool) -> FindChoice {
+        FindChoice {
+            picks: vec![candidate("A", "a.alpha.org"), candidate("B", "b.beta.net")],
+            keep,
+        }
+    }
+
+    fn asked(confirmation: Confirmation<Option<Ask>>) -> Ask {
+        match confirmation {
+            Confirmation::Needed(Some(ask)) => ask,
+            _ => panic!("the write was not asked"),
+        }
+    }
+
+    fn settled(confirmation: Confirmation<Option<Ask>>) -> Vec<String> {
+        match confirmation {
+            Confirmation::Settled(lines) => lines.iter().map(NoticeText::plain).collect(),
+            Confirmation::Needed(_) => panic!("the find was not settled"),
+        }
+    }
+
+    fn token_of(confirm: Confirm) -> String {
+        match confirm {
+            Confirm::Preview { token, .. } => token,
+            _ => panic!("the write is not asked with a preview"),
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn the_live_list_offers_picking_for_me_or_by_hand() {
+        let _capture = capture::install();
+        let dir = config_dir();
+        let url = two_operators().await;
+        let tools = Tools::new(|_| panic!("nothing is detected for the list"));
+        let probe = Probe::new(None);
+
+        let candidates = candidates_of(&mac(&dir, &url, &tools, &probe))
+            .await
+            .unwrap();
+
+        assert_eq!(candidates.source, LIVE_LIST);
+        assert_eq!(candidates.options, [PICK_FOR_ME, PICK_UP_TO_THREE]);
+        let picked: Vec<String> = candidates
+            .picked_for_me()
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        assert_eq!(picked, ["A", "B"]);
+        assert_eq!(capture::stdout_lines(), [LOOKING_UP]);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_hidden_entry_this_machine_can_use_adds_picking_from_all() {
+        let _capture = capture::install();
+        let dir = config_dir();
+        let url = directory(vec![
+            tcp("A", "a.alpha.org"),
+            i2p("I2P hub", "abcdef.b32.i2p"),
+        ])
+        .await;
+        let tools = Tools::new(|_| panic!("nothing is detected for the list"));
+        let probe = Probe::new(None);
+
+        let candidates = candidates_of(&mac(&dir, &url, &tools, &probe))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            candidates.options,
+            [PICK_FOR_ME, PICK_UP_TO_THREE, PICK_FROM_ALL]
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_directory_that_does_not_answer_gives_the_bundled_list_and_says_so() {
+        let _capture = capture::install();
+        let dir = config_dir();
+        let tools = Tools::new(|_| panic!("nothing is detected for the list"));
+        let probe = Probe::new(None);
+
+        let candidates = candidates_of(&mac(&dir, "http://127.0.0.1:1/", &tools, &probe))
+            .await
+            .unwrap();
+
+        assert!(
+            candidates
+                .source
+                .starts_with("directory.rns.recipes did not answer ("),
+            "{}",
+            candidates.source
+        );
+        assert_eq!(candidates.list.source, ListSource::Bundled);
+        assert_eq!(candidates.options[..2], [PICK_FOR_ME, PICK_UP_TO_THREE]);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_list_with_nothing_usable_offers_no_way_to_choose() {
+        let _capture = capture::install();
+        let dir = config_dir();
+        let url = directory(vec![i2p("I2P hub", "abcdef.b32.i2p")]).await;
+        let tools = Tools::new(|_| panic!("nothing is detected for the list"));
+        let probe = Probe::new(None);
+
+        let candidates = candidates_of(&mac(&dir, &url, &tools, &probe))
+            .await
+            .unwrap();
+
+        assert_eq!(candidates.source, LIVE_LIST);
+        assert!(candidates.options.is_empty());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn the_write_is_asked_with_the_preview_find_prints_and_a_stable_token() {
+        let dir = config_dir();
+        let tools = agent_in(&dir.path);
+        let probe = Probe::new(None);
+        let run = mac(&dir, "", &tools, &probe);
+
+        let first = asked(confirm_of(&run, &both(false)).await);
+        let second = asked(confirm_of(&run, &both(false)).await);
+
+        assert_eq!(
+            first.confirm.text().plain(),
+            preview_of_both(&config_path(&dir))
+        );
+        assert_eq!(first.question, WRITE_QUESTION);
+        assert_eq!(token_of(first.confirm), token_of(second.confirm));
+        assert_eq!(
+            tools.calls(),
+            ["id -u", LAUNCHCTL_PRINT, "id -u", LAUNCHCTL_PRINT]
+        );
+        assert_eq!(fs::read_to_string(config_path(&dir)).unwrap(), TEMPLATE);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn keeping_the_entries_changes_the_preview_and_its_token() {
+        let dir = config_dir();
+        let tools = agent_in(&dir.path);
+        let probe = Probe::new(None);
+        let run = mac(&dir, "", &tools, &probe);
+
+        let kept = asked(confirm_of(&run, &both(true)).await);
+        let dropped = asked(confirm_of(&run, &both(false)).await);
+
+        let preview = kept.confirm.text().plain();
+        assert!(
+            preview.contains("add  A  a.alpha.org:4242, kept for good"),
+            "{preview}"
+        );
+        assert!(
+            preview.contains("add  B  b.beta.net:4242, kept for good"),
+            "{preview}"
+        );
+        assert_ne!(token_of(kept.confirm), token_of(dropped.confirm));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_service_reading_another_config_settles_the_find_unwritten() {
+        let dir = config_dir();
+        let elsewhere = dir.path.join("elsewhere");
+        let tools = agent_in(&elsewhere);
+        let probe = Probe::new(None);
+
+        let lines = settled(confirm_of(&mac(&dir, "", &tools, &probe), &both(false)).await);
+
+        let path = config_path(&dir);
+        assert_eq!(lines, [other_config_refusal(&agent(&elsewhere), &path)]);
+        assert_eq!(fs::read_to_string(&path).unwrap(), TEMPLATE);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_pick_that_resolves_to_a_private_address_settles_the_find() {
+        let dir = config_dir();
+        let tools = Tools::new(|_| (0, String::new()));
+        let probe = Probe::new(None);
+        let resolver = FakeResolver {
+            answers: vec![("b.beta.net", "10.0.0.7".parse().unwrap())],
+        };
+        let run = Run {
+            dir: &dir,
+            url: "",
+            platform: Platform::Other,
+            tools: &tools,
+            probe: &probe,
+            resolver: &resolver,
+        };
+
+        let lines = settled(confirm_of(&run, &both(false)).await);
+
+        assert_eq!(lines, [private_refusal(&candidate("B", "b.beta.net"))]);
+        assert_eq!(fs::read_to_string(config_path(&dir)).unwrap(), TEMPLATE);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn picks_the_config_has_already_need_no_question_and_no_service_manager() {
+        let dir = config_with(&[("A", "a.alpha.org", false), ("B", "b.beta.net", false)]);
+        let tools = Tools::new(|_| panic!("nothing is detected for picks already written"));
+        let probe = Probe::new(None);
+
+        let confirmation = confirm_of(&mac(&dir, "", &tools, &probe), &both(false)).await;
+
+        assert!(matches!(confirmation, Confirmation::Needed(None)));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn the_preview_token_writes_the_change_and_finds_the_restart_to_offer() {
+        let dir = config_dir();
+        let path = config_path(&dir);
+        let tools = agent_in(&dir.path);
+        let probe = Probe::new(None);
+        let run = mac(&dir, "", &tools, &probe);
+        let consent = asked(confirm_of(&run, &both(false)).await)
+            .confirm
+            .consent_for(None);
+
+        let done = core_of(&run, both(false), consent).await.unwrap();
+
+        assert_eq!(
+            done.outcome.text.plain(),
+            format!(
+                "Wrote the change to {}; the old file is config.bak.",
+                path.display()
+            )
+        );
+        assert!(done.outcome.warnings.is_empty());
+        let offer = done.restart.offer().expect("a restart is offered");
+        assert_eq!(offer.service, agent(&dir.path));
+        assert_eq!(offer.preview, restart_preview(&agent(&dir.path), &path));
+        assert!(fs::read_to_string(&path).unwrap().contains("[[Coyote: B]]"));
+        assert_eq!(recorded(&dir).len(), 2);
+        assert_eq!(
+            tools.calls(),
+            ["id -u", LAUNCHCTL_PRINT, "id -u", LAUNCHCTL_PRINT]
+        );
+        assert_eq!(probe.polls(), 0);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_config_edited_while_the_question_stood_is_not_written() {
+        let dir = config_dir();
+        let path = config_path(&dir);
+        let tools = agent_in(&dir.path);
+        let probe = Probe::new(None);
+        let run = mac(&dir, "", &tools, &probe);
+        let consent = asked(confirm_of(&run, &both(false)).await)
+            .confirm
+            .consent_for(None);
+        let edited = TEMPLATE.replace(
+            "instance_name = default\n",
+            "instance_name = default\ndiscover_interfaces = No\n",
+        );
+        fs::write(&path, &edited).unwrap();
+
+        let err = core_of(&run, both(false), consent).await.err().unwrap();
+
+        assert_eq!(format!("{err:#}"), STALE_FIND);
+        assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+        assert!(!dir.path.join("config.bak").exists());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_plain_yes_does_not_write_a_previewed_change() {
+        let dir = config_dir();
+        let tools = Tools::new(|_| panic!("nothing is detected for a refused write"));
+        let probe = Probe::new(None);
+
+        let err = core_of(&mac(&dir, "", &tools, &probe), both(false), Consent::Yes)
+            .await
+            .err()
+            .unwrap();
+
+        assert_eq!(format!("{err:#}"), STALE_FIND);
+        assert_eq!(fs::read_to_string(config_path(&dir)).unwrap(), TEMPLATE);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn picks_already_written_and_online_say_so_twice_without_an_offer() {
+        let dir = config_with(&[("A", "a.alpha.org", false), ("B", "b.beta.net", false)]);
+        let tools = Tools::new(|_| panic!("nothing is detected for a change already loaded"));
+        let probe = Probe::new(online(&["A", "B"]));
+
+        let done = core_of(&mac(&dir, "", &tools, &probe), both(false), Consent::Yes)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            done.outcome.text.plain(),
+            format!(
+                "{} already has 'A' and 'B' and the discovery settings.",
+                config_path(&dir).display()
+            )
+        );
+        assert!(matches!(
+            done.restart,
+            RestartCheck::Said(line) if line == "Nothing changed: the mesh service already has 'A' and 'B'."
+        ));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn picks_already_written_but_offline_still_get_the_offer() {
+        let dir = config_with(&[("A", "a.alpha.org", false), ("B", "b.beta.net", false)]);
+        let tools = agent_in(&dir.path);
+        let probe = Probe::new(online(&["A"]));
+
+        let done = core_of(&mac(&dir, "", &tools, &probe), both(false), Consent::Yes)
+            .await
+            .unwrap();
+
+        let offer = done.restart.offer().expect("a restart is offered");
+        assert_eq!(
+            offer.preview,
+            restart_preview(&agent(&dir.path), &config_path(&dir))
+        );
+        assert_eq!(tools.calls(), ["id -u", LAUNCHCTL_PRINT]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial]
+    async fn a_find_made_by_hand_returns_the_steps_and_the_restart_line() {
+        let dir = config_dir();
+        let path = config_path(&dir);
+        let _restore = crate::testing::RestoreMode::read_only(&path);
+        let tools = agent_in(&dir.path);
+        let probe = Probe::new(None);
+        let run = mac(&dir, "", &tools, &probe);
+        let consent = asked(confirm_of(&run, &both(false)).await)
+            .confirm
+            .consent_for(None);
+
+        let done = core_of(&run, both(false), consent).await.unwrap();
+
+        let text = done.outcome.text.plain();
+        assert!(
+            text.starts_with(&format!("Coyote cannot write {}", path.display())),
+            "{text}"
+        );
+        assert!(text.contains("[[Coyote: A]]"), "{text}");
+        assert!(matches!(
+            done.restart,
+            RestartCheck::Said(line)
+                if line == super::super::service_restart::manual_restart_text(Some(&agent(&dir.path)))
+        ));
+        assert_eq!(fs::read_to_string(&path).unwrap(), TEMPLATE);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn the_screen_entry_points_need_the_mesh_service_config_before_anything_prints() {
+        let _capture = capture::install();
+        let app = AppState::test_default();
+        let abort = crate::utils::create_abort_signal();
+        let prompter = crate::prompt::ScriptedPrompter::refusing();
+        let cx = CoreCx {
+            app: &app,
+            abort: &abort,
+            prompter: &prompter,
+        };
+        let expected = rns_block::locate(&RnsdLocator::default(), &MeshRnsd::default())
+            .err()
+            .unwrap();
+
+        let errors = [
+            network_find_candidates(&cx).await.err(),
+            network_find_confirm(&cx, &both(false)).await.err(),
+            network_find_core(&cx, both(false), Consent::Yes)
+                .await
+                .err(),
+        ];
+
+        for err in errors {
+            assert_eq!(format!("{:#}", err.unwrap()), format!("{expected:#}"));
+        }
+        assert!(capture::stdout_lines().is_empty());
     }
 }
