@@ -205,9 +205,30 @@ pub(super) fn memory(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
             .map(|remembered| remembered.by_identity.keys().cloned().collect())
             .unwrap_or_default()
     };
-    let Some(args) = parse_memory_forget_args(ctx, rest, &remembered_identities)? else {
-        MeshOutput.usage("envoy", "memory");
-        return Ok(());
+    let args = match parse_memory_forget_args(ctx, rest, &remembered_identities)? {
+        Some(args) => args,
+        None => {
+            // `all` stays typed only: a picker that offered it would empty every store
+            // one keypress away from a user's entry.
+            let Some(identity) = pick_missing(
+                ctx,
+                "envoy",
+                "memory",
+                "Forget what the envoy remembers of which user?",
+                |runtime| {
+                    let users = standings_of(runtime, remembered_identities());
+                    user_choices(&runtime.namer(), &users, |_| true)
+                },
+            )?
+            else {
+                return Ok(());
+            };
+            let line = format!("{identity} {}", rest.unwrap_or(""));
+            match parse_memory_forget_args(ctx, Some(&line), &remembered_identities)? {
+                Some(args) => args,
+                None => return Ok(()),
+            }
+        }
     };
     let abort = crate::utils::create_abort_signal();
     let cx = CoreCx {

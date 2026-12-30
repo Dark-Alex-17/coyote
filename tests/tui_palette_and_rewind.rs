@@ -462,13 +462,23 @@ mod palette_and_rewind {
 
     /// Rows of the form `<sigil>name[ sub]<2+ spaces>description`, wherever
     /// they start (the first menu row shares the prompt's line). A macro
-    /// without a description is a padded name alone and is kept as such.
+    /// without a description is a padded name alone and is kept as such. A
+    /// sigil right after a letter or digit is inside a word of some
+    /// description (`config.yaml`), not the start of a row.
     fn parse_sigil_rows(text: &str, sigil: char) -> Vec<Candidate> {
         let mut out = Vec::new();
         for line in text.lines() {
             let mut rest = line;
             while let Some(at) = rest.find(sigil) {
+                let inside_a_word = rest[..at]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric());
                 let tail = &rest[at + sigil.len_utf8()..];
+                if inside_a_word {
+                    rest = tail;
+                    continue;
+                }
                 let name_end = tail.find("  ").unwrap_or(tail.len());
                 let name = tail[..name_end].trim_end();
                 let valid = !name.is_empty()

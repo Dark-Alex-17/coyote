@@ -51,6 +51,19 @@ pub(crate) fn span_text(span: Duration) -> String {
     }
 }
 
+/// `span_text` rounded to the nearest whole unit rather than down, so a span just short
+/// of two hours reads `2h`; a span that rounds up to the next unit reads in that unit.
+pub(crate) fn span_text_nearest(span: Duration) -> String {
+    let secs = span.as_secs() + u64::from(span.subsec_millis() >= 500);
+    let unit = match secs {
+        s if s < 60 => 1,
+        s if s < 3600 => 60,
+        s if s < 86_400 => 3600,
+        _ => 86_400,
+    };
+    span_text(Duration::from_secs((secs + unit / 2) / unit * unit))
+}
+
 /// `0 bytes`, `1 byte`, `512 bytes`, then decimal units: one decimal below ten of a unit
 /// (`1.2 KB`), whole above (`16 KB`, `3 MB`), with a `.0` dropped (`2 KB`).
 pub(crate) fn human_size(bytes: u64) -> String {
@@ -86,6 +99,16 @@ pub(crate) fn decode_hex(text: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
+/// `'a'`, `'a' and 'b'`, `'a', 'b' and 'c'`.
+pub(crate) fn quoted_names(names: &[String]) -> String {
+    let quoted: Vec<String> = names.iter().map(|name| format!("'{name}'")).collect();
+    match quoted.split_last() {
+        Some((last, [])) => last.clone(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+        None => String::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -101,6 +124,31 @@ mod tests {
         assert_eq!(human_size(16_384), "16 KB");
         assert_eq!(human_size(3_000_000), "3 MB");
         assert_eq!(human_size(2_500_000_000), "2.5 GB");
+    }
+
+    #[test]
+    fn a_span_rounds_to_the_nearest_unit_and_carries_into_the_next() {
+        let secs = Duration::from_secs;
+        for (span, shown) in [
+            (secs(0), "0s"),
+            (Duration::from_millis(59_600), "1m"),
+            (secs(89), "1m"),
+            (secs(90), "2m"),
+            (secs(59 * 60 + 29), "59m"),
+            (secs(59 * 60 + 30), "1h"),
+            (secs(2 * 3600 - 1), "2h"),
+            (secs(3600 + 29 * 60), "1h"),
+            (secs(23 * 3600 + 30 * 60), "1d"),
+            (secs(86_400 + 11 * 3600), "1d"),
+            (secs(86_400 + 12 * 3600), "2d"),
+        ] {
+            assert_eq!(span_text_nearest(span), shown, "{span:?}");
+        }
+        assert_eq!(
+            span_text(secs(2 * 3600 - 1)),
+            "1h",
+            "span_text still floors"
+        );
     }
 
     #[test]

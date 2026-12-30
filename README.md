@@ -100,7 +100,7 @@ Coyote requires the following tools to be installed on your system:
   separately with one command:
   `curl -fsSL https://raw.githubusercontent.com/Dark-Alex-17/coyote/refs/heads/main/scripts/mesh-relay.sh | bash` or
   `powershell -NoProfile -ExecutionPolicy Bypass -Command "iwr -useb https://raw.githubusercontent.com/Dark-Alex-17/coyote/refs/heads/main/scripts/mesh-relay.ps1 | iex"`,
-  or pass `--with-mesh` / `-WithMesh` to the installer.
+  or pass `--with-mesh` / `-WithMesh` to the installer, or let `.mesh setup` install it for you.
   See [Mesh Deployment](https://github.com/Dark-Alex-17/coyote/wiki/Mesh-Deployment).
 
 These tools are used to provide various functionalities within Coyote, such as document processing, JSON manipulation,
@@ -455,6 +455,18 @@ sessions leaves it), and `.mesh envoy memory forget <identity|all> [thread]` wip
 | `mesh.steering.enabled`           | `false`         | The node opt-in for trusted peers steering this node's sessions; changed only in the config file, no command flips it                                                      |
 | `mesh.steering.max_per_hour`      | `6`             | Steers accepted from one sending identity per hour; `0` = unlimited                                                                                                          |
 | `mesh.steering.autonomous_turns`  | `false`         | Default for whether a steer may start a turn on its own; a session's own setting always wins, and a session without one follows this                                       |
+
+#### Install the mesh service yourself
+`.mesh setup` offers to install the mesh service for you when none is running. It runs the relay script that ships
+with Coyote, then checks that the mesh service answers. To install it yourself instead, install `rnsd`, the program that
+is the mesh service:
+
+1. Install uv (`curl -LsSf https://astral.sh/uv/install.sh | sh`; on Windows `winget install astral-sh.uv`), or pipx.
+2. `uv tool install rns==1.6.2`, or `pipx install rns==1.6.2`.
+3. Start it with `rnsd`. To keep it running in the background, run `nohup rnsd -s >/dev/null 2>&1 &` (Linux, macOS)
+   or `Start-Process rnsd -ArgumentList '-s' -WindowStyle Hidden` (Windows). To start it at every login, use the mesh
+   relay script from [Prerequisites](#prerequisites).
+4. If a step fails, follow the [Reticulum install guide](https://reticulum.network/manual/gettingstartedfast.html).
 
 ---
 

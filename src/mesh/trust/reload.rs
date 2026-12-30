@@ -15,17 +15,17 @@ use std::time::{Duration, SystemTime};
 /// stamp is retaken past the window, every look re-reads the bytes.
 const MTIME_SETTLE: Duration = Duration::from_secs(2);
 
-/// `trust.yaml`'s size and mtime as of `taken_at`, which decides whether the stamp can be
+/// A file's size and mtime as of `taken_at`, which decides whether the stamp can be
 /// trusted (`settled`) or the bytes must be compared.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct DiskStamp {
+pub(crate) struct DiskStamp {
     modified: SystemTime,
     len: u64,
     taken_at: SystemTime,
 }
 
 impl DiskStamp {
-    pub(super) fn of(metadata: &fs::Metadata, taken_at: SystemTime) -> Option<Self> {
+    pub(crate) fn of(metadata: &fs::Metadata, taken_at: SystemTime) -> Option<Self> {
         Some(Self {
             modified: metadata.modified().ok()?,
             len: metadata.len(),
@@ -33,7 +33,7 @@ impl DiskStamp {
         })
     }
 
-    fn same_file(&self, other: &Self) -> bool {
+    pub(crate) fn same_file(&self, other: &Self) -> bool {
         self.modified == other.modified && self.len == other.len
     }
 
@@ -41,7 +41,7 @@ impl DiskStamp {
     /// runs behind, a fresh stamp can look settled at once and a second write of the same
     /// length within one mtime tick would go unnoticed until the next write that moves the
     /// mtime or the length.
-    fn settled(&self) -> bool {
+    pub(crate) fn settled(&self) -> bool {
         self.taken_at
             .duration_since(self.modified)
             .is_ok_and(|age| age >= MTIME_SETTLE)
