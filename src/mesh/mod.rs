@@ -55,6 +55,7 @@ mod protocol;
 pub(crate) mod public_nodes;
 pub(crate) mod request;
 mod rfc3339;
+pub(crate) mod rnsd_writes;
 mod route;
 mod routes;
 // pub(crate): the REPL pins the shared refusal wording in its tests.

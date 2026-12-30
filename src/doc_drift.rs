@@ -4887,7 +4887,7 @@ fn the_commands_page_states_the_blank_line_convention_and_its_progress_samples_f
         )
     };
     let fetch = |shown: &str| format!("`` {} ``", fetch_progress_line(shown));
-    let request = format!("`{ASKING_LEAD}<dest8>{REQUEST_PROGRESS_FOR}<n>{REQUEST_PROGRESS_TAIL}`");
+    let request = format!("`{ASKING_LEAD}<who>{REQUEST_PROGRESS_FOR}<n>{REQUEST_PROGRESS_TAIL}`");
     let sending = named(SENDING_PROGRESS_TEMPLATE);
     let route = format!("`{}`", route_progress_line());
     let list = format!(
@@ -6158,7 +6158,7 @@ fn the_pages_quote_the_held_for_a_departed_peer_sentence() {
         ),
         format!("`<user> / <session>{unrouted}`"),
         format!(
-            "`request <id8> to <dest8>: pending; {} (the decision arrives as an idle line; .mesh messaging inbox lists it)`",
+            "`request <id8> to <who>: pending; {} (the decision arrives as an idle line; .mesh messaging inbox lists it)`",
             held_sentence("<dest8>", left, now)
         ),
         format!(
@@ -10095,7 +10095,7 @@ mod mesh_docs {
             (
                 "send_request",
                 "the_commands_page_states_the_blank_line_convention_and_its_progress_samples_follow_it",
-                "\"{ASKING_LEAD}{}{REQUEST_PROGRESS_FOR}{}{REQUEST_PROGRESS_TAIL}\", short(destination), valid.paths.len()",
+                ".frame(ASKING_LEAD).peer(who.as_str()).frame(format!(\"{REQUEST_PROGRESS_FOR}{}{REQUEST_PROGRESS_TAIL}\", valid.paths.len()))",
             ),
             (
                 "knock_core",

@@ -3,9 +3,9 @@
 //! in ptys:
 //!
 //! - With a pending connection on file for the session (a `connects.jsonl` row, as
-//!   `.mesh connect` writes one), the send warns that the session cannot hear this one
-//!   and says how to send the reply code again; the message still goes out.
-//! - With no row on file the same send prints no such warning.
+//!   `.mesh connect` writes one), a send the session takes over a link is its answer:
+//!   the row is spent and no warning is printed.
+//! - With no row on file the same send prints no such warning either.
 //!
 //! The two nodes meet on an in-process Reticulum transport node this test owns, bound
 //! to an ephemeral loopback port, so nothing outside the test is touched. Every wait is
@@ -229,7 +229,7 @@ fn send_until_sent(sender: &mut Node, line: &str) -> String {
 }
 
 #[test]
-fn a_send_to_a_session_holding_the_reply_code_warns_and_still_goes_out() {
+fn a_direct_send_to_a_session_holding_the_reply_code_clears_it_and_does_not_warn() {
     let (_relay, mut sender, mut inviter) = pair();
     let inviter_addr = inviter.address();
     let send = format!(".mesh messaging send {} --yes \"hello\"", inviter.addr8);
@@ -248,22 +248,69 @@ fn a_send_to_a_session_holding_the_reply_code_warns_and_still_goes_out() {
     .unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
 
-    let warned = sender.run(&send, 60);
+    let sent = sender.run(&send, 60);
+    assert!(sent.contains("Sent "), "the send did not go out: {sent}");
+    assert!(sent.contains("via direct"), "{sent}");
+    assert_eq!(warning_line(&sent), None, "{sent}");
+    let rows = fs::read_to_string(&path).unwrap_or_default();
     assert!(
-        warned.contains("Sent "),
-        "the send did not go out: {warned}"
+        !rows.contains(&inviter_addr),
+        "the row was not spent: {rows}"
     );
-    let line = warning_line(&warned).unwrap_or_else(|| {
-        let rows = fs::read_to_string(&path).unwrap_or_default();
-        panic!("no warning: {warned}\nconnects.jsonl after the send: {rows}")
-    });
-    assert!(line.contains(&inviter.addr8), "{line}");
 
-    // The inviter's answer spent the row, so the next send has nothing to warn about.
     let plain = send_until_sent(&mut sender, &send);
     assert!(plain.contains("Sent "), "{plain}");
     assert_eq!(warning_line(&plain), None, "{plain}");
 
     sender.exit();
     inviter.exit();
+}
+
+/// With the inviter gone and a row on file, a send that gets no answer over a link (it
+/// fails, or a mailbox server holds it) is followed by the reply code warning naming the
+/// inviter, and the row stays. `.mesh doctor` on the inviter then gives the reply code
+/// step exactly once.
+#[test]
+fn a_send_to_a_gone_session_holding_the_reply_code_warns() {
+    let (_relay, mut sender, mut inviter) = pair();
+    let inviter_addr = inviter.address();
+    let addr8 = inviter.addr8.clone();
+    inviter.exit();
+    sender.settle(5);
+
+    let path = sender.connects_file();
+    let created = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ");
+    fs::write(
+        &path,
+        format!(
+            "{{\"version\":1,\"destination\":\"{inviter_addr}\",\"identity\":null,\"scope\":\"session\",\"created\":\"{created}\"}}\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let out = sender.run(
+        &format!(".mesh messaging send {addr8} --yes \"hello\""),
+        120,
+    );
+    let doctor = sender.run(&format!(".mesh doctor {addr8}"), 60);
+    sender.exit();
+
+    eprintln!("--- send\n{out}\n--- doctor\n{doctor}");
+    assert!(!out.contains("via direct"), "{out}");
+    let line = warning_line(&out).unwrap_or_else(|| panic!("no warning: {out}"));
+    assert!(line.contains(&addr8) || line.contains("bob"), "{line}");
+    let rows = fs::read_to_string(&path).unwrap_or_default();
+    assert!(rows.contains(&inviter_addr), "the row was spent: {rows}");
+    let report = doctor
+        .rfind(&format!(".mesh doctor {addr8}"))
+        .map(|at| &doctor[at..])
+        .unwrap_or(&doctor);
+    assert_eq!(
+        report
+            .matches("with their invite code shows it again")
+            .count(),
+        1,
+        "the reply code step does not show exactly once:\n{report}"
+    );
 }

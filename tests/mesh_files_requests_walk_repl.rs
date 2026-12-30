@@ -560,3 +560,53 @@ fn the_listing_quotes_the_reason_and_the_walk_says_no_reason_before_asking() {
     owner.exit();
     asker.exit();
 }
+
+/// The asker's progress and result lines for a files request name the owner as
+/// `<user> / <session>` (each a name, or its short hash when no name is known), not by
+/// the bare short address.
+#[test]
+fn a_files_request_names_the_owner_by_user_and_session() {
+    let (_relay, mut owner, mut asker) = pair();
+    let out = asker.run(
+        &format!(
+            ".mesh files request {} src/once.rs --reason \"need it\" --yes",
+            owner.addr8
+        ),
+        60,
+    );
+    owner.exit();
+    asker.exit();
+
+    eprintln!("--- request\n{out}");
+    let asking = out
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("Asking "))
+        .unwrap_or_else(|| panic!("no progress line: {out}"));
+    let who = asking["Asking ".len()..]
+        .split(" for 1 path(s); Ctrl-C cancels")
+        .next()
+        .unwrap_or("");
+    assert!(
+        asking.contains(" for 1 path(s); Ctrl-C cancels"),
+        "{asking}"
+    );
+    let parts: Vec<&str> = who.split(" / ").collect();
+    assert!(
+        parts.len() == 2 && parts.iter().all(|p| !p.is_empty() && !p.contains(' ')),
+        "the progress line does not name <user> / <session>: {asking}"
+    );
+    let result = out
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("request ") && l.contains(": pending"))
+        .unwrap_or_else(|| panic!("the request was not filed: {out}"));
+    let to = result
+        .split_once(" to ")
+        .map(|(_, rest)| rest)
+        .unwrap_or("");
+    assert!(
+        to.starts_with(&format!("{who}: pending")),
+        "the result line does not name {who}: {result}"
+    );
+}

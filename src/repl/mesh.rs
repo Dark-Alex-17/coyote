@@ -37092,13 +37092,13 @@ mod tests {
                                     &out,
                                     &format!(
                                         "Asking {} for 1 path(s); Ctrl-C cancels...",
-                                        fx.dest()
+                                        fx.who()
                                     )
                                 ),
                                 format!(
                                     "request {} to {}: pending (the decision arrives as an idle line; .mesh messaging inbox lists it)",
                                     short(&asked.id),
-                                    fx.dest()
+                                    fx.who()
                                 )
                             );
                             assert!(fx.ctx.app.mesh.correlations().is_open(&asked.id));
@@ -37136,11 +37136,15 @@ mod tests {
                             assert_eq!(
                                 outcome_after_progress(
                                     &out,
-                                    &format!("Asking {dest} for 1 path(s); Ctrl-C cancels...")
+                                    &format!(
+                                        "Asking {} for 1 path(s); Ctrl-C cancels...",
+                                        fx.who()
+                                    )
                                 ),
                                 format!(
-                                    "request {} to {dest}: granted until {until}: .mesh files fetch {dest} docs/a.md",
-                                    short(&asked.id)
+                                    "request {} to {}: granted until {until}: .mesh files fetch {dest} docs/a.md",
+                                    short(&asked.id),
+                                    fx.who()
                                 )
                             );
                             assert!(fx.ctx.app.mesh.correlations().get(&asked.id).is_none());
@@ -37157,11 +37161,15 @@ mod tests {
                             assert_eq!(
                                 outcome_after_progress(
                                     &out,
-                                    &format!("Asking {dest} for 3 path(s); Ctrl-C cancels...")
+                                    &format!(
+                                        "Asking {} for 3 path(s); Ctrl-C cancels...",
+                                        fx.who()
+                                    )
                                 ),
                                 format!(
-                                    "request {} to {dest}: granted until {until}: .mesh files fetch {dest} docs/a.md, then the same for the other 2 path(s).",
-                                    short(&asked.id)
+                                    "request {} to {}: granted until {until}: .mesh files fetch {dest} docs/a.md, then the same for the other 2 path(s).",
+                                    short(&asked.id),
+                                    fx.who()
                                 )
                             );
 
@@ -37175,8 +37183,9 @@ mod tests {
                             assert_eq!(
                                 out.last().unwrap(),
                                 &format!(
-                                    "request {} to {dest}: granted, until a time you cannot read: .mesh files fetch {dest} docs/a.md",
-                                    short(&asked.id)
+                                    "request {} to {}: granted, until a time you cannot read: .mesh files fetch {dest} docs/a.md",
+                                    short(&asked.id),
+                                    fx.who()
                                 )
                             );
                             fx.stop().await;
@@ -37218,7 +37227,11 @@ mod tests {
                                 .await;
                                 assert_eq!(
                                     out.last().unwrap(),
-                                    &format!("request {} to {dest}: {expected}", short(&asked.id)),
+                                    &format!(
+                                        "request {} to {}: {expected}",
+                                        short(&asked.id),
+                                        fx.who()
+                                    ),
                                     "{refusal:?}"
                                 );
                                 assert!(
@@ -37280,7 +37293,7 @@ mod tests {
                                     .collect();
                             let asking = index_of(
                                 &out,
-                                &format!("Asking {} for 1 path(s); Ctrl-C cancels...", fx.dest()),
+                                &format!("Asking {} for 1 path(s); Ctrl-C cancels...", fx.who()),
                             );
                             assert_eq!(
                                 out[asking + 1..],

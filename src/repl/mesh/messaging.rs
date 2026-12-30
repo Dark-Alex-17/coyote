@@ -1,7 +1,9 @@
 use super::*;
 use crate::config::AppState;
-use crate::mesh::doctor::reply_code_waiting_tail;
+use crate::mesh::decline::DeclineKind;
+use crate::mesh::doctor::{reply_code_refused_tail, reply_code_waiting_tail};
 use crate::mesh::message::{HumanView, InboxEntry};
+use crate::mesh::request::RefusalCode;
 use crate::utils::create_abort_signal;
 use futures_util::FutureExt;
 
@@ -1637,20 +1639,37 @@ pub(crate) async fn prepare_message(
 }
 
 /// The warning for a send or a failed fetch to the session at `destination`, named `name`,
-/// while it still holds this session's reply code and so cannot hear it; `None` with no
-/// reply code waiting. A send reads it before it goes, as an answer from the session
-/// clears it.
+/// while it still holds this session's reply code, `tail` saying what follows from that;
+/// `None` with no reply code waiting. A send reads it after it went, since an answer from
+/// the session clears it.
 pub(super) fn reply_code_waiting_warning(
     runtime: &MeshRuntime,
     destination: &str,
     name: &str,
+    tail: String,
 ) -> Option<NoticeText> {
     runtime.pending_connect(destination)?;
     Some(
         NoticeText::default()
             .peer(with_hash(name, destination))
-            .frame(reply_code_waiting_tail()),
+            .frame(tail),
     )
+}
+
+/// What follows the session's name in the note a send that failed with `err` carries
+/// while the session still holds your reply code. The REPL and the tools both read it
+/// here, so a refusal reads the same from either. It lives outside `crate::mesh`, whose
+/// source may name the access refusal code only where a reply is matched.
+pub(crate) fn reply_code_failure_tail(err: &SendError) -> String {
+    match err {
+        SendError::Declined(decline) if decline.kind() == DeclineKind::Refused => {
+            reply_code_refused_tail()
+        }
+        SendError::Refused(RefusalCode::NoAccess | RefusalCode::NoIdentity) => {
+            reply_code_refused_tail()
+        }
+        _ => reply_code_waiting_tail(),
+    }
 }
 
 pub(crate) async fn message_core(
@@ -1679,9 +1698,6 @@ pub(crate) async fn message_core(
     )?;
     let who = runtime.who_at(destination);
     let name = who.to_string();
-    let warnings = reply_code_waiting_warning(&runtime, destination, &name)
-        .into_iter()
-        .collect();
     let (sent, ()) = cx
         .app
         .mesh
@@ -1704,7 +1720,27 @@ pub(crate) async fn message_core(
         .await?;
     let outcome = match sent {
         Ok(outcome) => outcome,
-        Err(err) => return Err(message_send_failure(err, &name, destination, target)),
+        Err(err) => {
+            let tail = err
+                .downcast_ref::<SendError>()
+                .map_or_else(reply_code_waiting_tail, reply_code_failure_tail);
+            let note = reply_code_waiting_warning(&runtime, destination, &name, tail);
+            let failure = message_send_failure(err, &name, destination, target);
+            // A core prints nothing, so the note rides on the error as its last line.
+            return Err(match note {
+                Some(note) => QuotingError::trailed_by(failure, note),
+                None => failure,
+            });
+        }
+    };
+    // A delivery over a link was the session answering, which ends the wait.
+    let warnings = match outcome.via {
+        PeerVia::Direct => Vec::new(),
+        PeerVia::StoreAndForward => {
+            reply_code_waiting_warning(&runtime, destination, &name, reply_code_waiting_tail())
+                .into_iter()
+                .collect()
+        }
     };
     Ok(CoreOutcome {
         text: sent_line(&outcome, destination, &name, &who.user, SystemTime::now()),

@@ -512,7 +512,7 @@ fn list_shows_each_added_entry_and_its_state() {
 }
 
 #[test]
-fn remove_yes_of_the_last_entry_turns_discovery_off_and_restarts_the_service() {
+fn remove_yes_of_the_last_entry_sets_pre_existing_discovery_off_and_restarts_the_service() {
     let mut install = Install::new("remove-last", &[HUB]);
     install.set_service(Service::Running(install.rns_dir()));
     let before = install.read_rns();

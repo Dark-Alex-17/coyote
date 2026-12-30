@@ -259,6 +259,7 @@ pub(crate) const ON_DISK_STRUCTS: &[(&str, &[&str])] = &[
     ("grants.rs", &["GrantRecord", "GrantedPath"]),
     ("invites.rs", &["InviteRecord"]),
     ("connects.rs", &["ConnectRecord"]),
+    ("rnsd_writes.rs", &["RnsdWriteRecord"]),
     ("steering/review.rs", &["ReviewRecord"]),
     (
         "envoy_sessions.rs",
@@ -522,6 +523,11 @@ mod tests {
                 crate::mesh::steering::review::STEER_REVIEW_RECORD_VERSION,
                 1,
             ),
+            (
+                "RNSD_WRITE_RECORD_VERSION",
+                crate::mesh::rnsd_writes::RNSD_WRITE_RECORD_VERSION,
+                1,
+            ),
         ];
         for (name, version, pinned) in versions {
             assert_eq!(
@@ -622,6 +628,11 @@ mod tests {
             "propagation_nodes.rs",
             "PROPAGATION_NODE_TABLE_STORE",
             "PROPAGATION_NODE_TABLE_VERSION",
+        ),
+        (
+            "rnsd_writes.rs",
+            "RNSD_WRITES_STORE",
+            "RNSD_WRITE_RECORD_VERSION",
         ),
         ("shares.rs", "SHARES_STORE", "SHARES_FILE_VERSION"),
         (
