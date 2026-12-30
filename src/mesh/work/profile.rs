@@ -1028,7 +1028,6 @@ mod tests {
             run_timeout_secs: None,
             outputs: Vec::new(),
             restartable: false,
-            has_sandbox_key: false,
         }
     }
 
@@ -1082,9 +1081,6 @@ mod tests {
             }
             E::Config(C::EmptyMacro { profile }) => {
                 vec![format!("mesh.worker.profiles[{profile}].macro")]
-            }
-            E::Config(C::SandboxKey { profile }) => {
-                vec![format!("mesh.worker.profiles[{profile}].sandbox")]
             }
             E::Config(C::TooManyParams { profile, .. }) => {
                 vec![format!("mesh.worker.profiles[{profile}].params is")]
@@ -1235,13 +1231,6 @@ mod tests {
             (
                 worker(vec![profile_with("p", &[], Vec::new())]),
                 WorkerConfigError::EmptyMacro { profile: p() },
-            ),
-            (
-                worker(vec![ProfileConfig {
-                    has_sandbox_key: true,
-                    ..profile(&["hi"])
-                }]),
-                WorkerConfigError::SandboxKey { profile: p() },
             ),
             (
                 worker(vec![profile_with(

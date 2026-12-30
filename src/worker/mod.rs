@@ -402,7 +402,6 @@ mod tests {
             run_timeout_secs: None,
             outputs: Vec::new(),
             restartable: false,
-            has_sandbox_key: false,
         }
     }
 

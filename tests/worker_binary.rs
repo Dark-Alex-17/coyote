@@ -292,47 +292,6 @@ fn every_bad_profile_is_named_in_one_refusal() {
 }
 
 #[test]
-fn a_profile_with_a_sandbox_key_refuses_naming_the_profile() {
-    for value in ["false", "true"] {
-        let sandbox = Sandbox::new("sandbox-key");
-        sandbox.write_config(
-            UNUSED_RNSD_PORT,
-            &format!(
-                "{{enabled: true, profiles: [{{name: fine, macro: [hi]}}, {{name: open, macro: [hi], sandbox: {value}}}]}}"
-            ),
-        );
-
-        let (output, stderr) = refused(&mut sandbox.worker(&[]));
-
-        assert_refused_before_the_node(&sandbox, &output, &stderr);
-        assert!(
-            stderr.contains(
-                "mesh.worker.profiles[open].sandbox is set, but every work run uses a sandbox; remove the sandbox key"
-            ),
-            "{value}: {stderr}"
-        );
-        assert!(!stderr.contains("profiles[fine]"), "{value}: {stderr}");
-    }
-}
-
-#[test]
-fn a_profile_with_a_sandbox_key_of_any_value_refuses() {
-    for value in ["null", "~", "'no'", "0", "{}", "[]"] {
-        let sandbox = Sandbox::new("sandbox-key-any");
-        sandbox.write_config(
-            UNUSED_RNSD_PORT,
-            &format!("{{enabled: true, profiles: [{{name: odd, macro: [hi], sandbox: {value}}}]}}"),
-        );
-
-        let (output, stderr) = refused(&mut sandbox.worker(&[]));
-
-        assert_refused_before_the_node(&sandbox, &output, &stderr);
-        assert!(stderr.contains("profiles[odd]"), "{value}: {stderr}");
-        assert!(stderr.contains("sandbox"), "{value}: {stderr}");
-    }
-}
-
-#[test]
 fn a_refused_worker_does_not_prompt_even_with_stdin_open() {
     let sandbox = Sandbox::new("no-prompt");
     sandbox.write_config(UNUSED_RNSD_PORT, "{enabled: false}");

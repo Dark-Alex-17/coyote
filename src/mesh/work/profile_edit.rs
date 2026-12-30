@@ -512,7 +512,7 @@ fn at_param_default(key: &str, value: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::mesh_config::{ParamConfig, ParamType, WorkerConfigError};
+    use crate::config::mesh_config::{ParamConfig, ParamType};
     use crate::mesh::work::constants::WORK_CARD_MAX_BYTES;
     use crate::utils::temp_file;
 
@@ -578,7 +578,6 @@ clients:
             run_timeout_secs: None,
             outputs: Vec::new(),
             restartable: false,
-            has_sandbox_key: false,
         }
     }
 
@@ -925,27 +924,6 @@ clients:
             "{edited}"
         );
         fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn a_config_with_a_sandbox_key_refuses_every_edit_naming_the_profile() {
-        let current = loaded(
-            "mesh:\n  worker:\n    profiles:\n    - name: review\n      sandbox: false\n      macro: [\"Review {{r}}\"]\n      params:\n        r: {type: str}\n",
-        );
-        let refused =
-            EditError::Invalid(vec![ProfileError::Config(WorkerConfigError::SandboxKey {
-                profile: "review".to_string(),
-            })]);
-
-        assert_eq!(list(&current).unwrap_err(), refused);
-        assert_eq!(
-            add(&current, profile("fix", &["Fix {{r}}"])).unwrap_err(),
-            refused
-        );
-        assert_eq!(
-            set_worker_key(&current, WorkerKey::QueueMax, Some("3")).unwrap_err(),
-            refused
-        );
     }
 
     #[test]
