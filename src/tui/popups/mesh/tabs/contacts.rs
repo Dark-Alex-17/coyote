@@ -71,6 +71,7 @@ pub(super) static SPEC: TabSpec = TabSpec {
     menu: Some(MenuSpec {
         title: menu_title,
         shown,
+        rule_above: |spec| spec.verb == Some(Verb::SteeringGrant),
     }),
     header: Some(HEADER),
     folded: &[RowKey::Group(Standing::Blocked)],
