@@ -278,7 +278,8 @@ const PLANTED_SECRET: (&str, &str) = ("DEMO_ACCESS_TOKEN", "Zp9vQ2mXr7Lw");
 /// Sources leak_scan.sh the way record.sh does and scans the dump in `$2`,
 /// with the demo ids in `$3` and the resolved demo HOME in `$4` taken out,
 /// and its whitespace-free copy, printing one finding per line. When `$5`
-/// names a demo HOME, the ids harvested from it are passed as allowed.
+/// names a demo HOME, the ids harvested from it and the box names its sbx
+/// wrapper logged are passed as allowed.
 #[cfg(unix)]
 const LEAK_SCAN: &str = r#"set -euo pipefail
 here="$1" demo=/tmp/demo run=/tmp/coyote-demo.planted demo_ids="$3" demo_real="$4"
@@ -287,6 +288,7 @@ demo_names_dropped "$2" > "$2.scanned"
 LC_ALL=C tr -d '[:space:]' < "$2.scanned" > "$2.squashed"
 if [[ -n ${5:-} ]]; then
   harvest_ids "$5" > "$2.allowed"
+  demo_box_names "$5" >> "$2.allowed"
   dump_leaks "$2.scanned" "$2.squashed" "$2.allowed"
 else
   dump_leaks "$2.scanned" "$2.squashed"
@@ -514,6 +516,31 @@ fn leak_scan_never_harvests_ids_from_a_key_file() {
     assert!(
         found.lines().any(|line| line == "a long key-like string"),
         "the leak scan let {dump:?} through on a value only the identity key files hold; it found: {found:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn leak_scan_lets_through_only_the_box_names_the_sbx_wrapper_logged() {
+    let state = TempDir::new("leak-scan-boxes");
+    let logged = "coyote-work-5e1a9c3f7b2d4e6a8c0f1b3d";
+    let unlogged = "coyote-work-9b4d2f6a0c8e1a3f5d7b9c2e";
+    plant(&state.0, ".demo/boxes", format!("{logged}\n").as_bytes());
+
+    let found = leak_findings_with_state(&format!("box {logged}\n"), &state.0);
+    assert!(
+        found.is_empty(),
+        "the box name {logged} the sbx wrapper logged was refused for: {found:?}"
+    );
+    let found = leak_findings_with_state(&format!("box {unlogged}\n"), &state.0);
+    assert!(
+        found.lines().any(|line| line == "a long key-like string"),
+        "the leak scan let {unlogged}, which no box log lists, through; it found: {found:?}"
+    );
+    let found = leak_findings_with_state(&format!("box {logged} in {PLANTED_HOME}\n"), &state.0);
+    assert!(
+        found.lines().any(|line| line == "your $HOME"),
+        "the leak scan let the real HOME through beside a logged box name; it found: {found:?}"
     );
 }
 

@@ -6,8 +6,9 @@
 #
 # The caller sets $here (scripts/record-demos, for the tape names), $demo (the
 # demo HOME) and $run (the run dir) before calling dump_leaks, and may pass it
-# a file of allowed ids printed by harvest_ids for the tape's own HOME. It sets
-# $demo_ids and $demo_real before calling demo_names_dropped.
+# a file of allowed ids printed by harvest_ids and demo_box_names for the
+# tape's own HOME. It sets $demo_ids and $demo_real before calling
+# demo_names_dropped.
 
 # The text mock_llm.py answers with when no scripted reply fits.
 fallback_text="mock llm: no reply scripted"
@@ -139,6 +140,15 @@ for work in ("work", ".demo/peer/work"):
 for token in sorted(found):
     sys.stdout.write(token + "\n")
 EOF
+}
+
+# Prints the worker box names the sbx wrapper of the tape kept in $1 logged
+# creating, one per line. A box name is a hash of the worker's session, fresh
+# each run.
+demo_box_names() {
+  local log="$1/.demo/boxes"
+  [[ -f "$log" ]] || return 0
+  { LC_ALL=C grep -aE '^coyote-work-[0-9a-f]+$' "$log" || true; } | sort -u
 }
 
 # Prints the key-shaped runs in dump $1 that are not part of a value in the

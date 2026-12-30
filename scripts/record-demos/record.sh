@@ -1497,15 +1497,6 @@ demo_mesh_ids() {
   } | { LC_ALL=C grep -aoE '[0-9a-f]{32}' || true; } | sort -u
 }
 
-# Prints the worker box names the sbx wrapper of the tape kept in $1 logged
-# creating, one per line. A box name is a hash of the worker's session, fresh
-# each run.
-demo_box_names() {
-  local log="$1/.demo/boxes"
-  [[ -f "$log" ]] || return 0
-  { LC_ALL=C grep -aE '^coyote-work-[0-9a-f]+$' "$log" || true; } | sort -u
-}
-
 check_leaks() {
   local name dump found=0 leaks log scanned squashed demo_ids demo_real dumps allowed
   demo_real="$(cd "${demo%/*}" && pwd -P)/${demo##*/}"
