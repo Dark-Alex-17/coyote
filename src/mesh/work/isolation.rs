@@ -126,10 +126,7 @@ mod tests {
         let hex = "0123456789abcdef01234567";
         let valid = format!("{WORKER_BOX_PREFIX}{hex}");
         assert_eq!(WorkerBoxName::parse(&valid).unwrap().as_str(), valid);
-        assert_eq!(
-            valid.parse::<WorkerBoxName>().unwrap().as_str(),
-            valid
-        );
+        assert_eq!(valid.parse::<WorkerBoxName>().unwrap().as_str(), valid);
 
         for invalid in [
             format!("coyote-box-{hex}"),
