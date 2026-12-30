@@ -69,6 +69,8 @@ pub(super) struct MenuSpec {
     /// Whether `spec` is offered for the row at all; one left out is not
     /// listed and its key does nothing there.
     pub(super) shown: fn(&Target<'_>, &ActionSpec, &PopupCx) -> bool,
+    /// Whether `spec` starts a group the menu sets apart with a rule.
+    pub(super) rule_above: fn(&ActionSpec) -> bool,
 }
 
 /// One choice of which of a tab's items its list shows, picked by its

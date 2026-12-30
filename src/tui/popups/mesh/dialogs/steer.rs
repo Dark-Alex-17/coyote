@@ -88,7 +88,6 @@ impl State {
     /// Opens the grant form on the highlighted person with the core's
     /// question and warning, read with the app the view was loaded from, or
     /// shows on the status line why steering cannot be granted to them.
-    #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1896: Contacts opens it"))]
     pub(in crate::tui::popups::mesh) fn open_steer_grant(&mut self, cx: &PopupCx) {
         let key = self.selected_key();
         let Some(data) = &self.view else {
@@ -278,7 +277,6 @@ fn grant(identity: String, max_per_hour: Option<u32>, model_hint: Option<String>
 /// The ways to keep the highlighted session out of steering, each with the
 /// command line it stands for under the options while it is highlighted.
 /// The answers act on that session whatever is highlighted by then.
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1896: Contacts opens it"))]
 pub(in crate::tui::popups::mesh) fn keep_out(target: &Target<'_>) -> OpenModal {
     let found = match target.key {
         Some(RowKey::Session(id)) => target.view.session(id),
