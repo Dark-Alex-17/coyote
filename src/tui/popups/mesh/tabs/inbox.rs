@@ -372,22 +372,24 @@ fn question_pane(
     tone: &dyn Fn(Tone) -> Style,
 ) -> DetailPane {
     let sender = Sender::of(view, &request.from);
-    let mut facts = sender.facts(view, tone);
+    let holds = model_holds(view, request);
+    let mut facts = match holds {
+        Some(_) => Section::new("").needs_rows(FACTS_ROWS),
+        None => sender.facts(view, tone),
+    };
     if let RequestKey::Inbound(id) = &request.key {
         facts = facts.field("Question", printable(id.as_str()));
     }
     const TOLD: &str = "was told you will answer";
-    let (headline, title_style, facts, steering, closing) = match model_holds(view, request) {
+    let (headline, title_style, facts, steering, closing) = match holds {
         Some(progress) => {
             let progress = capitalized(progress.text());
             // Outside the facts, which a short pane leaves out: who holds the
             // steer is the one thing the pane must still say there.
-            let steering = Section::new("").field_line(
+            let steering = Section::new("").field_styled(
                 "Steering",
-                Line::from(vec![
-                    Span::styled(progress.clone(), tone(Tone::Kind)),
-                    Span::styled(format!("{SEPARATOR}not answered yet"), tone(Tone::Faded)),
-                ]),
+                format!("{progress}{SEPARATOR}not answered yet"),
+                tone(Tone::Kind),
             );
             (
                 progress,
@@ -713,6 +715,24 @@ mod tests {
             assert!(screen.contains(essential), "{essential}: {screen}");
         }
         insta::assert_snapshot!("inbox_steer_80x24", screen);
+    }
+
+    /// The open steer on a tree trimmed to the mockup's rows, so the
+    /// conformance check compares like with like.
+    #[test]
+    fn the_steer_mockup_snapshots() {
+        let mut view = fixtures::steer_view();
+        view.received
+            .retain(|received| !["m-docs", "m-rel", "m-bul"].contains(&received.id.as_str()));
+        view.requests
+            .retain(|request| !matches!(request.key, RequestKey::Knock(_)));
+        let mut harness = open_on(120, 36, view);
+        select(state_of(&mut harness), &needs_you());
+        insta::assert_snapshot!("inbox_steer_mockup_120x36", harness.draw());
+        insta::assert_snapshot!(
+            "inbox_steer_mockup_tokens_120x36",
+            token_screen(&mut harness, 120, 36)
+        );
     }
 
     /// The pane `key` opens on `view`, drawn as wide as beside the list on
