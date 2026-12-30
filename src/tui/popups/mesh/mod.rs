@@ -190,7 +190,6 @@ enum Tab {
     Downloaded,
     Shares,
     Me,
-    #[expect(dead_code, reason = "TASK-1897: the Me tab's l key constructs it")]
     Steers,
 }
 
