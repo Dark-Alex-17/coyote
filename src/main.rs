@@ -40,7 +40,7 @@ use crate::client::{
     list_models, oauth,
 };
 use crate::config::add_client::add_client_cli;
-use crate::config::headless_mesh::{HeadlessMesh, StopCause, headless_stop_budget};
+use crate::config::headless_mesh::{HeadlessMesh, StopCause, aborted_turn_wait};
 use crate::config::instructions::WORKSPACE_INSTRUCTIONS_FILE_NAME;
 use crate::config::{
     Agent, AgentListing, AppConfig, AppState, CODE_ROLE, Config, EXPLAIN_SHELL_ROLE, Input,
@@ -59,9 +59,8 @@ use crate::mesh::snapshot::TurnState;
 use crate::prompt::{InquirePrompter, Prompter};
 use crate::render::{prompt_theme, render_error};
 use crate::repl::{EXIT_HOOK_DRAIN_TIMEOUT, Repl, TurnBracket, sweep_stale_pasted_images};
-use crate::tui::job_kill_grace;
 use crate::turn::{SilentSink, TurnDriver, TurnMode};
-use crate::utils::termination::Termination;
+use crate::utils::termination::{Termination, aborted_turn, run_until_signal};
 use crate::utils::*;
 use crate::vault::Vault;
 use anyhow::{Context, Result, anyhow, bail};
@@ -81,9 +80,8 @@ use oauth::OAuthProvider;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
-use std::pin::pin;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use std::{env, fs, process, sync::Arc};
 
 const MAIN_STACK_SIZE: usize = 16 * 1024 * 1024;
@@ -832,17 +830,7 @@ async fn run(
             // Armed only around a mesh, which has a farewell to send: arming replaces the
             // default disposition of TERM, HUP and INT on unix (ctrl_c and ctrl_break on
             // Windows), and a run without a node keeps dying the old way.
-            let mut termination = mesh.as_ref().and_then(|_| {
-                Termination::arm()
-                    .map_err(|err| warn!("Failed to arm the termination signals: {err}"))
-                    .ok()
-            });
-            let signal = async {
-                match termination.as_mut() {
-                    Some(termination) => termination.recv().await,
-                    None => std::future::pending().await,
-                }
-            };
+            let signal = Termination::stop_signal(mesh.is_some());
             let json_report = json_output();
             if json_report {
                 ctx.render_mode = RenderMode::Silent;
@@ -856,9 +844,8 @@ async fn run(
                 input.use_embeddings(abort_signal.clone()).await?;
                 start_directive(&mut ctx, input, cli.code, abort_signal.clone()).await
             };
-            // The aborted turn gets what the kill grace leaves after the mesh's stop budget.
-            let abort_wait = job_kill_grace().saturating_sub(headless_stop_budget());
-            let (result, cause) = run_until_signal(turn, signal, &abort_signal, abort_wait).await;
+            let (result, cause) =
+                run_until_signal(turn, signal, &abort_signal, aborted_turn_wait()).await;
             let elapsed = started_at.elapsed();
             publish_mesh_snapshot(&ctx, TurnState::idle_now());
             let result = end_one_shot_run(&mut ctx, mesh, cause, result, &abort_signal).await;
@@ -933,33 +920,6 @@ async fn end_one_shot_run<T>(
     };
     ctx.top_level_agent_finished(result.as_ref().err(), Some(abort_signal));
     result
-}
-
-fn aborted_turn() -> anyhow::Error {
-    anyhow!("Aborted.")
-}
-
-/// Runs `work` to its end unless `signal` resolves first. Then the work is aborted
-/// the way Ctrl-C aborts it and gets `abort_wait` to end through its own error path;
-/// past that it is dropped, so a turn deaf to the abort cannot hold the exit.
-async fn run_until_signal<T>(
-    work: impl Future<Output = Result<T>>,
-    signal: impl Future<Output = ()>,
-    abort_signal: &AbortSignal,
-    abort_wait: Duration,
-) -> (Result<T>, StopCause) {
-    let mut work = pin!(work);
-    tokio::select! {
-        biased;
-        result = &mut work => (result, StopCause::EndOfRun),
-        () = signal => {
-            abort_signal.set_ctrlc();
-            let result = tokio::time::timeout(abort_wait, work)
-                .await
-                .unwrap_or_else(|_| Err(aborted_turn()));
-            (result, StopCause::Signal)
-        }
-    }
 }
 
 async fn start_directive_inner(
@@ -1485,57 +1445,6 @@ mod tests {
         assert!(served < drained && drained < returned, "{branch}");
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn run_until_signal_without_a_signal_is_an_end_of_run() {
-        let abort = create_abort_signal();
-
-        let (result, cause) = run_until_signal(
-            async { Ok("reply") },
-            std::future::pending(),
-            &abort,
-            Duration::from_secs(1),
-        )
-        .await;
-
-        assert_eq!(result.unwrap(), "reply");
-        assert_eq!(cause, StopCause::EndOfRun);
-        assert!(!abort.aborted());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn run_until_signal_aborts_the_work_and_keeps_its_error() {
-        let abort = create_abort_signal();
-        let work = async {
-            wait_abort_signal(&abort).await;
-            Err::<(), _>(anyhow!("the turn saw the abort"))
-        };
-
-        let (result, cause) =
-            run_until_signal(work, async {}, &abort, Duration::from_secs(1)).await;
-
-        assert_eq!(result.unwrap_err().to_string(), "the turn saw the abort");
-        assert_eq!(cause, StopCause::Signal);
-        assert!(abort.aborted_ctrlc());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn run_until_signal_gives_up_on_work_deaf_to_the_abort() {
-        let abort = create_abort_signal();
-        let started = tokio::time::Instant::now();
-
-        let (result, cause) = run_until_signal(
-            std::future::pending::<Result<()>>(),
-            async {},
-            &abort,
-            Duration::from_secs(1),
-        )
-        .await;
-
-        assert_eq!(result.unwrap_err().to_string(), "Aborted.");
-        assert_eq!(cause, StopCause::Signal);
-        assert_eq!(started.elapsed(), Duration::from_secs(1));
-    }
-
     #[cfg(unix)]
     const ONE_SHOT_AGENT: &str = "one-shot-agent";
 
@@ -1548,6 +1457,7 @@ mod tests {
     ) -> (Result<&'static str>, Vec<crate::events::Event>) {
         use crate::config::{AgentConfig, MeshConfig, Session};
         use crate::mesh::test_support::{loopback_relay, rnsd_config};
+        use std::time::Duration;
 
         let _guard = crate::testing::TestConfigDirGuard::new("main-end-one-shot");
         let _capture = crate::repl::mesh::capture::install();
