@@ -3,7 +3,7 @@ source: src/tui/popups/kit/tabs.rs
 expression: "token_grid(terminal.backend().buffer(), &grid_theme)"
 ---
                                                                                 
- t ???? ttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt fffff t 
+ t aaaa ttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt fffff t 
  t  ttttt oo   ffffffff oo   ffffffff   fffff   ff                            t 
  tpaaaaaaaaaapppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppt 
  t                                                                            t 
@@ -16,4 +16,4 @@ expression: "token_grid(terminal.backend().buffer(), &grid_theme)"
  t                                                                            t 
  t                                                                            t 
  t                                                                            t 
- t ??? ffff fff  ??? fffff tttttttttttttttttttttttttttttttttttttttttttttttttttt
+ t fff ffff fff  fff fffff tttttttttttttttttttttttttttttttttttttttttttttttttttt

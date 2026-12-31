@@ -3,7 +3,7 @@ source: src/tui/popups/mesh/mod.rs
 expression: "token_screen(&mut harness, width, height)"
 ---
 a tttt ttt tttttt ttttt ttttttttttttt                                           
- a ???? aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ff fff ffff ff ffffffffff a 
+ a aaaa aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ff fff ffff ff ffffffffff a 
 ta  ttttt oo   ffffffff oo   ffffffff   fffff   ff                            a 
  apaaaaaaaaaapppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppa 
 ta  aaaaaaaa   ffff   ffffff                                            fffff a 
@@ -16,13 +16,13 @@ ta   f tttt ffffffff                                                          a
  a     f g ttttttttt ffffffff                                           o ooo a 
  aa      o o oooooo oooooooooo oooo oooo oooooo                  ooooo ooo ff a 
  a       o a ttt ttt tttttttt ttt tttttt tttttt            ggggg ggggggg f ff a 
- a ??? ffff fff  ????? ffff  ? fff  ????? fffffff  ??? fffff aaaaaaaaaaaaaaaaaa 
+ a fff ffff fff  fffff ffff  f fff  fffff fffffff  fff fffff aaaaaaaaaaaaaaaaaa 
                                                                                 
 uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu
-????? f fffff ffff  ? f ffff  ????? f fffffffffffff                             
+fffff f fffff ffff  f f ffff  fffff f fffffffffffff                             
 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa aaaa aaaa 
  ffff f ffffff ff f fffffffff fffff fffff                                       
                                                                                 
                                                                                 
 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-????????????????? ? ?? ??????? ? ?????? ? ? ???? ?
+fffffffffffffffff p ff fffffff p ffffff f p ffff f

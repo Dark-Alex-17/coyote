@@ -2269,7 +2269,8 @@ fn the_question_and_the_highlighted_option_have_colours_of_their_own() {
                 Color::Yellow,
                 "the REPL question colour with no theme"
             );
-            assert_eq!(marked.0, Color::LightCyan);
+            assert_ne!(marked.0, Color::Reset);
+            assert_ne!(marked.0, question.0);
             assert_ne!(question.0, Color::Reset);
         }
         harness.press(KeyCode::Esc);

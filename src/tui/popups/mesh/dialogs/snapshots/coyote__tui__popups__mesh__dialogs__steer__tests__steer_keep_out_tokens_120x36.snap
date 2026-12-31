@@ -3,13 +3,13 @@ source: src/tui/popups/mesh/dialogs/steer.rs
 expression: token_screen(&mut harness)
 ---
 a tttt ttt tttttt ttttt ttttttttttttt                                                                                   
- a ???? aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ff fff ffff ff ffffffffff a 
+ a aaaa aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ff fff ffff ff ffffffffff a 
 ta  fffff oo   ffffffff oo   tttttttt   fffff   ff                                                                    a 
  appppppppppppppppppppppppppaaaaaaaaaappppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppa 
 ta ffffff                                        f ffffff f  g gggggg gggggg                                          a 
 taaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafpppppppppppppppppppppppppppppppppppppppppppppppppppppppppppa 
 ta a aa fff                                               f  fffff      ggggggg f fffff fffffff ff ffff               a 
- a     a tttttttttt t ???? ?????? ?????? ??? ?? ???????? ttttttttttttttttttttttttttttttttttttttttttt                  a 
+ a     a tttttttttt t tttt tttttt tttttt ttt tt tttttttt ttttttttttttttttttttttttttttttttttttttttttt                  a 
  a     g tttttttttt t tttt ttt ttttt tttt ttttttttt tttt tttttt tttt tttt tt ttt tt tttttttt       t                  a 
  a g ggggggg fff    t tttttttttt ttttt tt tttt tttttt                                              t                  a 
 ta   f tttt fffffff t                                                                              t                  a 
@@ -19,7 +19,7 @@ ta   f tttt fffffff t                                                           
  a       f tttttt f t     fffff ffff ffff ffffffff ffff fffff ffffffff fffff ffff ffffffff ffffff  t                  a 
  a s sssss fff      t pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp t                  a 
  a f fffffffff fff  t ffff ff aaaaa aaaaaaaa aaaaaaa aaaaaaa aaaaaaaa                              t                  a 
- a r rrrrrrr fff    t ?? ffffff  ????? ffff fff  ? fffffff ff ffffffff  ??? ffffff ttttttttttttttttt                  a 
+ a r rrrrrrr fff    t ff ffffff  fffff ffff fff  f fffffff ff ffffffff  fff ffffff ttttttttttttttttt                  a 
  a                                                        f                                                           a 
  a                                                        f                                                           a 
  a                                                        f                                                           a 
@@ -28,13 +28,13 @@ ta   f tttt fffffff t                                                           
  a                                                        f                                                           a 
  a                                                        f  ppppppppppppppppppppppppppppppppppppppppppppppppppppppp  a 
  a                                                        f  a fffffff   a fff   a fffffff   a ffffff                 a 
- a ??? ffff fff  ?? ffff  ????? ffff  ? fffffff  ? fffff  ? ffffff  ????? fffffff  ? ffff  ??? fffff aaaaaaaaaaaaaaaaaa 
+ a fff ffff fff  ff ffff  fffff ffff  f fffffff  f fffff  f ffffff  fffff fffffff  f ffff  fff fffff aaaaaaaaaaaaaaaaaa 
                                                                                                                         
 uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu
-????? f fffff ffff  ? f ffff  ????? f fffffffffffff                                                                     
+fffff f fffff ffff  f f ffff  fffff f fffffffffffff                                                                     
 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa aaaa aaaa 
  ffff f ffffff ff f fffffffff fffff fffff                                                                               
                                                                                                                         
                                                                                                                         
 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-????????????????? ? ?? ??????? ? ?????? ? ? ???? ?
+fffffffffffffffff p ff fffffff p ffffff f p ffff f
