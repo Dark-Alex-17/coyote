@@ -112,9 +112,16 @@ impl Node {
             .env_remove("NO_COLOR")
             .current_dir(&probe.home_dir);
         let mut session = spawn_repl(cmd);
+        // A refused join prints its error and goes straight to the prompt, so the wait
+        // ends on either line rather than running out its budget on a join that is over.
         let joined = wait_for_text(
             &mut session,
-            &format!(r"Joined the mesh as you / {name} \([0-9a-f]{{8}}\)"),
+            &format!(r"Joined the mesh as you / {name} \([0-9a-f]{{8}}\)|Error: [^\r\n]+"),
+        );
+        assert!(
+            joined.contains("Joined the mesh as you"),
+            "{name} did not join the mesh:\n{}",
+            strip_escapes(joined.as_bytes())
         );
         let at = joined.rfind('(').unwrap();
         let addr8 = joined[at + 1..at + 9].to_string();
@@ -355,13 +362,18 @@ fn ctrl_c_at_the_prompt_while_the_envoy_works_drops_only_the_draft() {
 
     screen.push_str(&receiver.type_slowly("a draft the user abandons k4w"));
     receiver.session.send("\x03").unwrap();
-    let hint = read_until(&mut receiver.session, Duration::from_secs(10), |text| {
-        text.contains("To exit, press Ctrl+D")
+    // Keys typed before the editor is back at its prompt land between two line reads,
+    // outside what the editor owns, so the next line starts once the prompt is painted.
+    let prompt = format!("{})", receiver.name);
+    let hint = read_until(&mut receiver.session, EXPECT_TIMEOUT, |text| {
+        text.find("To exit, press Ctrl+D")
+            .is_some_and(|at| text[at..].contains(&prompt))
     });
     screen.push_str(&hint);
     assert!(
-        hint.contains("To exit, press Ctrl+D"),
-        "Ctrl-C at the prompt never reached the line editor:\n{screen}"
+        hint.find("To exit, press Ctrl+D")
+            .is_some_and(|at| hint[at..].contains(&prompt)),
+        "Ctrl-C at the prompt never reached the line editor, or no prompt followed:\n{screen}"
     );
 
     let line = "the line typed after ctrl-c while the envoy still works m2v";
