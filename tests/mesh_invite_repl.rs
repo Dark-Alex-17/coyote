@@ -7,10 +7,11 @@
 //!   outside 1..100, `--expires` over 30d) are refused before the mesh check, so with the
 //!   mesh off the refusal names the flag, not the mesh.
 //! - `.mesh invite list` works with the mesh off and on; with codes outstanding it shows
-//!   the columns label | trusts | uses left | expires | made, and its footer says codes are
-//!   never kept, so only whoever holds one can cancel it.
-//! - `.mesh invite cancel <code>` cancels a matching code; a code that matches nothing
-//!   (including one already cancelled) is an error.
+//!   the columns label | trusts | uses left | expires | made | id, and its footer says
+//!   codes are never kept and names `.mesh invite cancel <label or id>`.
+//! - `.mesh invite cancel <code|label|id>` cancels an open invite by its code, its exact
+//!   label or a prefix of its id; one that matches nothing (including a code already
+//!   cancelled) is an error.
 //! - `.mesh invite accept` alone prints its usage, and a mistyped reply code is refused
 //!   with the code's decode error, before the mesh check.
 //! - Creating names the accept step, `.mesh invite accept <reply-code>`.
@@ -378,13 +379,16 @@ fn with_the_mesh_on_invites_are_made_listed_and_cancelled() {
         }
     }
     let lower = list.to_ascii_lowercase();
-    for column in ["label", "trusts", "uses left", "expires", "made"] {
+    for column in ["label", "trusts", "uses left", "expires", "made", "id"] {
         if !lower.contains(column) {
             failures.push(format!("list lacks the {column:?} column"));
         }
     }
-    if !lower.contains("only whoever holds one") {
-        failures.push("list footer does not say only whoever holds one can cancel".to_string());
+    if !lower.contains(".mesh invite cancel <label or id>")
+        || !lower.contains("codes are never kept")
+    {
+        failures
+            .push("list footer does not say codes are never kept and name the cancel".to_string());
     }
     if lower.contains(&code.to_ascii_lowercase()) {
         failures.push("list shows a code, but codes are never kept".to_string());

@@ -532,7 +532,7 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         group: "invite",
         verb: "cancel",
         id: Verb::InviteCancel,
-        usage: ".mesh invite cancel <code>",
+        usage: ".mesh invite cancel <code|label|id>",
         flags: &[],
         refused_flags: &[],
         summary: "Cancel an open invite so its code stops working",
@@ -8190,7 +8190,7 @@ mod tests {
             ),
             (
                 "invite cancel --help",
-                "a10921729558b8d8338f5387782b8473dd28d2a8b6aefdee471adb59477e70fb",
+                "1171a44a01af7c70e2dcf8d19df96a24b5966d4790adb056ec1b56e5c9b3565f",
             ),
             (
                 "invite accept --help",
