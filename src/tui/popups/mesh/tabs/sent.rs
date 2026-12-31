@@ -37,7 +37,7 @@ const HINTS: HintLadder = &[
         "Tab next tab",
         MOVE,
         "Enter read",
-        "v/1-3 received/sent/steers",
+        "v/1-3 views",
         "f follow up",
         "s sync",
         "Space actions",

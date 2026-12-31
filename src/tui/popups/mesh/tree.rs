@@ -466,13 +466,21 @@ fn session_row(session: &Session, standing: Standing, depth: usize, items: &[&It
         _ => session.id.short().to_string(),
     };
     let new = items.iter().filter(|item| item.new).count();
+    let new_tone = if items
+        .iter()
+        .any(|item| item.new && item.tone == Tone::Attention)
+    {
+        Tone::Attention
+    } else {
+        Tone::Faded
+    };
     Row {
         lead: vec![(
             glyphs::presence(session.presence).to_string(),
             Tone::Presence(session.presence),
         )],
         tag: (new > 0)
-            .then(|| (format!("{new} new"), Tone::Attention))
+            .then(|| (format!("{new} new"), new_tone))
             .into_iter()
             .collect(),
         ..plain_row(
@@ -725,6 +733,53 @@ mod tests {
 
     fn tag_text(row: &Row) -> String {
         row.tag.iter().map(|(text, _)| text.as_str()).collect()
+    }
+
+    fn new_tag(tones: &[(bool, Tone)]) -> Vec<Segment> {
+        let view = fixtures::view();
+        let session = view
+            .people
+            .iter()
+            .flat_map(|person| &person.sessions)
+            .find(|session| session.id == session_id("ephemeris"))
+            .unwrap();
+        let items: Vec<Item> = tones
+            .iter()
+            .enumerate()
+            .map(|(at, &(new, tone))| Item {
+                key: RowKey::Received(MessageId::new(&format!("m{at}"))),
+                session: session.id.clone(),
+                at: now(),
+                new,
+                glyph: "",
+                text: String::new(),
+                tone,
+                tag: None,
+                model_unread: false,
+            })
+            .collect();
+        let items: Vec<&Item> = items.iter().collect();
+        session_row(session, Standing::Trusted, 2, &items).tag
+    }
+
+    #[test]
+    fn new_items_are_tagged_orange_when_a_question_among_them_needs_the_user() {
+        assert_eq!(
+            new_tag(&[
+                (true, Tone::Text),
+                (true, Tone::Attention),
+                (false, Tone::Text)
+            ]),
+            [("2 new".to_string(), Tone::Attention)]
+        );
+    }
+
+    #[test]
+    fn new_items_that_need_nothing_from_the_user_are_tagged_faded() {
+        assert_eq!(
+            new_tag(&[(true, Tone::Text), (false, Tone::Attention)]),
+            [("1 new".to_string(), Tone::Faded)]
+        );
     }
 
     const TAGGED: PeopleOptions = PeopleOptions {
