@@ -1080,6 +1080,70 @@ fn worker_run_exec_approves_guarded_tools_only_for_an_auto_confirm_agent() {
     }
 }
 
+/// The approval variables the launcher hands the exec stage approve nothing: an agent
+/// without `auto_confirm` still has its guarded tool denied.
+#[cfg(unix)]
+#[test]
+fn worker_run_exec_launcher_approval_env_does_not_approve_a_plain_agents_guarded_tool() {
+    let (label, variables, approved) = GUARD_CASES[1];
+    assert!(!approved, "{label}");
+    let sandbox = Sandbox::new("exec-guard-launcher-env");
+    let config = sandbox.dirs().config;
+    let route = sandbox.root.join("route");
+    let marker = sandbox.root.join("marker");
+    write_guarded_agent(&config, variables);
+    let control = FakeLlm::start(vec![Reply::Text("hello back".to_string())]);
+    write_fake_config(&config, &control, &route);
+    let output = sandbox.run(&["--headless", "hello"]);
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+
+    let fake = FakeLlm::start(guarded_tool_replies(&marker));
+    write_fake_config(&config, &fake, &route);
+    let output = sandbox.exec_with_env(&guarded_plan(), &APPROVE_ENVS);
+
+    let outcome = sandbox.exec_outcome(&output);
+    assert_guarded_outcome(label, approved, &marker, &fake, &outcome, &output);
+}
+
+/// An `auto_confirm` agent approves its guarded tools, never an interactive question:
+/// the question still takes the worker deny path and ends the run.
+#[cfg(unix)]
+#[test]
+fn worker_run_exec_denies_an_auto_confirm_agents_question() {
+    let (label, variables, approved) = GUARD_CASES[0];
+    assert!(approved, "{label}");
+    let sandbox = Sandbox::new("exec-guard-question");
+    let config = sandbox.dirs().config;
+    let route = sandbox.root.join("route");
+    write_guarded_agent(&config, variables);
+    let fake = FakeLlm::start(vec![
+        Reply::ToolCall {
+            name: "user__select".to_string(),
+            arguments: r#"{"question":"which branch? k2z","options":["a","b"]}"#.to_string(),
+        },
+        Reply::Text("never sent u8c".to_string()),
+    ]);
+    write_fake_config(&config, &fake, &route);
+
+    let output = sandbox.exec_with_env(
+        &plan(json!([
+            { "kind": "command", "verb": "agent", "args": ["marker"] },
+            { "kind": "prompt", "text": "pick one" },
+            { "kind": "prompt", "text": "never sent" },
+        ])),
+        &APPROVE_ENVS,
+    );
+
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    assert_eq!(fake.served(), 1, "{}", describe(&output));
+    let outcome = sandbox.exec_outcome(&output);
+    assert_eq!(outcome["status"], "answered", "{outcome}");
+    assert_eq!(
+        outcome["interaction_question"], "which branch? k2z",
+        "{outcome}"
+    );
+}
+
 fn launch_plan(expires_at_secs: Option<u64>) -> Value {
     let mut plan = plan(json!([{ "kind": "prompt", "text": "Review the diff r4d." }]));
     plan["expires_at_secs"] = json!(expires_at_secs);

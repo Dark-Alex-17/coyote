@@ -1097,6 +1097,18 @@ mod tests {
     }
 
     #[test]
+    fn a_nil_optional_param_is_accepted_as_absent() {
+        let fixture = fixture();
+        let work = json!({"profile": BOXED_PROFILE, "params": {"repo": null}});
+        let decision = route(
+            &fixture,
+            &intake(&fixture),
+            fixture.task(&fixture.requester, TASK, work),
+        );
+        assert_accepted(&fixture, decision, TASK, TASK, SessionFlag::Fresh);
+    }
+
+    #[test]
     fn a_default_profile_the_grant_does_not_cover_is_answered_no_profile() {
         let fixture =
             fixture().worker(|worker| worker.default_profile = Some(UNGRANTED_PROFILE.into()));
