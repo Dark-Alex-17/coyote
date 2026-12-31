@@ -1714,6 +1714,8 @@ mod tests {
             "Ma\u{200b}ki",
             "Ma\u{200d}ki",
             "\u{feff}Maki",
+            "Maki\u{e0041}",
+            "Ma\u{00ad}ki",
         ] {
             assert_eq!(named(name), maki.as_str(), "{name:?}");
         }

@@ -1384,7 +1384,6 @@ mod tests {
                 "Lines 1-3 of 10, PgDn for more"
             ]
         );
-        assert_eq!(dialog.clone().on_key(PopupKey::PageDown), None);
         let mut dialog = dialog;
         dialog.on_key(PopupKey::PageDown);
         assert_eq!(

@@ -251,16 +251,31 @@ fn peer_text_never_puts_a_control_character_on_any_tab() {
 }
 
 /// Peer text over several lines, with an escape sequence, a bell, a tab
-/// and format characters that would reorder or hide what follows them.
+/// and format characters that would reorder or hide what follows them, the
+/// Unicode line and paragraph separators and a lone tag character among them.
 const INJECTED_LINES: &str = "\r\nfirst line\r\n\r\nsecond\u{1b}[31m paragraph\r- item\u{7}\n\
-                              \t\u{202e}desrever\u{2066}x\u{2069}\u{200b}\u{200d}\u{feff}";
+                              \t\u{202e}desrever\u{2066}x\u{2069}\u{200b}\u{200d}\u{feff}\
+                              \u{2028}after\u{2029}\u{00ad}\u{034f}\u{180e}\u{2061}\u{2064}\
+                              \u{206a}\u{206f}\u{fff9}\u{fffb}\u{e0041}tagged";
 
 fn assert_plain(screen: &str, at: &str) {
     assert_clean(screen, at);
     let hidden = screen.chars().find(|ch| {
         matches!(
             ch,
-            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200b}' | '\u{200d}' | '\u{feff}'
+            '\u{00ad}'
+                | '\u{034f}'
+                | '\u{180e}'
+                | '\u{200b}'
+                | '\u{200d}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{206f}'
+                | '\u{feff}'
+                | '\u{fff9}'..='\u{fffb}'
+                | '\u{e0000}'..='\u{e007f}'
         )
     });
     assert_eq!(hidden, None, "{at}: reached the screen:\n{screen:?}");
@@ -316,7 +331,7 @@ fn answer_dialog_rows(screen: &str) -> Vec<String> {
     let right = rows[top].iter().rposition(|&c| c == top_right).unwrap();
     rows[top + 1..]
         .iter()
-        .take_while(|row| row[left] != bottom_left)
+        .take_while(|row| row.get(left) != Some(&bottom_left))
         .map(|row| String::from_iter(&row[left + 1..right]))
         .collect()
 }
@@ -375,6 +390,78 @@ fn a_multi_line_question_in_the_answer_dialog_reaches_the_screen_plain() {
             "{width}x{height}: the blank line was lost\n{drawn}"
         );
         assert!(last_reached, "{width}x{height}: no last line\n{drawn}");
+    }
+}
+
+/// Checks the quote rows of the answer dialog on a question of 60 numbered
+/// lines against the status row under them, with every option in view, and
+/// returns the number of the first line in view.
+fn assert_quote_valid(screen: &str, at: &str) -> usize {
+    let bar = '▌'; // debris-exempt: the quote bar is drawn
+    let rows = answer_dialog_rows(screen);
+    let quote: Vec<&str> = rows
+        .iter()
+        .filter_map(|row| row.split_once(bar))
+        .map(|(_, text)| text.trim())
+        .collect();
+    let status = rows
+        .iter()
+        .map(|row| row.trim())
+        .find(|row| row.starts_with("Lines ") && row.ends_with(" for more"))
+        .unwrap_or_else(|| panic!("{at}: no status row:\n{screen}"));
+    let (span, keys) = status["Lines ".len()..].split_once(", ").unwrap();
+    let (first, last) = span
+        .split_once(" of 60")
+        .unwrap()
+        .0
+        .split_once('-')
+        .unwrap();
+    let [first, last]: [usize; 2] = [first.parse().unwrap(), last.parse().unwrap()];
+    assert!(first >= 1 && last <= 60, "{at}: {status}\n{screen}");
+    let expected: Vec<String> = (first..=last).map(|n| format!("Line {n:02}")).collect();
+    assert_eq!(quote, expected, "{at}: {status}\n{screen}");
+    assert_eq!(keys.contains("PgUp"), first > 1, "{at}: {status}");
+    assert_eq!(keys.contains("PgDn"), last < 60, "{at}: {status}");
+    let drawn = rows.join("\n");
+    for option in [
+        "1  Answer",
+        "2  Answer and attach a file",
+        "3  Dismiss",
+        "4  Dismiss silently",
+    ] {
+        assert!(drawn.contains(option), "{at}: {option}\n{screen}");
+    }
+    first
+}
+
+/// A quote paged down and then drawn on a larger and again a smaller
+/// screen still shows rows of the question that match its status row.
+#[test]
+fn a_paged_question_stays_valid_when_the_screen_is_resized() {
+    use super::test_support::{press, select};
+    let view = fixtures::view_with(|view| {
+        for request in &mut view.requests {
+            if let RequestKind::Question { text, .. } = &mut request.kind {
+                let numbered: Vec<String> = (1..=60).map(|n| format!("Line {n:02}")).collect();
+                *text = numbered.join("\n");
+            }
+        }
+    });
+    let mut harness = open_on(80, 24, view);
+    select(state_of(&mut harness), &open_steer());
+    press(&mut harness, KeyCode::Enter);
+    press(&mut harness, KeyCode::Char('a'));
+    press(&mut harness, KeyCode::PageDown);
+    press(&mut harness, KeyCode::PageDown);
+    let first = assert_quote_valid(&harness.draw(), "80x24 paged");
+    assert!(first > 1, "the question never paged");
+    for (width, height) in [(160, 48), (80, 24)] {
+        // A resize only schedules a frame, so the same app drawn on a
+        // terminal of the new size is what the user sees after one.
+        let mut resized = Harness::with_control(width, height);
+        std::mem::swap(&mut resized.app, &mut harness.app);
+        harness = resized;
+        assert_quote_valid(&harness.draw(), &format!("{width}x{height} resized"));
     }
 }
 

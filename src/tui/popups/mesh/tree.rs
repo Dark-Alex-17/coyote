@@ -30,6 +30,9 @@ const NO_STEERING: &str = "no steering";
 /// What a tab in a peer's text becomes on a line of its own.
 const TAB: &str = "    ";
 const ZERO_WIDTH_JOINER: char = '\u{200d}';
+const VARIATION_SELECTOR: char = '\u{fe0f}';
+const LINE_SEPARATOR: char = '\u{2028}';
+const PARAGRAPH_SEPARATOR: char = '\u{2029}';
 
 /// What a row of the tree stands for.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -619,19 +622,26 @@ pub(super) fn printable(text: &str) -> String {
 
 /// `text` from a peer cleaned as `printable` cleans it, one entry per line:
 /// `\r\n` and a lone `\r` break a line as `\n` does, blank lines are kept
-/// and a tab becomes blanks.
+/// and a tab becomes blanks. A message ending in a line break draws no
+/// blank line after it, and an empty message is one empty line.
 pub(super) fn printable_lines(text: &str) -> Vec<String> {
-    sanitised(text)
+    let mut lines: Vec<String> = sanitised(text)
         .replace("\r\n", "\n")
         .replace('\r', "\n")
         .split('\n')
         .map(|line| line.replace('\t', TAB))
-        .collect()
+        .collect();
+    if lines.len() > 1 && lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+    lines
 }
 
 /// `text` without control characters other than line breaks and tabs, and
 /// without the format characters that reorder or hide the text around
-/// them; a zero-width joiner stays where it joins two emoji.
+/// them; a zero-width joiner stays where it joins two emoji, and tag
+/// characters stay only in a run right after an emoji, as in a subdivision
+/// flag. The Unicode line and paragraph separators become `\n`.
 fn sanitised(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let joins_emoji = |at: usize| {
@@ -640,42 +650,60 @@ fn sanitised(text: &str) -> String {
             .is_some_and(|&c| emoji(c))
             && chars.get(at + 1).is_some_and(|&c| emoji(c))
     };
-    chars
-        .iter()
-        .enumerate()
-        .filter(|&(at, &c)| match c {
-            '\n' | '\r' | '\t' => true,
-            ZERO_WIDTH_JOINER => joins_emoji(at),
-            c => !c.is_control() && !hides_text(c),
-        })
-        .map(|(_, &c)| c)
-        .collect()
+    let mut tags_follow_emoji = false;
+    let mut kept = String::with_capacity(text.len());
+    for (at, &c) in chars.iter().enumerate() {
+        if tag(c) {
+            if tags_follow_emoji {
+                kept.push(c);
+            }
+            continue;
+        }
+        tags_follow_emoji = c != VARIATION_SELECTOR && emoji(c);
+        match c {
+            '\n' | '\r' | '\t' => kept.push(c),
+            LINE_SEPARATOR | PARAGRAPH_SEPARATOR => kept.push('\n'),
+            ZERO_WIDTH_JOINER if joins_emoji(at) => kept.push(c),
+            c if !c.is_control() && !hides_text(c) => kept.push(c),
+            _ => {}
+        }
+    }
+    kept
 }
 
-/// Bidirectional controls, which reorder what follows them, and zero-width
-/// characters, which draw nothing.
+/// Bidirectional controls, which reorder what follows them, and the
+/// zero-width, invisible operator and annotation characters, which draw
+/// nothing.
 fn hides_text(c: char) -> bool {
     matches!(
         c,
-        '\u{061c}'
+        '\u{00ad}'
+            | '\u{034f}'
+            | '\u{061c}'
+            | '\u{180e}'
             | '\u{200b}'..='\u{200f}'
             | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206f}'
             | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
     )
 }
 
-/// Emoji, and the variation selector and tag characters that end one.
+/// Emoji, and the variation selector that ends one.
 fn emoji(c: char) -> bool {
     matches!(
         c,
         '\u{2600}'..='\u{27bf}'
             | '\u{2b00}'..='\u{2bff}'
-            | '\u{fe0f}'
+            | VARIATION_SELECTOR
             | '\u{1f000}'..='\u{1faff}'
-            | '\u{e0020}'..='\u{e007f}'
     )
+}
+
+/// The tag characters, invisible on their own.
+fn tag(c: char) -> bool {
+    matches!(c, '\u{e0000}'..='\u{e007f}')
 }
 
 #[cfg(test)]
@@ -1051,17 +1079,59 @@ mod tests {
         );
     }
 
-    /// A peer's text with every bidirectional control and zero-width
-    /// character in it, and the joiners of a family emoji, which stay.
+    /// A peer's text with every bidirectional control, zero-width and other
+    /// invisible format character in it, a lone tag character, and the
+    /// joiners of a family emoji, which stay.
     const HIDDEN: &str = "a\u{202a}b\u{202b}c\u{202c}d\u{202d}e\u{202e}f\u{2066}g\u{2067}h\
-                          \u{2068}i\u{2069}j\u{200b}k\u{200d}l\u{feff}m \
+                          \u{2068}i\u{2069}j\u{200b}k\u{200d}l\u{feff}m\u{00ad}n\u{034f}o\
+                          \u{180e}p\u{2061}q\u{2064}r\u{206a}s\u{206f}t\u{fff9}u\u{fffb}v\
+                          \u{e0041}w \
                           \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
-    const SHOWN: &str = "abcdefghijklm \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+    const SHOWN: &str = "abcdefghijklmnopqrstuvw \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+    /// The flag of England: a black flag, the tags for "gbeng" and a cancel tag.
+    const ENGLAND: &str = "\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}";
 
     #[test]
     fn printable_drops_the_format_characters_that_reorder_or_hide_text() {
         assert_eq!(printable(HIDDEN), SHOWN);
         assert_eq!(printable("\u{200d}\u{1f468}\u{200d}"), "\u{1f468}");
+    }
+
+    #[test]
+    fn a_subdivision_flag_keeps_its_tag_characters() {
+        assert_eq!(
+            printable(&format!("go {ENGLAND}!")),
+            format!("go {ENGLAND}!")
+        );
+        assert_eq!(printable_lines(&format!("{ENGLAND}\n")), [ENGLAND]);
+    }
+
+    #[test]
+    fn a_tag_character_not_led_by_an_emoji_is_dropped() {
+        assert_eq!(printable("a\u{e0041}\u{e0042}b"), "ab");
+        assert_eq!(printable("a\u{e0041}\u{200d}\u{1f468}"), "a\u{1f468}");
+        assert_eq!(printable("\u{fe0f}\u{e0041}"), "\u{fe0f}");
+        assert_eq!(printable("\u{1f3f4}\u{200b}\u{e0067}"), "\u{1f3f4}");
+        assert_eq!(printable_lines("\u{e0001}\u{e0068}i"), ["i"]);
+    }
+
+    #[test]
+    fn the_unicode_line_and_paragraph_separators_break_a_line() {
+        assert_eq!(printable("a\u{2028}b\u{2029}c"), "a b c");
+        assert_eq!(
+            printable_lines("a\u{2028}b\u{2029}\u{2029}c"),
+            ["a", "b", "", "c"]
+        );
+    }
+
+    #[test]
+    fn a_message_ending_in_a_line_break_draws_no_blank_line_after_it() {
+        assert_eq!(printable_lines("a\n"), ["a"]);
+        assert_eq!(printable_lines("a\r\n"), ["a"]);
+        assert_eq!(printable_lines("a\u{2029}"), ["a"]);
+        assert_eq!(printable_lines("a\n\n"), ["a", ""]);
+        assert_eq!(printable_lines("\n"), [""]);
+        assert_eq!(printable_lines(""), [""]);
     }
 
     #[test]
