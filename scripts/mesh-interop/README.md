@@ -34,7 +34,7 @@ spec.
 ### Verification record
 
 Last verified 2026-12-13 (row 1 refreshed 2026-12-30), with the Rust side at
-[`coyote-rns-transport`](https://github.com/Dark-Alex-17/coyote-rns-transport) `0.19.1`
+[`coyote-rns-transport`](https://github.com/Dark-Alex-17/coyote-rns-transport) `0.19.3`
 (Coyote's fork of `reticulum-rs-transport`), `lxmf-wire` `0.14.0` and `reticulum-rs-core`
 `0.14.0`, and the Python side at RNS `1.6.2` / LXMF `1.3.2` (the two commits pinned above):
 
