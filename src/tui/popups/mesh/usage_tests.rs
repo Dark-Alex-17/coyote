@@ -303,6 +303,81 @@ fn multi_line_peer_text_never_puts_a_control_or_format_character_on_any_tab() {
     }
 }
 
+/// The rows inside the answer dialog's border, whatever is drawn beside it
+/// left out.
+fn answer_dialog_rows(screen: &str) -> Vec<String> {
+    let [top_left, top_right, bottom_left] = ['┌', '┐', '└']; // debris-exempt: the border is drawn
+    let rows: Vec<Vec<char>> = screen.lines().map(|row| row.chars().collect()).collect();
+    let top = rows
+        .iter()
+        .position(|row| String::from_iter(row).contains("Answer ephemeris (Maki)"))
+        .unwrap_or_else(|| panic!("no answer dialog:\n{screen}"));
+    let left = rows[top].iter().position(|&c| c == top_left).unwrap();
+    let right = rows[top].iter().rposition(|&c| c == top_right).unwrap();
+    rows[top + 1..]
+        .iter()
+        .take_while(|row| row[left] != bottom_left)
+        .map(|row| String::from_iter(&row[left + 1..right]))
+        .collect()
+}
+
+/// Peer text over several lines, quoted in the answer dialog and paged
+/// through to its last row, reaches the screen without a control or format
+/// character and keeps its blank line.
+#[test]
+fn a_multi_line_question_in_the_answer_dialog_reaches_the_screen_plain() {
+    use super::test_support::{press, select};
+    let bar = '▌'; // debris-exempt: the quote bar is drawn
+    let view = fixtures::view_with(|view| {
+        for request in &mut view.requests {
+            if let RequestKind::Question { text, .. } = &mut request.kind {
+                let numbered: Vec<String> = (1..=60).map(|n| format!("Line {n:02}")).collect();
+                *text = format!("{INJECTED_LINES}\n{}", numbered.join("\n"));
+            }
+        }
+    });
+    for (width, height) in [(80, 24), (120, 36)] {
+        let mut harness = open_on(width, height, view.clone());
+        select(state_of(&mut harness), &open_steer());
+        press(&mut harness, KeyCode::Enter);
+        press(&mut harness, KeyCode::Char('a'));
+        let mut after_first = false;
+        let mut before_second = false;
+        let mut last_reached = false;
+        let mut paged = false;
+        let mut drawn = Vec::new();
+        for page in 0..60 {
+            let screen = harness.draw();
+            assert_plain(&screen, &format!("{width}x{height} page {page}"));
+            let rows = answer_dialog_rows(&screen);
+            drawn.push(screen);
+            let quote: Vec<&str> = rows
+                .iter()
+                .filter_map(|row| row.split_once(bar))
+                .map(|(_, text)| text.trim())
+                .collect();
+            for pair in quote.windows(2) {
+                after_first |= pair[0] == "first line" && pair[1].is_empty();
+                before_second |= pair[0].is_empty() && pair[1].starts_with("second");
+            }
+            last_reached |= quote.contains(&"Line 60");
+            if !rows.iter().any(|row| row.contains("PgDn for more")) {
+                break;
+            }
+            paged = true;
+            press(&mut harness, KeyCode::PageDown);
+        }
+        assert!(paged, "{width}x{height}: the question never paged");
+        let drawn = drawn.join("\n");
+        let blank_kept = after_first && before_second;
+        assert!(
+            blank_kept,
+            "{width}x{height}: the blank line was lost\n{drawn}"
+        );
+        assert!(last_reached, "{width}x{height}: no last line\n{drawn}");
+    }
+}
+
 /// The open steer in the steering fixture: Maki's "Rebase parser-fix" question.
 fn open_steer() -> super::RowKey {
     super::RowKey::Request(super::view::RequestKey::Inbound(

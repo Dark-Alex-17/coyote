@@ -873,6 +873,38 @@ mod tests {
         }
     }
 
+    const ONE_LINE_QUESTION: &str = "Should I rebase parser-fix onto main first?";
+
+    /// A question that fits on one row draws as it did before the quote
+    /// could scroll: one quoted row, the `Same as` note, no paging status.
+    #[test]
+    fn a_one_line_question_keeps_its_note_and_does_not_page() {
+        let view = fixtures::view_with(|view| {
+            for request in &mut view.requests {
+                if let RequestKind::Question { text, .. } = &mut request.kind {
+                    *text = ONE_LINE_QUESTION.to_string();
+                }
+            }
+        });
+        for (width, height) in [(80, 24), (120, 36), (160, 48)] {
+            let mut harness = open_on(width, height, view.clone());
+            select(state_of(&mut harness), &question());
+            press(&mut harness, KeyCode::Enter);
+            press(&mut harness, KeyCode::Char('a'));
+            let screen = harness.draw();
+            let dialog = dialog_rows(&screen, "Answer ephemeris (Maki)");
+            let quoted: Vec<&String> = dialog.iter().filter(|row| row.contains(BAR)).collect();
+            assert_eq!(quoted.len(), 1, "{width}x{height}:\n{screen}");
+            assert!(
+                quoted[0].contains(&format!("{BAR}{ONE_LINE_QUESTION}")),
+                "{width}x{height}:\n{screen}"
+            );
+            let drawn = dialog.join("\n");
+            assert!(drawn.contains("Same as "), "{width}x{height}:\n{screen}");
+            assert!(!drawn.contains(" for more"), "{width}x{height}:\n{screen}");
+        }
+    }
+
     #[test]
     fn every_key_the_choice_names_does_what_it_says() {
         for key in hint_keys(CHOICE_HINTS) {
