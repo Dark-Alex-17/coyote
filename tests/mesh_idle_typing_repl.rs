@@ -298,7 +298,6 @@ fn envoy_in_flight() -> EnvoyInFlight {
     }
 }
 
-/// The last user message in a chat request body.
 fn last_user_message(body: &str) -> &str {
     body.rsplit(r#""role":"user""#).next().unwrap_or(body)
 }

@@ -254,8 +254,6 @@ pub fn drain_stale_tty_input() {
     let _ = crossterm::terminal::disable_raw_mode();
 }
 
-/// Whether the stale-input drain must leave the terminal alone: something else
-/// owns the keyboard, or stdout is not a terminal.
 fn stale_drain_stands_down(stdout_is_terminal: bool) -> bool {
     crate::tui::active() || line_editor_reading() || !stdout_is_terminal
 }

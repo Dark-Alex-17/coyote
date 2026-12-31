@@ -2805,7 +2805,6 @@ async fn a_user_message_ends_wait_and_collect_and_the_question_stays_open() {
     assert!(slot.correlations().is_open("q1"));
 }
 
-/// A reply that has landed is handed back even with a user message waiting.
 #[tokio::test]
 async fn a_landed_reply_wins_over_a_waiting_user_message() {
     let ctx = plain_ctx();
