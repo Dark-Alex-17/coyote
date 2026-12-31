@@ -23,6 +23,8 @@ const OTHER_SESSION: &str = "your other session";
 const THIS_SESSION: &str = "this session";
 const EVERY_SESSION: &str = "every session";
 const ASKS_FOR_TRUST: &str = "asks for trust";
+/// The tag of a session sent your reply code to its invite that has not answered.
+const AWAITING: &str = "waiting for them to accept";
 /// The tag of a person who may steer the user's sessions.
 const STEERS: &str = "steers";
 /// The tag of a session kept out of steering the user's.
@@ -405,10 +407,10 @@ fn user_tag(view: &MeshView, person: &Person, standing: Standing, sessions: usiz
     }
 }
 
-/// Whether a session waits on the user's trust and since when, else when it
-/// left or was last heard, after whether it is kept out of steering; nothing
-/// for the user's own. A session asking for trust shows that in place of the
-/// steering tag.
+/// Whether a session waits on the user's trust or on accepting the user's reply
+/// code and since when, else when it left or was last heard, after whether it is
+/// kept out of steering; nothing for the user's own. A session asking for trust
+/// or awaited shows that in place of the steering tag.
 fn session_tag(view: &MeshView, session: &Session, now: SystemTime) -> Vec<Segment> {
     if session.standing == Standing::Me {
         return Vec::new();
@@ -420,6 +422,12 @@ fn session_tag(view: &MeshView, session: &Session, now: SystemTime) -> Vec<Segme
         return spaced(vec![
             (ASKS_FOR_TRUST.to_string(), Tone::Attention),
             (age(knock.at, now), Tone::Faded),
+        ]);
+    }
+    if let Some(&since) = view.awaiting.get(&session.id) {
+        return spaced(vec![
+            (AWAITING.to_string(), Tone::Attention),
+            (age(since, now), Tone::Faded),
         ]);
     }
     let seen = match (session.left_at, session.last_heard) {
@@ -959,6 +967,17 @@ mod tests {
     fn plain_options_show_no_steering_tags() {
         let tree = people(&fixtures::steer_view(), &[], false, now());
         assert!(tree.0.iter().all(|row| row.tag.is_empty()));
+    }
+
+    #[test]
+    fn a_session_awaited_on_your_reply_code_says_so_and_since_when_on_contacts() {
+        let view = fixtures::awaiting_view();
+        let main = view.awaiting.keys().next().unwrap().clone();
+        let tree = build(&view, Tab::Contacts, now());
+        let row = tree.row(tree.position(&RowKey::Session(main)).unwrap());
+        assert_eq!(row.tag[0], (AWAITING.to_string(), Tone::Attention));
+        assert_eq!(row.tag.last(), Some(&("3m".to_string(), Tone::Faded)));
+        assert_eq!(tag_text(row), "waiting for them to accept 3m");
     }
 
     #[test]

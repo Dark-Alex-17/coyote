@@ -180,6 +180,34 @@ pub(crate) fn off() -> MeshView {
     }
 }
 
+/// `off()` with the config set to start the mesh, as after `.mesh off`.
+pub(crate) fn off_enabled() -> MeshView {
+    MeshView {
+        enabled_in_config: true,
+        ..off()
+    }
+}
+
+/// `view()` with Maki's `main` session, not yet seen, sent your reply code to its
+/// invite three minutes ago.
+pub(crate) fn awaiting_view() -> MeshView {
+    view_with(|view| {
+        let main = SessionId::new(&full("9c2e51a7"));
+        let maki = view
+            .people
+            .iter_mut()
+            .find(|person| person.id == user_id("Maki"))
+            .unwrap();
+        maki.sessions.push(Session {
+            id: main.clone(),
+            name: "main".to_string(),
+            ..session("review", Standing::Trusted, Presence::Unheard, None)
+        });
+        view.awaiting = [(main, ago(3))].into();
+        view.enabled_in_config = true;
+    })
+}
+
 fn own_card() -> Card {
     Card {
         activity: Activity::Working,

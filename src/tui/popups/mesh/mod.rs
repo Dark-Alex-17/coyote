@@ -160,8 +160,10 @@ pub(crate) struct Detail {
 }
 
 pub(crate) async fn load(ctx: &RequestContext) -> anyhow::Result<Data> {
+    let mut view = view::load(&ctx.app).await?;
+    view.enabled_in_config = ctx.mesh_enabled_in_config;
     Ok(Data {
-        view: Box::new(view::load(&ctx.app).await?),
+        view: Box::new(view),
         read_at: SystemTime::now(),
         app: Some(Arc::clone(&ctx.app)),
     })

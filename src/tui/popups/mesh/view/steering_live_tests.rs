@@ -112,16 +112,9 @@ impl Steered {
     }
 
     fn view(&self) -> MeshView {
-        let peers = self.node.runtime.listed_peers();
-        on_view(
-            &self.slot,
-            &self.node.runtime,
-            &self.config,
-            &peers,
-            &HashMap::new(),
-            SystemTime::now(),
-        )
-        .unwrap()
+        let runtime = &self.node.runtime;
+        let rows = listing(runtime, runtime.listed_peers(), &HashMap::new());
+        on_view(&self.slot, runtime, &self.config, rows, SystemTime::now()).unwrap()
     }
 
     async fn stop(self) {

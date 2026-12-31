@@ -14,6 +14,7 @@ use crate::mesh::pending::{
     Correlation, CorrelationKind, InboundKind, InboundRecord, PendingState,
 };
 use crate::mesh::people::Namer;
+use crate::mesh::people::listing::{PeerRow, PeopleRow, listing};
 pub(crate) use crate::mesh::shares::WriteScope;
 use crate::mesh::shares::{Layer, RawEntry, RawKind, ShareSet, builtin_deny_list};
 pub(crate) use crate::mesh::snapshot::SteeringView;
@@ -39,7 +40,6 @@ pub(crate) use crate::mesh::say_progress;
 pub(crate) use crate::mesh::test_support::{
     Announced, PeerSighting, TempDir, announced, snapshot_fixture, started_runtime,
 };
-use rns_transport::hash::AddressHash;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
@@ -146,6 +146,12 @@ pub(crate) struct MeshView {
     pub(crate) share_matches: HashMap<String, Result<ShareMatches, String>>,
     /// Who may steer this session and what came of their steers.
     pub(crate) steering: Steering,
+    /// When you sent each session your reply code to its invite, for those that
+    /// have not answered since.
+    pub(crate) awaiting: HashMap<SessionId, SystemTime>,
+    /// Whether the config starts the mesh, as the request context read it, not
+    /// the in-memory config that `.mesh off` rewrites.
+    pub(crate) enabled_in_config: bool,
 }
 
 impl MeshView {
@@ -510,7 +516,8 @@ pub(crate) async fn load(app: &AppState) -> anyhow::Result<MeshView> {
     let routed = runtime.routed(&wanted).await;
     let slot = Arc::clone(&app.mesh);
     tokio::task::spawn_blocking(move || {
-        on_view(&slot, &runtime, &config, &peers, &routed, SystemTime::now())
+        let rows = listing(&runtime, peers, &routed);
+        on_view(&slot, &runtime, &config, rows, SystemTime::now())
     })
     .await?
 }
@@ -552,6 +559,7 @@ fn off_view(config: &AppConfig) -> MeshView {
     view.me.envoy.brief_mode = config.mesh.brief;
     view.me.settings = settings_of(&config.mesh);
     view.steering.enabled = config.mesh.steering.enabled;
+    view.enabled_in_config = config.mesh.enabled;
     view
 }
 
@@ -664,8 +672,7 @@ fn on_view(
     slot: &Arc<MeshSlot>,
     runtime: &MeshRuntime,
     config: &AppConfig,
-    peers: &[PeerRecord],
-    routed: &HashMap<AddressHash, u8>,
+    rows: Vec<PeopleRow>,
     now: SystemTime,
 ) -> anyhow::Result<MeshView> {
     let published = slot
@@ -684,7 +691,7 @@ fn on_view(
     if let Some(this) = &me.this {
         lookup.file(&mut people, lookup.own_identity, this_row(this));
     }
-    read_people(&mut people, runtime, &lookup, peers, routed, now);
+    let awaiting = read_people(&mut people, runtime, &lookup, rows, now);
 
     let inbound = match slot.inbound_store() {
         Some(store) => store.list(now)?,
@@ -737,6 +744,8 @@ fn on_view(
         downloads,
         share_matches: HashMap::new(),
         steering,
+        awaiting,
+        enabled_in_config: config.mesh.enabled,
     })
 }
 
@@ -871,29 +880,55 @@ fn this_row(this: &ThisSession) -> Session {
 }
 
 /// Every heard row, then each trusted, denied or blocked session the table no longer
-/// holds as unheard.
+/// holds and each unseen session awaiting your reply code, both as unheard; returns
+/// when each awaiting session was sent your reply code.
+/// An awaiting session with no identity is left out: it would file under a blank person.
 fn read_people(
     people: &mut Vec<Person>,
     runtime: &MeshRuntime,
     lookup: &Lookup<'_>,
-    peers: &[PeerRecord],
-    routed: &HashMap<AddressHash, u8>,
+    rows: Vec<PeopleRow>,
     now: SystemTime,
-) {
-    for peer in peers {
-        let (identity, destination) = (&peer.identity_hash, &peer.destination_hash);
-        let session = Session {
-            id: SessionId::new(destination),
-            name: lookup.namer.session(Some(identity), destination),
-            standing: lookup.standing(identity, destination),
-            presence: presence_of(peer, now),
-            last_heard: Some(peer.last_seen),
-            left_at: peer.left_at,
-            hops: listed_destination(peer).and_then(|hash| routed.get(&hash).copied()),
-            card: runtime.last_card(destination).as_ref().map(card_of),
-            kept_out: lookup.kept_out(identity, destination),
+) -> HashMap<SessionId, SystemTime> {
+    let mut awaiting = HashMap::new();
+    let mut unseen = Vec::new();
+    for PeopleRow {
+        row,
+        awaiting_reply,
+    } in rows
+    {
+        let destination = match row {
+            PeerRow::Heard(peer, _, _, facts) => {
+                let (identity, destination) = (&peer.identity_hash, &peer.destination_hash);
+                let session = Session {
+                    id: SessionId::new(destination),
+                    name: lookup.namer.session(Some(identity), destination),
+                    standing: lookup.standing(identity, destination),
+                    presence: presence_of(&peer, now),
+                    last_heard: Some(peer.last_seen),
+                    left_at: peer.left_at,
+                    hops: facts.hops,
+                    card: runtime.last_card(destination).as_ref().map(card_of),
+                    kept_out: lookup.kept_out(identity, destination),
+                };
+                lookup.file(people, identity, session);
+                peer.destination_hash
+            }
+            PeerRow::DenyOnly(record, _) | PeerRow::MarkedOnly(record, ..) => record.hash,
+            PeerRow::AwaitingOnly {
+                destination,
+                identity,
+                ..
+            } => {
+                if let Some(identity) = identity {
+                    unseen.push((identity, destination.clone()));
+                }
+                destination
+            }
         };
-        lookup.file(people, identity, session);
+        if let Some(at) = awaiting_reply {
+            awaiting.insert(SessionId::new(&destination), at);
+        }
     }
     for record in lookup.trust.records() {
         let Some(identity) = record.identity.as_deref() else {
@@ -907,6 +942,12 @@ fn read_people(
         }
         lookup.file(people, identity, lookup.unheard(identity, &record.hash));
     }
+    for (identity, destination) in unseen {
+        if !knows_session(people, &destination) {
+            lookup.file(people, &identity, lookup.unheard(&identity, &destination));
+        }
+    }
+    awaiting
 }
 
 /// Files every session a list names that `people` lacks, as unheard.
@@ -1195,6 +1236,9 @@ mod two_session_live_tests;
 mod steering_live_tests;
 
 #[cfg(test)]
+mod awaiting_live_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::mesh::PEER_STALE_AFTER;
@@ -1304,6 +1348,25 @@ mod tests {
         let rows = mesh_settings_rows(&MeshConfig::default());
         assert_eq!(view.me.settings.len(), rows.len());
         assert_eq!(online_count(&app.mesh), 0);
+    }
+
+    #[tokio::test]
+    async fn with_the_mesh_off_a_load_says_whether_the_config_starts_it() {
+        for enabled in [false, true] {
+            let app = AppState::test_with(|config| config.mesh.enabled = enabled);
+            assert_eq!(load(&app).await.unwrap().enabled_in_config, enabled);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_area_reads_whether_the_config_starts_the_mesh_from_the_request_context() {
+        use crate::config::{RequestContext, WorkingMode};
+
+        let app = AppState::test_with(|config| config.mesh.enabled = false);
+        let mut ctx = RequestContext::new(app, WorkingMode::Repl);
+        ctx.mesh_enabled_in_config = true;
+        let data = super::super::load(&ctx).await.unwrap();
+        assert_eq!(*data.view, super::super::fixtures::off_enabled());
     }
 
     fn delivered(id: &str, kind: PeerKind) -> PeerMessage {

@@ -1,0 +1,74 @@
+#![cfg(unix)]
+
+use super::*;
+use crate::mesh::Rfc3339;
+use crate::mesh::connects::{CONNECT_RECORD_VERSION, ConnectRecord, ConnectStore};
+use crate::mesh::invites::InviteScope;
+use crate::mesh::test_support::{MeshOn, fake_hash};
+use crate::mesh::trust::TrustOptions;
+
+/// A session heard two hops away, and a user you trusted through their invite whose
+/// session has not been seen while your reply code waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unseen_session_awaiting_your_reply_code_is_filed_under_its_user() {
+    let started = started_runtime("view-awaiting-unseen").await;
+    let runtime = &started.runtime;
+    let app = AppState::test_with(|config| config.mesh.enabled = true);
+    app.mesh.install(runtime.clone()).unwrap();
+    let (heard_identity, heard) = (fake_hash(0x41), fake_hash(0x42));
+    let peer = PeerSighting {
+        destination_hash: heard.clone(),
+        identity_hash: heard_identity,
+        name_hash: String::new(),
+        public_key: None,
+        display_name: None,
+        protocol_version: 1,
+    };
+    runtime.peers().observe(peer, SystemTime::now());
+    let (identity, unseen) = (fake_hash(0x51), fake_hash(0x52));
+    runtime
+        .trust()
+        .trust_identity(
+            &MeshOn(runtime.peers(), Default::default()),
+            &identity,
+            TrustOptions::default(),
+            SystemTime::now(),
+        )
+        .unwrap();
+    let sent_at = SystemTime::now() - Duration::from_secs(180);
+    ConnectStore::new(runtime.cache_dir())
+        .record(ConnectRecord {
+            version: CONNECT_RECORD_VERSION,
+            destination: unseen.clone(),
+            identity: Some(identity.clone()),
+            scope: InviteScope::User,
+            created: Rfc3339::at(sent_at),
+        })
+        .unwrap();
+
+    let peers = runtime.listed_peers();
+    let routed: HashMap<_, _> = peers
+        .iter()
+        .filter(|peer| peer.destination_hash == heard)
+        .filter_map(listed_destination)
+        .map(|hash| (hash, 2))
+        .collect();
+    let rows = listing(runtime, peers, &routed);
+    let view = on_view(&app.mesh, runtime, &app.config, rows, SystemTime::now()).unwrap();
+
+    let (person, session) = view.session(&SessionId::new(&unseen)).unwrap();
+    assert_eq!(person.id, UserId::new(&identity));
+    let want = (Standing::Trusted, Presence::Unheard);
+    assert_eq!((session.standing, session.presence), want);
+    let waited = view.awaiting.get(&SessionId::new(&unseen)).unwrap();
+    let off_by = sent_at.duration_since(*waited).unwrap_or_default();
+    assert!(off_by < Duration::from_secs(1), "{waited:?} {sent_at:?}");
+    assert_eq!(view.awaiting.len(), 1);
+    assert_eq!(
+        view.session(&SessionId::new(&heard)).unwrap().1.hops,
+        Some(2)
+    );
+    assert!(view.enabled_in_config);
+    assert!(app.mesh.stop().await.unwrap());
+    started.relay_handle.abort();
+}
