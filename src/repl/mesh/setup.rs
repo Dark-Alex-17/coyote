@@ -9,8 +9,8 @@ use crate::mesh::service_install::{
 };
 use crate::mesh::service_restart::{ConfigProbe, InterfaceProbe, ServiceTools, SystemTools};
 use crate::mesh::setup::{
-    self as mesh_setup, DEFAULT_SERVICE, Install, NextStep, ServiceSeen, SettingChange,
-    SetupAnswers, service_text,
+    self as mesh_setup, DEFAULT_SERVICE, Install, KeyEffect, NextStep, ServiceSeen, SettingChange,
+    SettingsAnswers, SetupAnswers, apply_note, key_effect, service_text,
 };
 use crate::mesh::{MeshSlot, RnsdLocator};
 use crate::prompt::PromptCancelled;
@@ -62,6 +62,8 @@ const CONFIRM_QUESTION: &str = "Write these settings to config.yaml?";
 const WROTE: &str = "Wrote the mesh settings to config.yaml; the old file is config.yaml.bak.";
 const ALREADY_MATCH: &str = "The mesh settings already match; config.yaml was not changed.";
 const NOT_SET: &str = "not set";
+const SETTINGS_CHANGED: &str =
+    "config.yaml changed while the settings were open; nothing was written. Open them again.";
 
 const FIRST_RUN_HELP: &str =
     "The mesh lets your sessions talk to your other sessions and to people you trust.";
@@ -73,16 +75,8 @@ const SETUP_DID_NOT_FINISH: &str = "The mesh setup did not finish";
 /// block of config.yaml once the human agrees.
 pub(super) async fn setup(ctx: &mut RequestContext, rest: Option<&str>) -> Result<()> {
     parse_args(rest, &[], "", "setup")?;
-    if env::var_os(SANDBOX_ENV_FLAG).is_some() {
-        bail!(SANDBOX_REFUSAL);
-    }
     let path = paths::config_file();
-    if !path.exists() {
-        bail!(
-            "There is no config file at {}; run `coyote` once to create one",
-            path.display()
-        );
-    }
+    refuse_unless_settable(&path)?;
     let live = SessionMesh {
         slot: Arc::clone(&ctx.app.mesh),
         rnsd: ctx.app.config.mesh.rnsd.clone(),
@@ -92,6 +86,20 @@ pub(super) async fn setup(ctx: &mut RequestContext, rest: Option<&str>) -> Resul
         ctx.update_app_config(|app| app.mesh = mesh);
     })
     .await
+}
+
+/// The refusals `.mesh setup` makes before it reads `path`.
+fn refuse_unless_settable(path: &Path) -> Result<()> {
+    if env::var_os(SANDBOX_ENV_FLAG).is_some() {
+        bail!(SANDBOX_REFUSAL);
+    }
+    if !path.exists() {
+        bail!(
+            "There is no config file at {}; run `coyote` once to create one",
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 /// The end of the first-run config wizard: offers to run `.mesh setup` on the config file
@@ -505,6 +513,211 @@ async fn install_service(
         }
         Err(failed) => out_path_text(&failed_text(&failed, relay)),
     }
+}
+
+/// The questions and options the settings form asks, worded as `.mesh setup` words them.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "TASK-1951: the settings form runs it")
+)]
+pub(crate) struct SettingsQuestions {
+    pub(crate) display_name: &'static str,
+    pub(crate) person_name: &'static str,
+    pub(crate) service: &'static str,
+    /// The default service, one with its own name, one on a TCP port.
+    pub(crate) service_options: [&'static str; 3],
+    pub(crate) instance: &'static str,
+    pub(crate) port: &'static str,
+    pub(crate) join: &'static str,
+    pub(crate) brief: &'static str,
+    pub(crate) brief_options: [(MeshBrief, &'static str); 3],
+    pub(crate) mailbox: &'static str,
+    pub(crate) add_mailbox: &'static str,
+    pub(crate) mailbox_address: &'static str,
+}
+
+const SETTINGS_QUESTIONS: SettingsQuestions = SettingsQuestions {
+    display_name: DISPLAY_NAME_QUESTION,
+    person_name: PERSON_NAME_QUESTION,
+    service: SERVICE_QUESTION,
+    service_options: [DEFAULT_SERVICE, NAMED_SERVICE, TCP_SERVICE],
+    instance: INSTANCE_QUESTION,
+    port: PORT_QUESTION,
+    join: JOIN_QUESTION,
+    brief: BRIEF_QUESTION,
+    brief_options: BRIEF_OPTIONS,
+    mailbox: MAILBOX_QUESTION,
+    add_mailbox: ADD_MAILBOX,
+    mailbox_address: MAILBOX_ADDRESS_QUESTION,
+};
+
+/// The `mesh:` settings as config.yaml holds them, with the questions that edit them.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "TASK-1951: the settings form runs it")
+)]
+pub(crate) struct SettingsForm {
+    /// Answers that change nothing.
+    pub(crate) now: SettingsAnswers,
+    /// `mesh.propagation_nodes`, which `now.mailbox_server` can only add to.
+    pub(crate) mailbox_servers: Vec<String>,
+    pub(crate) questions: SettingsQuestions,
+}
+
+/// What saving the settings form would write, read from `original`.
+pub(crate) struct SettingsPlan {
+    original: String,
+    block: serde_json::Value,
+    changes: Vec<SettingChange>,
+}
+
+/// What saving the settings form did.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "TASK-1951: the settings form runs it")
+)]
+pub(crate) struct SettingsSaved {
+    pub(crate) outcome: CoreOutcome,
+    /// The settings written, for the session to take up; `None` when nothing was written.
+    pub(crate) mesh: Option<MeshConfig>,
+    pub(crate) changes: Vec<(SettingChange, KeyEffect)>,
+}
+
+/// The settings form's current values and questions, refused where `.mesh setup` refuses
+/// before it asks.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "TASK-1951: the settings form runs it")
+)]
+pub(crate) fn settings_form(_app: &AppState) -> Result<SettingsForm> {
+    let (_, current) = read_settings()?;
+    let now = mesh_setup::effective(&current)?;
+    Ok(SettingsForm {
+        now: SettingsAnswers::of(&now),
+        mailbox_servers: now.propagation_nodes,
+        questions: SETTINGS_QUESTIONS,
+    })
+}
+
+/// What saving `answers` would change, refusing an answer `.mesh setup` would ask again.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "TASK-1951: the settings form runs it")
+)]
+pub(crate) fn settings_plan(_app: &AppState, answers: SettingsAnswers) -> Result<SettingsPlan> {
+    refuse_settings_answers(&answers)?;
+    let (original, current) = read_settings()?;
+    let edit = mesh_setup::settings_edit(&current, &answers)?;
+    Ok(SettingsPlan {
+        original,
+        block: edit.block,
+        changes: edit.changes,
+    })
+}
+
+/// The table of what changes and the question, with a token naming config.yaml as the
+/// plan read it.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "TASK-1951: the settings form runs it")
+)]
+pub(crate) fn settings_confirm(plan: &SettingsPlan) -> Confirm {
+    Confirm::Preview {
+        token: config_token(&plan.original),
+        text: NoticeText::default()
+            .peer(render_changes(&plan.changes))
+            .frame(format!("\n{CONFIRM_QUESTION}")),
+    }
+}
+
+/// Writes the plan's `mesh:` block when `consent` carries the token of config.yaml as it
+/// is now; a stale or missing token writes nothing. `.mesh off` then `.mesh on` is named
+/// only when the mesh is on and a written key waits for it.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "TASK-1951: the settings form runs it")
+)]
+pub(crate) async fn settings_core(
+    cx: &CoreCx<'_>,
+    plan: SettingsPlan,
+    consent: Consent,
+) -> Result<SettingsSaved> {
+    let path = paths::config_file();
+    refuse_unless_settable(&path)?;
+    let now =
+        fs::read_to_string(&path).with_context(|| format!("Failed to read {}", path.display()))?;
+    if !matches!(&consent, Consent::Token(given) if *given == config_token(&now)) {
+        bail!(SETTINGS_CHANGED);
+    }
+    if plan.changes.is_empty() {
+        return Ok(SettingsSaved {
+            outcome: CoreOutcome {
+                text: ALREADY_MATCH.into(),
+                warnings: Vec::new(),
+            },
+            mesh: None,
+            changes: Vec::new(),
+        });
+    }
+    let mesh = mesh_block::write(&path, &plan.original, &plan.block)?;
+    let changes: Vec<_> = plan
+        .changes
+        .into_iter()
+        .map(|change| {
+            let effect = key_effect(change.key);
+            (change, effect)
+        })
+        .collect();
+    let warnings = apply_note(cx.app.mesh.get().is_some(), &changes)
+        .map(NoticeText::from)
+        .into_iter()
+        .collect();
+    Ok(SettingsSaved {
+        outcome: CoreOutcome {
+            text: WROTE.into(),
+            warnings,
+        },
+        mesh: Some(mesh),
+        changes,
+    })
+}
+
+/// config.yaml as it is now and its `mesh:` block, refused as `.mesh setup` refuses.
+fn read_settings() -> Result<(String, serde_json::Value)> {
+    let path = paths::config_file();
+    refuse_unless_settable(&path)?;
+    let original =
+        fs::read_to_string(&path).with_context(|| format!("Failed to read {}", path.display()))?;
+    let current = mesh_block::current(&original)?;
+    mesh_block::check_editable(&original)?;
+    Ok((original, current))
+}
+
+/// The checks `ask_instance`, `ask_port` and `ask_mailbox` ask again on.
+fn refuse_settings_answers(answers: &SettingsAnswers) -> Result<()> {
+    let rnsd = &answers.rnsd;
+    if rnsd
+        .instance
+        .as_deref()
+        .is_some_and(|name| name.trim().is_empty())
+    {
+        bail!(BLANK_INSTANCE);
+    }
+    if rnsd.port == Some(0) {
+        bail!(BAD_PORT);
+    }
+    if answers
+        .mailbox_server
+        .as_deref()
+        .is_some_and(|address| !is_mailbox_server_address(address.trim()))
+    {
+        bail!(BAD_MAILBOX_ADDRESS);
+    }
+    Ok(())
+}
+
+fn config_token(text: &str) -> String {
+    hex_lower(&Sha256::digest(text.as_bytes()))
 }
 
 #[cfg(test)]
@@ -1454,5 +1667,358 @@ clients:
         for text in texts.into_iter().chain(BRIEF_OPTIONS.map(|(_, text)| text)) {
             assert_glossary(text);
         }
+    }
+
+    const SETTINGS_BODY: &str = "  # mesh comment
+  announce: false
+  display_name: old
+  steering:
+    enabled: true
+  fetch:
+    max_bytes: 1024
+";
+
+    fn settings_wizard(body: &str) -> Wizard {
+        Wizard::new(body, prompt_script::install_answers(&[], &[], &[]))
+    }
+
+    fn settings_now(app: &AppState) -> SettingsAnswers {
+        settings_form(app).unwrap().now
+    }
+
+    fn consent_for(confirm: &Confirm) -> Consent {
+        let Confirm::Preview { token, .. } = confirm else {
+            panic!("not a preview");
+        };
+        Consent::Token(token.clone())
+    }
+
+    async fn save(
+        ctx: &RequestContext,
+        plan: SettingsPlan,
+        consent: Consent,
+    ) -> Result<SettingsSaved> {
+        let abort = crate::utils::create_abort_signal();
+        let cx = CoreCx {
+            app: &ctx.app,
+            abort: &abort,
+            prompter: ctx.prompter.as_ref(),
+        };
+        settings_core(&cx, plan, consent).await
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn the_settings_form_holds_the_current_values_and_the_setup_questions() {
+        let _wizard = settings_wizard(&format!(
+            "  display_name: old\n  enabled: true\n  brief: manual\n  rnsd:\n    port: 4242\n  propagation_nodes: [{SERVER}]\n  peer_max_concurrent: 3\n  peer_max_cost_usd_per_hour: 2.5\n  fetch:\n    inbox_dir: /srv/inbox\n"
+        ));
+
+        let form = settings_form(&ctx().app).unwrap();
+
+        let defaults = MeshConfig::default();
+        assert_eq!(
+            form.now,
+            SettingsAnswers {
+                display_name: Some("old".to_string()),
+                person_name: None,
+                rnsd: MeshRnsd {
+                    instance: None,
+                    port: Some(4242),
+                },
+                mailbox_server: None,
+                join_at_startup: true,
+                brief: MeshBrief::Manual,
+                limits: crate::mesh::limits::PeerLimitConfig {
+                    messages_per_hour: defaults.peer_max_messages_per_hour,
+                    concurrency: 3,
+                    tokens_per_hour: defaults.peer_max_tokens_per_hour,
+                    cost_usd_per_hour: 2.5,
+                },
+                inbox_dir: Some(PathBuf::from("/srv/inbox")),
+            }
+        );
+        assert_eq!(form.mailbox_servers, [SERVER]);
+        let q = &form.questions;
+        let questions = [
+            q.display_name,
+            q.person_name,
+            q.service,
+            q.instance,
+            q.port,
+            q.join,
+            q.brief,
+            q.mailbox,
+            q.add_mailbox,
+            q.mailbox_address,
+        ];
+        assert_eq!(
+            questions,
+            [
+                DISPLAY_NAME_QUESTION,
+                PERSON_NAME_QUESTION,
+                SERVICE_QUESTION,
+                INSTANCE_QUESTION,
+                PORT_QUESTION,
+                JOIN_QUESTION,
+                BRIEF_QUESTION,
+                MAILBOX_QUESTION,
+                ADD_MAILBOX,
+                MAILBOX_ADDRESS_QUESTION,
+            ]
+        );
+        assert_eq!(
+            q.service_options,
+            [DEFAULT_SERVICE, NAMED_SERVICE, TCP_SERVICE]
+        );
+        assert_eq!(q.brief_options, BRIEF_OPTIONS);
+        let offered = questions
+            .into_iter()
+            .chain(q.service_options)
+            .chain(q.brief_options.map(|(_, text)| text));
+        for text in offered {
+            assert_glossary(text);
+            for left_out in [
+                WIDER_NETWORK_QUESTION,
+                ONLY_THIS_NETWORK,
+                THROUGH_A_PUBLIC_ENTRY,
+                INSTALL_QUESTION,
+            ] {
+                assert_ne!(text, left_out);
+            }
+        }
+        assert_eq!(prompt_script::prompts_asked(), 0);
+        assert!(capture::stdout_lines().is_empty());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn the_settings_form_refuses_where_the_wizard_refuses() {
+        let _script = prompt_script::install_answers(&[], &[], &[]);
+        let _config = TestConfigDirGuard::new("mesh-settings-missing");
+        let _sandbox = EnvVarGuard::unset(SANDBOX_ENV_FLAG);
+        let app = ctx().app;
+        let err = settings_form(&app).err().unwrap().to_string();
+        assert!(err.starts_with("There is no config file at "), "{err}");
+
+        {
+            let _sandbox = EnvVarGuard::set(SANDBOX_ENV_FLAG, "1");
+            let err = settings_form(&app).err().unwrap().to_string();
+            assert_eq!(err, SANDBOX_REFUSAL);
+        }
+
+        let wizard = settings_wizard("  {display_name: old}\n");
+        let err = settings_form(&app).err().unwrap().to_string();
+        assert!(err.contains("flow mapping"), "{err}");
+        wizard.assert_untouched();
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn the_settings_plan_lists_the_setup_rows_then_the_limits_and_inbox_dir() {
+        let _wizard = settings_wizard(SETTINGS_BODY);
+        let app = ctx().app;
+        let mut answers = settings_now(&app);
+        answers.person_name = Some("Ada".to_string());
+        answers.brief = MeshBrief::Off;
+        answers.limits.concurrency = 3;
+        answers.limits.cost_usd_per_hour = 2.5;
+        answers.inbox_dir = Some(PathBuf::from("/srv/inbox"));
+
+        let plan = settings_plan(&app, answers).unwrap();
+
+        let defaults = MeshConfig::default();
+        let concurrent = defaults.peer_max_concurrent.to_string();
+        let cost = defaults.peer_max_cost_usd_per_hour.to_string();
+        assert_eq!(
+            plan.changes,
+            [
+                change("mesh.person_name", None, Some("Ada")),
+                change("mesh.brief", Some("auto"), Some("off")),
+                change("mesh.peer_max_concurrent", Some(&concurrent), Some("3")),
+                change("mesh.peer_max_cost_usd_per_hour", Some(&cost), Some("2.5")),
+                change("mesh.fetch.inbox_dir", None, Some("/srv/inbox")),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn the_settings_plan_refuses_what_the_wizard_asks_again_and_what_validation_refuses() {
+        let wizard = settings_wizard(SETTINGS_BODY);
+        let app = ctx().app;
+        let now = settings_now(&app);
+        let rnsd = |instance: Option<&str>, port: Option<u16>| SettingsAnswers {
+            rnsd: MeshRnsd {
+                instance: instance.map(str::to_string),
+                port,
+            },
+            ..now.clone()
+        };
+        let cost = |value: f64| {
+            let mut answers = now.clone();
+            answers.limits.cost_usd_per_hour = value;
+            answers
+        };
+        let cases = [
+            (rnsd(Some(" "), None), BLANK_INSTANCE.to_string()),
+            (rnsd(None, Some(0)), BAD_PORT.to_string()),
+            (
+                SettingsAnswers {
+                    mailbox_server: Some("not-hex".to_string()),
+                    ..now.clone()
+                },
+                BAD_MAILBOX_ADDRESS.to_string(),
+            ),
+            (
+                cost(-1.0),
+                "mesh.peer_max_cost_usd_per_hour is -1, which is out of range; use 0 (no ceiling) or a positive amount".to_string(),
+            ),
+            (
+                cost(f64::NAN),
+                "mesh.peer_max_cost_usd_per_hour is NaN, which is out of range; use 0 (no ceiling) or a positive amount".to_string(),
+            ),
+            (
+                SettingsAnswers {
+                    inbox_dir: Some(PathBuf::from("inbox")),
+                    ..now.clone()
+                },
+                "mesh.fetch.inbox_dir is 'inbox', which is not absolute; use an absolute path"
+                    .to_string(),
+            ),
+        ];
+        for (answers, refusal) in cases {
+            let err = settings_plan(&app, answers).err().unwrap();
+            assert_eq!(err.to_string(), refusal);
+        }
+        wizard.assert_untouched();
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn the_settings_confirm_shows_the_table_and_asks_to_write() {
+        let wizard = settings_wizard(SETTINGS_BODY);
+        let app = ctx().app;
+        let mut answers = settings_now(&app);
+        answers.person_name = Some("Ada".to_string());
+        let plan = settings_plan(&app, answers).unwrap();
+
+        let confirm = settings_confirm(&plan);
+
+        let Confirm::Preview { token, text } = &confirm else {
+            panic!("not a preview");
+        };
+        assert_eq!(*token, config_token(&wizard.original));
+        let table = render_changes(&[change("mesh.person_name", None, Some("Ada"))]);
+        assert!(table.contains("setting"), "{table}");
+        assert_eq!(text.plain(), format!("{table}\n{CONFIRM_QUESTION}"));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn saving_the_settings_writes_the_block_keeping_the_rest_of_the_file() {
+        let wizard = settings_wizard(SETTINGS_BODY);
+        let ctx = ctx();
+        let mut answers = settings_now(&ctx.app);
+        answers.brief = MeshBrief::Off;
+        answers.limits.concurrency = 3;
+        answers.inbox_dir = Some(PathBuf::from("/srv/inbox"));
+        let plan = settings_plan(&ctx.app, answers).unwrap();
+        let consent = consent_for(&settings_confirm(&plan));
+
+        let saved = save(&ctx, plan, consent).await.unwrap();
+
+        let written = wizard.written();
+        assert_eq!(
+            written,
+            format!(
+                "{BEFORE_MESH}  # mesh comment
+  announce: false
+  display_name: old
+  steering:
+    enabled: true
+  fetch:
+    max_bytes: 1024
+    inbox_dir: /srv/inbox
+  brief: off
+  peer_max_concurrent: 3
+{AFTER_MESH}"
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(wizard.backup()).unwrap(),
+            wizard.original
+        );
+        let on_disk = mesh_setup::effective(&mesh_block::current(&written).unwrap()).unwrap();
+        assert_eq!(saved.mesh, Some(on_disk));
+        assert_eq!(saved.outcome.text.plain(), WROTE);
+        assert!(saved.outcome.warnings.is_empty());
+        let effects: Vec<_> = saved
+            .changes
+            .iter()
+            .map(|(change, effect)| (change.key, *effect))
+            .collect();
+        assert_eq!(
+            effects,
+            [
+                ("mesh.brief", KeyEffect::Live),
+                ("mesh.peer_max_concurrent", KeyEffect::Rejoin),
+                ("mesh.fetch.inbox_dir", KeyEffect::Rejoin),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn settings_that_already_match_write_nothing() {
+        let wizard = settings_wizard(SETTINGS_BODY);
+        let ctx = ctx();
+        let plan = settings_plan(&ctx.app, settings_now(&ctx.app)).unwrap();
+        let consent = consent_for(&settings_confirm(&plan));
+
+        let saved = save(&ctx, plan, consent).await.unwrap();
+
+        assert_eq!(saved.outcome.text.plain(), ALREADY_MATCH);
+        assert!(saved.outcome.warnings.is_empty());
+        assert_eq!(saved.mesh, None);
+        assert!(saved.changes.is_empty());
+        wizard.assert_untouched();
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_config_changed_since_the_confirm_is_refused_and_left_alone() {
+        let wizard = settings_wizard(SETTINGS_BODY);
+        let ctx = ctx();
+        let mut answers = settings_now(&ctx.app);
+        answers.person_name = Some("Ada".to_string());
+        let plan = settings_plan(&ctx.app, answers.clone()).unwrap();
+        let consent = consent_for(&settings_confirm(&plan));
+        let edited = format!("{}# edited\n", wizard.original);
+        fs::write(paths::config_file(), &edited).unwrap();
+
+        let err = save(&ctx, plan, consent).await.err().unwrap();
+
+        assert_eq!(err.to_string(), SETTINGS_CHANGED);
+        assert_eq!(wizard.written(), edited);
+        assert!(!wizard.backup().exists());
+
+        fs::write(paths::config_file(), &wizard.original).unwrap();
+        let plan = settings_plan(&ctx.app, answers).unwrap();
+        let err = save(&ctx, plan, Consent::Yes).await.err().unwrap();
+        assert_eq!(err.to_string(), SETTINGS_CHANGED);
+        wizard.assert_untouched();
+        assert_glossary(SETTINGS_CHANGED);
+    }
+
+    #[test]
+    fn a_rejoin_change_while_the_mesh_is_on_names_off_then_on() {
+        let rejoin = change("mesh.rnsd.port", None, Some("4242"));
+        let effect = key_effect(rejoin.key);
+        assert_eq!(
+            apply_note(true, &[(rejoin.clone(), effect)]),
+            Some(APPLY_WITH_OFF_ON)
+        );
+        assert_eq!(apply_note(false, &[(rejoin, effect)]), None);
     }
 }
