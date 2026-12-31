@@ -33,8 +33,45 @@ original AIChat look or a line-based prompt, so it comes down to personal prefer
 
 Coming from [AIChat](https://github.com/sigoden/aichat)? Follow the [migration guide](https://github.com/Dark-Alex-17/coyote/wiki/AIChat-Migration) to get started.
 
+---
+
+## What Coyote Is (and Isn't)
+Coyote isn't another coding agent. Tools like Claude Code, Codex, OpenCode, and Antigravity are applications: one agent
+loop tuned for one job. Coyote is the layer underneath: a general-purpose LLM tool for power users and anyone building
+on top of LLMs. Models, roles, tools, MCP servers, RAG, memory, macros, hooks, agents, a job queue, and a mesh that
+connects sessions across machines are all building blocks you can combine, script, and share as bundles, with any
+provider, hosted or local.
+
+Coyote does ship a full software engineering suite (Architect, Sisyphus, and a set of reviewers), but it's ordinary
+configuration on those same building blocks: agents you can read, change, or replace with your own.
+
+## Use Cases
+* [Coding](https://github.com/Dark-Alex-17/coyote/wiki/Recipes#coding-with-the-built-in-agents): The Architect plans a
+  feature, Sisyphus agents build it, and reviewers check every change before a draft pull request opens.
+* [Off-grid to on-grid](https://github.com/Dark-Alex-17/coyote/wiki/Recipes#off-grid-to-on-grid-hand-work-to-another-machine):
+  Run a local model in the field and hand the heavy work to a worker with a frontier model, over LoRa, packet radio,
+  your local network, or the internet.
+* [Teamwork across machines](https://github.com/Dark-Alex-17/coyote/wiki/Recipes#working-with-teammates): Sessions see
+  what each other is doing, ask questions, pass messages, and share files, with no central server. Built on the open
+  [SCOPE protocol](https://github.com/Dark-Alex-17/scope-protocol).
+* [Private networks](https://github.com/Dark-Alex-17/coyote/wiki/Recipes#a-private-network-for-your-agents): Keep your
+  agents on a network you control.
+* [A job queue](https://github.com/Dark-Alex-17/coyote/wiki/Recipes#a-job-queue-for-your-agents): Queue runs in groups,
+  each with its own limit on how many run at once, and make runs wait for each other or start at a set time.
+* [On-call agents](https://github.com/Dark-Alex-17/coyote/wiki/Recipes#on-call-agents): A worker takes tasks from the
+  people you trust and works through them in a sandbox.
+* [Scripting and CI](https://github.com/Dark-Alex-17/coyote/wiki/Recipes#coyote-in-pipelines-and-ci): Pipe text in and
+  get JSON out, or turn plain English into shell commands.
+* [Editors and other programs](https://github.com/Dark-Alex-17/coyote/wiki/Recipes#driving-coyote-from-another-program):
+  Drive Coyote over ACP.
+
+See [Recipes](https://github.com/Dark-Alex-17/coyote/wiki/Recipes) for these and many more.
+
+---
+
 ## Quick Links
 * [AIChat Migration Guide](https://github.com/Dark-Alex-17/coyote/wiki/AIChat-Migration): Coming from AIChat? Follow the migration guide to get started.
+* [Recipes](https://github.com/Dark-Alex-17/coyote/wiki/Recipes): Short, working examples of what you can do with Coyote beyond a coding agent.
 * [Installation](#install): Install Coyote
 * [Getting Started](#getting-started): Get started with Coyote by doing first-run setup steps.
 * [Bundles](https://github.com/Dark-Alex-17/coyote/wiki/Bundles): Install bundles of agents, roles, skills, macros, tools, and MCP servers from any git repo, and share your own. Bundles are Coyote's equivalent of plugins in other CLI agents.

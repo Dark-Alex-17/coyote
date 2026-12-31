@@ -1450,7 +1450,7 @@ fn get_code_color(theme: &Theme, truecolor: bool) -> Color {
     });
     scope
         .and_then(|v| v.style.foreground)
-        .map_or_else(|| Color::Yellow, |c| convert_color(c, truecolor))
+        .map_or(Color::Yellow, |c| convert_color(c, truecolor))
 }
 
 #[derive(Debug, Clone, Copy, Default)]
