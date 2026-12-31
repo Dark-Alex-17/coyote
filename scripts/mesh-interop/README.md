@@ -33,7 +33,7 @@ spec.
 
 ### Verification record
 
-Last verified 2026-12-13 (row 1 refreshed 2026-12-30), with the Rust side at
+Last verified 2026-12-13 (rows 1 and 2 refreshed 2026-12-30), with the Rust side at
 [`coyote-rns-transport`](https://github.com/Dark-Alex-17/coyote-rns-transport) `0.19.3`
 (Coyote's fork of `reticulum-rs-transport`), `lxmf-wire` `0.14.0` and `reticulum-rs-core`
 `0.14.0`, and the Python side at RNS `1.6.2` / LXMF `1.3.2` (the two commits pinned above):
@@ -58,7 +58,9 @@ Rows 2 and 3 also run on all three legs of the CI matrix, and row 1 runs only in
 `Mesh Interop` job; none of those runs is part of this record.
 Row 1 was taken on 2026-12-30 in the project's offload gate sandbox (Linux), where the 11
 netns rows are counted but the namespace tests skip without root. Row 2 was taken on
-2026-12-13 on macOS and row 3 on 2026-12-13 in the offload gate sandbox, both at the pins above.
+2026-12-30 in the project's offload gate sandbox (Linux) at the pins above, and row 3 on
+2026-12-13 in the offload gate sandbox. Row 3 was not re-taken at 0.19.3 because `cargo test`
+ends the unit binary early.
 Re-run the three commands and refresh this table whenever either side's pin moves.
 
 The reference is imported straight from the clones via `PYTHONPATH`, never from a `pip
