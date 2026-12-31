@@ -1892,6 +1892,12 @@ clients:
         let table = render_changes(&[change("mesh.person_name", None, Some("Ada"))]);
         assert!(table.contains("setting"), "{table}");
         assert_eq!(text.plain(), format!("{table}\n{CONFIRM_QUESTION}"));
+        let header = table.lines().find(|line| line.contains("setting")).unwrap();
+        let words: Vec<&str> = header
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .collect();
+        assert_eq!(words, ["setting", "now", "after"], "{table}");
     }
 
     #[tokio::test]

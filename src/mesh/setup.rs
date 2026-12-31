@@ -1249,21 +1249,48 @@ mod tests {
     }
 
     #[test]
-    fn only_the_brief_and_join_at_startup_apply_without_joining_again() {
-        for (key, effect) in [
-            ("mesh.brief", KeyEffect::Live),
-            ("mesh.enabled", KeyEffect::Live),
+    fn every_previewed_key_has_a_chosen_effect() {
+        let expected = [
             ("mesh.display_name", KeyEffect::Rejoin),
             ("mesh.person_name", KeyEffect::Rejoin),
             ("mesh.rnsd.instance", KeyEffect::Rejoin),
             ("mesh.rnsd.port", KeyEffect::Rejoin),
             ("mesh.propagation_nodes", KeyEffect::Rejoin),
+            ("mesh.enabled", KeyEffect::Live),
+            ("mesh.brief", KeyEffect::Live),
             ("mesh.peer_max_messages_per_hour", KeyEffect::Rejoin),
             ("mesh.peer_max_concurrent", KeyEffect::Rejoin),
             ("mesh.peer_max_tokens_per_hour", KeyEffect::Rejoin),
             ("mesh.peer_max_cost_usd_per_hour", KeyEffect::Rejoin),
             ("mesh.fetch.inbox_dir", KeyEffect::Rejoin),
-        ] {
+        ];
+        let before = MeshConfig::default();
+        let mut after = before.clone();
+        after.display_name = Some("node".to_string());
+        after.person_name = Some("Ada".to_string());
+        after.rnsd.instance = Some("other".to_string());
+        after.rnsd.port = Some(4243);
+        after.propagation_nodes = vec![SERVER.to_string()];
+        after.enabled = !before.enabled;
+        after.brief = MeshBrief::Off;
+        after.peer_max_messages_per_hour = before.peer_max_messages_per_hour + 1;
+        after.peer_max_concurrent = before.peer_max_concurrent + 1;
+        after.peer_max_tokens_per_hour = before.peer_max_tokens_per_hour + 1;
+        after.peer_max_cost_usd_per_hour = before.peer_max_cost_usd_per_hour + 1.0;
+        after.fetch.inbox_dir = Some(PathBuf::from("/srv/inbox"));
+
+        let produced: Vec<&str> = changes(&before, &after)
+            .into_iter()
+            .chain(limit_changes(&before, &after))
+            .map(|change| change.key)
+            .collect();
+
+        assert_eq!(produced.len(), 12, "{produced:?}");
+        let produced: std::collections::BTreeSet<&str> = produced.into_iter().collect();
+        let listed: std::collections::BTreeSet<&str> =
+            expected.iter().map(|(key, _)| *key).collect();
+        assert_eq!(produced, listed);
+        for (key, effect) in expected {
             assert_eq!(key_effect(key), effect, "{key}");
         }
     }
