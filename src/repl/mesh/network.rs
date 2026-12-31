@@ -1,6 +1,5 @@
 use super::service_restart::{
-    RestartCheck, RestartRequest, offer_restart, other_config_refusal, quoted_names, restart_check,
-    say_restart,
+    RestartCheck, RestartRequest, other_config_refusal, quoted_names, restart_check, say_restart,
 };
 use super::*;
 use crate::config::mesh_config::MeshRnsd;
@@ -151,7 +150,8 @@ pub(crate) struct FindChoice {
 /// What a find came to: its outcome line, then what follows it about the restart.
 pub(crate) struct FindDone {
     pub(crate) outcome: CoreOutcome,
-    pub(crate) restart: RestartCheck,
+    /// An error means the outcome stands but what follows it could not be worked out.
+    pub(crate) restart: Result<RestartCheck>,
 }
 
 /// What `find_with` reads from and acts on, so a test can stand in for the directory, the
@@ -213,8 +213,9 @@ pub(super) async fn find_with(
         Confirmation::Needed(None) => Consent::Yes,
     };
     let done = find_core_with(&deps, choice, consent).await?;
+    let restart = done.restart?;
     say_outcome_skipping_default(done.outcome);
-    say_restart(prompter, deps.tools, deps.probe, done.restart, yes).await
+    say_restart(prompter, deps.tools, deps.probe, restart, yes).await
 }
 
 /// Locates the config first, so a config that cannot be found fails before the lookup
@@ -335,7 +336,7 @@ async fn find_core_with(
             applied: &applied,
         },
     )
-    .await?;
+    .await;
     Ok(FindDone {
         outcome: CoreOutcome {
             text: line,
@@ -566,10 +567,10 @@ pub(crate) enum RemoveAsk {
 }
 
 /// What a remove came to: its outcome line, then what follows it about the restart.
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1952: a screen runs it"))]
 pub(crate) struct RemoveDone {
     pub(crate) outcome: CoreOutcome,
-    pub(crate) restart: RestartCheck,
+    /// An error means the outcome stands but what follows it could not be worked out.
+    pub(crate) restart: Result<RestartCheck>,
 }
 
 /// What `remove_with` reads from and acts on, so a test can stand in for the service
@@ -623,17 +624,10 @@ pub(super) async fn remove_with(
         out_text(NOTHING_CHANGED);
         return Ok(());
     }
-    let (outcome, removed) = apply_removal(&deps, &choice, ask.confirm.consent_for(None))?;
-    say_outcome_skipping_default(outcome);
-    offer_restart(
-        prompter,
-        deps.tools,
-        deps.probe,
-        deps.platform,
-        removed.restart_request(),
-        yes,
-    )
-    .await
+    let done = remove_core_with(&deps, choice, ask.confirm.consent_for(None)).await?;
+    let restart = done.restart?;
+    say_outcome_skipping_default(done.outcome);
+    say_restart(prompter, deps.tools, deps.probe, restart, yes).await
 }
 
 async fn remove_confirm_with(
@@ -667,51 +661,18 @@ async fn remove_confirm_with(
     })))
 }
 
+/// The service manager is not asked here: the confirmation checked the service before
+/// the preview, and the restart check asks once more after the write.
 async fn remove_core_with(
     deps: &RemoveDeps<'_>,
     choice: RemoveChoice,
     consent: Consent,
 ) -> Result<RemoveDone> {
-    let (outcome, removed) = apply_removal(deps, &choice, consent)?;
-    let restart = restart_check(
-        deps.tools,
-        deps.probe,
-        deps.platform,
-        removed.restart_request(),
-    )
-    .await?;
-    Ok(RemoveDone { outcome, restart })
-}
-
-/// A removal written, or handed over as manual steps: what the restart check needs.
-struct RemoveApplied {
-    rns: RnsConfig,
-    plan: RemovePlan,
-    applied: Applied,
-}
-
-impl RemoveApplied {
-    fn restart_request(&self) -> RestartRequest<'_> {
-        RestartRequest {
-            config_path: self.rns.path(),
-            changes: &self.plan.apply,
-            applied: &self.applied,
-        }
-    }
-}
-
-/// The service manager is not asked here: the confirmation checked the service before
-/// the preview, and the restart check asks once more after the write.
-fn apply_removal(
-    deps: &RemoveDeps<'_>,
-    choice: &RemoveChoice,
-    consent: Consent,
-) -> Result<(CoreOutcome, RemoveApplied)> {
     let rns = rns_block::locate(&deps.locator, deps.rnsd)?;
     let Some(entry) = added_entry(&rns, &choice.name) else {
         bail!(STALE_REMOVE);
     };
-    let plan = removal_plan(deps, &rns, &entry, choice, Level::Debug);
+    let plan = removal_plan(deps, &rns, &entry, &choice, Level::Debug);
     let token = preview_token(&preview_text(rns.path(), &plan.rows));
     if !matches!(&consent, Consent::Token(given) if *given == token) {
         bail!(STALE_REMOVE);
@@ -736,13 +697,24 @@ fn apply_removal(
         } => NoticeText::default().peer(manual_remove_text(path, reason, steps, &plan.rows)),
         Applied::Unchanged => NoticeText::default(),
     };
-    Ok((
-        CoreOutcome {
+    let restart = restart_check(
+        deps.tools,
+        deps.probe,
+        deps.platform,
+        RestartRequest {
+            config_path: rns.path(),
+            changes: &plan.apply,
+            applied: &applied,
+        },
+    )
+    .await;
+    Ok(RemoveDone {
+        outcome: CoreOutcome {
             text: line,
             warnings: Vec::new(),
         },
-        RemoveApplied { rns, plan, applied },
-    ))
+        restart,
+    })
 }
 
 /// The change removing `entry` makes, turning discovery off only when `choice` says so
@@ -3087,7 +3059,12 @@ mod tests {
             )
         );
         assert!(done.outcome.warnings.is_empty());
-        let offer = done.restart.offer().expect("a restart is offered");
+        let offer = done
+            .restart
+            .as_ref()
+            .unwrap()
+            .offer()
+            .expect("a restart is offered");
         assert_eq!(offer.service, agent(&dir.path));
         assert_eq!(offer.preview, restart_preview(&agent(&dir.path), &path));
         assert!(fs::read_to_string(&path).unwrap().contains("[[Coyote: B]]"));
@@ -3158,7 +3135,7 @@ mod tests {
             )
         );
         assert!(matches!(
-            done.restart,
+            done.restart.unwrap(),
             RestartCheck::Said(line) if line == "Nothing changed: the mesh service already has 'A' and 'B'."
         ));
     }
@@ -3174,7 +3151,12 @@ mod tests {
             .await
             .unwrap();
 
-        let offer = done.restart.offer().expect("a restart is offered");
+        let offer = done
+            .restart
+            .as_ref()
+            .unwrap()
+            .offer()
+            .expect("a restart is offered");
         assert_eq!(
             offer.preview,
             restart_preview(&agent(&dir.path), &config_path(&dir))
@@ -3205,7 +3187,7 @@ mod tests {
         );
         assert!(text.contains("[[Coyote: A]]"), "{text}");
         assert!(matches!(
-            done.restart,
+            done.restart.unwrap(),
             RestartCheck::Said(line)
                 if line == super::super::service_restart::manual_restart_text(Some(&agent(&dir.path)))
         ));
@@ -3440,7 +3422,12 @@ mod tests {
             )
         );
         assert!(done.outcome.warnings.is_empty());
-        let offer = done.restart.offer().expect("a restart is offered");
+        let offer = done
+            .restart
+            .as_ref()
+            .unwrap()
+            .offer()
+            .expect("a restart is offered");
         assert_eq!(offer.preview, restart_preview(&agent(&dir.path), &path));
         let written = fs::read_to_string(&path).unwrap();
         assert!(!written.contains("Coyote: A"), "{written}");
@@ -3591,12 +3578,42 @@ mod tests {
         );
         assert!(text.contains("[[Coyote: A]]"), "{text}");
         assert!(matches!(
-            done.restart,
+            done.restart.unwrap(),
             RestartCheck::Said(line)
                 if line == super::super::service_restart::manual_restart_text(Some(&agent(&dir.path)))
         ));
         assert_eq!(fs::read_to_string(&path).unwrap(), before);
         assert_eq!(recorded(&dir).len(), 2);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_removal_written_keeps_its_outcome_when_the_restart_check_fails() {
+        let dir = config_with(&[("A", "a.alpha.org", false), ("B", "b.beta.net", false)]);
+        let path = config_path(&dir);
+        let by_hand = fs::read_to_string(&path)
+            .unwrap()
+            .replace("[[Coyote: B]]", "[[Coyote: B,2]]");
+        fs::write(&path, by_hand).unwrap();
+        let tools = agent_in(&dir.path);
+        let probe = Probe::new(None);
+        let run = mac_removal(&dir, &tools, &probe);
+        let choice = removing("B,2", None);
+        let consent = remove_consent(&run, &choice).await;
+
+        let done = remove_core_of(&run, choice, consent).await.unwrap();
+
+        assert_eq!(
+            done.outcome.text.plain(),
+            format!(
+                "Wrote the change to {}; the old file is config.bak.",
+                path.display()
+            )
+        );
+        assert!(done.restart.is_err());
+        let written = fs::read_to_string(&path).unwrap();
+        assert!(!written.contains("Coyote: B"), "{written}");
+        assert!(written.contains("[[Coyote: A]]"), "{written}");
     }
 
     #[tokio::test]

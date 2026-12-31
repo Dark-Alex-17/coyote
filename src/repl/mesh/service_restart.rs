@@ -23,22 +23,6 @@ pub(super) struct RestartRequest<'a> {
     pub applied: &'a Applied,
 }
 
-/// After a config change: finds the relay-script service that runs the mesh service, asks
-/// before restarting it (`yes` skips the question), restarts it and checks that it loaded
-/// the change. A change made by hand gets the restart line; a change already loaded gets
-/// no offer.
-pub(super) async fn offer_restart(
-    prompter: &dyn Prompter,
-    tools: &dyn ServiceTools,
-    probe: &dyn InterfaceProbe,
-    platform: Platform,
-    req: RestartRequest<'_>,
-    yes: bool,
-) -> Result<()> {
-    let check = restart_check(tools, probe, platform, req).await?;
-    say_restart(prompter, tools, probe, check, yes).await
-}
-
 /// The restart Coyote can run: the relay-script service found, the preview shown before
 /// it, and what the mesh service must show once restarted.
 pub(crate) struct RestartOffer {
@@ -63,7 +47,9 @@ impl RestartCheck {
     }
 }
 
-/// What `offer_restart` would say or offer for `req`, found without printing.
+/// After a config change, found without printing: the relay-script service that runs the
+/// mesh service and the restart to offer for it, or the one line to say instead. A change
+/// made by hand gets the restart line; a change already loaded gets no offer.
 pub(super) async fn restart_check(
     tools: &dyn ServiceTools,
     probe: &dyn InterfaceProbe,
@@ -527,15 +513,8 @@ mod tests {
             changes,
             applied,
         };
-        offer_restart(
-            &prompt_script::Scripted,
-            tools,
-            probe,
-            Platform::MacOs,
-            req,
-            yes,
-        )
-        .await
+        let check = restart_check(tools, probe, Platform::MacOs, req).await?;
+        say_restart(&prompt_script::Scripted, tools, probe, check, yes).await
     }
 
     #[test]
