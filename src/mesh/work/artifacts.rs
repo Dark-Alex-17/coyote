@@ -728,9 +728,11 @@ impl ArtifactIndex {
             .collect())
     }
 
-    /// Drops the rows of every requester in `identities`, compared ignoring case, and
-    /// revokes their grants. Their files stay for the requester's work dir removal to
-    /// take. Returns how many rows went; with none to drop the index is not written.
+    /// Revokes the grants of every requester in `identities`, compared ignoring case,
+    /// and drops their rows. A row goes only once its grant is revoked, so a grant that
+    /// could not be revoked keeps its row for the next try and the call fails after the
+    /// rest are done. Their files stay for the requester's work dir removal to take.
+    /// Returns how many rows went; with none to drop the index is not written.
     pub(crate) fn end_grants_of(
         &self,
         identities: &BTreeSet<String>,
@@ -744,23 +746,39 @@ impl ArtifactIndex {
         if !self.load()?.artifacts.iter().any(owned) {
             return Ok(0);
         }
-        let ended = self.commit(|doc| {
-            let (ended, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut doc.artifacts)
-                .into_iter()
-                .partition(owned);
-            doc.artifacts = kept;
-            Ok(ended)
+        let (ended, failed, first_failure) = self.commit(|doc| {
+            let (mut ended, mut failed, mut first_failure) = (0, 0, None);
+            doc.artifacts.retain(|row| {
+                if !owned(row) {
+                    return true;
+                }
+                let Some(id) = &row.grant_id else {
+                    ended += 1;
+                    return false;
+                };
+                match grants.revoke(id, &row.destination) {
+                    Ok(_) => {
+                        ended += 1;
+                        false
+                    }
+                    Err(err) => {
+                        failed += 1;
+                        first_failure.get_or_insert(err);
+                        true
+                    }
+                }
+            });
+            Ok((ended, failed, first_failure))
         })?;
-        for row in &ended {
-            if let Some(id) = &row.grant_id {
-                revoke_logged(grants, id, &row.destination);
-            }
-        }
         debug!(
-            "Removed {} work artifacts whose requester's work grant ended",
-            ended.len()
+            "Removed {ended} work artifacts whose requester's work grant ended; {failed} kept for another try"
         );
-        Ok(ended.len())
+        match first_failure {
+            Some(err) => Err(err.context(format!(
+                "{failed} work artifact grants could not be revoked"
+            ))),
+            None => Ok(ended),
+        }
     }
 
     /// Notes each grant and the manifest on `made` as soon as it is made, so a later
@@ -2011,6 +2029,27 @@ mod tests {
         fx.publish("t1", &fx.offer(&["first.txt"])).unwrap();
         assert_eq!(fx.grant_ids().len(), 2);
         assert!(fx.index.holds("t1").unwrap());
+    }
+
+    #[test]
+    fn a_grant_that_cannot_be_revoked_keeps_its_row_until_a_later_call_revokes_it() {
+        let mut fx = Fixture::new("artifacts-end-grants-unrevokable");
+        fx.limits = NO_INLINE;
+        fx.write("first.txt", b"first");
+        fx.write("second.txt", b"second");
+        fx.publish("t1", &fx.offer(&["first.txt"])).unwrap();
+        fx.publish("t2", &fx.offer(&["second.txt"])).unwrap();
+        let held = fs::read(fx.grants.path()).unwrap();
+        fs::write(fx.grants.path(), b"not a grant\n").unwrap();
+        let ended = BTreeSet::from([fx.identity.clone()]);
+
+        assert!(fx.index.end_grants_of(&ended, &fx.grants).is_err());
+        assert_eq!(fx.rows().len(), 2);
+
+        fs::write(fx.grants.path(), held).unwrap();
+        assert_eq!(fx.index.end_grants_of(&ended, &fx.grants).unwrap(), 2);
+        assert!(fx.rows().is_empty());
+        assert!(fx.grant_ids().is_empty());
     }
 
     #[test]
