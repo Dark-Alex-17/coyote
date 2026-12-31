@@ -88,9 +88,12 @@ pub(super) async fn setup(ctx: &mut RequestContext, rest: Option<&str>) -> Resul
         rnsd: ctx.app.config.mesh.rnsd.clone(),
     };
     let prompter = Arc::clone(&ctx.prompter);
-    run_setup(prompter.as_ref(), Some(live), &path, |mesh| {
-        ctx.update_app_config(|app| app.mesh = mesh);
-    })
+    run_setup(
+        prompter.as_ref(),
+        Some(live),
+        &path,
+        |path, original, block| mesh_block::apply(ctx, path, original, block),
+    )
     .await
 }
 
@@ -104,7 +107,10 @@ pub(crate) async fn first_run_offer(prompter: &dyn Prompter, config_path: &Path)
         return Ok(());
     }
     // The wizard's caller loads config.yaml again, so the written settings are not kept.
-    match run_setup(prompter, None, config_path, drop).await {
+    let written = run_setup(prompter, None, config_path, |path, original, block| {
+        mesh_block::write(path, original, block).map(drop)
+    });
+    match written.await {
         Err(err) if !PromptCancelled::interrupted(&err) => {
             err_text(&format!("{SETUP_DID_NOT_FINISH}: {err:#}"));
             out_text(SET_UP_LATER);
@@ -122,12 +128,13 @@ struct SessionMesh {
 }
 
 /// Asks for the mesh settings, shows what changes, and once the human agrees writes the
-/// `mesh:` block of the config file at `path`, handing the new settings to `on_written`.
+/// `mesh:` block of the config file at `path` through `write`, which gets the path, the
+/// file as read and the new block.
 async fn run_setup(
     prompter: &dyn Prompter,
     live: Option<SessionMesh>,
     path: &Path,
-    on_written: impl FnOnce(MeshConfig),
+    write: impl FnOnce(&Path, &str, &serde_json::Value) -> Result<()>,
 ) -> Result<()> {
     let original =
         fs::read_to_string(path).with_context(|| format!("Failed to read {}", path.display()))?;
@@ -168,7 +175,7 @@ async fn run_setup(
         out_text(NOTHING_CHANGED);
         return Ok(());
     }
-    on_written(mesh_block::write(path, &original, &plan.block)?);
+    write(path, &original, &plan.block)?;
     out_text(WROTE);
     print_next_steps(prompter, &deps, &plan.next_steps, mesh_on).await;
     Ok(())
