@@ -56,6 +56,19 @@ impl CodeKind {
         }
     }
 
+    /// What a field that takes either kind says about a code of this kind.
+    #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1947: a screen runs it"))]
+    pub(crate) fn checked_line(self) -> String {
+        format!("This is {}.", self.name())
+    }
+
+    /// What a field expecting the other kind says about a code of this kind, worded as
+    /// the decoder's refusal.
+    #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1947: a screen runs it"))]
+    pub(crate) fn wrong_kind_line(self) -> String {
+        CodeError::WrongKind { found: self }.to_string()
+    }
+
     fn offset(self) -> [u8; 2] {
         match self {
             Self::Invite => [0, 0],
@@ -386,6 +399,19 @@ impl fmt::Display for ReplyCode {
             &self.0.session_address,
             &self.0.token,
         ))
+    }
+}
+
+/// Which kind of code `text` is, or the decoder's refusal of it as text. A code of
+/// either kind passes, so the refusal is never a wrong kind.
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1947: a screen runs it"))]
+pub(crate) fn code_check(text: &str) -> Result<CodeKind, String> {
+    match decode(CodeKind::Invite, text) {
+        Ok(_) => Ok(CodeKind::Invite),
+        Err(CodeError::WrongKind { found }) => decode(found, text)
+            .map(|_| found)
+            .map_err(|err| err.to_string()),
+        Err(err) => Err(err.to_string()),
     }
 }
 
@@ -846,6 +872,53 @@ mod tests {
             let text = data_with_checksum(kind, &data);
             assert_eq!(decode(kind, &text), Err(CodeError::UnknownVersion));
         }
+    }
+
+    #[test]
+    fn code_check_names_either_kind_and_refuses_with_the_decoders_words() {
+        let address: [u8; ADDRESS_LEN] = std::array::from_fn(|i| i as u8);
+        let token: [u8; TOKEN_LEN] = std::array::from_fn(|i| 0xA0 + i as u8);
+        let invite = InviteCode::new(address, token).to_string();
+        let reply = ReplyCode::new(address, token).to_string();
+        assert_eq!(code_check(&invite), Ok(CodeKind::Invite));
+        assert_eq!(code_check(&reply), Ok(CodeKind::Reply));
+        assert_eq!(code_check(&reply.replace('-', " ")), Ok(CodeKind::Reply));
+
+        let mut bytes = payload(&address, &token);
+        bytes[0] = CODE_VERSION + 1;
+        let newer = to_symbols(&bytes);
+        let typo = format!("{}Z", &invite[..invite.len() - 1]);
+        for (text, error) in [
+            ("hello".to_string(), CodeError::NotACode),
+            ("mesh-0400-20G3".to_string(), CodeError::TooShort),
+            (format!("{invite}0"), CodeError::TooLong),
+            (invite.replace('0', "U"), CodeError::BadCharacter('U')),
+            (typo, CodeError::Typo),
+            (
+                data_with_checksum(CodeKind::Invite, &newer),
+                CodeError::UnknownVersion,
+            ),
+            (
+                data_with_checksum(CodeKind::Reply, &newer),
+                CodeError::UnknownVersion,
+            ),
+        ] {
+            assert_eq!(code_check(&text), Err(error.to_string()), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_code_kind_words_its_check_and_its_wrong_kind_refusal() {
+        assert_eq!(CodeKind::Invite.checked_line(), "This is an invite code.");
+        assert_eq!(CodeKind::Reply.checked_line(), "This is a reply code.");
+        assert_eq!(
+            CodeKind::Reply.wrong_kind_line(),
+            "This is a reply code, not an invite code."
+        );
+        assert_eq!(
+            CodeKind::Invite.wrong_kind_line(),
+            "This is an invite code, not a reply code."
+        );
     }
 
     #[test]

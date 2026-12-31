@@ -1,5 +1,6 @@
 use super::*;
-use crate::mesh::test_support::{StartedRuntime, derived_sighting, started_runtime};
+use crate::mesh::message::unanswered_path_request;
+use crate::mesh::test_support::{PeerSighting, StartedRuntime, derived_sighting, started_runtime};
 use crate::testing::TestConfigDirGuard;
 use serial_test::serial;
 use std::time::Duration;
@@ -243,4 +244,218 @@ async fn ask_core_sends_nothing_when_the_user_declines() {
     assert_eq!(asked.len(), 1, "{asked:?}");
 
     node.stop().await;
+}
+
+const CONNECT_TOKEN: [u8; 10] = [0x5a; 10];
+
+fn invite_for(destination: &str) -> String {
+    let address = decode_hex(destination).unwrap().try_into().unwrap();
+    InviteCode::new(address, CONNECT_TOKEN).to_string()
+}
+
+fn own_session(node: &Node) -> [u8; 16] {
+    decode_hex(&node.started.runtime.current_destination_hash())
+        .unwrap()
+        .try_into()
+        .unwrap()
+}
+
+/// A connect to a heard session returns the trust line and the reply code apart, and
+/// the text `.mesh connect` prints joins them with the lines on waiting for the inviter.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn connect_core_returns_the_trust_line_and_the_reply_code_typed() {
+    let _guard = TestConfigDirGuard::new("access-core-connect");
+    let node = Node::start("access-core-connect").await;
+    let abort = create_abort_signal();
+    let cx = CoreCx {
+        app: &node.app,
+        abort: &abort,
+        prompter: &crate::prompt::ScriptedPrompter::refusing(),
+    };
+    for (aspect, scope) in [
+        ("access-core-connect-ann", InviteScope::Session),
+        ("access-core-connect-bo", InviteScope::User),
+    ] {
+        let sighting = derived_sighting(aspect, Some(aspect));
+        let destination = sighting.destination_hash.clone();
+        node.started
+            .runtime
+            .peers()
+            .observe(sighting, SystemTime::now());
+        let pending = connect_confirm(&node.app, &invite_for(&destination)).unwrap();
+
+        let connected = connect_core(&cx, pending, scope, Consent::Yes)
+            .await
+            .unwrap()
+            .expect("a heard session needs no wait");
+
+        assert_eq!(
+            connected.reply,
+            ReplyCode::new(own_session(&node), CONNECT_TOKEN)
+        );
+        let [trust_line] = connected.trust_lines.as_slice() else {
+            panic!("one trust line: {:?}", connected.trust_lines);
+        };
+        assert!(trust_line.starts_with("Trusted "), "{trust_line}");
+        assert_eq!(
+            trust_line.contains("every session of"),
+            scope == InviteScope::User,
+            "{trust_line}"
+        );
+        assert_eq!(
+            connected.text(),
+            format!(
+                "{trust_line}\nYour reply code: {}\nSend this reply code back to whoever invited you, for them to enter with `.mesh invite accept <reply-code>`. You are waiting for them to accept: until they enter it, their session does not answer yours.\nLost the reply code? Run `.mesh connect` with the same invite code again to see it.",
+                connected.reply
+            )
+        );
+        assert_eq!(connected.recorded_error, None);
+        assert_eq!(connected.warning(), None);
+    }
+
+    node.stop().await;
+}
+
+#[test]
+fn a_connect_whose_reply_code_was_not_noted_warns_on_its_own() {
+    let connected = Connected {
+        trust_lines: Vec::new(),
+        reply: ReplyCode::new([7; 16], CONNECT_TOKEN),
+        recorded_error: Some("disk full".to_string()),
+    };
+    assert_eq!(
+        connected.warning().as_deref(),
+        Some(
+            "Your reply code could not be noted as waiting for them to accept, so `.mesh people list` will not show it: disk full."
+        )
+    );
+}
+
+/// Your own invite code, a session you blocked and, at user scope, a session seen without
+/// what proves its user ID are each refused with the text `.mesh connect` prints, and
+/// nothing is trusted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn connect_refusals_come_back_as_their_text_and_trust_nothing() {
+    let _guard = TestConfigDirGuard::new("access-core-connect-refused");
+    let node = Node::start("access-core-connect-refused").await;
+    let abort = create_abort_signal();
+    let cx = CoreCx {
+        app: &node.app,
+        abort: &abort,
+        prompter: &crate::prompt::ScriptedPrompter::refusing(),
+    };
+    let own = node.started.runtime.current_destination_hash();
+    let Err(err) = connect_confirm(&node.app, &invite_for(&own)) else {
+        panic!("your own invite code connected");
+    };
+    assert_eq!(err.to_string(), OWN_INVITE_CODE);
+
+    let blocked = derived_sighting("access-core-connect-blocked", None);
+    let destination = blocked.destination_hash.clone();
+    node.started
+        .runtime
+        .peers()
+        .observe(blocked, SystemTime::now());
+    let store = node.store();
+    store
+        .deny_destination(
+            node.app.mesh.as_ref(),
+            &destination,
+            None,
+            SystemTime::now(),
+            false,
+        )
+        .unwrap();
+    let who = session_who(&node.app, &store, &destination);
+    let before = node.trust_file();
+    let Err(err) = connect_confirm(&node.app, &invite_for(&destination)) else {
+        panic!("a blocked session connected");
+    };
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "You blocked this session ({who}). Unblock it with `.mesh access unblock session {}` first if you want to connect.",
+            short(&destination)
+        )
+    );
+
+    let session = derived_sighting("access-core-connect-claimed", None);
+    let claimed = derived_sighting("access-core-connect-claimer", None);
+    let destination = session.destination_hash.clone();
+    node.started.runtime.peers().observe(
+        PeerSighting {
+            identity_hash: claimed.identity_hash,
+            ..session
+        },
+        SystemTime::now(),
+    );
+    let pending = connect_confirm(&node.app, &invite_for(&destination)).unwrap();
+    let Err(err) = connect_core(&cx, pending, InviteScope::User, Consent::Yes).await else {
+        panic!("a claimed user ID was trusted");
+    };
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "Session {destination} has not been seen online with what proves its user ID, so its user cannot be trusted yet. Run `.mesh people list` to see the sessions you have seen, and try again once it is there."
+        )
+    );
+    assert_eq!(node.trust_file(), before);
+
+    node.stop().await;
+}
+
+/// A connect to a session not yet heard looks for it first: Ctrl-C during the look ends
+/// with no outcome, and a session that never answers is refused, each trusting nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn connect_core_looks_for_an_unseen_session_before_trusting_it() {
+    let _guard = TestConfigDirGuard::new("access-core-connect-unseen");
+    let node = Node::start("access-core-connect-unseen").await;
+    let silent = hex_lower(&[0x6e; 16]);
+    let before = node.trusted_hashes();
+    let refusing = crate::prompt::ScriptedPrompter::refusing();
+
+    let interrupted = create_abort_signal();
+    interrupted.set_ctrlc();
+    let cx = CoreCx {
+        app: &node.app,
+        abort: &interrupted,
+        prompter: &refusing,
+    };
+    let pending = connect_confirm(&node.app, &invite_for(&silent)).unwrap();
+    let outcome = connect_core(&cx, pending, InviteScope::Session, Consent::Yes)
+        .await
+        .unwrap();
+    assert!(outcome.is_none());
+    assert_eq!(node.trusted_hashes(), before);
+
+    let abort = create_abort_signal();
+    let cx = CoreCx {
+        app: &node.app,
+        abort: &abort,
+        prompter: &refusing,
+    };
+    let pending = connect_confirm(&node.app, &invite_for(&silent)).unwrap();
+    let Err(err) = connect_core(&cx, pending, InviteScope::Session, Consent::Yes).await else {
+        panic!("a session that never answered was trusted");
+    };
+    assert_eq!(err.to_string(), unanswered_path_request(&silent));
+    assert_eq!(node.trusted_hashes(), before);
+
+    node.stop().await;
+}
+
+#[test]
+fn each_connect_scope_option_picks_its_scope() {
+    assert_eq!(
+        CONNECT_SCOPES.map(|(text, _)| text),
+        [CONNECT_ONLY_SESSION, CONNECT_EVERY_SESSION]
+    );
+    for (text, scope) in CONNECT_SCOPES {
+        assert_eq!(connect_scope_of(text), Some(scope), "{text}");
+    }
+    assert_eq!(connect_scope_of("Skip"), None);
+    assert_eq!(connect_scope_of(CONNECT_SCOPE_QUESTION), None);
 }
