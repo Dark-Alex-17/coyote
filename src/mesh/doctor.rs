@@ -765,13 +765,17 @@ pub(crate) fn reply_code_refused_tail() -> String {
     )
 }
 
+/// Doctor's reply code detail. Only `.mesh connect` starts the wait; any request of yours
+/// they answer ends it, as does untrusting or blocking them. Refusals and timeouts do not.
+pub(crate) const AWAITING_REPLY_DETAIL: &str =
+    "waiting for them to accept your reply code; it clears once they answer a request from you";
+
 /// `with_step` is false when the last connection check already gives the reply code step.
 fn awaiting_reply(with_step: bool) -> Check {
     Check {
         status: CheckStatus::Warn,
         what: "reply code",
-        detail: "waiting for them to accept your reply code; it clears once you message or check on them"
-            .to_string(),
+        detail: AWAITING_REPLY_DETAIL.to_string(),
         next_step: with_step.then_some(REPLY_CODE_AGAIN),
     }
 }
@@ -1686,9 +1690,10 @@ mod tests {
             "reply code",
         );
         assert_eq!(check.status, CheckStatus::Warn);
+        assert_eq!(check.detail, AWAITING_REPLY_DETAIL);
         assert_eq!(
-            check.detail,
-            "waiting for them to accept your reply code; it clears once you message or check on them"
+            AWAITING_REPLY_DETAIL,
+            "waiting for them to accept your reply code; it clears once they answer a request from you"
         );
         assert_eq!(
             check.next_step,

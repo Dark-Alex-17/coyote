@@ -2,6 +2,8 @@ use super::*;
 use crate::config::{AppState, CommandPrefix, LivePrefix, WorkingMode, live_prefix_override};
 use crate::mesh::doctor::{Check, LocalFacts};
 use crate::mesh::vocabulary::retired_terms;
+use crate::prompt::ScriptedPrompter;
+use crate::testing::TestConfigDirGuard;
 use crate::utils::create_abort_signal;
 use serial_test::serial;
 
@@ -249,4 +251,89 @@ async fn doctor_help_prints_its_usage() {
     let (text, result) = run_doctor("doctor --help").await;
     assert!(result.is_ok(), "{result:?}");
     assert!(text.starts_with("Usage: .mesh doctor [<who>]"), "{text}");
+}
+
+fn core_cx<'a>(
+    app: &'a AppState,
+    abort: &'a AbortSignal,
+    prompter: &'a ScriptedPrompter,
+) -> CoreCx<'a> {
+    CoreCx {
+        app,
+        abort,
+        prompter,
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn doctor_local_with_the_mesh_off_returns_the_one_mesh_on_failure() {
+    let app = AppState::test_with(|config| config.mesh.enabled = false);
+    let abort = create_abort_signal();
+    let prompter = ScriptedPrompter::refusing();
+    let cx = core_cx(&app, &abort, &prompter);
+    let mut steps = Vec::new();
+    for enabled_in_config in [false, true] {
+        let (captured, report) = capture_core(doctor_local(&cx, enabled_in_config)).await;
+        assert_eq!(captured, "");
+        let expected = diagnose(&LocalFacts {
+            enabled_in_config,
+            node: None,
+        });
+        let [check] = report.checks.as_slice() else {
+            panic!("{:?}", report.checks);
+        };
+        assert_eq!(check.status, CheckStatus::Fail);
+        assert_eq!(check.what, expected.checks[0].what);
+        assert_eq!(check.detail, expected.checks[0].detail);
+        assert_eq!(check.next_step, expected.checks[0].next_step);
+        steps.push((check.detail.clone(), check.next_step));
+    }
+    assert_ne!(steps[0], steps[1]);
+}
+
+#[tokio::test]
+#[serial]
+async fn doctor_local_with_the_mesh_off_renders_the_repl_report() {
+    let app = AppState::test_with(|config| config.mesh.enabled = false);
+    let abort = create_abort_signal();
+    let prompter = ScriptedPrompter::refusing();
+    let report = doctor_local(&core_cx(&app, &abort, &prompter), false).await;
+    assert_eq!(
+        render_report(NoticeText::from(LOCAL_HEADING), &report, None).plain(),
+        MESH_OFF_REPORT
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn doctor_person_with_the_mesh_off_fails_and_prints_nothing() {
+    let app = AppState::test_with(|config| config.mesh.enabled = false);
+    let abort = create_abort_signal();
+    let prompter = ScriptedPrompter::refusing();
+    let cx = core_cx(&app, &abort, &prompter);
+    let (captured, result) = capture_core(doctor_person(&cx, SESSION)).await;
+    assert_eq!(result.unwrap_err().to_string(), MESH_OFF);
+    assert_eq!(captured, "");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn doctor_person_refuses_this_sessions_own_destination() {
+    let _guard = TestConfigDirGuard::new("core-doctor-own-session");
+    let started = crate::mesh::test_support::started_runtime("core-doctor-own-session").await;
+    let app = AppState::test_default();
+    app.mesh.install(started.runtime.clone()).unwrap();
+    let abort = create_abort_signal();
+    let prompter = ScriptedPrompter::refusing();
+    let own = started.runtime.current_destination_hash();
+
+    let (captured, result) =
+        capture_core(doctor_person(&core_cx(&app, &abort, &prompter), &own)).await;
+
+    assert_eq!(captured, "");
+    assert_eq!(result.unwrap_err().to_string(), own_session_refusal(&own));
+    assert!(app.mesh.stop().await.unwrap());
+    started.relay_handle.abort();
 }
