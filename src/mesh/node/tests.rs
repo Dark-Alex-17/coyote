@@ -10,23 +10,24 @@ use crate::hooks::HookEvent;
 use crate::mesh::access::{AccessOptions, access_message, validate_access};
 #[cfg(unix)]
 use crate::mesh::announce::PATH_REQUEST_TIMEOUT;
-use crate::mesh::envoy_sessions::{EnvoyMemoryError, session_key};
+use crate::mesh::envoy_sessions::{EnvoyMemoryError, EnvoyRole, session_key};
 use crate::mesh::events::{RecordingHookSink, env_value, one_fire};
 use crate::mesh::limits::{PEER_RETRY_AFTER_CAPACITY, RefusalWindow};
 use crate::mesh::message::{
-    PEER_ID_MAX_CHARS, PEER_LINK_TIMEOUT, PEER_REQUEST_TIMEOUT, PeerSendOptions, from_request_body,
-    is_received_reply, peer_lxmf_message, to_request_body,
+    Filing, PEER_ID_MAX_CHARS, PEER_LINK_TIMEOUT, PEER_REQUEST_TIMEOUT, PeerSendOptions,
+    from_request_body, is_received_reply, peer_lxmf_message, to_request_body,
 };
 use crate::mesh::notify::write_lines;
 use crate::mesh::peers::PEER_TTL;
 #[cfg(unix)]
 use crate::mesh::peers::{PEER_TABLE_VERSION, PeerTableFile};
-use crate::mesh::pending::{INBOUND_RECORD_VERSION, InboundKind, InboundRecord};
+use crate::mesh::pending::{EscalationClass, INBOUND_RECORD_VERSION, InboundKind, InboundRecord};
 use crate::mesh::propagation_fetch::InboundMessage;
 use crate::mesh::request::{
     AdmittedRequest, DEFAULT_LINK_TIMEOUT, Deadline, Handler, NAME_HASH_LEN, PathHash, Reply,
     RequestId,
 };
+use crate::mesh::steering::review::AnsweredBy;
 #[cfg(unix)]
 use crate::mesh::test_support::{
     PeerStub, StartedRuntime, TestNodeHandle, TransportRelay, closed_port, held_port,
@@ -1147,6 +1148,92 @@ fn set_user_brief_fires_brief_updated_only_when_the_served_brief_changes() {
 }
 
 #[test]
+fn set_session_note_fires_brief_updated_from_the_session_without_the_text() {
+    let slot = MeshSlot::default();
+    slot.publish(snapshot_fixture());
+    let sink = RecordingHookSink::attach(&slot.hooks());
+
+    slot.set_session_note(Some("Chose the streaming parser".to_string()));
+
+    let envs = one_fire(&sink, HookEvent::MeshBriefUpdated);
+    assert_eq!(
+        env_value(&envs, "COYOTE_MESH_BRIEF_SOURCE"),
+        Some("session")
+    );
+    let served = slot.brief().unwrap().text.chars().count();
+    assert_eq!(
+        env_value(&envs, "COYOTE_MESH_BRIEF_CHARS"),
+        Some(served.to_string().as_str())
+    );
+    for (key, value) in &envs {
+        assert!(
+            !value.contains("streaming"),
+            "{key}={value} carries the note"
+        );
+    }
+    slot.set_session_note(Some("Chose the streaming parser".to_string()));
+    assert!(sink.drain().is_empty(), "the same text changes nothing");
+}
+
+#[test]
+fn a_session_note_is_served_beside_the_user_note_and_never_replaces_it() {
+    let slot = MeshSlot::default();
+    slot.publish(snapshot_fixture());
+    slot.set_user_brief(Some("Ask before merging".into()));
+
+    slot.set_session_note(Some("Chose the streaming parser".into()));
+    assert_eq!(slot.user_brief().unwrap().as_str(), "Ask before merging");
+    let text = slot.brief().unwrap().text.clone();
+    let session = text
+        .find("## Notes from the session\nChose the streaming parser")
+        .unwrap();
+    let user = text
+        .find("## Note from the user\nAsk before merging")
+        .unwrap();
+    assert!(session < user, "{text}");
+
+    slot.set_session_note(None);
+    assert!(slot.session_note().is_none());
+    assert_eq!(slot.user_brief().unwrap().as_str(), "Ask before merging");
+    let text = slot.brief().unwrap().text.clone();
+    assert!(!text.contains("## Notes from the session"), "{text}");
+    assert!(
+        text.contains("## Note from the user\nAsk before merging"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_session_note_is_not_served_under_manual_or_off() {
+    for mode in [MeshBrief::Manual, MeshBrief::Off] {
+        let slot = MeshSlot::default();
+        let mut snapshot = snapshot_fixture();
+        snapshot.brief.mode = mode;
+        slot.publish(snapshot);
+        slot.set_session_note(Some("Chose the streaming parser".into()));
+        let served = slot.brief().map(|brief| brief.text.clone());
+        assert!(
+            !served.as_deref().unwrap_or_default().contains("streaming"),
+            "{mode}: {served:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn stopping_the_mesh_clears_the_session_note() {
+    let slot = MeshSlot::default();
+    slot.publish(snapshot_fixture());
+    slot.set_user_brief(Some("Ask before merging".into()));
+    slot.set_session_note(Some("Chose the streaming parser".into()));
+
+    slot.stop().await.unwrap();
+
+    assert!(slot.session_note().is_none());
+    assert_eq!(slot.user_brief().unwrap().as_str(), "Ask before merging");
+    assert!(!slot.brief().unwrap().text.contains("streaming"));
+}
+
+#[test]
 fn publish_digest_at_fires_brief_updated_from_the_digest_for_the_current_epoch_only() {
     let slot = MeshSlot::default();
     slot.publish(snapshot_fixture());
@@ -1237,7 +1324,7 @@ fn a_body_handed_to_the_envoy_once_is_filed_not_run_again_when_it_returns_by_sto
     repeat.via = PeerVia::StoreAndForward;
 
     slot.deliver_peer(first.clone());
-    slot.record_envoy_exchange(&first, "answered");
+    slot.record_envoy_exchange(&first, "answered", Filing::Model);
     slot.deliver_peer(repeat);
 
     assert_eq!(envoy.job_ids(), ["m-1"]);
@@ -2249,8 +2336,8 @@ async fn a_refused_offer_releases_with_the_held_queue_unlocked() {
             Err(PeerRefusal::capacity(RefusalReason::EnvoyBusy))
         }
 
-        fn answer(&self, _: &str, _: &str) -> bool {
-            false
+        fn answer_closed(&self, closed: ClosedQuestion, _: &str) -> Result<(), ClosedQuestion> {
+            Err(closed)
         }
 
         fn holds(&self, _: &str) -> bool {
@@ -2336,8 +2423,8 @@ async fn held_count_matches_the_parked_queues_through_park_dispatch_and_file() {
             Ok(())
         }
 
-        fn answer(&self, _: &str, _: &str) -> bool {
-            false
+        fn answer_closed(&self, closed: ClosedQuestion, _: &str) -> Result<(), ClosedQuestion> {
+            Err(closed)
         }
 
         fn holds(&self, _: &str) -> bool {
@@ -2480,8 +2567,8 @@ impl EnvoySink for PlaceKeepingEnvoy {
         Ok(())
     }
 
-    fn answer(&self, _: &str, _: &str) -> bool {
-        false
+    fn answer_closed(&self, closed: ClosedQuestion, _: &str) -> Result<(), ClosedQuestion> {
+        Err(closed)
     }
 
     fn holds(&self, _: &str) -> bool {
@@ -2641,8 +2728,8 @@ async fn the_admission_gate_is_held_across_a_parked_messages_move_into_the_queue
             self.waiting.load(Ordering::SeqCst)
         }
 
-        fn answer(&self, _: &str, _: &str) -> bool {
-            false
+        fn answer_closed(&self, closed: ClosedQuestion, _: &str) -> Result<(), ClosedQuestion> {
+            Err(closed)
         }
 
         fn holds(&self, _: &str) -> bool {
@@ -3198,7 +3285,7 @@ fn record_envoy_exchange_files_both_sides_with_one_note_and_one_line() {
     slot.set_idle(Arc::clone(&idle) as Arc<dyn IdleSink>);
     let original = peer_message(PeerKind::Ask, "a-1", None);
 
-    slot.record_envoy_exchange(&original, "  the envoy's\u{1b}[2J answer ");
+    slot.record_envoy_exchange(&original, "  the envoy's\u{1b}[2J answer ", Filing::Model);
 
     let (envelopes, dropped) = slot.peer_inbox().drain();
     assert_eq!(dropped, 0);
@@ -3266,7 +3353,7 @@ fn record_envoy_exchange_caps_the_line_like_a_summary() {
     let half = PEER_LINE_MAX_CHARS / 2;
     assert_eq!(original.content.chars().nth(half), Some('0'));
 
-    slot.record_envoy_exchange(&original, &words('r', 30));
+    slot.record_envoy_exchange(&original, &words('r', 30), Filing::Model);
 
     let pushed = idle.notes();
     // Six words and their spaces are 71 characters; the seventh would run past the
@@ -3312,7 +3399,7 @@ fn record_envoy_exchange_points_at_the_inbox_when_only_one_half_was_cut() {
     slot.set_idle(Arc::clone(&idle) as Arc<dyn IdleSink>);
     let original = peer_message(PeerKind::Ask, "a-1", None);
 
-    slot.record_envoy_exchange(&original, &"r".repeat(300));
+    slot.record_envoy_exchange(&original, &"r".repeat(300), Filing::Model);
 
     let pushed = idle.notes();
     assert_eq!(
@@ -3335,7 +3422,7 @@ fn is_from_self_marks_what_the_bare_slot_files_and_nothing_delivered_raw() {
     let slot = MeshSlot::default();
     let original = peer_message(PeerKind::Ask, "a-1", None);
 
-    slot.record_envoy_exchange(&original, "the envoy's answer");
+    slot.record_envoy_exchange(&original, "the envoy's answer", Filing::Model);
     let mut raw = peer_message(PeerKind::Message, "m-1", None);
     raw.source_destination = String::new();
     slot.peer_inbox().deliver(raw.clone());
@@ -3367,7 +3454,11 @@ fn is_from_self_leaves_a_parked_message_filed_by_a_stopping_envoy_unmarked() {
 
     slot.clear_envoy();
     drop(in_flight);
-    slot.record_envoy_exchange(&peer_message(PeerKind::Ask, "a-1", None), "answer");
+    slot.record_envoy_exchange(
+        &peer_message(PeerKind::Ask, "a-1", None),
+        "answer",
+        Filing::Model,
+    );
 
     let (envelopes, _) = slot.peer_inbox().drain();
     assert_eq!(envelopes.len(), 3, "{envelopes:?}");
@@ -3384,7 +3475,11 @@ fn is_from_self_leaves_a_parked_message_filed_by_a_stopping_envoy_unmarked() {
 #[test]
 fn is_from_self_rejects_a_peer_echoing_one_of_our_reply_ids() {
     let slot = MeshSlot::default();
-    slot.record_envoy_exchange(&peer_message(PeerKind::Ask, "a-1", None), "answer");
+    slot.record_envoy_exchange(
+        &peer_message(PeerKind::Ask, "a-1", None),
+        "answer",
+        Filing::Model,
+    );
     let (envelopes, _) = slot.peer_inbox().drain();
     let reply = peer_payload(&envelopes[1]);
     assert!(slot.is_from_self(reply), "{reply:?}");
@@ -3402,7 +3497,11 @@ fn is_from_self_forgets_the_oldest_marks_past_the_bound() {
     let slot = MeshSlot::default();
     let mut replies = Vec::new();
     for n in 0..OWN_ENTRY_MARKS + 3 {
-        slot.record_envoy_exchange(&peer_message(PeerKind::Ask, &format!("a-{n}"), None), "x");
+        slot.record_envoy_exchange(
+            &peer_message(PeerKind::Ask, &format!("a-{n}"), None),
+            "x",
+            Filing::Model,
+        );
         let (envelopes, _) = slot.peer_inbox().drain();
         replies.push(peer_payload(&envelopes[1]).clone());
     }
@@ -3423,7 +3522,11 @@ fn is_from_self_forgets_the_oldest_marks_past_the_bound() {
 fn is_from_self_still_marks_every_own_entry_the_inbox_kept_past_the_bound() {
     let slot = MeshSlot::default();
     for n in 0..OWN_ENTRY_MARKS + 3 {
-        slot.record_envoy_exchange(&peer_message(PeerKind::Ask, &format!("a-{n}"), None), "x");
+        slot.record_envoy_exchange(
+            &peer_message(PeerKind::Ask, &format!("a-{n}"), None),
+            "x",
+            Filing::Model,
+        );
     }
 
     let (envelopes, dropped) = slot.peer_inbox().drain();
@@ -3454,11 +3557,12 @@ async fn is_from_self_marks_the_replies_both_producers_mint_on_a_started_slot() 
     slot.install(runtime.clone()).unwrap();
     let original = peer_message(PeerKind::Ask, "a-1", None);
 
-    slot.record_envoy_exchange(&original, "the envoy's answer");
+    slot.record_envoy_exchange(&original, "the envoy's answer", Filing::Model);
     slot.record_human_reply(
         &inbound_record("a-2"),
         "yes, merge it",
         HumanReply::Answered,
+        Closer::Owner,
     );
 
     let (envelopes, _) = slot.peer_inbox().drain();
@@ -3488,7 +3592,7 @@ async fn is_from_self_survives_a_stop_for_entries_filed_while_running() {
     let slot = Arc::new(MeshSlot::default());
     slot.install(started.runtime.clone()).unwrap();
     let original = peer_message(PeerKind::Ask, "a-1", None);
-    slot.record_envoy_exchange(&original, "the envoy's answer");
+    slot.record_envoy_exchange(&original, "the envoy's answer", Filing::Model);
 
     assert!(slot.stop().await.unwrap());
 
@@ -3510,7 +3614,11 @@ async fn is_from_self_keeps_entries_filed_before_a_rekey() {
     let runtime = started.runtime.clone();
     let slot = Arc::new(MeshSlot::default());
     slot.install(runtime.clone()).unwrap();
-    slot.record_envoy_exchange(&peer_message(PeerKind::Ask, "a-1", None), "before");
+    slot.record_envoy_exchange(
+        &peer_message(PeerKind::Ask, "a-1", None),
+        "before",
+        Filing::Model,
+    );
     let old_hash = runtime.current_destination_hash();
 
     slot.rekey(ForkRekey {
@@ -3519,7 +3627,11 @@ async fn is_from_self_keeps_entries_filed_before_a_rekey() {
     })
     .await
     .unwrap();
-    slot.record_envoy_exchange(&peer_message(PeerKind::Ask, "a-2", None), "after");
+    slot.record_envoy_exchange(
+        &peer_message(PeerKind::Ask, "a-2", None),
+        "after",
+        Filing::Model,
+    );
 
     let new_hash = runtime.current_destination_hash();
     assert_ne!(new_hash, old_hash);
@@ -3558,6 +3670,7 @@ fn record_envoy_fallback_words_the_one_idle_line_with_the_reason() {
     slot.record_envoy_fallback(
         peer_message(PeerKind::Message, "m-1", None),
         "envoy timed out",
+        Filing::Model,
     );
 
     let (envelopes, _) = slot.peer_inbox().drain();
@@ -3583,7 +3696,7 @@ fn record_envoy_fallback_names_the_inbox_once_when_the_words_were_cut() {
     let mut original = peer_message(PeerKind::Message, "m-1", None);
     original.content = "q".repeat(300);
 
-    slot.record_envoy_fallback(original, "envoy timed out");
+    slot.record_envoy_fallback(original, "envoy timed out", Filing::Model);
 
     let pushed = idle.notes();
     assert_eq!(pushed.len(), 1, "{pushed:?}");
@@ -3605,33 +3718,89 @@ fn record_envoy_fallback_names_the_inbox_once_when_the_words_were_cut() {
     );
 }
 
+/// Filed owner-only, a fallback reaches the person at the keyboard as a model fallback
+/// would, the same line and the same inbox entry, while the model reads nothing and
+/// gets no note.
 #[test]
-fn record_envoy_escalated_points_the_model_at_the_human_answer_not_the_inbox() {
+fn record_envoy_fallback_filed_owner_only_reaches_the_human_and_not_the_model() {
     let slot = MeshSlot::default();
     let idle = RecordingIdleSink::new(true);
     slot.set_idle(Arc::clone(&idle) as Arc<dyn IdleSink>);
 
-    slot.record_envoy_escalated(peer_message(PeerKind::Ask, "a-1", None), "a-1");
-
-    let (envelopes, _) = slot.peer_inbox().drain();
-    assert_eq!(peer_ids(&envelopes), ["a-1"]);
-    let notes = slot.take_model_notes();
-    assert_eq!(notes.len(), 1);
-    assert_eq!(notes[0].event(), "peer_ask");
-    assert!(
-        notes[0].next_action().contains(".mesh envoy answer a-1"),
-        "{}",
-        notes[0].next_action()
+    slot.record_envoy_fallback(
+        peer_message(PeerKind::Message, "m-1", None),
+        "envoy timed out",
+        Filing::OwnerOnly,
     );
-    assert!(!notes[0].next_action().contains("check_inbox"));
+
+    let (model_reads, model_dropped) = slot.peer_inbox().read_for_model();
+    assert!(model_reads.is_empty(), "{model_reads:?}");
+    assert_eq!(model_dropped, 0);
+    assert!(slot.take_model_notes().is_empty());
+    let (human_reads, _) = slot.peer_inbox().read_for_human();
+    let human_ids: Vec<&str> = human_reads
+        .iter()
+        .map(|entry| peer_payload(&entry.envelope).message_id.as_str())
+        .collect();
+    assert_eq!(human_ids, ["m-1"]);
+    let pushed = idle.notes();
+    assert_eq!(pushed.len(), 1, "{pushed:?}");
+    let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
+    assert_eq!(
+        pushed[0].text.plain(),
+        format!("envoy timed out; cdcdcdcd / {dest8} says: words of m-1 is in the inbox")
+    );
+}
+
+/// Filed owner-only, an exchange lands in the human's inbox in order, original first,
+/// with its one line, while the model reads neither side and gets no note.
+#[test]
+fn record_envoy_exchange_filed_owner_only_reaches_the_human_and_not_the_model() {
+    let slot = MeshSlot::default();
+    let idle = RecordingIdleSink::new(true);
+    slot.set_idle(Arc::clone(&idle) as Arc<dyn IdleSink>);
+    let original = peer_message(PeerKind::Ask, "a-1", None);
+
+    slot.record_envoy_exchange(&original, "the envoy's answer", Filing::OwnerOnly);
+
+    let (model_reads, _) = slot.peer_inbox().read_for_model();
+    assert!(model_reads.is_empty(), "{model_reads:?}");
+    assert!(slot.take_model_notes().is_empty());
+    let (human_reads, _) = slot.peer_inbox().read_for_human();
+    assert_eq!(human_reads.len(), 2);
+    assert_eq!(peer_payload(&human_reads[0].envelope), &original);
+    let reply = peer_payload(&human_reads[1].envelope);
+    assert_eq!(reply.in_reply_to.as_deref(), Some("a-1"));
+    assert!(slot.is_from_self(reply), "{reply:?}");
+    assert_eq!(idle.notes().len(), 1);
+}
+
+#[test]
+fn record_envoy_escalated_files_the_original_for_the_human_alone_with_no_model_note() {
+    let slot = MeshSlot::default();
+    let idle = RecordingIdleSink::new(true);
+    slot.set_idle(Arc::clone(&idle) as Arc<dyn IdleSink>);
+
+    slot.record_envoy_escalated(peer_message(PeerKind::Ask, "a-1", None));
+
+    let (model_reads, model_dropped) = slot.peer_inbox().read_for_model();
+    assert!(model_reads.is_empty(), "{model_reads:?}");
+    assert_eq!(model_dropped, 0);
+    assert!(slot.take_model_notes().is_empty());
+    assert_eq!(slot.peer_inbox().human_view().unread_by_model, 0);
+    let (human_reads, _) = slot.peer_inbox().read_for_human();
+    assert_eq!(human_reads.len(), 1);
+    assert!(human_reads[0].new);
+    assert_eq!(
+        peer_payload(&human_reads[0].envelope),
+        &peer_message(PeerKind::Ask, "a-1", None)
+    );
     let pushed = idle.notes();
     assert_eq!(pushed.len(), 1);
     let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
     assert_eq!(
         pushed[0].text.plain(),
-        format!(
-            "envoy escalated to the human; cdcdcdcd / {dest8} asks: words of a-1 is in the inbox"
-        )
+        format!("envoy escalated to the human; cdcdcdcd / {dest8} asks: words of a-1")
     );
 }
 
@@ -3643,14 +3812,14 @@ fn record_envoy_escalated_names_the_inbox_once_when_the_words_were_cut() {
     let mut original = peer_message(PeerKind::Ask, "a-1", None);
     original.content = "q".repeat(300);
 
-    slot.record_envoy_escalated(original, "a-1");
+    slot.record_envoy_escalated(original);
 
     let pushed = idle.notes();
     let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
     assert_eq!(
         pushed[0].text.plain(),
         format!(
-            "envoy escalated to the human; cdcdcdcd / {dest8} asks: {}... is in the inbox (full text: .mesh messaging inbox)",
+            "envoy escalated to the human; cdcdcdcd / {dest8} asks: {}... (full text: .mesh messaging inbox)",
             "q".repeat(PEER_LINE_MAX_CHARS)
         )
     );
@@ -3689,7 +3858,7 @@ fn only_the_escalation_line_reaches_a_driverless_sink_marked() {
                 .frame(" \"\""),
         ),
     );
-    slot.record_envoy_escalated(peer_message(PeerKind::Ask, "a-1", None), "a-1");
+    slot.record_envoy_escalated(peer_message(PeerKind::Ask, "a-1", None));
     slot.push_idle(IdleNotify {
         source: Source::Message,
         origin: NoticeOrigin::Peer("cdcdcdcd".to_string()),
@@ -3728,6 +3897,8 @@ fn inbound_record(id: &str) -> InboundRecord {
         paths: Vec::new(),
         reason: String::new(),
         session_thread: String::new(),
+        class: EscalationClass::Unclassified,
+        steer: None,
     }
 }
 
@@ -3871,8 +4042,10 @@ async fn answer_inbound_refuses_an_access_request_and_leaves_it_filed() {
     assert!(slot.correlations().list().is_empty());
 }
 
+/// The question is closed before a live run is offered the answer, so the run holds
+/// the only right to reply; dropped unsent, that close files the question again.
 #[tokio::test]
-async fn answer_inbound_hands_the_answer_to_a_live_run_and_leaves_the_question_filed() {
+async fn answer_inbound_closes_the_question_and_hands_the_close_to_a_live_run() {
     let tmp = TempDir::new("slot-answer-live");
     let slot = slot_with_inbound(&tmp);
     let store = slot.inbound_store().unwrap();
@@ -3880,6 +4053,7 @@ async fn answer_inbound_hands_the_answer_to_a_live_run_and_leaves_the_question_f
         .upsert(inbound_record("a-1"), SystemTime::now())
         .unwrap();
     let envoy = RecordingEnvoy::new(true, true);
+    envoy.keep_closes.store(true, Ordering::SeqCst);
     slot.set_envoy(Arc::clone(&envoy) as Arc<dyn EnvoySink>);
 
     slot.answer_inbound("a-1", "yes, go ahead").await.unwrap();
@@ -3889,12 +4063,18 @@ async fn answer_inbound_hands_the_answer_to_a_live_run_and_leaves_the_question_f
         [("a-1".to_string(), "yes, go ahead".to_string())]
     );
     assert!(
-        store.get("a-1").unwrap().is_some(),
-        "the run that took the answer forgets the question once it delivers"
+        store.get("a-1").unwrap().is_none(),
+        "the question leaves the store when the run takes its close"
     );
+    assert_eq!(envoy.taken.lock().len(), 1);
     assert!(
         slot.correlations().list().is_empty(),
         "a peer's question is never one of ours"
+    );
+    envoy.taken.lock().clear();
+    assert!(
+        store.get("a-1").unwrap().is_some(),
+        "a close dropped without a reply files the question again"
     );
 }
 
@@ -3968,6 +4148,186 @@ async fn answer_inbound_with_no_live_run_and_the_mesh_off_keeps_the_question() {
     );
 }
 
+/// Two answers racing for one question: exactly one wins the close and reaches the
+/// run, and the other is told which closer took it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_answers_racing_for_one_question_close_it_once() {
+    let tmp = TempDir::new("slot-answer-race");
+    let slot = Arc::new(slot_with_inbound(&tmp));
+    let store = slot.inbound_store().unwrap();
+    store
+        .upsert(inbound_record("a-1"), SystemTime::now())
+        .unwrap();
+    let envoy = RecordingEnvoy::new(true, true);
+    envoy.keep_closes.store(true, Ordering::SeqCst);
+    slot.set_envoy(Arc::clone(&envoy) as Arc<dyn EnvoySink>);
+
+    let answer = |text: &'static str, by: Closer| {
+        let slot = Arc::clone(&slot);
+        tokio::spawn(async move { slot.answer_inbound_as("a-1", text, by).await })
+    };
+    let owner = answer("from the owner", Closer::Owner);
+    let model = answer("from the model", Closer::Model);
+    let (owner, model) = (owner.await.unwrap(), model.await.unwrap());
+
+    let winner = match (owner, model) {
+        (Ok(()), Err(CloseError::AlreadyClosed { by })) => {
+            assert_eq!(by, Some(Closer::Owner));
+            "from the owner"
+        }
+        (Err(CloseError::AlreadyClosed { by }), Ok(())) => {
+            assert_eq!(by, Some(Closer::Model));
+            "from the model"
+        }
+        other => panic!("one answer must win and the other lose: {other:?}"),
+    };
+    assert_eq!(
+        *envoy.answers.lock(),
+        [("a-1".to_string(), winner.to_string())]
+    );
+    assert_eq!(envoy.taken.lock().len(), 1);
+    assert!(store.get("a-1").unwrap().is_none());
+}
+
+/// A close lost to another closer in this process names the winner to the loser; one
+/// lost to the same closer, or with no close remembered here, keeps the wording of a
+/// close made by another process.
+#[tokio::test]
+async fn a_lost_close_names_who_answered_first() {
+    let tmp = TempDir::new("slot-answer-lost-close");
+    let slot = slot_with_inbound(&tmp);
+    let store = slot.inbound_store().unwrap();
+    for id in ["by-owner", "by-model"] {
+        store.upsert(inbound_record(id), SystemTime::now()).unwrap();
+    }
+    let envoy = RecordingEnvoy::new(true, true);
+    envoy.keep_closes.store(true, Ordering::SeqCst);
+    slot.set_envoy(Arc::clone(&envoy) as Arc<dyn EnvoySink>);
+
+    slot.answer_inbound("by-owner", "yes").await.unwrap();
+    let model_lost = slot
+        .answer_inbound_as("by-owner", "no", Closer::Model)
+        .await
+        .unwrap_err()
+        .into_error("by-owner", Closer::Model);
+    assert!(model_lost.downcast_ref::<AlreadyClosed>().is_some());
+    assert_eq!(
+        model_lost.to_string(),
+        "`by-owner` was already answered by your user, so nothing more was sent."
+    );
+    let owner_again = slot.answer_inbound("by-owner", "yes").await.unwrap_err();
+    assert_eq!(
+        owner_again.to_string(),
+        already_closed("by-owner").to_string()
+    );
+
+    slot.answer_inbound_as("by-model", "no", Closer::Model)
+        .await
+        .unwrap();
+    let owner_lost = slot.answer_inbound("by-model", "yes").await.unwrap_err();
+    assert!(owner_lost.downcast_ref::<AlreadyClosed>().is_some());
+    assert_eq!(
+        owner_lost.to_string(),
+        "`by-model` was already answered by your model, so nothing more was sent."
+    );
+    let dismissed = slot.dismiss_inbound("by-model", true).await.unwrap_err();
+    assert_eq!(dismissed.to_string(), owner_lost.to_string());
+
+    let elsewhere = slot
+        .answer_inbound_as("never-filed", "yes", Closer::Model)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(elsewhere, CloseError::AlreadyClosed { by: None }),
+        "{elsewhere:?}"
+    );
+}
+
+/// A close taken again after the question was filed anew supersedes the first, so a
+/// reply held under the first can tell it would be a second one.
+#[test]
+fn a_later_close_of_a_refiled_question_supersedes_the_first() {
+    let tmp = TempDir::new("slot-close-superseded");
+    let slot = slot_with_inbound(&tmp);
+    let store = slot.inbound_store().unwrap();
+    store
+        .upsert(inbound_record("a-1"), SystemTime::now())
+        .unwrap();
+
+    let first = slot.close_inbound("a-1", Closer::Owner).unwrap();
+    assert!(!first.superseded());
+    store
+        .upsert(inbound_record("a-1"), SystemTime::now())
+        .unwrap();
+    let second = slot.close_inbound("a-1", Closer::Owner).unwrap();
+    assert!(first.superseded());
+    assert!(!second.superseded());
+    first.settle();
+    second.settle();
+    assert!(store.get("a-1").unwrap().is_none());
+}
+
+/// A superseded token dropped unsettled files nothing: the later close owns the
+/// question, and its reply may already be on the way to the peer.
+#[test]
+fn dropping_a_superseded_close_leaves_the_question_closed() {
+    let tmp = TempDir::new("slot-close-superseded-drop");
+    let slot = slot_with_inbound(&tmp);
+    let store = slot.inbound_store().unwrap();
+    store
+        .upsert(inbound_record("a-1"), SystemTime::now())
+        .unwrap();
+
+    let first = slot.close_inbound("a-1", Closer::Owner).unwrap();
+    store
+        .upsert(inbound_record("a-1"), SystemTime::now())
+        .unwrap();
+    let second = slot.close_inbound("a-1", Closer::Model).unwrap();
+    second.settle();
+    drop(first);
+
+    assert!(store.get("a-1").unwrap().is_none());
+    let err = slot.close_inbound("a-1", Closer::Owner).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CloseError::AlreadyClosed {
+                by: Some(Closer::Model)
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+/// An answer whose send fails puts the question back and forgets who closed it: it is
+/// listed again, and the next answer takes it as if the first had never been tried.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn answer_inbound_puts_the_question_back_when_the_send_fails() {
+    let started = started_runtime("node-answer-send-fails").await;
+    let slot = Arc::new(MeshSlot::default());
+    slot.install(started.runtime.clone()).unwrap();
+    let store = slot.inbound_store().unwrap();
+    let record = inbound_record("a-1");
+    store.upsert(record.clone(), SystemTime::now()).unwrap();
+
+    let err = slot.answer_inbound("a-1", "yes").await.unwrap_err();
+
+    assert!(err.downcast_ref::<AlreadyClosed>().is_none(), "{err}");
+    assert_eq!(store.list(SystemTime::now()).unwrap(), [record]);
+    assert!(slot.peer_inbox().drain().0.is_empty(), "nothing is filed");
+    let envoy = RecordingEnvoy::new(true, true);
+    envoy.keep_closes.store(true, Ordering::SeqCst);
+    slot.set_envoy(Arc::clone(&envoy) as Arc<dyn EnvoySink>);
+    slot.answer_inbound_as("a-1", "yes", Closer::Model)
+        .await
+        .unwrap();
+    assert_eq!(envoy.taken.lock().len(), 1);
+    assert!(store.get("a-1").unwrap().is_none());
+    assert!(slot.stop().await.unwrap());
+    started.relay_handle.abort();
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn answer_inbound_sends_the_reply_to_the_peer_when_no_run_holds_it() {
@@ -4015,22 +4375,18 @@ async fn answer_inbound_sends_the_reply_to_the_peer_when_no_run_holds_it() {
     assert_eq!(seen[0].content, "the human says yes");
     assert_eq!(seen[0].in_reply_to.as_deref(), Some("a-1"));
     assert!(store.get("a-1").unwrap().is_none());
-    let (envelopes, _) = slot.peer_inbox().drain();
-    assert_eq!(envelopes.len(), 1, "{envelopes:?}");
-    let recorded = peer_payload(&envelopes[0]);
+    let (model_reads, _) = slot.peer_inbox().read_for_model();
+    assert!(model_reads.is_empty(), "{model_reads:?}");
+    let (human_reads, _) = slot.peer_inbox().read_for_human();
+    assert_eq!(human_reads.len(), 1);
+    let recorded = peer_payload(&human_reads[0].envelope);
     assert_eq!(recorded.kind, PeerKind::Reply);
     assert_eq!(recorded.in_reply_to.as_deref(), Some("a-1"));
     assert_eq!(
         recorded.source_destination,
         runtime.current_destination_hash()
     );
-    let notes = slot.take_model_notes();
-    assert_eq!(notes.len(), 1, "{notes:?}");
-    assert!(
-        notes[0].next_action().contains(".mesh envoy answer"),
-        "{}",
-        notes[0].next_action()
-    );
+    assert!(slot.take_model_notes().is_empty());
     assert!(slot.stop().await.unwrap());
     assert!(
         slot.inbound_store().is_none(),
@@ -4091,9 +4447,11 @@ async fn dismiss_inbound_sends_a_refused_reply_and_removes_the_record() {
     assert_eq!(seen[0].thread.as_deref(), Some("t-root"));
     assert!(store.get("a-1").unwrap().is_none());
     assert!(slot.correlations().list().is_empty());
-    let (envelopes, _) = slot.peer_inbox().drain();
-    assert_eq!(envelopes.len(), 1, "{envelopes:?}");
-    let recorded = peer_payload(&envelopes[0]);
+    let (model_reads, _) = slot.peer_inbox().read_for_model();
+    assert!(model_reads.is_empty(), "{model_reads:?}");
+    let (human_reads, _) = slot.peer_inbox().read_for_human();
+    assert_eq!(human_reads.len(), 1);
+    let recorded = peer_payload(&human_reads[0].envelope);
     assert_eq!(recorded.in_reply_to.as_deref(), Some("a-1"));
     assert_eq!(recorded.content, HUMAN_DECLINED);
     assert_eq!(
@@ -4106,12 +4464,7 @@ async fn dismiss_inbound_sends_a_refused_reply_and_removes_the_record() {
         "the filed copy reads as this node's own, like an answer"
     );
     let who = slot.who(&stub.identity_hex(), &to);
-    let notes = slot.take_model_notes();
-    assert_eq!(notes.len(), 1, "{notes:?}");
-    assert_eq!(
-        notes[0].next_action(),
-        "the human declined via `.mesh envoy dismiss`; nothing to do"
-    );
+    assert!(slot.take_model_notes().is_empty());
     let idle_lines: Vec<String> = idle.texts();
     assert_eq!(
         idle_lines,
@@ -4247,6 +4600,157 @@ async fn dismiss_inbound_keeps_the_record_when_the_send_fails() {
     assert_eq!(store.get("a-1").unwrap(), Some(record));
     assert!(slot.peer_inbox().drain().0.is_empty(), "nothing is filed");
     assert!(slot.take_model_notes().is_empty());
+    assert!(slot.stop().await.unwrap());
+    started.relay_handle.abort();
+}
+
+#[cfg(unix)]
+const STEER_PROBES: [&str; 3] = ["title-probe", "content-probe", "answer-probe"];
+
+#[cfg(unix)]
+fn probed_steer(identity: &str, destination: &str, id: &str) -> InboundRecord {
+    let mut record = InboundRecord {
+        received_at: Rfc3339::at(SystemTime::now()),
+        ..InboundRecord::steer_fixture(identity, destination, id)
+    };
+    let proposal = &mut record.steer.as_mut().unwrap().proposal;
+    proposal.title = Some(STEER_PROBES[0].to_string());
+    proposal.content = STEER_PROBES[1].to_string();
+    record
+}
+
+#[cfg(unix)]
+fn assert_no_steer_text(fired: &[(HookEvent, Vec<(&'static str, String)>)]) {
+    for (event, envs) in fired {
+        for (key, value) in envs {
+            for probe in STEER_PROBES.iter().chain([&HUMAN_DECLINED]) {
+                assert!(!value.contains(probe), "{event:?} {key}={value}");
+            }
+        }
+    }
+}
+
+/// The owner's answer and the owner's decline each settle a steer through
+/// `send_human_reply` and fire `mesh.steer.answered` once, closed by `user`; a
+/// second settle of the same steer finds it closed and fires nothing more.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_owner_s_sent_answer_or_decline_fires_steer_answered_once() {
+    use crate::mesh::trust::TrustOptions;
+
+    let stub = PeerStub::listen("node-steer-answered-stub", TcpServer::DEFAULT_CLIENT_MTU).await;
+    let started = started_runtime_on("node-steer-answered", stub.port()).await;
+    let runtime = started.runtime.clone();
+    let slot = Arc::new(MeshSlot::default());
+    let sink = RecordingHookSink::attach(&slot.hooks());
+    slot.install(runtime.clone()).unwrap();
+    stub.trust(&runtime.current_destination_hash(), runtime.fingerprint());
+    stub.announce(Some("Stub")).await;
+    let to = stub.destination_hex();
+    let identity = stub.identity_hex();
+    let peers = runtime.peers();
+    stub.wait_to_be_filed(&peers, &to).await;
+    runtime
+        .trust()
+        .trust_destination(
+            slot.as_ref(),
+            &to,
+            TrustOptions::default(),
+            SystemTime::now(),
+        )
+        .unwrap();
+    stub.wait_until_reachable(&runtime).await;
+    let store = slot.inbound_store().unwrap();
+    store
+        .upsert(
+            probed_steer(&identity, &to, "s-answered"),
+            SystemTime::now(),
+        )
+        .unwrap();
+    store
+        .upsert(
+            probed_steer(&identity, &to, "s-declined"),
+            SystemTime::now(),
+        )
+        .unwrap();
+    sink.drain();
+
+    slot.answer_inbound("s-answered", STEER_PROBES[2])
+        .await
+        .unwrap();
+    slot.dismiss_inbound("s-declined", false).await.unwrap();
+
+    let fired = sink.drain();
+    let answered = fires_of(&fired, HookEvent::MeshSteerAnswered);
+    assert_eq!(answered.len(), 2, "{fired:?}");
+    for (envs, id) in answered.into_iter().zip(["s-answered", "s-declined"]) {
+        assert_eq!(env_value(envs, "COYOTE_MESH_CLOSER"), Some("user"));
+        assert_eq!(
+            env_value(envs, "COYOTE_MESH_PEER_IDENTITY"),
+            Some(identity.as_str())
+        );
+        assert_eq!(
+            env_value(envs, "COYOTE_MESH_PEER_DESTINATION"),
+            Some(to.as_str())
+        );
+        assert_eq!(env_value(envs, "COYOTE_MESH_MESSAGE_ID"), Some(id));
+    }
+    assert_no_steer_text(&fired);
+    assert_eq!(stub.seen().len(), 2);
+
+    let err = slot
+        .answer_inbound("s-answered", STEER_PROBES[2])
+        .await
+        .unwrap_err();
+    assert!(err.downcast_ref::<AlreadyClosed>().is_some(), "{err}");
+    let err = slot.dismiss_inbound("s-declined", false).await.unwrap_err();
+    assert!(err.downcast_ref::<AlreadyClosed>().is_some(), "{err}");
+
+    let fired = sink.drain();
+    assert!(
+        fires_of(&fired, HookEvent::MeshSteerAnswered).is_empty(),
+        "{fired:?}"
+    );
+    assert_eq!(stub.seen().len(), 2, "nothing more reaches the peer");
+    assert!(slot.stop().await.unwrap());
+    stub.stop().await;
+}
+
+/// An owner's answer or decline to a steer that cannot reach the peer puts the
+/// steer back and fires no `mesh.steer.answered`.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_owner_s_unsent_answer_or_decline_fires_no_steer_answered() {
+    let started = started_runtime("node-steer-unsent").await;
+    let slot = Arc::new(MeshSlot::default());
+    let sink = RecordingHookSink::attach(&slot.hooks());
+    slot.install(started.runtime.clone()).unwrap();
+    let store = slot.inbound_store().unwrap();
+    let stranger = inbound_record("unused");
+    let record = probed_steer(
+        &stranger.peer_identity,
+        &stranger.peer_destination,
+        "s-stranded",
+    );
+    store.upsert(record.clone(), SystemTime::now()).unwrap();
+    sink.drain();
+
+    slot.answer_inbound("s-stranded", STEER_PROBES[2])
+        .await
+        .unwrap_err();
+    slot.dismiss_inbound("s-stranded", false).await.unwrap_err();
+
+    let fired = sink.drain();
+    assert!(
+        fires_of(&fired, HookEvent::MeshSteerAnswered).is_empty(),
+        "{fired:?}"
+    );
+    assert_no_steer_text(&fired);
+    assert_eq!(
+        store.get("s-stranded").unwrap(),
+        Some(record),
+        "the steer is put back"
+    );
     assert!(slot.stop().await.unwrap());
     started.relay_handle.abort();
 }
@@ -4898,19 +5402,15 @@ async fn a_human_answer_takes_the_question_before_it_sends_and_puts_it_back_when
         peer_identity: stub.identity_hex(),
         ..inbound_record("a-1")
     };
-    let reply = OutboundPeer::new(PeerKind::Reply, "yes", None, Some("a-1"), None).unwrap();
 
-    let err = slot
-        .send_human_reply(
-            &runtime,
-            &store,
-            &record,
-            reply,
-            "yes",
-            HumanReply::Answered,
-        )
-        .await
-        .unwrap_err();
+    let err = close_question(
+        &store,
+        record.clone(),
+        Closer::Owner,
+        &SharedCloseLog::default(),
+    )
+    .unwrap_err()
+    .into_error("a-1", Closer::Owner);
 
     assert_eq!(
         err.to_string(),
@@ -4984,29 +5484,16 @@ async fn a_reference_answer_on_a_taken_question_lends_nothing_and_a_refused_one_
         bytes: None,
         reference: Some("big.bin".to_string()),
     };
-    let reply = OutboundPeer::with_parts(
-        PeerKind::Reply,
-        "see this",
-        None,
-        Some("q-1"),
-        None,
-        vec![part.clone()],
-        &runtime.part_limits(),
-    )
-    .unwrap();
 
-    // Taken by another process: nothing is lent, nothing is sent.
-    let err = slot
-        .send_human_reply(
-            &runtime,
-            &store,
-            &record,
-            reply,
-            "see this",
-            HumanReply::Answered,
-        )
-        .await
-        .unwrap_err();
+    // Taken by another process: the close is lost, so nothing is lent or sent.
+    let err = close_question(
+        &store,
+        record.clone(),
+        Closer::Owner,
+        &SharedCloseLog::default(),
+    )
+    .unwrap_err()
+    .into_error("q-1", Closer::Owner);
 
     assert_eq!(
         err.to_string(),
@@ -5187,8 +5674,51 @@ async fn a_slotless_store_and_forward_sender_is_told_budget_exhausted_for_every_
     stub.stop().await;
 }
 
+/// The owner's answer and an envoy's are filed for the person at the keyboard alone:
+/// the human's inbox holds the reply and the line is raised, while the model reads
+/// nothing and gets no note.
 #[test]
-fn record_human_reply_files_the_reply_with_one_note_and_one_line() {
+fn record_human_reply_files_an_owner_or_envoy_answer_owner_only_with_no_note() {
+    for by in [Closer::Owner, Closer::Envoy] {
+        let slot = MeshSlot::default();
+        let idle = RecordingIdleSink::new(true);
+        slot.set_idle(Arc::clone(&idle) as Arc<dyn IdleSink>);
+
+        slot.record_human_reply(
+            &inbound_record("a-1"),
+            "yes, merge it",
+            HumanReply::Answered,
+            by,
+        );
+
+        let (model_reads, model_dropped) = slot.peer_inbox().read_for_model();
+        assert!(model_reads.is_empty(), "{by:?}: {model_reads:?}");
+        assert_eq!(model_dropped, 0, "{by:?}");
+        assert!(slot.take_model_notes().is_empty(), "{by:?}");
+        let (human_reads, _) = slot.peer_inbox().read_for_human();
+        assert_eq!(human_reads.len(), 1, "{by:?}");
+        let reply = peer_payload(&human_reads[0].envelope);
+        assert_eq!(reply.kind, PeerKind::Reply);
+        assert_eq!(reply.in_reply_to.as_deref(), Some("a-1"));
+        assert_eq!(reply.content, "yes, merge it");
+        assert_eq!(reply.destination, hex_lower(&PEER_INSTANCE));
+        assert!(slot.is_from_self(reply), "{by:?}: {reply:?}");
+        let pushed = idle.notes();
+        assert_eq!(pushed.len(), 1, "{by:?}");
+        let record = inbound_record("a-1");
+        let who = slot.who(&record.peer_identity, &record.peer_destination);
+        assert_eq!(
+            pushed[0].text.plain(),
+            format!("you answered {who}: yes, merge it"),
+            "{by:?}"
+        );
+    }
+}
+
+/// The model's answer to a steer is filed for the model, so it reads what the peer
+/// heard; its line says the model answered and it gets no note.
+#[test]
+fn record_human_reply_words_a_model_answer_as_the_models_with_no_note() {
     let slot = MeshSlot::default();
     let idle = RecordingIdleSink::new(true);
     slot.set_idle(Arc::clone(&idle) as Arc<dyn IdleSink>);
@@ -5197,32 +5727,20 @@ fn record_human_reply_files_the_reply_with_one_note_and_one_line() {
         &inbound_record("a-1"),
         "yes, merge it",
         HumanReply::Answered,
+        Closer::Model,
     );
 
-    let (envelopes, _) = slot.peer_inbox().drain();
-    assert_eq!(envelopes.len(), 1, "{envelopes:?}");
-    let reply = peer_payload(&envelopes[0]);
-    assert_eq!(reply.kind, PeerKind::Reply);
-    assert_eq!(reply.in_reply_to.as_deref(), Some("a-1"));
-    assert_eq!(reply.content, "yes, merge it");
-    assert_eq!(reply.destination, hex_lower(&PEER_INSTANCE));
-    let notes = slot.take_model_notes();
-    assert_eq!(notes.len(), 1);
-    assert_eq!(notes[0].event(), "peer_message");
-    let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
-    assert_eq!(notes[0].id().unwrap(), format!("peer:{dest8}"));
-    assert!(
-        notes[0].next_action().contains(".mesh envoy answer"),
-        "{}",
-        notes[0].next_action()
-    );
+    let (model_reads, _) = slot.peer_inbox().read_for_model();
+    assert_eq!(model_reads.len(), 1, "{model_reads:?}");
+    assert_eq!(peer_payload(&model_reads[0]).content, "yes, merge it");
+    assert!(slot.take_model_notes().is_empty());
     let pushed = idle.notes();
     assert_eq!(pushed.len(), 1);
     let record = inbound_record("a-1");
     let who = slot.who(&record.peer_identity, &record.peer_destination);
     assert_eq!(
         pushed[0].text.plain(),
-        format!("you answered {who}: yes, merge it")
+        format!("your model answered {who}: yes, merge it")
     );
 }
 
@@ -5237,7 +5755,12 @@ fn record_human_reply_cuts_a_long_answer_and_points_at_the_inbox() {
         .join(" ");
     assert_eq!(answer.chars().count(), 299);
 
-    slot.record_human_reply(&inbound_record("a-1"), &answer, HumanReply::Answered);
+    slot.record_human_reply(
+        &inbound_record("a-1"),
+        &answer,
+        HumanReply::Answered,
+        Closer::Owner,
+    );
 
     let pushed = idle.notes();
     let kept = (0..32)
@@ -14004,10 +14527,10 @@ mod lan_silent_note_tests {
     }
 
     #[test]
-    fn the_note_points_at_the_deployment_page_section() {
+    fn the_note_points_at_the_troubleshooting_page_section() {
         assert_eq!(
             LAN_SILENT_NOTE,
-            "No one seen yet. If another host on your network should be here, many Wi-Fi routers block the multicast Coyote uses to find them; a relay works instead - see https://github.com/Dark-Alex-17/coyote/wiki/Mesh-Deployment#when-the-lan-is-silent."
+            "No one seen yet. If another host on your network should be here, many Wi-Fi routers block the multicast Coyote uses to find them; a relay works instead - see https://github.com/Dark-Alex-17/coyote/wiki/Mesh-Troubleshooting#when-the-lan-is-silent."
         );
     }
 }
@@ -16523,10 +17046,16 @@ fn peer_turns() -> Vec<EnvoyTurn> {
         EnvoyTurn {
             role: EnvoyRole::User,
             text: "where were we?".to_string(),
+            answered_by: None,
+            correlation: None,
+            interim: false,
         },
         EnvoyTurn {
             role: EnvoyRole::Assistant,
             text: "the build".to_string(),
+            answered_by: None,
+            correlation: None,
+            interim: false,
         },
     ]
 }
@@ -16573,6 +17102,7 @@ fn a_late_answer_to_a_thread_that_is_not_a_wire_id_remembers_nothing() {
             ..inbound_record("a-1")
         },
         "the owner says yes",
+        Closer::Owner,
     );
 
     let turns = store
@@ -16611,8 +17141,8 @@ fn a_late_answer_sent_again_is_remembered_once() {
         ..inbound_record("a-1")
     };
 
-    slot.remember_human_answer(&record, "the owner says yes");
-    slot.remember_human_answer(&record, "the owner says yes");
+    slot.remember_human_answer(&record, "the owner says yes", Closer::Owner);
+    slot.remember_human_answer(&record, "the owner says yes", Closer::Owner);
 
     let turns = store
         .load(REMEMBERED_PEER, &remembered_from(), "t-9", now)
@@ -16621,6 +17151,63 @@ fn a_late_answer_sent_again_is_remembered_once() {
         .turns;
     assert_eq!(turns.len(), peer_turns().len() + 1, "{turns:?}");
     assert_eq!(turns.last().unwrap().text, "the owner says yes");
+}
+
+/// The late answer keeps who gave it, so a later run is shown the owner's or their
+/// model's words as theirs; the envoy's own last words are kept unmarked.
+#[test]
+fn a_late_answer_keeps_who_answered_it() {
+    for (n, (by, kept)) in [
+        (Closer::Owner, Some(AnsweredBy::Owner)),
+        (Closer::Model, Some(AnsweredBy::Model)),
+        (Closer::Envoy, None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let tmp = TempDir::new(&format!("node-late-answer-closer-{n}"));
+        let config = EnvoyMemoryConfig {
+            enabled: true,
+            ..EnvoyMemoryConfig::default()
+        };
+        let store = Arc::new(EnvoySessions::open(&tmp.path, "inst", &config).unwrap());
+        let now = SystemTime::now();
+        store
+            .save(
+                REMEMBERED_PEER,
+                &remembered_from(),
+                "t-9",
+                peer_turns(),
+                now,
+            )
+            .unwrap();
+        let slot = MeshSlot::default();
+        slot.set_envoy_memory_for_tests(store.clone());
+        let record = InboundRecord {
+            peer_identity: REMEMBERED_PEER.to_string(),
+            thread: "t-9".to_string(),
+            ..inbound_record("a-1")
+        };
+
+        slot.remember_human_answer(&record, "the answer", by);
+
+        let turns = store
+            .load(REMEMBERED_PEER, &remembered_from(), "t-9", now)
+            .unwrap()
+            .unwrap()
+            .turns;
+        assert_eq!(
+            turns.last().unwrap(),
+            &EnvoyTurn {
+                role: EnvoyRole::Assistant,
+                text: "the answer".to_string(),
+                answered_by: kept,
+                correlation: Some("a-1".to_string()),
+                interim: false,
+            },
+            "{by:?}"
+        );
+    }
 }
 
 /// An escalated question naming a thread the store did not hold ran in a new
@@ -16654,6 +17241,7 @@ fn a_late_answer_in_a_fresh_session_lands_under_the_question_id() {
             ..inbound_record("a-1")
         },
         "the owner says yes",
+        Closer::Owner,
     );
 
     let turns = store
@@ -16714,6 +17302,7 @@ fn a_late_answer_stays_in_its_session_when_the_wire_thread_is_held_since() {
             ..inbound_record("a-1")
         },
         "the owner says yes",
+        Closer::Owner,
     );
 
     let turns = store
@@ -16766,6 +17355,7 @@ fn a_late_answer_never_writes_over_another_identitys_record() {
             ..inbound_record("a-1")
         },
         "the owner says yes",
+        Closer::Owner,
     );
 
     assert_eq!(std::fs::read_to_string(&path).unwrap(), planted);
@@ -16817,6 +17407,7 @@ fn a_late_answer_lands_in_the_session_the_record_names() {
             ..inbound_record("a-1")
         },
         "the owner says yes",
+        Closer::Owner,
     );
 
     let turns = store
@@ -16876,6 +17467,7 @@ fn a_late_answer_whose_session_is_gone_is_remembered_nowhere() {
             ..inbound_record("a-1")
         },
         "the owner says yes",
+        Closer::Owner,
     );
 
     assert!(
@@ -16934,6 +17526,7 @@ fn a_late_answer_over_an_unreadable_session_writes_nothing_to_the_wire_thread() 
             ..inbound_record("a-1")
         },
         "the owner says yes",
+        Closer::Owner,
     );
 
     assert!(
@@ -21418,4 +22011,206 @@ async fn a_refused_rekey_puts_back_the_displaced_grant_store_even_when_its_file_
     );
     assert!(slot.stop().await.unwrap());
     started.relay_handle.abort();
+}
+
+#[cfg(unix)]
+fn open_steer_ids(slot: &MeshSlot, now: SystemTime) -> Vec<String> {
+    slot.open_steers(now)
+        .into_iter()
+        .map(|open| open.record.id)
+        .collect()
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_slot_offers_steer_and_open_steers_only_while_the_sender_may_steer() {
+    use crate::mesh::card::Requester;
+    use crate::mesh::pending::PENDING_TTL;
+    use crate::mesh::steering::SteerHandle;
+    use crate::mesh::test_support::{
+        Announced, announced_as, heard_by, steer_record, steering_node,
+    };
+
+    let transport = TransportIdentity::new_from_rand(OsRng);
+    let sender = *transport.as_identity();
+    let Announced {
+        destination_hash: destination,
+        identity_hash: identity,
+        name_hash,
+    } = announced_as(transport, "node-steer-open");
+    let home = AddressHash::new_from_hex_string(&destination).unwrap();
+    let sighting = PeerSighting {
+        destination_hash: destination.clone(),
+        identity_hash: identity.clone(),
+        name_hash,
+        public_key: None,
+        display_name: None,
+        protocol_version: 1,
+    };
+    let (node, slot, relay_handle) = steering_node("node-steer-open", &sighting).await;
+    heard_by(&node, &sighting);
+    let requester = Requester {
+        identity: sender,
+        destination: home,
+    };
+    let caps = |requester: Option<&Requester>| CardSource::view(slot.as_ref(), requester).caps;
+    assert_eq!(caps(Some(&requester)), ["fetch", "steer"]);
+    assert_eq!(caps(None), ["fetch"]);
+
+    let now = SystemTime::now();
+    let store = slot.inbound_store().unwrap();
+    store
+        .upsert(steer_record(&sighting, "s1", now), now)
+        .unwrap();
+    let question = InboundRecord {
+        id: "q1".to_string(),
+        received_at: Rfc3339::at(now),
+        ..InboundRecord::fixture()
+    };
+    store.upsert(question, now).unwrap();
+    let open = slot.open_steers(now);
+    assert_eq!(open.len(), 1, "a question without a steer is not one");
+    assert_eq!(
+        open[0].handle,
+        SteerHandle::mint(&identity, &destination, "s1").unwrap()
+    );
+    assert_eq!(open[0].record, store.get("s1").unwrap().unwrap());
+    assert!(
+        slot.open_steers(now + PENDING_TTL).is_empty(),
+        "an expired steer is not open"
+    );
+
+    let trust = node.runtime.trust();
+    trust.revoke_steering(&identity).unwrap();
+    assert!(slot.open_steers(now).is_empty());
+    assert_eq!(caps(Some(&requester)), ["fetch"]);
+    trust.grant_steering(&identity, None, now).unwrap();
+    assert_eq!(open_steer_ids(&slot, now), ["s1"]);
+
+    assert!(slot.stop().await.unwrap());
+    assert!(slot.open_steers(now).is_empty(), "no node, no open steer");
+    relay_handle.abort();
+}
+
+/// A granted sender whose peer row names a hash that does not decode, or one that does
+/// not derive its destination, fails the origin proof, so its steer is not offered.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn open_steers_holds_back_a_steer_whose_sender_s_origin_does_not_prove() {
+    use crate::mesh::test_support::{derived_sighting, heard_by, steer_record, steering_node};
+
+    let sender = derived_sighting("node-steer-origin", None);
+    let (node, slot, relay_handle) = steering_node("node-steer-origin", &sender).await;
+    let now = SystemTime::now();
+    slot.inbound_store()
+        .unwrap()
+        .upsert(steer_record(&sender, "s1", now), now)
+        .unwrap();
+
+    let other_name = derived_sighting("node-steer-origin-other", None).name_hash;
+    for name_hash in ["zz".to_string(), other_name] {
+        heard_by(
+            &node,
+            &PeerSighting {
+                destination_hash: sender.destination_hash.clone(),
+                identity_hash: sender.identity_hash.clone(),
+                name_hash: name_hash.clone(),
+                public_key: None,
+                display_name: None,
+                protocol_version: 1,
+            },
+        );
+        assert!(slot.open_steers(now).is_empty(), "name hash {name_hash}");
+    }
+
+    heard_by(&node, &sender);
+    assert_eq!(open_steer_ids(&slot, now), ["s1"]);
+
+    assert!(slot.stop().await.unwrap());
+    relay_handle.abort();
+}
+
+/// A filed steer stays out of `open_steers` until its sender has been told, and the
+/// epoch moves with the filing, the announce, each close and each re-filing.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_steer_opens_once_announced_and_again_when_its_close_is_undone() {
+    use crate::mesh::test_support::{derived_sighting, heard_by, steer_record, steering_node};
+
+    let sender = derived_sighting("node-steer-epoch", None);
+    let (node, slot, relay_handle) = steering_node("node-steer-epoch", &sender).await;
+    heard_by(&node, &sender);
+    let now = SystemTime::now();
+    let store = slot.inbound_store().unwrap();
+
+    let before = slot.steer_epoch();
+    let announcing = slot.steer_announcing("s1");
+    store.upsert(steer_record(&sender, "s1", now), now).unwrap();
+    assert!(slot.steer_epoch() > before);
+    assert!(
+        slot.open_steers(now).is_empty(),
+        "held back until its sender is told"
+    );
+    let before = slot.steer_epoch();
+    drop(announcing);
+    assert!(slot.steer_epoch() > before);
+    assert_eq!(open_steer_ids(&slot, now), ["s1"]);
+    let before = slot.steer_epoch();
+    slot.steer_announced("never-held");
+    assert_eq!(slot.steer_epoch(), before, "an id that was never held back");
+
+    let before = slot.steer_epoch();
+    let closed = slot.close_inbound("s1", Closer::Model).unwrap();
+    assert!(slot.steer_epoch() > before);
+    assert!(slot.open_steers(now).is_empty());
+    let before = slot.steer_epoch();
+    let err = closed.put_back(&slot, anyhow!("the reply could not be sent"));
+    assert_eq!(err.to_string(), "the reply could not be sent");
+    assert!(slot.steer_epoch() > before);
+    assert_eq!(open_steer_ids(&slot, now), ["s1"]);
+
+    let before = slot.steer_epoch();
+    drop(slot.close_inbound("s1", Closer::Model).unwrap());
+    assert!(
+        slot.steer_epoch() >= before + 2,
+        "the close and the re-filing on drop"
+    );
+    assert_eq!(open_steer_ids(&slot, now), ["s1"]);
+
+    assert!(slot.stop().await.unwrap());
+    relay_handle.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_filed_steer_opens_when_its_filing_returns_early_or_panics() {
+    use crate::mesh::test_support::{derived_sighting, heard_by, steer_record, steering_node};
+
+    let sender = derived_sighting("node-steer-guard", None);
+    let (node, slot, relay_handle) = steering_node("node-steer-guard", &sender).await;
+    heard_by(&node, &sender);
+    let now = SystemTime::now();
+    let store = slot.inbound_store().unwrap();
+
+    let file_then_fail = |id: &str| -> anyhow::Result<()> {
+        let _announcing = slot.steer_announcing(id);
+        store.upsert(steer_record(&sender, id, now), now)?;
+        assert!(!open_steer_ids(&slot, now).contains(&id.to_string()));
+        Err(anyhow!("the reply could not be sent"))
+    };
+    assert!(file_then_fail("s1").is_err());
+    assert_eq!(open_steer_ids(&slot, now), ["s1"]);
+
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _announcing = slot.steer_announcing("s2");
+        store.upsert(steer_record(&sender, "s2", now), now).unwrap();
+        panic!("the filing task panicked");
+    }));
+    assert!(panicked.is_err());
+    let mut open = open_steer_ids(&slot, now);
+    open.sort();
+    assert_eq!(open, ["s1", "s2"]);
+
+    assert!(slot.stop().await.unwrap());
+    relay_handle.abort();
 }

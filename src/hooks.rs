@@ -162,6 +162,9 @@ pub enum HookEvent {
     MeshTaskStarted,
     MeshTaskFinished,
     MeshTaskCancelled,
+    MeshSteerHanded,
+    MeshSteerAnswered,
+    MeshSteerOverBound,
     RunQueued,
     RunStashed,
     RunStarted,
@@ -229,6 +232,9 @@ impl HookEvent {
             HookEvent::MeshTaskStarted => "mesh.task.started",
             HookEvent::MeshTaskFinished => "mesh.task.finished",
             HookEvent::MeshTaskCancelled => "mesh.task.cancelled",
+            HookEvent::MeshSteerHanded => "mesh.steer.handed",
+            HookEvent::MeshSteerAnswered => "mesh.steer.answered",
+            HookEvent::MeshSteerOverBound => "mesh.steer.over_bound",
             HookEvent::RunQueued => "run.queued",
             HookEvent::RunStashed => "run.stashed",
             HookEvent::RunStarted => "run.started",
@@ -241,7 +247,7 @@ impl HookEvent {
         }
     }
 
-    pub(crate) const ALL: [HookEvent; 62] = [
+    pub(crate) const ALL: [HookEvent; 65] = [
         HookEvent::TurnStarted,
         HookEvent::TurnCompleted,
         HookEvent::TurnInterrupted,
@@ -295,6 +301,9 @@ impl HookEvent {
         HookEvent::MeshTaskStarted,
         HookEvent::MeshTaskFinished,
         HookEvent::MeshTaskCancelled,
+        HookEvent::MeshSteerHanded,
+        HookEvent::MeshSteerAnswered,
+        HookEvent::MeshSteerOverBound,
         HookEvent::RunQueued,
         HookEvent::RunStashed,
         HookEvent::RunStarted,
@@ -2215,6 +2224,9 @@ mod tests {
             (HookEvent::MeshTaskStarted, "mesh.task.started"),
             (HookEvent::MeshTaskFinished, "mesh.task.finished"),
             (HookEvent::MeshTaskCancelled, "mesh.task.cancelled"),
+            (HookEvent::MeshSteerHanded, "mesh.steer.handed"),
+            (HookEvent::MeshSteerAnswered, "mesh.steer.answered"),
+            (HookEvent::MeshSteerOverBound, "mesh.steer.over_bound"),
             (HookEvent::RunQueued, "run.queued"),
             (HookEvent::RunStashed, "run.stashed"),
             (HookEvent::RunStarted, "run.started"),
@@ -2301,7 +2313,7 @@ mod tests {
             .map(|event| event.as_str())
             .filter(|name| name.starts_with("mesh."))
             .collect();
-        assert_eq!(mesh_events.len(), 21);
+        assert_eq!(mesh_events.len(), 24);
         for event in mesh_events {
             assert!(
                 entry_is_valid_wildcard(&format!("{event}.*")),
@@ -2331,7 +2343,7 @@ mod tests {
             .copied()
             .filter(|event| event.as_str().starts_with("mesh."))
             .collect();
-        assert_eq!(mesh_events.len(), 21);
+        assert_eq!(mesh_events.len(), 24);
         let mut global = HooksMap::default();
         for event in &mesh_events {
             global.extend(hooks_map(event.as_str(), &[("watch", "cmd-mesh")]));

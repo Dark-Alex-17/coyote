@@ -399,7 +399,7 @@ mesh:
     prune_unused_after_days: null # Days an instance's whole store may go unused (its envoy neither loading nor saving a thread) before any session that
                                   # joins the mesh deletes it, swept at join and daily even with enabled: false; null keeps only each session's own pruning
                                   # (default: null; must be 1 or more)
-  worker:                        # Worker mode: tasks this node runs for peers granted work, each naming one of the profiles below and run in an
+  worker:                        # Worker mode: tasks this node runs for users granted work, each naming one of the profiles below and run in an
                                  # sbx box; read from the global config only
     enabled: false               # Whether `--worker` may start; it refuses to while this is false (default: false)
     work_root: null              # Absolute directory where task sessions and artifacts live (default: null = <cache dir>/mesh/work)
@@ -413,7 +413,7 @@ mesh:
     artifact_retention_days: 7   # Days a finished task's artifacts stay fetchable (default: 7)
     artifact_grant_uses: 3       # Times each file a finished task returned may be fetched (default: 3; must be 1 or more)
     session_ttl_days: 30         # Days a task session is kept after its last task (default: 30)
-    profiles: []                 # The kinds of task a peer may name, at most 16, each name 1 to 32 characters and used once (default: [] = none);
+    profiles: []                 # The kinds of task a user may name, at most 16, each name 1 to 32 characters and used once (default: [] = none);
                                  # uncomment and adapt the example below
       # - name: review           # What a task names to run this profile
       #   macro:                 # Lines run in order, at least one: a prompt, or one of the dot-commands .agent, .model, .role, .skill
@@ -434,6 +434,11 @@ mesh:
       #   outputs: [review.md]   # Globs relative to the session dir naming the files returned as artifacts (default: [])
       #   run_timeout_secs: 1800 # Optional; takes the place of mesh.worker.run_timeout_secs for this profile
       #   restartable: false     # Run again, rather than fail, a task a worker restart interrupted (default: false)
+  steering:                      # Whether and how trusted peers may steer this node's sessions
+    enabled: false               # The node opt-in for peers steering this node's sessions, changed only in this file; no command flips it (default: false)
+    max_per_hour: 6              # Steers accepted from one sending identity per hour (default: 6; 0 = unlimited)
+    autonomous_turns: false      # Default for whether a steer may start a turn on its own; a session's own setting always wins, and a session without
+                                 # one follows this (default: false)
 
 # ---- Appearance ----
 highlight: true                  # Controls syntax highlighting

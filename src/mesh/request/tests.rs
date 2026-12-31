@@ -1136,6 +1136,46 @@ mod network {
         responder.stop().await;
     }
 
+    /// Opens fired at one destination at the same instant, as a path response wakes a
+    /// message send and a status fetch together, are all handed the one link, which comes
+    /// up long before their deadline.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_opens_to_one_destination_share_one_link() {
+        let (responder, requester, desc) = pair(Arc::new(Recorder::default())).await;
+        let started = Instant::now();
+
+        let opens: Vec<_> = (0..8)
+            .map(|_| {
+                let transport = requester.transport.clone();
+                tokio::spawn(
+                    async move { open_link(&transport, &desc, "/echo", link_deadline()).await },
+                )
+            })
+            .collect();
+        let mut links = Vec::new();
+        for open in opens {
+            let link = timeout(INTEROP_TIMEOUT, open)
+                .await
+                .unwrap()
+                .unwrap()
+                .expect("every concurrent open is handed a link");
+            links.push(link);
+        }
+
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "the shared link came up only after {elapsed:?}"
+        );
+        assert!(
+            links.iter().all(|link| Arc::ptr_eq(link, &links[0])),
+            "every open must share one link"
+        );
+        assert!(!links[0].lock().await.status().not_yet_active());
+        requester.stop().await;
+        responder.stop().await;
+    }
+
     /// The same, driven by a second request's own deadline: while an active request holds
     /// the link, a second `open_link` to the same session whose deadline runs out before
     /// it can read the link fails on that deadline alone. The link stays open, the request
@@ -5297,13 +5337,13 @@ mod network {
         );
         let served_on = pair.recorder_a.last().link_id;
 
-        let removed = pair
+        let blocked = pair
             .node_a
             .trust()
             .block_identity(slot.as_ref(), &peer_hex, None, SystemTime::now())
             .unwrap();
         assert!(
-            removed.is_empty(),
+            blocked.removed.is_empty(),
             "identity trust alone has no destinations to remove"
         );
 

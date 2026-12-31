@@ -157,6 +157,9 @@ async fn f_forgets_what_the_envoy_remembers_only_once_agreed() {
             vec![EnvoyTurn {
                 role: EnvoyRole::User,
                 text: "where were we?".into(),
+                answered_by: None,
+                correlation: None,
+                interim: false,
             }],
             SystemTime::now(),
         )

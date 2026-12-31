@@ -19,8 +19,9 @@ use announces::{
     AnnounceFiler, AnnouncedDestination, DISCOVERED_FIRES_PER_SEC, DiscoveredThrottle,
     record_announce,
 };
+pub(crate) use announces::{FailedContact, LastFailure};
 use announces::{
-    announce_destination, announce_periodically, note_recently_seen, note_return,
+    LastFailures, announce_destination, announce_periodically, note_recently_seen, note_return,
     note_version_refusal, receive_announces, refuse_incompatible_peer,
 };
 #[cfg(all(test, unix))]
@@ -31,14 +32,15 @@ pub(crate) use delivery::DRAINED_ON_ABANDON;
 #[cfg(all(test, unix))]
 use delivery::REGISTERED_REQUEST_PATHS;
 use delivery::{
-    AllowedRequestHook, BodyDedup, HandOff, HeldEnd, HeldMessage, HumanReply, OwnEntryMarks,
-    ReceivedFacts, RefusalPath, abandon_start, answer_held_by_envoy, decline_not_told,
-    drain_request_handlers, envoy_bound, fold_lines, fold_report_lines, register_destination,
-    take_question,
+    AllowedRequestHook, BodyDedup, EnvoyOffer, HeldEnd, HeldMessage, HumanReply, OwnEntryMarks,
+    ReceivedFacts, RefusalPath, SharedCloseLog, abandon_start, answer_held_by_envoy,
+    close_question, decline_not_told, drain_request_handlers, envoy_bound, fold_lines,
+    fold_report_lines, register_destination,
 };
 pub(crate) use delivery::{
-    AlreadyClosed, Background, CorrelationOpen, ForegroundLending, SendMode, TrackedOpen,
-    TrackedSend, already_closed, dismiss_held_by_envoy, refusal_reply,
+    AlreadyClosed, Background, CloseError, ClosedQuestion, Closer, CorrelationOpen,
+    ForegroundLending, SendMode, TrackedOpen, TrackedSend, already_closed, dismiss_held_by_envoy,
+    refusal_reply,
 };
 #[cfg(test)]
 pub(crate) use delivery::{DECLINE_NOT_TOLD_LEAD, DECLINE_NOT_TOLD_TAIL};
@@ -115,8 +117,8 @@ use crate::mesh::card_refusals::card_refusals_path;
 use crate::mesh::decline::{DeclineKind, PeerDecline};
 use crate::mesh::envoy::{EnvoyJob, EnvoySink};
 use crate::mesh::envoy_sessions::{
-    EnvoyMemoryError, EnvoyMemorySink, EnvoyRole, EnvoySessions, EnvoyTurn, Forgotten,
-    RememberedOf, UnusedStores,
+    EnvoyMemoryError, EnvoyMemorySink, EnvoySessions, EnvoyTurn, Forgotten, RememberedOf,
+    UnusedStores,
 };
 use crate::mesh::events::{
     BriefUpdateSource, MeshEvent, MeshHookSink, MeshHooks, NodeFacts, Routed, TrustHookObserver,
@@ -264,7 +266,7 @@ const LOCAL_RECONNECT_WAIT: Duration = Duration::from_secs(2);
 /// The note under an empty result the user asked for, `.mesh people list` with nobody in
 /// it or a name that resolves to nobody, on a node that knows no peer and sits on no
 /// relay (`MeshRuntime::silent_lan_note`). It is never printed unasked.
-pub(crate) const LAN_SILENT_NOTE: &str = "No one seen yet. If another host on your network should be here, many Wi-Fi routers block the multicast Coyote uses to find them; a relay works instead - see https://github.com/Dark-Alex-17/coyote/wiki/Mesh-Deployment#when-the-lan-is-silent.";
+pub(crate) const LAN_SILENT_NOTE: &str = "No one seen yet. If another host on your network should be here, many Wi-Fi routers block the multicast Coyote uses to find them; a relay works instead - see https://github.com/Dark-Alex-17/coyote/wiki/Mesh-Troubleshooting#when-the-lan-is-silent.";
 /// How often the peer table is written back if it changed; `stop` writes it regardless.
 const PEER_PERSIST_INTERVAL_SECS: u64 = 30;
 /// How often a node whose config sets `envoy_memory.prune_unused_after_days` sweeps every

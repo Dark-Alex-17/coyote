@@ -15,7 +15,10 @@ use crate::config::mesh_config::EnvoyMemoryConfig;
 use crate::mesh::lock::{
     ExistingInstanceLock, InstanceLock, LockFileFailure, LockWaitKind, open_and_lock,
 };
+use crate::mesh::node::Closer;
+use crate::mesh::pending::InboundRecord;
 use crate::mesh::schema::{Format, Remedy, Store, Undecoded, unversioned_refusal, version_refusal};
+use crate::mesh::steering::review::AnsweredBy;
 use crate::mesh::trust::parse_hash;
 use crate::mesh::{
     canonical_hash, mesh_cache_dir, parse_rfc3339, redact_hashes, rfc3339_utc, short,
@@ -166,6 +169,45 @@ pub(crate) struct EnvoySessionFile {
 pub(crate) struct EnvoyTurn {
     pub role: EnvoyRole,
     pub text: String,
+    /// Who answered an assistant turn the envoy relayed rather than wrote: the owner or
+    /// their working model. `None` on the envoy's own turns, on the peer's, and on every
+    /// turn of a record written before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_by: Option<AnsweredBy>,
+    /// The id of the inbound message the turn carries or answers, so the turns of a
+    /// steer's own message can be left out when the steer is shown to the model. Storage
+    /// only, never shown. `None` on every turn of a record written before the field
+    /// existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation: Option<String>,
+    /// The envoy's interim escalation notice, which a later answer supersedes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interim: bool,
+}
+
+impl EnvoyTurn {
+    /// The words that settled an escalated question, as the assistant turn that answers
+    /// it. Only an answer `by` the owner or their model is marked; the envoy's own last
+    /// words are its own turn like any other.
+    pub(crate) fn settled_by(text: String, by: Closer) -> Self {
+        let answered_by = match by {
+            Closer::Owner | Closer::Model => Some(AnsweredBy::from(by)),
+            Closer::Envoy => None,
+        };
+        Self {
+            role: EnvoyRole::Assistant,
+            text,
+            answered_by,
+            correlation: None,
+            interim: false,
+        }
+    }
+
+    /// The turn as part of the exchange about inbound message `id`.
+    pub(crate) fn with_correlation(mut self, id: &str) -> Self {
+        self.correlation = Some(id.to_string());
+        self
+    }
 }
 
 /// Who spoke a turn: the peer (`User`) or this node's envoy (`Assistant`).
@@ -819,6 +861,26 @@ impl EnvoySessions {
                 );
                 fresh()
             }
+        }
+    }
+
+    /// The thread a filed record's session is kept under: the one it was filed with,
+    /// else its wire thread when the store holds nothing under the record's own id,
+    /// else that id. A record under the id that cannot be read still counts as the
+    /// session, so a write there is refused and says so rather than landing in the wire
+    /// thread. The caller checks the record's thread is a wire id first.
+    pub(crate) fn filed_thread<'a>(&self, record: &'a InboundRecord, now: SystemTime) -> &'a str {
+        if !record.session_thread.is_empty() {
+            return &record.session_thread;
+        }
+        match self.load(
+            &record.peer_identity,
+            &record.peer_destination,
+            &record.id,
+            now,
+        ) {
+            Ok(None) => &record.thread,
+            Ok(Some(_)) | Err(_) => &record.id,
         }
     }
 
@@ -1714,6 +1776,9 @@ mod tests {
         EnvoyTurn {
             role: EnvoyRole::User,
             text: text.to_string(),
+            answered_by: None,
+            correlation: None,
+            interim: false,
         }
     }
 
@@ -1721,6 +1786,9 @@ mod tests {
         EnvoyTurn {
             role: EnvoyRole::Assistant,
             text: text.to_string(),
+            answered_by: None,
+            correlation: None,
+            interim: false,
         }
     }
 
@@ -1778,6 +1846,58 @@ mod tests {
         assert!(!yaml.contains("system"), "{yaml}");
         assert!(yaml.contains("role: user\n"), "{yaml}");
         assert!(yaml.contains("role: assistant\n"), "{yaml}");
+    }
+
+    /// Who answered a turn is written only when the owner or their model did, so a
+    /// record of the envoy's own turns is laid out as before, and a turn written before
+    /// the field existed loads unmarked.
+    #[test]
+    fn who_answered_a_turn_is_kept_only_when_the_envoy_relayed_it() {
+        let turns = vec![
+            user("can we ship?"),
+            assistant("asking"),
+            EnvoyTurn::settled_by("yes".to_string(), Closer::Owner),
+            EnvoyTurn::settled_by("still yes".to_string(), Closer::Model),
+            EnvoyTurn::settled_by("done".to_string(), Closer::Envoy),
+        ];
+
+        let yaml = serde_yaml::to_string(&turns).unwrap();
+        let back: Vec<EnvoyTurn> = serde_yaml::from_str(&yaml).unwrap();
+
+        assert_eq!(back, turns);
+        assert_eq!(yaml.matches("answered_by").count(), 2, "{yaml}");
+        assert!(yaml.contains("answered_by: owner\n"), "{yaml}");
+        assert!(yaml.contains("answered_by: model\n"), "{yaml}");
+        assert_eq!(turns[4], assistant("done"));
+        let old: EnvoyTurn = serde_yaml::from_str("role: assistant\ntext: yes\n").unwrap();
+        assert_eq!(old, assistant("yes"));
+    }
+
+    /// The message a turn belongs to and the interim mark are written only when set, so
+    /// an unmarked turn is laid out as before and an old turn loads unmarked.
+    #[test]
+    fn a_turn_keeps_its_message_and_interim_mark_only_when_set() {
+        let notice = EnvoyTurn {
+            interim: true,
+            ..assistant("escalated to the human; no answer yet (ref q-1)")
+        }
+        .with_correlation("q-1");
+        let turns = vec![
+            user("can we ship?").with_correlation("q-1"),
+            notice,
+            assistant("earlier"),
+        ];
+
+        let yaml = serde_yaml::to_string(&turns).unwrap();
+        let back: Vec<EnvoyTurn> = serde_yaml::from_str(&yaml).unwrap();
+
+        assert_eq!(back, turns);
+        assert_eq!(yaml.matches("correlation: q-1\n").count(), 2, "{yaml}");
+        assert_eq!(yaml.matches("interim").count(), 1, "{yaml}");
+        assert!(yaml.contains("interim: true\n"), "{yaml}");
+        let old: EnvoyTurn = serde_yaml::from_str("role: user\ntext: can we ship?\n").unwrap();
+        assert_eq!(old.correlation, None);
+        assert!(!old.interim);
     }
 
     #[test]
@@ -4638,6 +4758,64 @@ mod tests {
                 && message.contains(&forget)),
             "captured: {warns:#?}"
         );
+    }
+
+    fn filed(session_thread: &str) -> InboundRecord {
+        InboundRecord {
+            id: "m-2".to_string(),
+            peer_identity: IDENTITY_A.to_string(),
+            peer_destination: DEST_A.to_string(),
+            thread: "t-wire".to_string(),
+            session_thread: session_thread.to_string(),
+            ..InboundRecord::fixture()
+        }
+    }
+
+    #[test]
+    fn a_filed_record_keeps_the_session_thread_it_was_filed_with() {
+        let tmp = TempDir::new("envoy-sessions-filed-session-thread");
+        let store = store(&tmp, &enabled());
+        store
+            .save(IDENTITY_A, DEST_A, "m-2", exchange(1), t_epoch(1_000))
+            .unwrap();
+
+        assert_eq!(store.filed_thread(&filed("s-1"), t_epoch(1_000)), "s-1");
+    }
+
+    #[test]
+    fn a_filed_record_with_nothing_under_its_id_is_kept_under_its_wire_thread() {
+        let tmp = TempDir::new("envoy-sessions-filed-wire-thread");
+        let store = store(&tmp, &enabled());
+
+        assert_eq!(store.filed_thread(&filed(""), t_epoch(1_000)), "t-wire");
+    }
+
+    #[test]
+    fn a_filed_record_with_a_record_under_its_id_is_kept_under_the_id() {
+        let tmp = TempDir::new("envoy-sessions-filed-own-id");
+        let store = store(&tmp, &enabled());
+        store
+            .save(IDENTITY_A, DEST_A, "m-2", exchange(1), t_epoch(1_000))
+            .unwrap();
+
+        assert_eq!(store.filed_thread(&filed(""), t_epoch(1_000)), "m-2");
+    }
+
+    #[test]
+    fn a_filed_record_whose_record_under_its_id_cannot_be_read_is_kept_under_the_id() {
+        let tmp = TempDir::new("envoy-sessions-filed-unreadable");
+        let store = store(&tmp, &enabled());
+        store
+            .save(IDENTITY_A, DEST_A, "m-2", exchange(1), t_epoch(1_000))
+            .unwrap();
+        fs::write(record_path(&store, IDENTITY_A, "m-2"), "{not yaml").unwrap();
+
+        assert!(
+            store
+                .load(IDENTITY_A, DEST_A, "m-2", t_epoch(1_000))
+                .is_err()
+        );
+        assert_eq!(store.filed_thread(&filed(""), t_epoch(1_000)), "m-2");
     }
 
     /// An index that cannot be read is no fault of one thread, so the warning points

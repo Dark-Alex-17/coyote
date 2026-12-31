@@ -1205,6 +1205,8 @@ mod tests {
             paths: vec!["docs/a.md".to_string()],
             reason: "to read".to_string(),
             session_thread: String::new(),
+            class: crate::mesh::pending::EscalationClass::Unclassified,
+            steer: None,
         }
     }
 

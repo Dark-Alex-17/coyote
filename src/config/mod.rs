@@ -11,6 +11,7 @@ pub(crate) mod conflict;
 mod conflict_choices;
 mod cost_report;
 pub(crate) mod envoy;
+mod envoy_note;
 #[cfg(test)]
 mod envoy_tools_tests;
 mod input;
@@ -39,6 +40,7 @@ mod rag_cache;
 pub(crate) mod remove_client;
 mod request_context;
 pub(crate) mod reserved_agents;
+pub(crate) mod rns_block;
 mod role;
 mod round_chains;
 mod run_stats;
@@ -46,6 +48,7 @@ mod session;
 mod skill;
 mod skill_policy;
 mod skill_registry;
+mod steer_turn;
 pub(crate) mod todo;
 pub(crate) mod todo_state;
 mod tool_scope;
@@ -98,7 +101,9 @@ pub(crate) use self::mesh_hooks::MeshHookBridge;
 pub use self::mesh_snapshot::{publish_mesh_snapshot, refresh_mesh_snapshot};
 #[cfg(test)]
 pub(crate) use self::request_context::McpToolDetail;
+pub(crate) use self::request_context::Wake;
 pub(crate) use self::request_context::asset_table;
+pub(crate) use self::request_context::withholds_user_tools;
 #[allow(unused_imports)]
 pub use self::request_context::{
     ForkedSession, PendingFork, RenderMode, RequestContext, child_sessions_enabled,
@@ -123,8 +128,8 @@ pub use self::run_stats::{RunCallOutcome, RunStats, RunStatsSnapshot, UsageEntry
 pub(crate) use self::session::ExitedSession;
 pub use self::session::{
     ForkRekey, SAVED_SESSION_LINE, Session, SessionInstance, SessionScope, SessionSummary,
-    TURN_INTERRUPTED_TEXT, labeled_session_names, read_session_summary, saved_session_files,
-    session_scope_dirs,
+    SteeringSource, TURN_INTERRUPTED_TEXT, labeled_session_names, read_session_summary,
+    saved_session_files, session_scope_dirs,
 };
 #[allow(unused_imports)]
 pub use self::skill::Skill;
@@ -135,6 +140,10 @@ pub use self::skill_registry::SkillRegistry;
 #[cfg(test)]
 pub(crate) use self::skill_registry::mcp_not_enabled_warning;
 pub(crate) use self::skill_registry::{ActivatedSkill, SkillBodyMode, skill_unloaded_block};
+pub(crate) use self::steer_turn::SteerTurn;
+#[cfg(all(test, unix))]
+pub(crate) use self::steer_turn::steer_turn_ready;
+pub(crate) use self::steer_turn::{autonomous_candidates, begin_steer_turn, claimable_steers};
 #[cfg(test)]
 pub(crate) use self::tool_scope::test_fixtures;
 pub use self::tool_scope::{
@@ -1403,7 +1412,8 @@ pub async fn create_config_file(config_path: &Path) -> Result<()> {
 
     let config_data =
         render_config_template(&model, Some(&secrets), &clients_config, command_prefix)?;
-    write_config_file(config_path, &config_data)
+    write_config_file(config_path, &config_data)?;
+    crate::repl::mesh::first_run_offer(&prompter, config_path).await
 }
 
 #[expect(

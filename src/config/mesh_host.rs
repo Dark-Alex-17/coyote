@@ -12,7 +12,7 @@ use crate::mesh::MeshSlot;
 use crate::mesh::events::MeshHookSink;
 use crate::mesh::notify::MeshVerbError;
 use crate::render::render_command_error;
-use crate::repl::idle::{IdleDriver, ModelNoteTarget};
+use crate::repl::idle::{IdleDriver, ModelNoteTarget, SteerWatch};
 
 use std::sync::Arc;
 
@@ -80,6 +80,20 @@ impl InstalledMesh {
     /// attached last.
     pub(crate) fn start_workers(self, target: impl ModelNoteTarget) -> MeshHost {
         let idle = IdleDriver::start(target, Arc::clone(&self.app));
+        self.attach_workers(idle)
+    }
+
+    /// `start_workers` for a front end whose editor `watch` breaks when a steer is ready.
+    pub(crate) fn start_workers_with_steering(
+        self,
+        target: impl ModelNoteTarget,
+        watch: SteerWatch,
+    ) -> MeshHost {
+        let idle = IdleDriver::start_with_steering(target, Arc::clone(&self.app), watch);
+        self.attach_workers(idle)
+    }
+
+    fn attach_workers(self, idle: IdleDriver) -> MeshHost {
         let envoy = EnvoyRunner::start(self.app);
         envoy.attach();
         MeshHost {

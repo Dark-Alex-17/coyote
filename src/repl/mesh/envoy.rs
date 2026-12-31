@@ -132,6 +132,13 @@ fn brief_sections(brief: &Brief, mode: MeshBrief) -> String {
         _ if mode == MeshBrief::Auto => BRIEF_DIGEST_NONE_YET_LABEL.to_string(),
         _ => format!("{BRIEF_DIGEST_UNUSED_LEAD}{mode}{BRIEF_DIGEST_UNUSED_TAIL}"),
     };
+    let session_note = if has(BriefSource::SessionNote) {
+        BRIEF_SESSION_NOTE_LABEL
+    } else if mode == MeshBrief::Auto {
+        BRIEF_SESSION_NOTE_NONE_LABEL
+    } else {
+        BRIEF_SESSION_NOTE_MANUAL_LABEL
+    };
     let note = if has(BriefSource::UserBrief) {
         BRIEF_NOTE_LABEL
     } else {
@@ -142,7 +149,7 @@ fn brief_sections(brief: &Brief, mode: MeshBrief) -> String {
     } else {
         BRIEF_TODO_EMPTY_LABEL
     };
-    [card, &digest, note, todo].join(BRIEF_SECTION_SEPARATOR)
+    [card, &digest, session_note, note, todo].join(BRIEF_SECTION_SEPARATOR)
 }
 
 pub(crate) const BRIEF_CARD_LABEL: &str = "card";
@@ -152,6 +159,11 @@ pub(crate) const BRIEF_DIGEST_AS_OF_TAIL: &str = ")";
 pub(crate) const BRIEF_DIGEST_NONE_YET_LABEL: &str = "digest (none yet)";
 pub(crate) const BRIEF_DIGEST_UNUSED_LEAD: &str = "digest (not used in ";
 pub(crate) const BRIEF_DIGEST_UNUSED_TAIL: &str = " mode)";
+pub(crate) const BRIEF_SESSION_NOTE_LABEL: &str = "session notes";
+pub(crate) const BRIEF_SESSION_NOTE_NONE_LABEL: &str =
+    "session notes (none; the model writes them with mesh__envoy_note)";
+pub(crate) const BRIEF_SESSION_NOTE_MANUAL_LABEL: &str =
+    "session notes (not served in manual mode, which keeps model-written text out)";
 pub(crate) const BRIEF_NOTE_LABEL: &str = "your note";
 pub(crate) const BRIEF_NOTE_NONE_LABEL: &str =
     "your note (none; .mesh envoy brief note \"text\" sets it)";
@@ -193,9 +205,30 @@ pub(super) fn memory(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
             .map(|remembered| remembered.by_identity.keys().cloned().collect())
             .unwrap_or_default()
     };
-    let Some(args) = parse_memory_forget_args(ctx, rest, &remembered_identities)? else {
-        MeshOutput.usage("envoy", "memory");
-        return Ok(());
+    let args = match parse_memory_forget_args(ctx, rest, &remembered_identities)? {
+        Some(args) => args,
+        None => {
+            // `all` stays typed only: a picker that offered it would empty every store
+            // one keypress away from a user's entry.
+            let Some(identity) = pick_missing(
+                ctx,
+                "envoy",
+                "memory",
+                "Forget what the envoy remembers of which user?",
+                |runtime| {
+                    let users = standings_of(runtime, remembered_identities());
+                    user_choices(&runtime.namer(), &users, |_| true)
+                },
+            )?
+            else {
+                return Ok(());
+            };
+            let line = format!("{identity} {}", rest.unwrap_or(""));
+            match parse_memory_forget_args(ctx, Some(&line), &remembered_identities)? {
+                Some(args) => args,
+                None => return Ok(()),
+            }
+        }
     };
     let abort = crate::utils::create_abort_signal();
     let cx = CoreCx {

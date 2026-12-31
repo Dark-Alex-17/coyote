@@ -39,11 +39,14 @@ enum Place {
     Dialog(Modal),
 }
 
-const VERBS: [Verb; 47] = [
+const VERBS: [Verb; 66] = [
+    Verb::Setup,
     Verb::On,
     Verb::Off,
+    Verb::Connect,
     Verb::Status,
     Verb::Session,
+    Verb::Doctor,
     Verb::Help,
     Verb::PeopleList,
     Verb::PeopleName,
@@ -56,6 +59,13 @@ const VERBS: [Verb; 47] = [
     Verb::AccessForget,
     Verb::AccessRequests,
     Verb::AccessAsk,
+    Verb::InviteCreate,
+    Verb::InviteList,
+    Verb::InviteCancel,
+    Verb::InviteAccept,
+    Verb::NetworkFind,
+    Verb::NetworkList,
+    Verb::NetworkRemove,
     Verb::MessagingSend,
     Verb::MessagingBroadcast,
     Verb::MessagingInbox,
@@ -87,6 +97,15 @@ const VERBS: [Verb; 47] = [
     Verb::TaskList,
     Verb::ConfigShow,
     Verb::ConfigRotateIdentity,
+    Verb::SteeringGrant,
+    Verb::SteeringRevoke,
+    Verb::SteeringExclude,
+    Verb::SteeringInclude,
+    Verb::SteeringList,
+    Verb::SteeringLog,
+    Verb::SteeringOn,
+    Verb::SteeringOff,
+    Verb::SteeringAutonomous,
 ];
 
 /// `None` for a verb some table's action runs. The match has no catch-all,
@@ -119,6 +138,16 @@ fn exclusion(verb: Verb) -> Option<Excluded> {
         | Verb::ConfigRotateIdentity => None,
         Verb::On => Some(Excluded::OffPage),
         Verb::Session => Some(Excluded::NotOnScreen),
+        Verb::Setup
+        | Verb::Connect
+        | Verb::Doctor
+        | Verb::InviteCreate
+        | Verb::InviteList
+        | Verb::InviteCancel
+        | Verb::InviteAccept
+        | Verb::NetworkFind
+        | Verb::NetworkList
+        | Verb::NetworkRemove => Some(Excluded::NotOnScreen),
         Verb::Help => Some(Excluded::ReplOnly(
             "it lists the commands; the screen's ? lists the screen's keys",
         )),
@@ -142,6 +171,15 @@ fn exclusion(verb: Verb) -> Option<Excluded> {
         | Verb::TaskSend
         | Verb::TaskCancel
         | Verb::TaskList => Some(Excluded::NotOnScreen),
+        Verb::SteeringGrant
+        | Verb::SteeringRevoke
+        | Verb::SteeringExclude
+        | Verb::SteeringInclude
+        | Verb::SteeringList
+        | Verb::SteeringLog
+        | Verb::SteeringOn
+        | Verb::SteeringOff
+        | Verb::SteeringAutonomous => Some(Excluded::NotOnScreen),
     }
 }
 

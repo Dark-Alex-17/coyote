@@ -103,7 +103,8 @@ async fn join(ctx: &mut RequestContext, options: JoinOptions) -> Result<()> {
     let cwd = env::current_dir()?;
     let mut shown = Vec::new();
     if preview {
-        let text = render_on_preview(&config, &session_name, fresh, shared_count(ctx));
+        let open_invites = fresh.then(|| open_invite_count(ctx));
+        let text = render_on_preview(&config, &session_name, open_invites, shared_count(ctx));
         shown.push(out_text_shown(&text));
     }
     if let Some(warning) = cwd_warning(&cwd, dirs::home_dir().as_deref()) {
@@ -162,6 +163,7 @@ pub(crate) async fn turn_on_core(
     if let Some(id) = trial.mesh_instance_id() {
         session.set_mesh_instance_id(id.to_string());
     }
+    ctx.save_session_for_mesh_id();
     ctx.app.mesh.install(Arc::clone(&runtime))?;
     ctx.set_mesh_enabled_for_session(true);
     let app = Arc::clone(&ctx.app.config);
@@ -286,26 +288,34 @@ const NODE_OFF_LINE: &str = "mesh: off - .mesh on joins";
 
 pub(super) fn show_config(ctx: &RequestContext) {
     let abort = crate::utils::create_abort_signal();
-    say_outcome_always(show_config_apply(&CoreCx {
-        app: &ctx.app,
-        abort: &abort,
-        prompter: ctx.prompter.as_ref(),
-    }));
+    let session_row = (SESSION_STEERING_ROW.to_string(), session_steering_text(ctx));
+    say_outcome_always(show_config_apply(
+        &CoreCx {
+            app: &ctx.app,
+            abort: &abort,
+            prompter: ctx.prompter.as_ref(),
+        },
+        Some(session_row),
+    ));
 }
 
+/// The settings table without the session row: a core has no session to read it from.
 pub(crate) async fn show_config_core(cx: &CoreCx<'_>, _consent: Consent) -> Result<CoreOutcome> {
-    Ok(show_config_apply(cx))
+    Ok(show_config_apply(cx, None))
 }
 
-fn show_config_apply(cx: &CoreCx<'_>) -> CoreOutcome {
+fn show_config_apply(cx: &CoreCx<'_>, session_row: Option<(String, String)>) -> CoreOutcome {
     let node = cx.app.mesh.get();
     let mut rows = mesh_settings_rows(&cx.app.config.mesh);
+    // The rows ahead of `reach` mirror the `mesh:` rows of `.info` while the node runs, and the
+    // node-off table ends on `reach`, so the session row moves to stay out of both.
     match node {
         Some(runtime) => {
             rows.push((
                 "reach".to_string(),
                 reach_row_of_states(&runtime.interface_states()),
             ));
+            rows.extend(session_row);
             let predecessors = identity::predecessors(&MeshPaths::from_env().identity_path);
             rows.extend(node_fact_rows(
                 &runtime,
@@ -315,6 +325,7 @@ fn show_config_apply(cx: &CoreCx<'_>) -> CoreOutcome {
         }
         None => {
             MeshOutput.say(NODE_OFF_LINE);
+            rows.extend(session_row);
             rows.push((
                 "reach".to_string(),
                 reach_line(&reach_facts_of_config(&cx.app.config.mesh)),
@@ -726,11 +737,12 @@ pub(super) fn preview_count(count: MatchCount) -> MatchCount {
     }
 }
 
-/// What `.mesh on` prints before anything leaves the machine.
+/// What `.mesh on` prints before anything leaves the machine. `fresh` holds how many
+/// invites are still open when `--fresh` gives the session a new address.
 pub(super) fn render_on_preview(
     config: &MeshConfig,
     session_name: &str,
-    fresh: bool,
+    fresh: Option<usize>,
     shared: Option<MatchCount>,
 ) -> String {
     let mut lines = vec![
@@ -782,10 +794,15 @@ pub(super) fn render_on_preview(
             "  files: {n} path(s) are shared with trusted sessions (`.mesh files list`)"
         ));
     }
-    if fresh {
-        lines.push(
-            "  fresh id: this session gets a new mesh id and address; whoever trusted the old address must trust the new one".to_string(),
-        );
+    if let Some(open_invites) = fresh {
+        let still_open = if open_invites > 0 {
+            format!(" ({open_invites} still open: `.mesh invite list`)")
+        } else {
+            String::new()
+        };
+        lines.push(format!(
+            "  fresh id: this session gets a new mesh id and address; whoever trusted the old address must trust the new one, and invite codes made before it name the old address{still_open}"
+        ));
     }
     lines.push("To whom:".to_string());
     lines.push(format!(
@@ -1001,8 +1018,8 @@ pub(crate) const RNSD_ROW_GAP: &str = "  ";
 /// and no line, when the rnsd runs none or the count could not be read.
 fn render_lan_line(hosts: Option<u64>) -> Option<String> {
     hosts.map(|hosts| match hosts {
-        1 => "sessions on this network: 1".to_string(),
-        hosts => format!("sessions on this network: {hosts}"),
+        1 => "other machines on this network: 1".to_string(),
+        hosts => format!("other machines on this network: {hosts}"),
     })
 }
 

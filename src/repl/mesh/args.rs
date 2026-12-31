@@ -146,9 +146,15 @@ pub(super) struct FetchArgs {
 /// Two positionals, destination then path, and `--if-sha256 <hex>` anywhere; `None`
 /// when either positional is missing, which the caller answers with the usage line.
 pub(super) fn parse_fetch_args(rest: &str) -> Result<Option<FetchArgs>> {
+    parse_fetch_tokens(split_tokens(rest))
+}
+
+/// [`parse_fetch_args`] over tokens already split, so a path typed at a prompt stays one
+/// token whatever quotes it holds.
+pub(super) fn parse_fetch_tokens(tokens: Vec<String>) -> Result<Option<FetchArgs>> {
     let mut positional = Vec::new();
     let mut if_sha256 = None;
-    let mut tokens = split_tokens(rest).into_iter();
+    let mut tokens = tokens.into_iter();
     while let Some(token) = tokens.next() {
         if token == "--if-sha256" {
             let value = match tokens.next() {
@@ -282,6 +288,20 @@ pub(super) fn parse_task_send_args(rest: &str) -> Result<TaskSendArgs> {
     Ok(args)
 }
 
+/// Whether `rest` holds a word that is not a flag, `valued` naming the flags that take
+/// the word after them.
+pub(super) fn has_positional(rest: &str, valued: &[&str]) -> bool {
+    let mut tokens = split_tokens(rest).into_iter();
+    while let Some(token) = tokens.next() {
+        if valued.contains(&token.as_str()) {
+            tokens.next();
+        } else if !token.starts_with("--") {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) enum ForgetScope {
     All,
     Identity(String),
@@ -395,6 +415,10 @@ pub(super) struct MutationArgs {
     pub(super) max_cost_usd_per_day: Option<UsdAmount>,
     pub(super) run_timeout_secs: Option<u64>,
     pub(super) label: Option<String>,
+    pub(super) user: bool,
+    pub(super) session: bool,
+    pub(super) expires: Option<Duration>,
+    pub(super) uses: Option<u32>,
 }
 
 /// The trust verbs take one hash and valued flags, so every token is parsed and a flag may
@@ -468,6 +492,10 @@ pub(super) fn parse_mutation_args(rest: &str, group: &str, verb: &str) -> Result
                 args.run_timeout_secs = Some(whole_number(&value()?, &token, takes, group, verb)?);
             }
             "--label" => args.label = Some(value()?),
+            "--user" => args.user = true,
+            "--session" => args.session = true,
+            "--expires" => args.expires = Some(parse_invite_lifetime(&value()?)?),
+            "--uses" => args.uses = Some(parse_invite_uses(&value()?)?),
             _ => return Err(unexpected(&token, group, verb)),
         }
     }
@@ -568,6 +596,29 @@ pub(crate) fn parse_duration_text(text: &str) -> Result<Duration> {
         .checked_mul(secs_per_unit)
         .map(Duration::from_secs)
         .ok_or_else(teaching)
+}
+
+/// A `parse_duration_text` duration no longer than `INVITE_MAX_LIFETIME`.
+fn parse_invite_lifetime(text: &str) -> Result<Duration> {
+    let lifetime = parse_duration_text(text)?;
+    if lifetime > INVITE_MAX_LIFETIME {
+        bail!(
+            "'{text}' is too long: an invite lasts at most {}.",
+            older_than_text(INVITE_MAX_LIFETIME)
+        );
+    }
+    Ok(lifetime)
+}
+
+fn parse_invite_uses(text: &str) -> Result<u32> {
+    text.parse()
+        .ok()
+        .filter(|uses| (1..=INVITE_MAX_USES).contains(uses))
+        .ok_or_else(|| {
+            anyhow!(
+                "'{text}' is not a number of uses: use a whole number from 1 to {INVITE_MAX_USES}."
+            )
+        })
 }
 
 /// `parse_duration_text` in reverse, in the coarsest unit that divides it.

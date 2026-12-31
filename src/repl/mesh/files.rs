@@ -1,4 +1,5 @@
 use super::*;
+use crate::mesh::access::ACCESS_REASON_MAX_CHARS;
 
 use crate::config::AppState;
 use crate::utils::create_abort_signal;
@@ -33,13 +34,17 @@ pub(super) async fn request(
     abort_signal: &AbortSignal,
     rest: Option<&str>,
 ) -> Result<()> {
-    let Some(rest) = rest else {
-        MeshOutput.usage("files", "request");
-        return Ok(());
-    };
-    let Some(args) = parse_request_args(rest)? else {
-        MeshOutput.usage("files", "request");
-        return Ok(());
+    let rest = rest.unwrap_or("");
+    let args = match parse_request_args(rest)? {
+        Some(args) => args,
+        None if has_positional(rest, &["--reason"]) => {
+            MeshOutput.usage("files", "request");
+            return Ok(());
+        }
+        None => match picked_request(ctx, rest)? {
+            Some(args) => args,
+            None => return Ok(()),
+        },
     };
     let yes = args.yes;
     let args = FilesRequestArgs {
@@ -92,10 +97,9 @@ pub(crate) async fn request_confirm(
         return Ok(None);
     };
     let valid = valid_request(args)?;
+    let who = session_who(app, &contact.runtime.trust(), &args.destination);
     Ok(Some(PendingRequest {
-        confirm: Confirm::YesNo(
-            NoticeText::default().peer(request_question(&args.destination, &valid)),
-        ),
+        confirm: Confirm::YesNo(NoticeText::default().peer(request_question(&who, &valid))),
         contact,
         valid,
         reason: args.reason.clone().unwrap_or_default(),
@@ -178,13 +182,37 @@ fn valid_request(args: &FilesRequestArgs) -> Result<ValidAccess> {
     }
 }
 
-fn request_question(destination: &str, valid: &ValidAccess) -> String {
+fn request_question(who: &Who, valid: &ValidAccess) -> String {
     format!(
-        "Ask {} for {} path(s): {}?",
-        short(destination),
+        "Ask {who} for {} path(s): {}?",
         valid.paths.len(),
         valid.paths.join(", ")
     )
+}
+
+/// `.mesh files request` typed with no session: the session is picked and the paths are
+/// typed, split as the line splits them, and the line is read again with both in front.
+fn picked_request(ctx: &RequestContext, rest: &str) -> Result<Option<RequestArgs>> {
+    let Some(target) = pick_missing(
+        ctx,
+        "files",
+        "request",
+        "Ask which session for files?",
+        contactable_choices,
+    )?
+    else {
+        return Ok(None);
+    };
+    let Some(paths) = typed_answer(
+        ctx,
+        "files",
+        "request",
+        "Paths to ask for (separated by spaces):",
+    )?
+    else {
+        return Ok(None);
+    };
+    parse_request_args(&format!("{target} {paths} {rest}"))
 }
 
 pub(crate) const REQUEST_NOT_A_WIRE_PATH: &str = "The access request was not sent: a path is not a wire path. Spell each path relative to that session's share root, /-separated, as mesh__list shows it or that session's own .mesh files list --effective --all prints it.";
@@ -224,11 +252,16 @@ async fn send_request(
         }
     };
     let d8 = short(destination);
-    MeshOutput.say(format!(
-        "{ASKING_LEAD}{}{REQUEST_PROGRESS_FOR}{}{REQUEST_PROGRESS_TAIL}",
-        short(destination),
-        valid.paths.len()
-    ));
+    let who = session_who(app, &runtime.trust(), destination).to_string();
+    MeshOutput.say(
+        NoticeText::default()
+            .frame(ASKING_LEAD)
+            .peer(who.as_str())
+            .frame(format!(
+                "{REQUEST_PROGRESS_FOR}{}{REQUEST_PROGRESS_TAIL}",
+                valid.paths.len()
+            )),
+    );
     result_follows();
     // The send runs as its own task so a late interrupt ends only the wait: the request
     // may already be with the peer, and the task still settles an inline answer (a grant
@@ -267,6 +300,7 @@ async fn send_request(
         Ok(outcome) => Ok(path_outcome(request_outcome_line(
             &outcome,
             destination,
+            &who,
             &valid.paths,
             live_prefix(),
         ))),
@@ -283,11 +317,13 @@ pub(crate) const REQUEST_PROGRESS_TAIL: &str = " path(s); Ctrl-C cancels...";
 pub(crate) const REQUEST_UNREACHABLE_TAIL: &str =
     "Try again in a minute; nothing was sent. `.mesh people list` shows when it was last heard.";
 
-/// The line `.mesh files request` ends with. A grant names a path, so the line is printed
+/// The line `.mesh files request` ends with, led by `who`, the session's `<user> /
+/// <session>` label. A grant names a path and `who` is peer text, so the line is printed
 /// byte for byte and its hints are rendered in `prefix` here.
 fn request_outcome_line(
     outcome: &AccessRequestOutcome,
     destination: &str,
+    who: &str,
     paths: &[String],
     prefix: CommandPrefix,
 ) -> String {
@@ -297,13 +333,13 @@ fn request_outcome_line(
         .render_hints("(the decision arrives as an idle line; .mesh messaging inbox lists it)");
     match &outcome.status {
         AccessOutcome::Pending => match (outcome.via, outcome.departed) {
-            (PeerVia::Direct, _) => format!("request {id8} to {d8}: pending {decision_arrives}"),
+            (PeerVia::Direct, _) => format!("request {id8} to {who}: pending {decision_arrives}"),
             (PeerVia::StoreAndForward, Some(departed)) => format!(
-                "request {id8} to {d8}: pending; {} {decision_arrives}",
+                "request {id8} to {who}: pending; {} {decision_arrives}",
                 held_sentence(d8, departed, SystemTime::now())
             ),
             (PeerVia::StoreAndForward, None) => format!(
-                "request {id8} to {d8}: pending; no answer over the connection, so a mailbox server holds it until {d8} fetches it {decision_arrives}"
+                "request {id8} to {who}: pending; no answer over the connection, so a mailbox server holds it until {d8} fetches it {decision_arrives}"
             ),
         },
         AccessOutcome::Granted { expires } => {
@@ -317,13 +353,13 @@ fn request_outcome_line(
                 0 | 1 => String::new(),
                 n => format!(", then the same for the other {} path(s).", n - 1),
             };
-            format!("request {id8} to {d8}: {until}: {fetch} {d8} {first}{others}")
+            format!("request {id8} to {who}: {until}: {fetch} {d8} {first}{others}")
         }
         AccessOutcome::Refused(AccessRefusal::Duplicate) => format!(
-            "request {id8} to {d8}: refused: this request is already waiting with {d8}; wait for its decision (it arrives as an idle line)."
+            "request {id8} to {who}: refused: this request is already waiting with {d8}; wait for its decision (it arrives as an idle line)."
         ),
         AccessOutcome::Refused(AccessRefusal::TooManyPending) => format!(
-            "request {id8} to {d8}: refused: {d8} holds as many of your requests as it allows; wait for a decision on one, then ask again."
+            "request {id8} to {who}: refused: {d8} holds as many of your requests as it allows; wait for a decision on one, then ask again."
         ),
     }
 }
@@ -335,13 +371,17 @@ pub(super) async fn fetch(
     abort_signal: &AbortSignal,
     rest: Option<&str>,
 ) -> Result<()> {
-    let Some(rest) = rest else {
-        MeshOutput.usage("files", "fetch");
-        return Ok(());
-    };
-    let Some(args) = parse_fetch_args(rest)? else {
-        MeshOutput.usage("files", "fetch");
-        return Ok(());
+    let rest = rest.unwrap_or("");
+    let args = match parse_fetch_args(rest)? {
+        Some(args) => args,
+        None if has_positional(rest, &["--if-sha256"]) => {
+            MeshOutput.usage("files", "fetch");
+            return Ok(());
+        }
+        None => match picked_fetch(ctx, rest)? {
+            Some(args) => args,
+            None => return Ok(()),
+        },
     };
     let destination = destination_hash(ctx, &args.destination)?;
     let args = FilesFetchArgs {
@@ -410,87 +450,133 @@ pub(crate) async fn fetch_core(
             ),
         ));
     }
-    let route = match route_to(&runtime, &destination, asked, abort_signal).await {
-        Ok(route) => route,
-        Err(Unrouted::NoAnswer) => {
-            let text = format!(
-                "{}{} {FETCH_UNREACHABLE_TAIL}",
-                unreachable_head(&destination),
-                left_mesh_hint(Some(&record), SystemTime::now())
-            );
-            let lead = format!("Session {destination}");
-            let refusal = session_led(&text, &lead, "", &who, &destination);
-            return Err(refusal.unwrap_or_else(|| anyhow!(text)));
-        }
-        Err(Unrouted::Interrupted) => {
-            return Ok(path_outcome(format!(
-                "Fetch of `{shown}` interrupted; nothing was staged."
-            )));
-        }
+    let mut refused = false;
+    let fetched: Result<CoreOutcome> = async {
+        let route = match route_to(&runtime, &destination, asked, abort_signal).await {
+            Ok(route) => route,
+            Err(Unrouted::NoAnswer) => {
+                let text = format!(
+                    "{}{} {FETCH_UNREACHABLE_TAIL}",
+                    unreachable_head(&destination),
+                    left_mesh_hint(Some(&record), SystemTime::now())
+                );
+                let lead = format!("Session {destination}");
+                let refusal = session_led(&text, &lead, "", &who, &destination);
+                return Err(refusal.unwrap_or_else(|| anyhow!(text)));
+            }
+            Err(Unrouted::Interrupted) => {
+                return Ok(path_outcome(format!(
+                    "Fetch of `{shown}` interrupted; nothing was staged."
+                )));
+            }
+        };
+        out_path_text(&format!(
+            "{FETCH_PROGRESS_LEAD}{shown}{FETCH_PROGRESS_FROM}{named}{FETCH_PROGRESS_WAIT}{}{FETCH_PROGRESS_TAIL}",
+            FILE_FETCH_REQUEST_TIMEOUT.as_secs()
+        ));
+        result_follows();
+        let outcome = tokio::select! {
+            outcome = runtime.fetch_file(route, &path, if_sha256) => outcome,
+            _ = wait_user_interrupt(Some(abort_signal)) => {
+                return Ok(path_outcome(format!("Fetch of `{shown}` interrupted; nothing was staged.")));
+            }
+        };
+        let text = match outcome {
+            Ok(Fetched::Staged {
+                path: staged,
+                size,
+                sha256,
+            }) => staged_text(&shown, &named, size, &sha256, &staged),
+            Ok(Fetched::NotModified { .. }) => NoticeText::default().peer(format!(
+                "That session's copy of `{shown}` still has the sha256 you hold; nothing was fetched."
+            )),
+            Ok(Fetched::NotShared) => {
+                let reason = not_shared_reason(
+                    runtime.memory(),
+                    &destination,
+                    &record.identity_hash,
+                    &path,
+                    SystemTime::now(),
+                );
+                return Err(QuotingError::wrap(not_shared_refusal(
+                    &named, peer, &shown, &path, &reason,
+                )));
+            }
+            Ok(Fetched::InvalidPath { rule }) => {
+                return Err(invalid_path_refusal(peer, &shown, &rule));
+            }
+            Ok(Fetched::TooLarge { limit }) => {
+                return Err(too_large_refusal(&named, &shown, limit));
+            }
+            Err(FileShareError::NotServed) => {
+                return Err(QuotingError::wrap(not_shared_sentence(
+                    &named,
+                    peer,
+                    &shown,
+                    &path,
+                    &NotSharedReason::PeerWithoutFetch,
+                )));
+            }
+            // A reply this Coyote could not read is a fragment that names the fault and
+            // nothing else; the other arms already carry a whole sentence of their own.
+            Err(
+                err @ (FileShareError::Malformed(_)
+                | FileShareError::Oversize { .. }
+                | FileShareError::Corrupt
+                | FileShareError::UnknownStatus),
+            ) => {
+                return Err(undelivered_refusal(&named, peer, &shown, &path, &err));
+            }
+            Err(FileShareError::Transport(RequestError::LinkDropped)) => {
+                return Err(fetch_link_dropped_failure(&named, &session, &shown, &path));
+            }
+            Err(err) => {
+                refused = matches!(
+                    &err,
+                    FileShareError::Declined(decline)
+                        if decline.kind() == crate::mesh::decline::DeclineKind::Refused
+                );
+                return Err(quoted_fetch_failure(err, &who));
+            }
+        };
+        Ok(text_outcome(text))
+    }
+    .await;
+    // A failure leaves as an `Err` with no outcome to carry the warning, so it prints here.
+    // An answer clears the row; a refusal does not, so it still finds one and says the
+    // session turns down what you send.
+    let tail = if refused {
+        crate::mesh::doctor::reply_code_refused_tail()
+    } else {
+        crate::mesh::doctor::reply_code_waiting_tail()
     };
-    out_path_text(&format!(
-        "{FETCH_PROGRESS_LEAD}{shown}{FETCH_PROGRESS_FROM}{named}{FETCH_PROGRESS_WAIT}{}{FETCH_PROGRESS_TAIL}",
-        FILE_FETCH_REQUEST_TIMEOUT.as_secs()
-    ));
-    result_follows();
-    let outcome = tokio::select! {
-        outcome = runtime.fetch_file(route, &path, if_sha256) => outcome,
-        _ = wait_user_interrupt(Some(abort_signal)) => {
-            return Ok(path_outcome(format!("Fetch of `{shown}` interrupted; nothing was staged.")));
-        }
+    if fetched.is_err()
+        && let Some(warning) = reply_code_waiting_warning(&runtime, &destination, &who, tail)
+    {
+        MeshOutput.warn(warning);
+    }
+    fetched
+}
+
+/// `.mesh files fetch` typed with no session: the session is picked and the path typed,
+/// and the line is read again with both in front. The path stays one token as typed.
+fn picked_fetch(ctx: &RequestContext, rest: &str) -> Result<Option<FetchArgs>> {
+    let Some(target) = pick_missing(
+        ctx,
+        "files",
+        "fetch",
+        "Fetch from which session?",
+        contactable_choices,
+    )?
+    else {
+        return Ok(None);
     };
-    let text = match outcome {
-        Ok(Fetched::Staged {
-            path: staged,
-            size,
-            sha256,
-        }) => staged_text(&shown, &named, size, &sha256, &staged),
-        Ok(Fetched::NotModified { .. }) => NoticeText::default().peer(format!(
-            "That session's copy of `{shown}` still has the sha256 you hold; nothing was fetched."
-        )),
-        Ok(Fetched::NotShared) => {
-            let reason = not_shared_reason(
-                runtime.memory(),
-                &destination,
-                &record.identity_hash,
-                &path,
-                SystemTime::now(),
-            );
-            return Err(QuotingError::wrap(not_shared_refusal(
-                &named, peer, &shown, &path, &reason,
-            )));
-        }
-        Ok(Fetched::InvalidPath { rule }) => {
-            return Err(invalid_path_refusal(peer, &shown, &rule));
-        }
-        Ok(Fetched::TooLarge { limit }) => {
-            return Err(too_large_refusal(&named, &shown, limit));
-        }
-        Err(FileShareError::NotServed) => {
-            return Err(QuotingError::wrap(not_shared_sentence(
-                &named,
-                peer,
-                &shown,
-                &path,
-                &NotSharedReason::PeerWithoutFetch,
-            )));
-        }
-        // A reply this Coyote could not read is a fragment that names the fault and
-        // nothing else; the other arms already carry a whole sentence of their own.
-        Err(
-            err @ (FileShareError::Malformed(_)
-            | FileShareError::Oversize { .. }
-            | FileShareError::Corrupt
-            | FileShareError::UnknownStatus),
-        ) => {
-            return Err(undelivered_refusal(&named, peer, &shown, &path, &err));
-        }
-        Err(FileShareError::Transport(RequestError::LinkDropped)) => {
-            return Err(fetch_link_dropped_failure(&named, &session, &shown, &path));
-        }
-        Err(err) => return Err(quoted_fetch_failure(err, &who)),
+    let Some(path) = typed_answer(ctx, "files", "fetch", "Path to fetch:")? else {
+        return Ok(None);
     };
-    Ok(text_outcome(text))
+    let mut tokens = vec![target, path];
+    tokens.extend(split_tokens(rest));
+    parse_fetch_tokens(tokens)
 }
 
 pub(crate) const FETCH_PROGRESS_LEAD: &str = "Fetching `";
@@ -1749,6 +1835,143 @@ fn shares(app: &AppState, peer: Option<String>, effective: bool, all: bool) -> R
     Ok(path_outcome(text))
 }
 
+pub(super) async fn requests(ctx: &RequestContext) -> Result<()> {
+    pending(ctx, PendingList::Access)?;
+    if !can_ask() {
+        return Ok(());
+    }
+    let runtime = live(ctx)?;
+    let now = SystemTime::now();
+    let records: Vec<InboundRecord> = ctx
+        .app
+        .mesh
+        .inbound_store()
+        .map(|store| store.list(now))
+        .transpose()?
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|record| record.kind == InboundKind::Access)
+        .collect();
+    walk_requests(ctx, &runtime, &records, now).await
+}
+
+const REQUEST_GRANT_ONCE: &str = "Grant once";
+const REQUEST_GRANT_STANDING: &str = "Grant standing";
+const REQUEST_REFUSE: &str = "Refuse";
+const REQUEST_SKIP: &str = "Skip";
+
+/// Asks once about each access request in `records`, in the order the listing printed
+/// them. The pick is the consent, as the typed verbs ask nothing either; Esc ends the
+/// walk, and Ctrl-C or a failed grant or refusal stops the command.
+async fn walk_requests(
+    ctx: &RequestContext,
+    runtime: &MeshRuntime,
+    records: &[InboundRecord],
+    now: SystemTime,
+) -> Result<()> {
+    let namer = runtime.namer();
+    for record in records {
+        let who = namer.who(Some(&record.peer_identity), &record.peer_destination);
+        let question = access_request_question(&who, record, now);
+        // A menu on the terminal shows no help, and the listing names no paths, so the
+        // two lines that say what is asked come first. The full-screen dialog shows them
+        // in its help.
+        if !crate::tui::active() {
+            for line in request_lines(record) {
+                out_path_text(&line);
+            }
+        }
+        let pick = Pick {
+            group: "files",
+            verb: "requests",
+            question: &question,
+            options: [
+                REQUEST_GRANT_ONCE,
+                REQUEST_GRANT_STANDING,
+                REQUEST_REFUSE,
+                REQUEST_SKIP,
+            ]
+            .map(str::to_string)
+            .to_vec(),
+            help: Some(request_help(ctx, record)?),
+        };
+        let Some(choice) = pick_one(ctx.prompter.as_ref(), pick)? else {
+            return Ok(());
+        };
+        match choice.as_str() {
+            REQUEST_GRANT_ONCE => {
+                warn_then_say_outcome(
+                    grant_request(&ctx.app, runtime, record, None, None, PathsShown::Already)
+                        .await?,
+                );
+            }
+            REQUEST_GRANT_STANDING => {
+                let standing = Some(WriteScope::Auto);
+                warn_then_say_outcome(
+                    grant_request(
+                        &ctx.app,
+                        runtime,
+                        record,
+                        standing,
+                        None,
+                        PathsShown::Already,
+                    )
+                    .await?,
+                );
+            }
+            REQUEST_REFUSE => warn_then_say_outcome(refuse_request(&ctx.app, record).await?),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn access_request_question(who: &Who, record: &InboundRecord, now: SystemTime) -> String {
+    let age = record
+        .received_at
+        .time()
+        .map(|then| age_text(now, then))
+        .unwrap_or_else(|| "unknown".to_string());
+    let paths = plural(record.paths.len(), "path", "paths");
+    format!("Access request from {who} for {paths} ({age})")
+}
+
+/// The full-screen UI shows the listing only once the command returns, so each question
+/// carries the paths, the reason and what each answer does. The share file named is the
+/// one a typed `--standing` would write to. A shares file refused at load still names it,
+/// so Refuse stays answerable; the grants then fail with the refusal as the typed verb does.
+fn request_help(ctx: &RequestContext, record: &InboundRecord) -> Result<String> {
+    let (_, set) = share_set_of(&ctx.app)?;
+    let share_file = ShareTarget::of(&set, WriteScope::Auto).written_to();
+    let mut lines = request_lines(record).to_vec();
+    lines.extend([
+        format!(
+            "Grant once lets them fetch each path once in the next {} minutes.",
+            DEFAULT_GRANT_TTL.as_secs() / 60
+        ),
+        format!(
+            "Grant standing adds an allow rule for these paths for user {} to {share_file}; it lasts until you unshare it.",
+            short(&record.peer_identity)
+        ),
+        "Refuse tells them no, and nothing is shared.".to_string(),
+        "Skip leaves it listed; Esc stops asking.".to_string(),
+    ]);
+    Ok(lines.join("\n"))
+}
+
+/// What an access request asks for: the paths, then the reason or that it gave none.
+fn request_lines(record: &InboundRecord) -> [String; 2] {
+    let reason = match peer_line(Some(&record.reason), ACCESS_REASON_MAX_CHARS) {
+        Some(reason) => format!("Reason: \"{reason}\""),
+        None => "No reason.".to_string(),
+    };
+    [paths_asked_line(&record.paths), reason]
+}
+
+fn paths_asked_line(paths: &[String]) -> String {
+    format!("Paths asked for: {}.", listed_paths(paths))
+}
+
 /// `.mesh files grant <id>`: lets the peer behind an access request read what it asked for,
 /// once through a short grant or with `--standing` through an allow rule per path in the
 /// share list. The id is the first token whatever it starts with, since a wire id may
@@ -1818,11 +2041,41 @@ pub(crate) async fn grant_core(
     let now = SystemTime::now();
     app.mesh.sweep_expired_pending(now);
     let record = open_access_request_of(app, &args.id, now)?;
+    let standing = args.standing.then_some(args.scope);
+    grant_request(
+        app,
+        &runtime,
+        &record,
+        standing,
+        args.ttl,
+        PathsShown::NotYet,
+    )
+    .await
+}
+
+/// Whether the paths of the request being granted were already shown, as the walk shows
+/// them before it asks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PathsShown {
+    Already,
+    NotYet,
+}
+
+/// What `.mesh files grant` does once the request is found: `standing` names the share
+/// file an allow rule goes to, and `ttl` bounds a one-off grant otherwise. A one-off
+/// grant names the paths first unless `shown` says they were named already.
+async fn grant_request(
+    app: &AppState,
+    runtime: &MeshRuntime,
+    record: &InboundRecord,
+    standing: Option<WriteScope>,
+    ttl: Option<Duration>,
+    shown: PathsShown,
+) -> Result<CoreOutcome> {
     let id = &record.id;
-    refuse_unservable(app, &runtime, id, &record)?;
-    let target = args
-        .standing
-        .then(|| loaded_for_writing(app).map(|(_, set)| ShareTarget::of(&set, args.scope)))
+    refuse_unservable(app, runtime, id, record)?;
+    let target = standing
+        .map(|scope| loaded_for_writing(app).map(|(_, set)| ShareTarget::of(&set, scope)))
         .transpose()?;
     let kind = match &target {
         Some(target) => {
@@ -1837,11 +2090,10 @@ pub(crate) async fn grant_core(
             }
         }
         None => {
-            out_path_text(&format!(
-                "Paths asked for: {}.",
-                listed_paths(&record.paths)
-            ));
-            GrantKind::OneOff { ttl: args.ttl }
+            if shown == PathsShown::NotYet {
+                out_path_text(&paths_asked_line(&record.paths));
+            }
+            GrantKind::OneOff { ttl }
         }
     };
     MeshOutput.say(sending_notice(
@@ -1909,6 +2161,10 @@ pub(crate) async fn refuse_core(
     let now = SystemTime::now();
     app.mesh.sweep_expired_pending(now);
     let record = open_access_request_of(app, &args.id, now)?;
+    refuse_request(app, &record).await
+}
+
+async fn refuse_request(app: &AppState, record: &InboundRecord) -> Result<CoreOutcome> {
     let id = &record.id;
     MeshOutput.say(sending_notice(
         &app.mesh

@@ -16,6 +16,20 @@ pub(crate) const MESH_FIELD: &str = "mesh";
 pub(crate) const WORKER_FIELD: &str = "worker";
 const WORKER_PATH: &str = "mesh.worker";
 
+/// The value of the top-level `mesh:` key of `text` as written, placeholders
+/// uninterpolated, or `null` when there is none. Refuses text [`rewrite`]
+/// cannot edit, so a block read here can be written back.
+pub(crate) fn current(text: &str) -> Result<serde_json::Value> {
+    config_edit::parse(text)?;
+    let value: serde_yaml::Value =
+        serde_yaml::from_str(text).context("config.yaml is not valid YAML")?;
+    let Some(mesh) = value.get(MESH_FIELD) else {
+        return Ok(serde_json::Value::Null);
+    };
+    serde_json::to_value(mesh)
+        .with_context(|| format!("the `{MESH_FIELD}:` block in config.yaml cannot be read"))
+}
+
 /// Replaces the value of the top-level `mesh:` key of `text` with `block`,
 /// rendered as an indented block, or appends a `mesh:` entry when there is
 /// none.
@@ -51,6 +65,16 @@ pub(crate) fn write(path: &Path, original: &str, block: &serde_json::Value) -> R
     let config = Config::load_from_str(&edited)?;
     config_edit::write_with_backup(path, original, &edited)?;
     Ok(config.mesh)
+}
+
+/// Refuses a `mesh:` mapping laid out in a way [`rewrite`] cannot replace, with the
+/// refusal [`write`] would give, so a caller can refuse before asking anything.
+pub(crate) fn check_editable(text: &str) -> Result<()> {
+    let doc = config_edit::parse(text)?;
+    if let Some(Value::Mapping(_)) = doc.as_value().get(MESH_FIELD) {
+        block_span(&doc, MESH_FIELD)?;
+    }
+    Ok(())
 }
 
 /// [`write`], then hands the new mesh settings to the running session.
@@ -373,6 +397,33 @@ clients:
     }
 
     #[test]
+    fn current_reads_the_mesh_value_as_written() {
+        assert_eq!(
+            current(&source()).unwrap(),
+            json!({ "enabled": false, "display_name": "old", "rnsd": { "port": 4242 } })
+        );
+        assert_eq!(
+            current(&format!("{BEFORE_MESH}{AFTER_MESH}")).unwrap(),
+            json!(null)
+        );
+        assert_eq!(current("save: true\n").unwrap(), json!(null));
+        assert_eq!(
+            current("mesh:\n  display_name: '{{NAME}}'\n").unwrap(),
+            json!({ "display_name": "{{NAME}}" })
+        );
+    }
+
+    #[test]
+    fn current_refuses_text_rewrite_refuses() {
+        for src in [
+            "mesh:\n  enabled: [true\n",
+            "clients:\n- type: openai\n  api_key: {{OPENAI_API_KEY}}\n",
+        ] {
+            assert!(current(src).is_err(), "{src}");
+        }
+    }
+
+    #[test]
     fn rewrite_follows_the_block_indentation() {
         let src = "mesh:\n    enabled: false\nsave: true\n";
         let edited = rewrite(src, &new_block()).unwrap();
@@ -422,6 +473,18 @@ clients:
     }
 
     #[test]
+    fn the_editable_check_refuses_what_a_write_would_refuse_and_nothing_else() {
+        let flow = "save: true\nmesh: {enabled: true}\n";
+        assert_eq!(
+            check_editable(flow).unwrap_err().to_string(),
+            rewrite(flow, &new_block()).unwrap_err().to_string()
+        );
+        for src in ["save: true\nmesh:\n  enabled: true\n", "save: true\n"] {
+            check_editable(src).unwrap_or_else(|err| panic!("{src:?}: {err}"));
+        }
+    }
+
+    #[test]
     fn a_duplicate_mesh_key_is_refused() {
         let src = "mesh:\n  enabled: true\nsave: true\nmesh:\n  announce: false\n";
         let err = rewrite(src, &new_block()).unwrap_err();
@@ -439,11 +502,103 @@ clients:
     }
 
     #[test]
+    fn a_flow_mapping_block_with_a_comment_is_refused() {
+        let err = rewrite("mesh: {enabled: true} # on\nsave: true\n", &new_block()).unwrap_err();
+        assert!(err.to_string().contains("flow mapping"), "{err}");
+    }
+
+    #[test]
+    fn a_quoted_duplicate_mesh_key_is_refused() {
+        let src = "mesh:\n  enabled: true\n\"mesh\":\n  enabled: false\n";
+        let err = rewrite(src, &new_block()).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "config.yaml has more than one top-level `mesh:` key; keep one and try again"
+        );
+    }
+
+    #[test]
+    fn more_than_one_document_is_refused() {
+        let src = "save: true\n---\nmesh:\n  enabled: false\n";
+        let err = rewrite(src, &new_block()).unwrap_err();
+        let text = format!("{err:#}");
+        assert!(
+            text.starts_with("config.yaml cannot be edited in place: ")
+                && text.contains("more than one document"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_leading_document_marker_is_kept() {
+        let src = "---\nmesh:\n  enabled: false\nsave: true\n";
+        let edited = rewrite(src, &new_block()).unwrap();
+        assert_eq!(edited, format!("---\nmesh:\n{NEW_BODY}save: true\n"));
+    }
+
+    #[test]
+    fn text_that_is_not_yaml_is_refused() {
+        let err = rewrite("mesh:\n  enabled: [true\n", &new_block()).unwrap_err();
+        let text = format!("{err:#}");
+        assert!(
+            text.starts_with("config.yaml cannot be edited in place: ") && text.contains("line "),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_single_value_block_is_replaced_by_the_settings() {
+        let src = "mesh: false\nsave: true\n";
+        let block = new_block();
+        let edited = rewrite(src, &block).unwrap();
+        config_edit::verify_rewrite(src, &edited, MESH_FIELD, &block).unwrap();
+        assert!(edited.ends_with("save: true\n"), "{edited}");
+    }
+
+    #[test]
+    fn a_crlf_file_keeps_its_line_endings() {
+        let src = "save: true\r\nmesh:\r\n  enabled: false\r\nmodel: a\r\n";
+        let block = new_block();
+        let edited = rewrite(src, &block).unwrap();
+        config_edit::verify_rewrite(src, &edited, MESH_FIELD, &block).unwrap();
+        assert!(!edited.replace("\r\n", "").contains('\n'), "{edited:?}");
+    }
+
+    #[test]
+    fn refusals_use_the_mesh_glossary() {
+        let (dir, path) = temp_config("save: false\n");
+        let refused = [
+            rewrite("mesh: {enabled: true}\n", &new_block()),
+            rewrite("mesh:\n  enabled: true\nmesh: {}\n", &new_block()),
+            rewrite("save: true\n", &json!(["on"])),
+            rewrite("save: true\n---\nmesh:\n  enabled: false\n", &new_block()),
+            rewrite("mesh:\n  enabled: [true\n", &new_block()),
+            rewrite(
+                "clients:\n- type: openai\n  api_key: {{OPENAI_API_KEY}}\n",
+                &new_block(),
+            ),
+            write(&path, &source(), &new_block()).map(|_| String::new()),
+        ];
+        fs::remove_dir_all(&dir).unwrap();
+        for err in refused {
+            let text = format!("{:#}", err.unwrap_err());
+            assert!(
+                crate::mesh::vocabulary::retired_terms(&text).is_empty(),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
     fn an_unquoted_placeholder_is_refused() {
         let src =
             "clients:\n- type: openai\n  api_key: {{OPENAI_API_KEY}}\nmesh:\n  enabled: false\n";
         assert!(config_edit::parse_check(src).is_err());
-        assert!(rewrite(src, &new_block()).is_err());
+        let err = rewrite(src, &new_block()).unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            "config.yaml has an unquoted `{{...}}` placeholder or another non-scalar key"
+        );
     }
 
     #[test]
@@ -538,10 +693,74 @@ clients:
         let src = source();
         let (dir, path) = temp_config("save: false\n");
 
-        assert!(write(&path, &src, &new_block()).is_err());
+        let err = write(&path, &src, &new_block()).unwrap_err();
 
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "'{}' changed since it was read; not overwriting it",
+                fs::canonicalize(&path).unwrap().display()
+            )
+        );
         assert_eq!(fs::read_to_string(&path).unwrap(), "save: false\n");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn write_replaces_a_stale_backup() {
+        let src = source();
+        let (dir, path) = temp_config(&src);
+        let backup = dir.join("config.yaml.bak");
+        fs::write(&backup, "save: false\n").unwrap();
+
+        write(&path, &src, &new_block()).unwrap();
+
+        assert_eq!(fs::read_to_string(&backup).unwrap(), src);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_tightens_a_0644_config_and_its_backup_to_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let src = source();
+        let (dir, path) = temp_config(&src);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        write(&path, &src, &new_block()).unwrap();
+
+        for file in [path, dir.join("config.yaml.bak")] {
+            assert_eq!(
+                fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+                0o600,
+                "{}",
+                file.display()
+            );
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn write_round_trips_the_example_config() {
+        let src = include_str!("../../config.example.yaml");
+        let (dir, path) = temp_config(src);
+        let block = new_block();
+
+        write(&path, src, &block).unwrap();
+
+        let edited = fs::read_to_string(&path).unwrap();
+        let value_start = src.find("\nmesh:\n").unwrap() + "\nmesh:\n".len();
+        let after_block = src.find("# ---- Clients ----\n").unwrap();
+        assert_eq!(edited[..value_start], src[..value_start]);
+        assert!(edited.ends_with(&src[after_block..]));
+        config_edit::verify_rewrite(src, &edited, MESH_FIELD, &block).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("config.yaml.bak")).unwrap(),
+            src
+        );
+        let expected: MeshConfig = serde_json::from_value(block).unwrap();
+        assert_eq!(Config::load_from_str(&edited).unwrap().mesh, expected);
         fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -392,6 +392,7 @@ impl RewindState {
             .map(|(opener, cell)| {
                 let text = match cell {
                     Cell::User { text, .. } => text.as_str(),
+                    Cell::Steer { header, .. } => header.as_str(),
                     Cell::Command { name, .. } => name.as_str(),
                     _ => "",
                 };
@@ -1494,7 +1495,9 @@ mod tests {
 
     fn opened(mut cell: Cell) -> Cell {
         match &mut cell {
-            Cell::User { opened, .. } | Cell::Command { opened, .. } => *opened = true,
+            Cell::User { opened, .. }
+            | Cell::Command { opened, .. }
+            | Cell::Steer { opened, .. } => *opened = true,
             _ => {}
         }
         cell

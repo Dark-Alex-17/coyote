@@ -4,6 +4,7 @@
 //! rnstatus asks it, and its AutoInterfaces are summed; the same answer says whether it
 //! sits on a TCP relay.
 
+use crate::mesh::platform::Platform;
 use crate::mesh::redact_hashes;
 use async_trait::async_trait;
 use log::debug;
@@ -250,11 +251,13 @@ fn resolve_target(
     Ok((rpc_endpoint(abstract_sockets, &settings, instance), key))
 }
 
-/// The interface name (`Type[name]`), kind, host count and whether it is up, of one entry
-/// of rnsd's stats, and whether a parent interface spawned it.
+/// The interface name (`Type[name]`), its config name, kind, host count and whether it is
+/// up, of one entry of rnsd's stats, and whether a parent interface spawned it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct InterfaceHosts {
     pub name: String,
+    /// The name the interface's block has in rnsd's config, such as `Coyote: Hub`.
+    pub short_name: String,
     pub kind: String,
     pub hosts: Option<u64>,
     pub online: bool,
@@ -308,6 +311,7 @@ impl LanStatsSource for SharedInstanceRpc {
             .map(|stat| InterfaceHosts {
                 spawned: has_parent_interface(&stat.raw),
                 name: stat.name,
+                short_name: stat.short_name,
                 kind: stat.kind,
                 hosts: stat.peers,
                 online: stat.online,
@@ -504,7 +508,7 @@ impl RnsdLanReader {
         let resolved = dir
             .ok_or_else(|| "no home directory to look for the mesh service's config in".to_string())
             .and_then(|dir| {
-                let abstract_sockets = cfg!(any(target_os = "linux", target_os = "android"));
+                let abstract_sockets = Platform::current() == Platform::Linux;
                 resolve_target(&dir, &self.instance, abstract_sockets)
                     .map(|(endpoint, key)| (dir, endpoint, key))
             });
@@ -704,6 +708,7 @@ mod tests {
     fn entry(kind: &str, hosts: Option<u64>) -> InterfaceHosts {
         InterfaceHosts {
             name: format!("{kind}[test]"),
+            short_name: "test".to_string(),
             kind: kind.to_string(),
             hosts,
             online: true,

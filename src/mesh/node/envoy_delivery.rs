@@ -89,17 +89,17 @@ impl EnvoyDelivery {
                     Routed::Inbox
                 } else {
                     match self.hand_to_envoy(sink.as_ref().as_ref(), message, &received, host) {
-                        HandOff::Taken => {
+                        EnvoyOffer::Taken => {
                             debug!("Mesh {kind} {id} from {id8} handed to the envoy");
                             Routed::Envoy
                         }
-                        HandOff::Parked => {
+                        EnvoyOffer::Parked => {
                             debug!(
                                 "Mesh {kind} {id} from {id8} parked until the sender's run in flight ends"
                             );
                             return;
                         }
-                        HandOff::Refused(message, refusal) => {
+                        EnvoyOffer::Refused(message, refusal) => {
                             self.envoy_bodies.lock().forget(&key);
                             debug!(
                                 "Mesh {kind} {id} from {id8} refused by the envoy: {}; delivering it to the inbox",
@@ -131,7 +131,7 @@ impl EnvoyDelivery {
         message: PeerMessage,
         received: &ReceivedFacts,
         host: &dyn EnvoyHost,
-    ) -> HandOff {
+    ) -> EnvoyOffer {
         let offer = |message: PeerMessage| {
             sink.accept(EnvoyJob {
                 message,
@@ -140,8 +140,8 @@ impl EnvoyDelivery {
         };
         if message.via != PeerVia::StoreAndForward || !host.watches_releases() {
             return match offer(message.clone()) {
-                Ok(()) => HandOff::Taken,
-                Err(refusal) => HandOff::Refused(Box::new(message), refusal),
+                Ok(()) => EnvoyOffer::Taken,
+                Err(refusal) => EnvoyOffer::Refused(Box::new(message), refusal),
             };
         }
         let identity = message.source_identity.clone();
@@ -152,16 +152,16 @@ impl EnvoyDelivery {
             .is_some_and(|queue| !queue.is_empty());
         if !behind_others {
             match offer(message.clone()) {
-                Ok(()) => return HandOff::Taken,
+                Ok(()) => return EnvoyOffer::Taken,
                 Err(refusal)
                     if refusal.reason == RefusalReason::PeerConcurrency
                         && host.concurrency_room(&identity).is_some() => {}
-                Err(refusal) => return HandOff::Refused(Box::new(message), refusal),
+                Err(refusal) => return EnvoyOffer::Refused(Box::new(message), refusal),
             }
         }
         let admission = self.envoy_admission.lock();
         if self.bound_full(sink.waiting()) {
-            return HandOff::Refused(
+            return EnvoyOffer::Refused(
                 Box::new(message),
                 PeerRefusal::capacity(RefusalReason::PeerConcurrency),
             );
@@ -181,7 +181,7 @@ impl EnvoyDelivery {
         if host.concurrency_room(&identity) != Some(false) {
             host.schedule_held(identity);
         }
-        HandOff::Parked
+        EnvoyOffer::Parked
     }
 
     /// Whether the parked messages and the `waiting` jobs in the envoy's queue leave no

@@ -49,9 +49,12 @@ its own config.
 The log holds every step and every byte Coyote printed, so record.sh can scan
 it for leaks like screen.log. Coyote runs under an env built here, with HOME,
 COYOTE_CONFIG_DIR and COYOTE_CACHE_DIR under <peer dir>, so nothing of yours
-reaches it and its mesh identity is not the filmed session's.
+reaches it and its mesh identity is not the filmed session's. --config-dir and
+--cache-dir put those two on the filmed session's dirs instead, which makes
+the peer another session of the filmed user.
 
 Usage: mesh_peer.py --binary <coyote> --dir <peer dir> --scenario <file> --log <file>
+                    [--config-dir <dir>] [--cache-dir <dir>]
 
 Triggered peer
 ==============
@@ -551,7 +554,7 @@ class ScriptedPeer:
         self.pid = None
 
 
-def child_env(peer_dir):
+def child_env(peer_dir, config_dir=None, cache_dir=None):
     return {
         "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
         "HOME": os.path.join(peer_dir, "home"),
@@ -560,8 +563,8 @@ def child_env(peer_dir):
         "LC_ALL": "en_US.UTF-8",
         "TZ": "UTC",
         "SHELL": "/bin/bash",
-        "COYOTE_CONFIG_DIR": os.path.join(peer_dir, "config"),
-        "COYOTE_CACHE_DIR": os.path.join(peer_dir, "cache"),
+        "COYOTE_CONFIG_DIR": config_dir or os.path.join(peer_dir, "config"),
+        "COYOTE_CACHE_DIR": cache_dir or os.path.join(peer_dir, "cache"),
     }
 
 
@@ -576,6 +579,8 @@ def scripted_main():
     parser.add_argument("--dir", required=True)
     parser.add_argument("--scenario", required=True)
     parser.add_argument("--log", required=True)
+    parser.add_argument("--config-dir")
+    parser.add_argument("--cache-dir")
     args = parser.parse_args()
 
     # Unbuffered, so the log is complete even when the recorder kills us.
@@ -591,7 +596,7 @@ def scripted_main():
     except BadScenario as err:
         return fail(err)
 
-    env = child_env(args.dir)
+    env = child_env(args.dir, args.config_dir, args.cache_dir)
     # Coyote warns, naming the path, when it joins the mesh from HOME.
     work = os.path.join(args.dir, "work")
     os.makedirs(env["HOME"], exist_ok=True)

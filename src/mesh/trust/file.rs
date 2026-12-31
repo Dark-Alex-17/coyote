@@ -32,7 +32,8 @@ pub(super) const TRUST_FILE_HEADER: &str = "\
 # `delegations`: what you let each user do beyond being served, by kind: steering\n\
 #   has granted_at and max_per_hour; work has profiles (all or a list), overrides,\n\
 #   label, note and granted_at.\n\
-# `steering_exclusions`: by user, your own sessions its steering may not reach.\n\
+# `steering_exclusions`: by user, the sessions of that user whose steering you\n\
+#   refuse: its own sending sessions, never yours.\n\
 # Every entry has added_at and note; users and sessions also have last_seen_at,\n\
 #   a session's identity names its user, key_changed on a session records the other\n\
 #   user ID its name was seen under, and label marks the grant your own user ID holds.\n";
@@ -92,12 +93,13 @@ pub(super) struct TrustFile {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) people: BTreeMap<String, PersonEntry>,
     /// Owner-only, like `people`: written by the owner's own verbs and never learned from
-    /// a peer. Forget, block and revoke of an identity drop its entry here, grants of
-    /// every kind, and in `steering_exclusions` in the same write.
+    /// a peer. Forget, block and revoke of an identity drop its whole entry, every kind of
+    /// grant, and its `steering_exclusions` in the same write.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) delegations: BTreeMap<String, Vec<DelegationGrant>>,
-    /// Destination hashes by identity hash. Kept apart from `delegations` so revoking a
-    /// steering grant leaves them for a later grant.
+    /// Destination hashes by identity hash: sessions of that identity whose steering is
+    /// refused. Kept apart from `delegations` so revoking a steering grant leaves them for
+    /// a later grant.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) steering_exclusions: BTreeMap<String, BTreeSet<String>>,
     /// Set once this node's own identity was given its `this node` grant, or passed over

@@ -97,6 +97,57 @@ fn group_concepts(group: &str) -> Vec<(String, String)> {
                 "A session asking you to trust it, with an optional intro; `.mesh access requests` lists them.",
             ),
         ],
+        "invite" => &[
+            (
+                "invite code",
+                "A one-time code you send someone; it names this session's address and carries a secret.",
+            ),
+            (
+                "reply code",
+                "What they send back after answering your invite; accepting it trusts them.",
+            ),
+            ("uses left", "How many more people can answer the code."),
+            (
+                "one session / every session of their user",
+                "What accepting their reply trusts.",
+            ),
+        ],
+        "network" => &[
+            (
+                "public entry",
+                "A mesh service on the internet that anyone may connect to; it carries this machine's traffic to sessions beyond this network.",
+            ),
+            (
+                "kept for good",
+                "An entry added with `--keep`; without it, an entry is used only until the mesh service finds others.",
+            ),
+            (
+                "connected",
+                "The mesh service has a working connection to the entry right now.",
+            ),
+        ],
+        "steering" => &[
+            (
+                "steer",
+                "What a session of a user you granted it does: it puts a proposal to your working model, which answers and acts on it without asking you first.",
+            ),
+            (
+                "grant",
+                "Your yes to one user steering, covering every session of theirs, with an hourly bound: your mesh.steering.max_per_hour unless you gave one.",
+            ),
+            (
+                "exclusion",
+                "A session address of a user whose steering you refuse, in every session of yours or in this one only.",
+            ),
+            (
+                "user ID",
+                "What a user is known by, the same for every session of theirs; `.mesh people info <who>` shows it whole.",
+            ),
+            (
+                "session address",
+                "What one session is reached at; its first 8 characters, the short address, can be typed in its place.",
+            ),
+        ],
         "messaging" => &[
             (
                 "inbox",
@@ -270,6 +321,15 @@ fn group_under_the_hood(group: &str) -> &'static str {
     match group {
         "people" => PEOPLE_UNDER_THE_HOOD,
         "access" => ACCESS_UNDER_THE_HOOD,
+        "invite" => {
+            "Under the hood: only a fingerprint of each code's secret is kept, in mesh/invites.jsonl under your cache dir, which every session of yours shares; the code itself names this session's address, so `.mesh on --fresh` leaves older codes naming the old one."
+        }
+        "network" => {
+            "Under the hood: the list comes from directory.rns.recipes, or from the copy shipped with Coyote when it does not answer; each pick becomes its own block in the mesh service config, and once discovery is on the mesh service finds further entries by itself; `.mesh network remove` deletes only the blocks Coyote added."
+        }
+        "steering" => {
+            "Under the hood: a grant and the exclusions for every session of yours live in your trust list, mesh/trust.yaml; an exclusion for this session only is saved with the session. Revoking, blocking or forgetting a user takes their steering records with them."
+        }
         "messaging" => {
             "Under the hood: a message goes straight to the session's address when it is reachable; when it is not, it waits on a mailbox server. Your session checks in with the nearest one it has seen when it joins and on a timer, and `.mesh messaging sync` asks it now."
         }
@@ -332,13 +392,19 @@ mod help_output_tests {
             [
                 "Mesh commands. `.mesh <group>` lists a group's commands and what its words mean; `--help` after a command shows its usage.",
                 "command | what it does",
+                ".mesh setup | Answer a few questions and write the `mesh:` block of config.yaml",
                 ".mesh on | Join the mesh for this session only; config.yaml is not changed",
                 ".mesh off | Leave the mesh and drop the mesh__* tools",
+                ".mesh connect | Use an invite code someone sent you: trust them and get a reply code to send back",
                 ".mesh status | Show your session's status card or set its objective",
                 ".mesh session | Give one session the label you call it, or clear it; the user's name is `.mesh people name`",
+                ".mesh doctor | Check this session's mesh, or what stands between you and one session",
                 ".mesh help | List the mesh commands by group",
                 ".mesh people | See the users and sessions you have seen on the mesh, and what one session is doing",
                 ".mesh access | Decide whom you trust, block or forget, and answer requests to be trusted",
+                ".mesh invite | Make invite codes for people you want to trust, accept the codes they send back, and see or cancel the open ones",
+                ".mesh network | Find, list and remove public entries that connect this machine to sessions beyond this network",
+                ".mesh steering | Let a user you trust steer your working model, and keep chosen sessions of theirs out",
                 ".mesh messaging | Send to people's sessions, read your inbox and follow up on what you asked",
                 ".mesh envoy | Shape what your envoy tells other sessions and handle what it escalates to you",
                 ".mesh files | Share files, decide requests for them and fetch other sessions' files",
@@ -457,6 +523,64 @@ mod help_output_tests {
     }
 
     #[test]
+    fn invite_help_names_the_command_it_runs_alone_and_explains_the_codes() {
+        assert_eq!(
+            flat(&render_group_help("invite")),
+            [
+                "invite: Make invite codes for people you want to trust, accept the codes they send back, and see or cancel the open ones",
+                "command | what it does",
+                ".mesh invite create | Make an invite code to send to someone; `.mesh invite` alone does the same",
+                ".mesh invite list | List your open invites: whom each is for, its uses left and when it expires",
+                ".mesh invite cancel | Cancel an open invite so its code stops working",
+                ".mesh invite accept <reply-code> | Accept the code someone sent back for your invite, trusting the session that answered",
+                "`.mesh invite` alone, or followed by flags, runs `.mesh invite create`.",
+                "`.mesh invite <command> --help` shows a command's usage.",
+                "What the words mean:",
+                "word | meaning",
+                "invite code | A one-time code you send someone; it names this session's address and carries a secret.",
+                "reply code | What they send back after answering your invite; accepting it trusts them.",
+                "uses left | How many more people can answer the code.",
+                "one session / every session of their user | What accepting their reply trusts.",
+                "Under the hood: only a fingerprint of each code's secret is kept, in mesh/invites.jsonl under your cache dir, which every session of yours shares; the code itself names this session's address, so `.mesh on --fresh` leaves older codes naming the old one.",
+            ]
+        );
+    }
+
+    #[test]
+    fn network_help_names_the_command_it_runs_alone_and_explains_the_entries() {
+        assert_eq!(
+            flat(&render_group_help("network")),
+            [
+                "network: Find, list and remove public entries that connect this machine to sessions beyond this network",
+                "command | what it does",
+                ".mesh network find | Add 1 to 3 public entries to the mesh service config, then restart it",
+                ".mesh network list | Show the public entries Coyote added and whether each is connected",
+                ".mesh network remove | Remove a public entry Coyote added, then restart the mesh service",
+                "`.mesh network` alone, or followed by flags, runs `.mesh network find`.",
+                "`.mesh network <command> --help` shows a command's usage.",
+                "What the words mean:",
+                "word | meaning",
+                "public entry | A mesh service on the internet that anyone may connect to; it carries this machine's traffic to sessions beyond this network.",
+                "kept for good | An entry added with `--keep`; without it, an entry is used only until the mesh service finds others.",
+                "connected | The mesh service has a working connection to the entry right now.",
+                "Under the hood: the list comes from directory.rns.recipes, or from the copy shipped with Coyote when it does not answer; each pick becomes its own block in the mesh service config, and once discovery is on the mesh service finds further entries by itself; `.mesh network remove` deletes only the blocks Coyote added.",
+            ]
+        );
+        assert_eq!(
+            render_verb_help("network", "find"),
+            "Usage: .mesh network find [--keep] [--yes]\n  Add 1 to 3 public entries to the mesh service config, then restart it\n  `--keep` keeps the entries for good instead of only until the mesh service finds others. `--yes` answers yes to the write and restart questions; the picks are still asked."
+        );
+        assert_eq!(
+            render_verb_help("network", "list"),
+            "Usage: .mesh network list\n  Show the public entries Coyote added and whether each is connected\n  An entry that waits for a restart is loaded when the mesh service restarts."
+        );
+        assert_eq!(
+            render_verb_help("network", "remove"),
+            "Usage: .mesh network remove <name> [--yes]\n  Remove a public entry Coyote added, then restart the mesh service\n  `<name>` is a name `.mesh network list` shows. `--yes` answers yes to every question: removing the last entry turns discovery off too, and the mesh service restarts."
+        );
+    }
+
+    #[test]
     fn envoy_help_explains_the_brief_and_what_it_escalates() {
         assert_eq!(
             flat(&render_group_help("envoy")),
@@ -537,6 +661,35 @@ mod help_output_tests {
         );
     }
 
+    #[test]
+    fn steering_help_explains_the_grant_and_the_exclusions() {
+        assert_eq!(
+            flat(&render_group_help("steering")),
+            [
+                "steering: Let a user you trust steer your working model, and keep chosen sessions of theirs out",
+                "command | what it does",
+                ".mesh steering grant | Let every session of a user steer your working model, after a warning and your yes",
+                ".mesh steering revoke | Take back a user's steering grant",
+                ".mesh steering exclude | Refuse steering from one session of a user, in every session of yours or in this one only",
+                ".mesh steering include | Lift the exclusion of a session address, in every session of yours and in this one",
+                ".mesh steering list | List the steering grants and the session addresses kept out of steering",
+                ".mesh steering log | List the steers this session settled in the last seven days, who answered and what",
+                ".mesh steering on | Let the users you granted steer this session again",
+                ".mesh steering off | Put every proposal in this session to you as an ordinary question, whatever the grants",
+                ".mesh steering autonomous | Decide whether a steer may start a turn in this session on its own",
+                "`.mesh steering <command> --help` shows a command's usage.",
+                "What the words mean:",
+                "word | meaning",
+                "steer | What a session of a user you granted it does: it puts a proposal to your working model, which answers and acts on it without asking you first.",
+                "grant | Your yes to one user steering, covering every session of theirs, with an hourly bound: your mesh.steering.max_per_hour unless you gave one.",
+                "exclusion | A session address of a user whose steering you refuse, in every session of yours or in this one only.",
+                "user ID | What a user is known by, the same for every session of theirs; `.mesh people info <who>` shows it whole.",
+                "session address | What one session is reached at; its first 8 characters, the short address, can be typed in its place.",
+                "Under the hood: a grant and the exclusions for every session of yours live in your trust list, mesh/trust.yaml; an exclusion for this session only is saved with the session. Revoking, blocking or forgetting a user takes their steering records with them.",
+            ]
+        );
+    }
+
     /// Each block of a help stands apart by one blank line: the listing, the words and the
     /// under-the-hood paragraph, after the access guide's own three paragraphs.
     #[test]
@@ -576,6 +729,10 @@ mod help_output_tests {
         assert_eq!(
             render_verb_help("", "help"),
             "Usage: .mesh help\n  List the mesh commands by group\n  `.mesh <group>` lists one group's commands and what its words mean; `--help` after any command shows its usage."
+        );
+        assert_eq!(
+            render_verb_help("", "setup"),
+            "Usage: .mesh setup\n  Answer a few questions and write the `mesh:` block of config.yaml\n  It shows each setting before and after and asks first; every other key stays as it was and the old file is kept as config.yaml.bak. When the mesh service is not running, it offers to install it (you are asked first) and otherwise prints the steps to do it yourself."
         );
         assert_eq!(
             render_verb_help("", "session"),
@@ -1052,7 +1209,8 @@ mod tests {
                     .replace("not_trusted_by_peer", "")
                     .replace("`peer`", "")
                     .replace("\"peer\":", "")
-                    .replace("setakeownershipprivilege", "");
+                    .replace("setakeownershipprivilege", "")
+                    .replace("the person you are inviting", "");
                 USER_MODEL_WORDS
                     .iter()
                     .find(|word| prose.contains(*word))
@@ -1295,18 +1453,37 @@ fn group_heading(group: &str) -> String {
     format!("{group}: {summary}")
 }
 
-/// `group`'s name and summary, then its commands as a table, each with its summary, and
-/// the line naming `--help` for the usage.
+/// The argument a listing row spells out after the command. Rows name the bare command,
+/// but accept is only ever typed with the code someone sent back.
+fn listing_argument(group: &str, verb: &str) -> &'static str {
+    match (group, verb) {
+        ("invite", "accept") => " <reply-code>",
+        _ => "",
+    }
+}
+
+/// `group`'s name and summary, then its commands as a table, each with its summary, the
+/// line naming the command the group runs alone when it has one, and the line naming
+/// `--help` for the usage.
 fn render_group_listing(group: &str) -> String {
     let mut table = mesh_table(&["command", "what it does"]);
     for spec in COMMANDS.iter().filter(|spec| spec.group == group) {
         table.add_row([
-            format!(".mesh {group} {}", spec.verb),
+            format!(
+                ".mesh {group} {}{}",
+                spec.verb,
+                listing_argument(group, spec.verb)
+            ),
             spec.summary.to_string(),
         ]);
     }
+    let default = group_default(group)
+        .map(|verb| {
+            format!("`.mesh {group}` alone, or followed by flags, runs `.mesh {group} {verb}`.\n")
+        })
+        .unwrap_or_default();
     format!(
-        "{}\n{table}\n`.mesh {group} <command> --help` shows a command's usage.",
+        "{}\n{table}\n{default}`.mesh {group} <command> --help` shows a command's usage.",
         group_heading(group)
     )
 }

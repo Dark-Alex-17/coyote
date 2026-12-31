@@ -10,6 +10,8 @@
 //! that collides is kept but neither shown nor accepted as an address. An owner's alias
 //! only gives way to another owner's alias; an advertised name gives way to any name.
 
+pub(crate) mod listing;
+
 use crate::mesh::announce::is_control_or_invisible;
 use crate::mesh::card::NAME_MAX_CHARS;
 use crate::mesh::display_text;

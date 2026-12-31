@@ -8,6 +8,7 @@
 Cargo.lock text eol=lf
 NOTICE text eol=lf
 assets/config-template.yaml text eol=lf
+assets/mesh/public_nodes.json text eol=lf
 assets/hooks/*.sh text eol=lf
 assets/agents/** text eol=lf
 assets/envoy/** text eol=lf
@@ -54,6 +55,7 @@ src/config/mesh_host.rs comment-hygiene
 src/config/mesh_pins.rs comment-hygiene
 src/config/mesh_snapshot.rs comment-hygiene
 src/config/reserved_agents.rs comment-hygiene
+src/config/rns_block.rs comment-hygiene
 src/hygiene_pins.rs comment-hygiene
 src/repl/idle.rs comment-hygiene
 src/repl/idle/context_target.rs comment-hygiene
@@ -68,11 +70,26 @@ tests/envoy_repl.rs comment-hygiene
 tests/fixtures/mesh-relay-task-harness.ps1 comment-hygiene
 tests/fixtures/mesh-relay-windows-probe.ps1 comment-hygiene
 tests/installer_script.rs comment-hygiene
+tests/mesh_access_requests_walk_repl.rs comment-hygiene
 tests/mesh_autostart_repl.rs comment-hygiene
+tests/mesh_connect_repl.rs comment-hygiene
+tests/mesh_doctor_repl.rs comment-hygiene
 tests/mesh_envoy_prune_repl.rs comment-hygiene
+tests/mesh_files_requests_walk_repl.rs comment-hygiene
+tests/mesh_first_run_repl.rs comment-hygiene
+tests/mesh_invite_repl.rs comment-hygiene
+tests/mesh_live_pass_fixes_repl.rs comment-hygiene
+tests/mesh_network_find_repl.rs comment-hygiene
+tests/mesh_network_list_repl.rs comment-hygiene
+tests/mesh_overview_repl.rs comment-hygiene
 tests/mesh_relay_script.rs comment-hygiene
 tests/mesh_relay_task.rs comment-hygiene
 tests/mesh_relay_windows_probe.rs comment-hygiene
+tests/mesh_send_reply_code_repl.rs comment-hygiene
+tests/mesh_session_address_repl.rs comment-hygiene
+tests/mesh_setup_repl.rs comment-hygiene
+tests/mesh_who_picker_messaging_repl.rs comment-hygiene
+tests/mesh_who_picker_repl.rs comment-hygiene
 tests/scripts_pins.rs comment-hygiene
 tests/support/** comment-hygiene
 tests/ci_workflow_invariants.rs comment-hygiene

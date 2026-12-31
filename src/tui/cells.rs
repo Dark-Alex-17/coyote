@@ -564,6 +564,15 @@ pub(super) enum Cell {
         text: String,
         cache: LineCache,
     },
+    /// The steer header an autonomous steer turn opens with, drawn as a
+    /// routing notice. It heads an exchange the way a user line does, but
+    /// the opening the session holds is the peer's, not something typed.
+    Steer {
+        header: String,
+        /// As `User::opened`.
+        opened: bool,
+        cache: LineCache,
+    },
     Error {
         text: String,
         cache: LineCache,
@@ -879,6 +888,14 @@ impl Cell {
         Self::Notice {
             kind,
             text,
+            cache: LineCache::default(),
+        }
+    }
+
+    pub(super) fn steer(header: &str) -> Self {
+        Self::Steer {
+            header: header.to_string(),
+            opened: false,
             cache: LineCache::default(),
         }
     }
@@ -1352,6 +1369,7 @@ impl Cell {
     pub(super) fn forget_wrapped_lines(&mut self) {
         if let Cell::User { cache, .. }
         | Cell::Notice { cache, .. }
+        | Cell::Steer { cache, .. }
         | Cell::Error { cache, .. }
         | Cell::Command { cache, .. }
         | Cell::Text { cache, .. }
@@ -1432,6 +1450,10 @@ impl Cell {
             Cell::Notice { kind, text, cache } => {
                 let style = notice_style(*kind, faded, no_color);
                 cache.get(width, || render::plain_lines(text, width, style))
+            }
+            Cell::Steer { header, cache, .. } => {
+                let style = notice_style(NoticeKind::Routing, faded, no_color);
+                cache.get(width, || render::plain_lines(header, width, style))
             }
             Cell::Error { text, cache } => cache.get(width, || {
                 render::plain_lines(text, width, chrome_style(ChromeKind::Error, no_color))

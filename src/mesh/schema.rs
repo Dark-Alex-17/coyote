@@ -217,7 +217,17 @@ pub(crate) const ON_DISK_STRUCTS: &[(&str, &[&str])] = &[
     ),
     ("people.rs", &["PersonEntry", "SessionNames"]),
     ("knocks.rs", &["KnockRecord"]),
-    ("pending.rs", &["PendingRecord", "InboundRecord"]),
+    (
+        "pending.rs",
+        &[
+            "PendingRecord",
+            "InboundRecord",
+            "EscalationClass",
+            "SteerMark",
+            "SteerProposal",
+            "SteerPart",
+        ],
+    ),
     ("message/wire.rs", &["PeerMessage", "Part"]),
     ("identity.rs", &["Predecessor"]),
     ("peers.rs", &["PeerTableFile", "PeerRecord"]),
@@ -247,6 +257,10 @@ pub(crate) const ON_DISK_STRUCTS: &[(&str, &[&str])] = &[
         &["SharesFile", "AllowEntry", "DenyEntry", "OverrideEntry"],
     ),
     ("grants.rs", &["GrantRecord", "GrantedPath"]),
+    ("invites.rs", &["InviteRecord"]),
+    ("connects.rs", &["ConnectRecord"]),
+    ("rnsd_writes.rs", &["RnsdWriteRecord"]),
+    ("steering/review.rs", &["ReviewRecord"]),
     (
         "envoy_sessions.rs",
         &[
@@ -295,6 +309,14 @@ mod tests {
         ("work/fields.rs", "ParamDescriptor"),
         // A fieldless enum, serialized as a bare string.
         ("work/fields.rs", "ParamType"),
+        ("invites.rs", "InviteScope"),
+        // The public node directory and its bundled copy take fields from other writers.
+        ("public_nodes.rs", "Directory"),
+        ("public_nodes.rs", "DirectoryRow"),
+        ("public_nodes.rs", "Snapshot"),
+        ("public_nodes.rs", "SnapshotNode"),
+        ("steering/review.rs", "AnsweredBy"),
+        ("steering/review.rs", "Disposition"),
     ];
 
     /// The name a `struct`/`enum` line declares, with any generics, tuple body or brace
@@ -508,6 +530,26 @@ mod tests {
                 crate::mesh::work::store::WORK_STORE_VERSION,
                 1,
             ),
+            (
+                "INVITE_RECORD_VERSION",
+                crate::mesh::invites::INVITE_RECORD_VERSION,
+                1,
+            ),
+            (
+                "CONNECT_RECORD_VERSION",
+                crate::mesh::connects::CONNECT_RECORD_VERSION,
+                1,
+            ),
+            (
+                "STEER_REVIEW_RECORD_VERSION",
+                crate::mesh::steering::review::STEER_REVIEW_RECORD_VERSION,
+                1,
+            ),
+            (
+                "RNSD_WRITE_RECORD_VERSION",
+                crate::mesh::rnsd_writes::RNSD_WRITE_RECORD_VERSION,
+                1,
+            ),
         ];
         for (name, version, pinned) in versions {
             assert_eq!(
@@ -516,12 +558,13 @@ mod tests {
             );
         }
 
-        const NON_STORE_VERSIONS: [&str; 5] = [
+        const NON_STORE_VERSIONS: [&str; 6] = [
             "PEER_WIRE_VERSION",
             "STATUS_CARD_VERSION",
             "MESH_PROTOCOL_VERSION",
             "PEER_PROTOCOL_VERSION",
             "UNSUPPORTED_VERSION",
+            "CODE_VERSION",
         ];
         let declared_version = |line: &str| {
             let mut words = line
@@ -575,6 +618,7 @@ mod tests {
             "CARD_REFUSALS_STORE",
             "CARD_REFUSALS_VERSION",
         ),
+        ("connects.rs", "CONNECT_STORE", "CONNECT_RECORD_VERSION"),
         (
             "envoy_sessions.rs",
             "ENVOY_SESSION_STORE",
@@ -592,6 +636,7 @@ mod tests {
             "PREDECESSOR_RECORD_VERSION",
         ),
         ("instances.rs", "INSTANCES_STORE", "INSTANCES_VERSION"),
+        ("invites.rs", "INVITE_STORE", "INVITE_RECORD_VERSION"),
         ("knocks.rs", "KNOCK_STORE", "KNOCK_RECORD_VERSION"),
         ("peers.rs", "PEER_TABLE_STORE", "PEER_TABLE_VERSION"),
         ("pending.rs", "INBOUND_STORE", "INBOUND_RECORD_VERSION"),
@@ -606,7 +651,17 @@ mod tests {
             "PROPAGATION_NODE_TABLE_STORE",
             "PROPAGATION_NODE_TABLE_VERSION",
         ),
+        (
+            "rnsd_writes.rs",
+            "RNSD_WRITES_STORE",
+            "RNSD_WRITE_RECORD_VERSION",
+        ),
         ("shares.rs", "SHARES_STORE", "SHARES_FILE_VERSION"),
+        (
+            "steering/review.rs",
+            "STEER_REVIEW_STORE",
+            "STEER_REVIEW_RECORD_VERSION",
+        ),
         ("trust/file.rs", "TRUST_STORE", "TRUST_FILE_VERSION"),
     ];
 

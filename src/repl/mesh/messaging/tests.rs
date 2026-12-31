@@ -40,6 +40,37 @@ fn indented_lines(text: &str) -> Vec<&str> {
         .collect()
 }
 
+/// `<who>` is missing from a send line that is empty, holds only the send's flags, or
+/// whose text opens with a quote; any other first word is the target.
+#[test]
+fn a_send_line_leaves_who_off_only_without_a_leading_word() {
+    for missing in [
+        "",
+        "--yes",
+        "\"hi\"",
+        "--yes \"hi\"",
+        "\"hi\" --yes",
+        "--attach notes.md",
+        "--attach notes.md --force",
+        "--yes --attach notes.md \"hi\"",
+        "--attach notes.md --yes",
+    ] {
+        assert!(send_target_missing(missing), "{missing:?}");
+    }
+    for typed in [
+        "bob \"hi\"",
+        "bob hi",
+        "--yes bob \"hi\"",
+        "abababab \"hi\" --attach notes.md",
+        "--attach notes.md bob \"hi\"",
+        "--force",
+        "--attach",
+        "--bogus \"hi\"",
+    ] {
+        assert!(!send_target_missing(typed), "{typed:?}");
+    }
+}
+
 #[test]
 fn inbox_block_message_renders_header_body_and_thread() {
     assert_eq!(render_inbox(&[], &[], 60, false), "Inbox is empty.");
@@ -839,6 +870,95 @@ fn pending_lists_both_directions_or_says_none() {
     );
 }
 
+/// A question filed as a steer says so, and whether its turn has begun, before its id;
+/// a question that is no steer reads as it always has.
+#[test]
+fn pending_marks_a_steer_and_whether_its_turn_began() {
+    use crate::mesh::pending::{
+        EscalationClass, InboundStore, SteerMark, SteerProposal, SteerStep,
+    };
+    use crate::mesh::steering::SteerHandle;
+    use crate::mesh::test_support::TempDir;
+    let now = pending_now();
+    let tmp = TempDir::new("repl-pending-steer");
+    let store = InboundStore::new(&tmp.path, "instance");
+    let steer_row = |id: &str, turn_begun: bool| {
+        let record = inbound(id, "");
+        let handle =
+            SteerHandle::mint(&record.peer_identity, &record.peer_destination, id).unwrap();
+        let mark = SteerMark::new(
+            handle,
+            SteerProposal {
+                title: None,
+                content: "may I read the plan?".to_string(),
+                fields: None,
+                parts: Vec::new(),
+                files_withheld: 0,
+            },
+        );
+        let record = InboundRecord {
+            class: EscalationClass::Proposal,
+            steer: Some(mark),
+            ..record
+        };
+        store.upsert(record, now).unwrap();
+        if turn_begun {
+            assert!(store.advance_steer(id, SteerStep::ClaimTurn).unwrap());
+        }
+        QuestionRow::inbound(&store.get(id).unwrap().unwrap(), "alice".to_string(), now)
+    };
+    let escalated = [
+        steer_row("p1", false),
+        steer_row("p2", true),
+        escalated_row("p3", ""),
+    ];
+
+    let text = render_pending(PendingList::Escalated, &[], &escalated, &[], now, 80, false).plain();
+
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(
+        lines[1],
+        "  1. alice (12121212) asked 3m ago . expires in 6d . steer . no turn yet . id p1"
+    );
+    assert_eq!(
+        lines[3],
+        "  2. alice (12121212) asked 3m ago . expires in 6d . steer . turn begun . id p2"
+    );
+    assert_eq!(
+        lines[5],
+        "  3. alice (12121212) asked 3m ago . expires in 6d . id p3"
+    );
+}
+
+/// A steer handed to the model on a turn other than its own reads as handed, not as
+/// still waiting for a turn.
+#[test]
+fn pending_marks_a_steer_handed_to_the_model() {
+    use crate::mesh::pending::{InboundStore, SteerStep};
+    use crate::mesh::test_support::TempDir;
+    let now = pending_now();
+    let tmp = TempDir::new("repl-pending-steer-handed");
+    let store = InboundStore::new(&tmp.path, "instance");
+    let record = inbound("p1", "");
+    let filed = InboundRecord::steer_fixture(&record.peer_identity, &record.peer_destination, "p1");
+    let record = InboundRecord {
+        class: filed.class,
+        steer: filed.steer,
+        ..record
+    };
+    store.upsert(record, now).unwrap();
+    assert!(store.advance_steer("p1", SteerStep::Delivered).unwrap());
+    let row = QuestionRow::inbound(&store.get("p1").unwrap().unwrap(), "alice".to_string(), now);
+
+    let text = render_pending(PendingList::Escalated, &[], &[row], &[], now, 80, false).plain();
+
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(
+        lines[1],
+        "  1. alice (12121212) asked 3m ago . expires in 6d . steer . handed to your model . id p1"
+    );
+}
+
 #[test]
 fn the_sent_listing_puts_open_messages_in_a_section_of_their_own() {
     let mut message = correlation("m1", PendingState::Open).record;
@@ -1131,15 +1251,34 @@ fn pending_lists_access_requests_apart_from_questions_and_never_their_paths() {
         &lines[access_title + 1..],
         [
             "  1. carol (12121212) asked 3m ago . expires in 6d . id acc-1",
+            "     \"need the struct\"",
             "     2 paths",
             "`.mesh files help` says what access requests and grants mean.",
             "Asked by your sessions: none",
         ],
         "{text}"
     );
-    for secret in ["secret/plan.md", "src/x.rs", "need the struct"] {
+    for secret in ["secret/plan.md", "src/x.rs"] {
         assert!(!text.contains(secret), "{secret} leaked: {text}");
     }
+
+    let mut no_reason = access_record("acc-2");
+    no_reason.reason = String::new();
+    let row = QuestionRow::access(&no_reason, "carol".to_string(), now);
+    let text = render_pending_lists(&[], &[], &[row], now, 80, false).plain();
+    let lines: Vec<&str> = text.lines().collect();
+    let title = lines
+        .iter()
+        .position(|line| line.starts_with("Access requests (1)"))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert_eq!(
+        &lines[title + 1..title + 3],
+        [
+            "  1. carol (12121212) asked 3m ago . expires in 6d . id acc-2",
+            "     2 paths",
+        ],
+        "{text}"
+    );
 
     let questions_only = render_pending_lists(&[], &[question], &[], now, 80, false).plain();
     assert!(
@@ -1217,6 +1356,7 @@ mod pending_layout_tests {
                 "`.mesh envoy help` says what escalated questions and their states mean.",
                 "Access requests (1)         grant: .mesh files grant <id> [--standing] . refuse: .mesh files refuse <id>",
                 "  1. carol (12121212) asked 3m ago . expires in 6d . id 1046c2c6",
+                "     \"need the struct\"",
                 "     2 paths",
                 "`.mesh files help` says what access requests and grants mean.",
                 "Asked by your sessions (1)  collect: mesh__collect --id <id> (the model) . follow up: .mesh messaging follow-up <id> \"<text>\"",

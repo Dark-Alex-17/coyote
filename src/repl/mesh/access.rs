@@ -1,4 +1,7 @@
 use super::*;
+use crate::mesh::connects::{CONNECT_RECORD_VERSION, ConnectRecord, ConnectStore};
+use crate::mesh::invite::{self, ConnectTrust, InviteCode, OWN_INVITE_CODE};
+use crate::mesh::invites::InviteScope;
 
 use crate::config::AppState;
 use crate::utils::create_abort_signal;
@@ -27,7 +30,147 @@ pub(super) fn knocks(ctx: &RequestContext) -> Result<()> {
         prompter: ctx.prompter.as_ref(),
     };
     say_core_outcome(finished_core(knocks_core(&cx))?);
+    let runtime = live_runtime(&ctx.app)?;
+    let now = SystemTime::now();
+    let records = runtime.pending_knocks(now)?;
+    if records.is_empty() || !can_ask() {
+        return Ok(());
+    }
+    walk_knocks(&cx, &runtime, &records, now)
+}
+
+const KNOCK_TRUST: &str = "Trust this session";
+const KNOCK_DECLINE: &str = "Decline";
+const KNOCK_BLOCK: &str = "Block this session";
+const KNOCK_SKIP: &str = "Skip";
+
+/// Asks once about each session in `records`, newest first. The pick is the consent, so
+/// nothing asks again; Esc ends the walk and Ctrl-C stops the command. A trust or block
+/// runs before the session's requests leave the cache, because trusting a session not in
+/// the peer table takes its cached request as the proof of its user.
+fn walk_knocks(
+    cx: &CoreCx<'_>,
+    runtime: &MeshRuntime,
+    records: &[KnockRecord],
+    now: SystemTime,
+) -> Result<()> {
+    let store = runtime.trust();
+    let namer = runtime.namer();
+    for (knock, count) in knock_sessions(records) {
+        let identity = &knock.identity_hash;
+        let destination = &knock.destination_hash;
+        let who = namer.who(Some(identity), destination);
+        let question = knock_question(&who, knock, count, now);
+        let pick = Pick {
+            group: "access",
+            verb: "requests",
+            question: &question,
+            options: [KNOCK_TRUST, KNOCK_DECLINE, KNOCK_BLOCK, KNOCK_SKIP]
+                .map(str::to_string)
+                .to_vec(),
+            help: Some(knock_help(
+                &who,
+                knock,
+                session_blocked(&store, destination),
+            )),
+        };
+        let Some(choice) = pick_one(cx.prompter, pick)? else {
+            return Ok(());
+        };
+        match choice.as_str() {
+            KNOCK_TRUST => {
+                refuse_own_session(runtime, destination)?;
+                say_core_outcome(finished_core(trust_session_core(
+                    cx,
+                    destination,
+                    Consent::Yes,
+                ))?);
+                warn_unless_removed(runtime.remove_knocks(identity, destination), &who);
+            }
+            KNOCK_BLOCK => {
+                say_core_outcome(finished_core(block_session_core(
+                    cx,
+                    destination,
+                    None,
+                    Consent::Yes,
+                ))?);
+                warn_unless_removed(runtime.remove_knocks(identity, destination), &who);
+            }
+            KNOCK_DECLINE => {
+                runtime.remove_knocks(identity, destination)?;
+                reset_knock_surfacing(cx.app, identity);
+                let requests = if count == 1 {
+                    "the request to be trusted".to_string()
+                } else {
+                    format!("the {count} requests to be trusted")
+                };
+                out_text(&format!(
+                    "Declined {requests} from {who}; it can ask again."
+                ));
+            }
+            _ => {}
+        }
+    }
     Ok(())
+}
+
+/// Each session in `records` with how many requests it left, in first-seen order, so
+/// with `records` newest first each session carries its newest request.
+fn knock_sessions(records: &[KnockRecord]) -> Vec<(&KnockRecord, usize)> {
+    let mut sessions: Vec<(&KnockRecord, usize)> = Vec::new();
+    for record in records {
+        let seen = sessions.iter_mut().find(|(newest, _)| {
+            newest.identity_hash == record.identity_hash
+                && newest.destination_hash == record.destination_hash
+        });
+        match seen {
+            Some((_, count)) => *count += 1,
+            None => sessions.push((record, 1)),
+        }
+    }
+    sessions
+}
+
+/// A nameless session reads `(no name, <age>)`, the words the table's name column uses.
+fn knock_question(who: &Who, knock: &KnockRecord, count: usize, now: SystemTime) -> String {
+    let age = knock
+        .received_at
+        .time()
+        .map(|then| age_text(now, then))
+        .unwrap_or_else(|| "unknown".to_string());
+    let name = shown_name(knock.display_name.as_deref()).unwrap_or_else(|| "no name".to_string());
+    if count == 1 {
+        format!("Request to be trusted from {who} ({name}, {age})")
+    } else {
+        format!("{count} requests to be trusted from {who} ({name}, newest {age})")
+    }
+}
+
+/// The full-screen UI shows the table only once the command returns, so each question
+/// carries the intro and what each answer does. `blocked` is whether the session is
+/// blocked now, which trusting it would lift.
+fn knock_help(who: &Who, knock: &KnockRecord, blocked: bool) -> String {
+    let intro = match peer_line(knock.intro.as_deref(), KNOCK_INTRO_MAX_CHARS) {
+        Some(intro) => format!("Intro: \"{intro}\""),
+        None => "No intro.".to_string(),
+    };
+    [
+        intro,
+        trust_session_disclosure(who, blocked),
+        block_session_disclosure(who, true),
+        "Decline drops the request and lets the session ask again; Skip leaves it listed; Esc stops asking.".to_string(),
+    ]
+    .join("\n")
+}
+
+/// The trust or block stands either way, so a cache that could not be rewritten is a
+/// warning rather than an error.
+fn warn_unless_removed(removed: Result<usize>, who: &Who) {
+    if let Err(err) = removed {
+        err_text(&format!(
+            "The request to be trusted from {who} could not be taken off the list, so it may still be listed: {err:#}."
+        ));
+    }
 }
 
 /// Unlike the other one-peer verbs, a request to be trusted is not gated on you trusting
@@ -38,16 +181,15 @@ pub(super) async fn knock(
     abort_signal: &AbortSignal,
     rest: Option<&str>,
 ) -> Result<()> {
-    let Some(rest) = rest else {
-        MeshOutput.usage("access", "ask");
-        return Ok(());
+    let args = parse_mutation_args(rest.unwrap_or(""), "access", "ask")?;
+    let target = match args.positional.first() {
+        Some(target) => target.clone(),
+        None => match ask_target(ctx)? {
+            Some(hash) => hash,
+            None => return Ok(()),
+        },
     };
-    let args = parse_mutation_args(rest, "access", "ask")?;
-    let Some(target) = args.positional.first() else {
-        MeshOutput.usage("access", "ask");
-        return Ok(());
-    };
-    let destination = destination_hash(ctx, target)?;
+    let destination = destination_hash(ctx, &target)?;
     let intro = args.intro.as_deref().unwrap_or("");
     let cx = CoreCx {
         app: &ctx.app,
@@ -165,6 +307,23 @@ fn finished_core(core: impl Future<Output = Result<CoreOutcome>>) -> Result<Core
         .unwrap_or_else(|| Err(anyhow!("the access core waited where it never should")))
 }
 
+fn ask_target(ctx: &RequestContext) -> Result<Option<String>> {
+    pick_missing(
+        ctx,
+        "access",
+        "ask",
+        "Ask which session to trust you?",
+        |runtime| {
+            session_choices(
+                &runtime.namer(),
+                &session_standings(runtime),
+                askable,
+                SystemTime::now(),
+            )
+        },
+    )
+}
+
 /// Opens the progress line of `.mesh access ask` and of `.mesh files request`.
 pub(crate) const ASKING_LEAD: &str = "Asking ";
 pub(crate) const KNOCK_PROGRESS_TAIL: &str = " to trust you; Ctrl-C cancels...";
@@ -235,14 +394,7 @@ pub(super) async fn trust(
     abort_signal: &AbortSignal,
     rest: Option<&str>,
 ) -> Result<()> {
-    let Some(rest) = rest else {
-        MeshOutput.usage("access", "trust");
-        return Ok(());
-    };
-    let (reach, rest) = split_reach(rest);
-    let args = parse_mutation_args(rest, "access", "trust")?;
-    let Some(arg) = classify_trust(reach, args)? else {
-        MeshOutput.usage("access", "trust");
+    let Some(arg) = access_arg(ctx, &TRUST_PICK, rest, classify_trust)? else {
         return Ok(());
     };
     let store = trust_store(&ctx.app)?;
@@ -295,9 +447,43 @@ pub(super) async fn trust(
     Ok(())
 }
 
+/// Whether the session at `destination` itself is blocked, as opposed to its user.
+pub(super) fn session_blocked(store: &TrustStore, destination: &str) -> bool {
+    store.records().iter().any(|record| {
+        record.tier == Tier::Destination && record.hash == destination && record.denied
+    })
+}
+
+/// What trusting the session does, ending with the lifted block when `blocked`.
+fn trust_session_disclosure(who: &Who, blocked: bool) -> String {
+    let mut disclosure = format!(
+        "This trusts {who}: that session can message you, ask your envoy and fetch the files you share."
+    );
+    if blocked {
+        disclosure.push_str(" This also lifts the block on it.");
+    }
+    disclosure
+}
+
+/// What a session trust that went through reports: the trusted line, then the lifted block
+/// and each record the trust superseded.
+fn trusted_session_lines(store: &TrustStore, namer: &Namer, outcome: &TrustOutcome) -> Vec<String> {
+    let mut lines = vec![trusted_destination_line(store, namer, outcome)];
+    if outcome.deny_lifted {
+        lines.push("The block on this session is lifted.".to_string());
+    }
+    lines.extend(
+        outcome
+            .superseded
+            .iter()
+            .map(|old| superseded_line(old, grants_all(store, &old.bound_identity))),
+    );
+    lines
+}
+
 /// The owner just acted on `identity`, so each of its instances earns one knock line
 /// again. A mesh that is off holds no gate and so nothing to reset.
-fn reset_knock_surfacing(app: &AppState, identity: &str) {
+pub(super) fn reset_knock_surfacing(app: &AppState, identity: &str) {
     if let Some(runtime) = app.mesh.get() {
         runtime.reset_knocks_surfaced(identity);
     }
@@ -305,23 +491,153 @@ fn reset_knock_surfacing(app: &AppState, identity: &str) {
 
 /// The owner just trusted `identity` (or its one session `destination`), so each session
 /// the grant covers is asked for its card once, for the names it advertises.
-fn fetch_cards_after_grant(app: &AppState, identity: &str, destination: Option<&str>) {
+pub(super) fn fetch_cards_after_grant(app: &AppState, identity: &str, destination: Option<&str>) {
     if let Some(runtime) = app.mesh.get() {
         runtime.fetch_cards_after_owner_grant(identity, destination);
     }
 }
 
+const CONNECT_ONLY_SESSION: &str = "Only this session";
+const CONNECT_EVERY_SESSION: &str = "Every session of this user";
+const CONNECT_WAITING: &str = "Send this reply code back to whoever invited you, for them to enter with `.mesh invite accept <reply-code>`. You are waiting for them to accept: until they enter it, their session does not answer yours.";
+const CONNECT_LOST_CODE: &str =
+    "Lost the reply code? Run `.mesh connect` with the same invite code again to see it.";
+
+/// Trusts whoever sent the invite code on the line and prints the reply code that lets
+/// them trust this session back. The inviter is not asked for its card here, since it
+/// does not answer until it has entered the reply code.
+pub(super) async fn connect(
+    ctx: &RequestContext,
+    abort_signal: &AbortSignal,
+    rest: Option<&str>,
+) -> Result<()> {
+    let (code, scope) = parse_connect_args(rest.unwrap_or(""))?;
+    if code.is_empty() {
+        MeshOutput.usage("", "connect");
+        return Ok(());
+    }
+    let invite = InviteCode::decode(&code)?;
+    let runtime = live(ctx)?;
+    let destination = hex_lower(invite.session_address());
+    if runtime.is_own_destination(&destination) {
+        bail!(OWN_INVITE_CODE);
+    }
+    let store = trust_store(&ctx.app)?;
+    if session_blocked(&store, &destination) {
+        let who = session_who(&ctx.app, &store, &destination);
+        bail!(
+            "You blocked this session ({who}). Unblock it with `.mesh access unblock session {}` first if you want to connect.",
+            short(&destination)
+        );
+    }
+    if runtime.peer_row(&destination).is_none()
+        && heard_or_asked(&runtime, &destination, TRUST_REFUSAL_TAIL, abort_signal)
+            .await?
+            .is_none()
+    {
+        return Ok(());
+    }
+    let scope = match scope {
+        Some(scope) => scope,
+        None => match pick_connect_scope(ctx)? {
+            Some(scope) => scope,
+            None => return Ok(()),
+        },
+    };
+    let own_session: [u8; 16] = decode_hex(&runtime.current_destination_hash())
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or_else(|| anyhow!("This session's address could not be read."))?;
+    let now = SystemTime::now();
+    let outcome = invite::connect(&store, &*ctx.app.mesh, &own_session, &invite, scope, now)?;
+    let identity = match &outcome.trusted {
+        ConnectTrust::Session(trusted) => canonical_hash(&trusted.identity_hash),
+        ConnectTrust::User { identity_hash, .. } => Some(identity_hash.clone()),
+    };
+    let recorded = ConnectStore::new(runtime.cache_dir()).record(ConnectRecord {
+        version: CONNECT_RECORD_VERSION,
+        destination: destination.clone(),
+        identity,
+        scope,
+        created: Rfc3339::at(now),
+    });
+    let namer = trust_namer(&ctx.app, &store);
+    let mut lines = match &outcome.trusted {
+        ConnectTrust::Session(trusted) => {
+            reset_knock_surfacing(&ctx.app, &trusted.identity_hash);
+            trusted_session_lines(&store, &namer, trusted)
+        }
+        ConnectTrust::User {
+            identity_hash,
+            change,
+        } => {
+            reset_knock_surfacing(&ctx.app, identity_hash);
+            let UserWords { user, theirs, .. } = UserWords::of(&namer, identity_hash);
+            vec![format!(
+                "Trusted {user}, every session of {theirs}, now and later - {}.",
+                change_text(*change)
+            )]
+        }
+    };
+    lines.push(format!("Your reply code: {}", outcome.reply));
+    lines.push(CONNECT_WAITING.to_string());
+    lines.push(CONNECT_LOST_CODE.to_string());
+    out_text(&lines.join("\n"));
+    // The trust is already given, so a list that could not be written only costs the
+    // waiting mark in `.mesh people list`.
+    if let Err(err) = recorded {
+        err_text(&format!(
+            "Your reply code could not be noted as waiting for them to accept, so `.mesh people list` will not show it: {err:#}."
+        ));
+    }
+    Ok(())
+}
+
+/// The code and the scope flag of a `.mesh connect` line. A code may be typed with spaces
+/// between its groups, so every word that is not a flag belongs to it.
+fn parse_connect_args(rest: &str) -> Result<(String, Option<InviteScope>)> {
+    let mut scope = None;
+    let mut code = Vec::new();
+    for token in rest.split_whitespace() {
+        let flagged = match token {
+            "--session" => InviteScope::Session,
+            "--user" => InviteScope::User,
+            _ if token.starts_with("--") => return Err(unexpected(token, "", "connect")),
+            _ => {
+                code.push(token);
+                continue;
+            }
+        };
+        if scope.replace(flagged).is_some() {
+            return Err(unexpected(token, "", "connect"));
+        }
+    }
+    Ok((code.join(" "), scope))
+}
+
+/// `None` when the question was dismissed, or there was no terminal to ask on and the
+/// usage was printed instead.
+fn pick_connect_scope(ctx: &RequestContext) -> Result<Option<InviteScope>> {
+    let pick = Pick {
+        group: "",
+        verb: "connect",
+        question: "Trust only the session that invited you, or every session of its user?",
+        options: [CONNECT_ONLY_SESSION, CONNECT_EVERY_SESSION]
+            .map(str::to_string)
+            .to_vec(),
+        help: Some("Put --session or --user on the line to skip this question.".to_string()),
+    };
+    Ok(
+        pick_one(ctx.prompter.as_ref(), pick)?.map(|choice| match choice.as_str() {
+            CONNECT_EVERY_SESSION => InviteScope::User,
+            _ => InviteScope::Session,
+        }),
+    )
+}
+
 /// The preview and the write are two store calls, so a change between them shows in the
 /// final line.
 pub(super) fn untrust(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
-    let Some(rest) = rest else {
-        MeshOutput.usage("access", "revoke");
-        return Ok(());
-    };
-    let (reach, rest) = split_reach(rest);
-    let args = parse_mutation_args(rest, "access", "revoke")?;
-    let Some(arg) = classify_untrust(reach, args)? else {
-        MeshOutput.usage("access", "revoke");
+    let Some(arg) = access_arg(ctx, &REVOKE_PICK, rest, classify_untrust)? else {
         return Ok(());
     };
     let store = trust_store(&ctx.app)?;
@@ -420,9 +736,25 @@ fn untrusted_tail(destination: &str, deny_stays: bool) -> String {
 pub(crate) const UNTRUSTED_REQUEST_LISTED: &str =
     "A request from it to be trusted is listed by .mesh access requests again.";
 
+/// Ends any wait on a reply code to the session or user `hash`, in the list under the
+/// running node's cache dir. The untrust or block stands either way, so a list that
+/// could not be rewritten comes back as a warning.
+fn forget_pending_connect(app: &AppState, hash: &str) -> Option<NoticeText> {
+    let runtime = app.mesh.get()?;
+    ConnectStore::new(runtime.cache_dir())
+        .forget(hash)
+        .err()
+        .map(|err| {
+            format!(
+                "The wait for them to accept your reply code could not be cleared, so `.mesh people list` may still show it: {err:#}."
+            )
+            .into()
+        })
+}
+
 /// The namer for the trust verbs: the running node's, else one read from `store` alone
 /// when the node is off, which knows no session of yours.
-fn trust_namer(app: &AppState, store: &TrustStore) -> Namer {
+pub(super) fn trust_namer(app: &AppState, store: &TrustStore) -> Namer {
     match app.mesh.get() {
         Some(runtime) => runtime.namer(),
         None => Namer::new(store.people(&[]), None, HashMap::new()),
@@ -492,17 +824,45 @@ fn unreadable_memory_stores(stores: usize) -> Option<String> {
     }
 }
 
+/// The steering records a revoke, block or forget of a user takes, as the item of a list
+/// (`their steering grant and 2 session-address exclusions`), and whether it names more
+/// than one; `None` when the user holds none.
+fn steering_records(their: &str, dropped: &DroppedDelegations) -> Option<(String, bool)> {
+    let exclusions = plural(
+        dropped.exclusions,
+        "session-address exclusion",
+        "session-address exclusions",
+    );
+    match (dropped.steering_grant, dropped.exclusions) {
+        (false, 0) => None,
+        (true, 0) => Some((format!("{their} steering grant"), false)),
+        (false, n) => Some((format!("{their} {exclusions}"), n > 1)),
+        (true, _) => Some((format!("{their} steering grant and {exclusions}"), true)),
+    }
+}
+
+/// The sentence a revoke or block line adds, space first, when the user's steering
+/// records go with it: `go too` before it runs, `are gone too` once `done`. Empty when
+/// the user holds none.
+fn steering_records_line(their: &str, dropped: &DroppedDelegations, done: bool) -> String {
+    let Some((mut records, many)) = steering_records(their, dropped) else {
+        return String::new();
+    };
+    records[..1].make_ascii_uppercase();
+    let verb = match (done, many) {
+        (false, false) => "goes too",
+        (false, true) => "go too",
+        (true, false) => "is gone too",
+        (true, true) => "are gone too",
+    };
+    format!(" {records} {verb}.")
+}
+
 /// Like `access revoke user`, a dry run until the printed token comes back, with the
 /// `forget-<short>` token.
 pub(super) fn forget(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
-    let Some(rest) = rest else {
-        MeshOutput.usage("access", "forget");
-        return Ok(());
-    };
-    let (reach, rest) = split_reach(rest);
-    let args = parse_mutation_args(rest, "access", "forget")?;
-    let Some(ForgetArg { target, confirm }) = classify_forget(reach, args)? else {
-        MeshOutput.usage("access", "forget");
+    let Some(ForgetArg { target, confirm }) = access_arg(ctx, &FORGET_PICK, rest, classify_forget)?
+    else {
         return Ok(());
     };
     let store = trust_store(&ctx.app)?;
@@ -543,14 +903,8 @@ pub(crate) const FORGOT_LEAD: &str = "Forgot ";
 pub(crate) const FORGOT_TAIL: &str = ": trust, blocks, requests to be trusted, names, remembered attachments and envoy memory erased; they are a stranger again.";
 
 pub(super) fn block(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
-    let Some(rest) = rest else {
-        MeshOutput.usage("access", "block");
-        return Ok(());
-    };
-    let (reach, rest) = split_reach(rest);
-    let args = parse_mutation_args(rest, "access", "block")?;
-    let Some(arg) = classify_block(reach, args, "block")? else {
-        MeshOutput.usage("access", "block");
+    let classify = |reach, args| classify_block(reach, args, "block");
+    let Some(arg) = access_arg(ctx, &BLOCK_PICK, rest, classify)? else {
         return Ok(());
     };
     let store = trust_store(&ctx.app)?;
@@ -625,15 +979,20 @@ pub(super) fn block(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn unblock(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
-    let Some(rest) = rest else {
-        MeshOutput.usage("access", "unblock");
-        return Ok(());
+fn block_session_disclosure(who: &Who, user_known: bool) -> String {
+    let user_clause = if user_known {
+        format!("; {} is otherwise unchanged", who.user)
+    } else {
+        String::new()
     };
-    let (reach, rest) = split_reach(rest);
-    let args = parse_mutation_args(rest, "access", "unblock")?;
-    let Some(arg) = classify_block(reach, args, "unblock")? else {
-        MeshOutput.usage("access", "unblock");
+    format!(
+        "This blocks {who}: it is refused and its requests to be trusted are ignored, and any trust you gave it goes{user_clause}."
+    )
+}
+
+pub(super) fn unblock(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
+    let classify = |reach, args| classify_block(reach, args, "unblock");
+    let Some(arg) = access_arg(ctx, &UNBLOCK_PICK, rest, classify)? else {
         return Ok(());
     };
     let store = trust_store(&ctx.app)?;
@@ -714,7 +1073,7 @@ fn unblocked_standing(namer: &Namer, destination: &str, served_by: &ServedBy) ->
 
 /// The store behind every trust mutation, refused with the store's own teaching text while
 /// the mesh is off; the store checks again through `LiveMesh` on the call itself.
-fn trust_store(app: &AppState) -> Result<Arc<TrustStore>> {
+pub(super) fn trust_store(app: &AppState) -> Result<Arc<TrustStore>> {
     app.mesh
         .get()
         .map(|runtime| runtime.trust())
@@ -778,6 +1137,15 @@ enum Reach {
     Session,
 }
 
+impl Reach {
+    fn word(self) -> &'static str {
+        match self {
+            Reach::User => "user",
+            Reach::Session => "session",
+        }
+    }
+}
+
 /// The leading `user` or `session` word of an access verb's arguments, and the rest.
 fn split_reach(rest: &str) -> (Option<Reach>, &str) {
     match split_verb(Some(rest)) {
@@ -797,6 +1165,450 @@ fn reach_needed(verb: &str, target: &str) -> anyhow::Error {
     anyhow!(
         "Say whom this acts on: `.mesh access {verb} user {target}` covers every session of that user, now and later; `.mesh access {verb} session {target}` that one session."
     )
+}
+
+const PICK_ONE_SESSION: &str = "One session";
+const PICK_EVERY_SESSION: &str = "A user and every session of theirs";
+
+/// How a `.mesh access` verb typed without its target asks for one: `only` is the one
+/// reach the verb takes, and the two filters pick the sessions and the users it offers.
+struct TargetPick {
+    verb: &'static str,
+    title: &'static str,
+    only: Option<Reach>,
+    sessions: fn(&SessionStanding) -> bool,
+    users: fn(&UserStanding) -> bool,
+}
+
+const TRUST_PICK: TargetPick = TargetPick {
+    verb: "trust",
+    title: "Trust",
+    only: None,
+    sessions: |session| session.last_seen.is_some() && !session.trusted,
+    users: |user| !user.trusted_all,
+};
+
+const REVOKE_PICK: TargetPick = TargetPick {
+    verb: "revoke",
+    title: "Revoke",
+    only: None,
+    sessions: |session| session.own_grant,
+    users: |user| user.trusted_all,
+};
+
+const BLOCK_PICK: TargetPick = TargetPick {
+    verb: "block",
+    title: "Block",
+    only: None,
+    sessions: |session| session.last_seen.is_some() && !session.blocked,
+    users: |user| !user.blocked,
+};
+
+const UNBLOCK_PICK: TargetPick = TargetPick {
+    verb: "unblock",
+    title: "Unblock",
+    only: None,
+    sessions: |session| session.blocked,
+    users: |user| user.blocked,
+};
+
+const FORGET_PICK: TargetPick = TargetPick {
+    verb: "forget",
+    title: "Forget",
+    only: Some(Reach::User),
+    sessions: |_| false,
+    users: |_| true,
+};
+
+/// The sessions `.mesh access ask` offers: seen, and neither they nor their user blocked,
+/// which the request would be refused for.
+fn askable(session: &SessionStanding) -> bool {
+    session.last_seen.is_some() && !session.blocked && !session.user_blocked
+}
+
+/// The sessions `.mesh messaging send`, `.mesh files request` and `.mesh files fetch`
+/// offer: seen, trusted, and neither they nor their user blocked, the ones the contact
+/// gate lets those verbs reach.
+pub(super) fn contactable(session: &SessionStanding) -> bool {
+    session.last_seen.is_some() && session.trusted && !session.blocked && !session.user_blocked
+}
+
+/// The argument `rest` gives a `.mesh access` verb. With the target left off and a
+/// terminal to ask on, the human picks the reach unless the line or the verb fixes it,
+/// then the target, and the line is read again as `<reach> <hash>` ahead of the flags it
+/// carried, so a trailing flag never takes the hash as its value. `None` once the usage
+/// is printed or a picker is dismissed.
+fn access_arg<T>(
+    ctx: &RequestContext,
+    pick: &TargetPick,
+    rest: Option<&str>,
+    classify: impl Fn(Option<Reach>, MutationArgs) -> Result<Option<T>>,
+) -> Result<Option<T>> {
+    let parse = |rest: &str| -> Result<Option<T>> {
+        let (reach, tail) = split_reach(rest);
+        classify(reach, parse_mutation_args(tail, "access", pick.verb)?)
+    };
+    let rest = rest.unwrap_or("");
+    if let Some(arg) = parse(rest)? {
+        return Ok(Some(arg));
+    }
+    if !can_ask() {
+        MeshOutput.usage("access", pick.verb);
+        return Ok(None);
+    }
+    let Some(runtime) = ctx.app.mesh.get() else {
+        MeshOutput.usage("access", pick.verb);
+        return Ok(None);
+    };
+    let session_memo = std::cell::OnceCell::new();
+    let user_memo = std::cell::OnceCell::new();
+    let choices_for = |reach| match reach {
+        Reach::Session => session_memo
+            .get_or_init(|| {
+                session_choices(
+                    &runtime.namer(),
+                    &session_standings(&runtime),
+                    pick.sessions,
+                    SystemTime::now(),
+                )
+            })
+            .clone(),
+        Reach::User => user_memo
+            .get_or_init(|| user_choices(&runtime.namer(), &user_standings(&runtime), pick.users))
+            .clone(),
+    };
+    let (typed, tail) = split_reach(rest);
+    let reach = match (typed, pick.only) {
+        (Some(typed), Some(only)) if typed != only => {
+            MeshOutput.usage("access", pick.verb);
+            return Ok(None);
+        }
+        (Some(reach), _) | (None, Some(reach)) => reach,
+        (None, None)
+            if choices_for(Reach::Session).is_empty() && choices_for(Reach::User).is_empty() =>
+        {
+            MeshOutput.usage("access", pick.verb);
+            return Ok(None);
+        }
+        (None, None) => match pick_reach(ctx, pick)? {
+            Some(reach) => reach,
+            None => return Ok(None),
+        },
+    };
+    let question = format!("{} which {}?", pick.title, reach.word());
+    let Some(hash) = pick_target(ctx, "access", pick.verb, &question, choices_for(reach))? else {
+        return Ok(None);
+    };
+    parse(&format!("{} {hash} {tail}", reach.word()))
+}
+
+fn pick_reach(ctx: &RequestContext, pick: &TargetPick) -> Result<Option<Reach>> {
+    let question = format!("{} whom?", pick.title);
+    let choice = pick_one(
+        ctx.prompter.as_ref(),
+        Pick {
+            group: "access",
+            verb: pick.verb,
+            question: &question,
+            options: [PICK_ONE_SESSION, PICK_EVERY_SESSION]
+                .map(str::to_string)
+                .to_vec(),
+            help: None,
+        },
+    )?;
+    Ok(choice.map(|choice| {
+        if choice == PICK_EVERY_SESSION {
+            Reach::User
+        } else {
+            Reach::Session
+        }
+    }))
+}
+
+/// Asks which of `choices`, each a label and the full hash it stands for, a verb typed
+/// without its target acts on, and returns the hash. With nothing to offer the usage is
+/// printed instead; Esc is `None` as well.
+pub(super) fn pick_target(
+    ctx: &RequestContext,
+    group: &str,
+    verb: &str,
+    question: &str,
+    choices: Vec<(String, String)>,
+) -> Result<Option<String>> {
+    if choices.is_empty() {
+        MeshOutput.usage(group, verb);
+        return Ok(None);
+    }
+    let pick = Pick {
+        group,
+        verb,
+        question,
+        options: choices.iter().map(|(label, _)| label.clone()).collect(),
+        help: None,
+    };
+    let Some(label) = pick_one(ctx.prompter.as_ref(), pick)? else {
+        return Ok(None);
+    };
+    Ok(choices
+        .into_iter()
+        .find(|(offered, _)| *offered == label)
+        .map(|(_, hash)| hash))
+}
+
+/// [`pick_target`] over the choices `choices` builds from the running node. With no
+/// terminal to ask on or the mesh off the usage is printed and nothing is asked.
+pub(super) fn pick_missing(
+    ctx: &RequestContext,
+    group: &str,
+    verb: &str,
+    question: &str,
+    choices: impl FnOnce(&MeshRuntime) -> Vec<(String, String)>,
+) -> Result<Option<String>> {
+    if !can_ask() {
+        MeshOutput.usage(group, verb);
+        return Ok(None);
+    }
+    let Some(runtime) = ctx.app.mesh.get() else {
+        MeshOutput.usage(group, verb);
+        return Ok(None);
+    };
+    pick_target(ctx, group, verb, question, choices(&runtime))
+}
+
+/// The [`contactable`] sessions as [`session_choices`] offers them.
+pub(super) fn contactable_choices(runtime: &MeshRuntime) -> Vec<(String, String)> {
+    session_choices(
+        &runtime.namer(),
+        &session_standings(runtime),
+        contactable,
+        SystemTime::now(),
+    )
+}
+
+/// What the human types for an argument still missing once the target is picked, trimmed;
+/// `None` on Esc or an empty answer, which ends the verb quietly.
+pub(super) fn typed_answer(
+    ctx: &RequestContext,
+    group: &str,
+    verb: &str,
+    question: &str,
+) -> Result<Option<String>> {
+    let typed = type_one(
+        ctx.prompter.as_ref(),
+        Typed {
+            group,
+            verb,
+            question,
+            help: None,
+        },
+    )?;
+    Ok(typed
+        .map(|typed| typed.trim().to_string())
+        .filter(|typed| !typed.is_empty()))
+}
+
+/// A session a picker may offer, with what the trust list holds of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SessionStanding {
+    pub(super) identity: Option<String>,
+    pub(super) destination: String,
+    /// When its peer row was last seen; `None` for a session only the trust list holds.
+    pub(super) last_seen: Option<SystemTime>,
+    /// Whether it may reach you, by its own grant or by its user's.
+    pub(super) trusted: bool,
+    /// Whether its own grant stands, the one `.mesh access revoke session` takes back.
+    pub(super) own_grant: bool,
+    pub(super) blocked: bool,
+    pub(super) user_blocked: bool,
+}
+
+/// A user a picker may offer, with what the trust list holds of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct UserStanding {
+    pub(super) identity: String,
+    pub(super) trusted_all: bool,
+    pub(super) blocked: bool,
+}
+
+/// Every session seen, then every one only the trust list holds.
+pub(super) fn session_standings(runtime: &MeshRuntime) -> Vec<SessionStanding> {
+    let store = runtime.trust();
+    let records: Vec<TrustRecord> = store
+        .records()
+        .into_iter()
+        .filter(|record| record.tier == Tier::Destination)
+        .collect();
+    let mut sessions: Vec<(Option<String>, String, Option<SystemTime>)> = runtime
+        .listed_peers()
+        .into_iter()
+        .map(|peer| {
+            (
+                Some(peer.identity_hash),
+                peer.destination_hash,
+                Some(peer.last_seen),
+            )
+        })
+        .collect();
+    for record in &records {
+        if !sessions
+            .iter()
+            .any(|(_, destination, _)| same_hash(destination, &record.hash))
+        {
+            sessions.push((record.identity.clone(), record.hash.clone(), None));
+        }
+    }
+    sessions
+        .into_iter()
+        .map(|(identity, destination, last_seen)| {
+            let user = identity.as_deref().unwrap_or_default();
+            let record = records
+                .iter()
+                .find(|record| same_hash(&record.hash, &destination));
+            SessionStanding {
+                trusted: store.authorize(user, &destination).decision == Decision::Allow,
+                own_grant: record.is_some_and(|record| !record.denied),
+                blocked: record.is_some_and(|record| record.denied),
+                user_blocked: store.is_blocked_identity(user),
+                identity,
+                destination,
+                last_seen,
+            }
+        })
+        .collect()
+}
+
+/// Every user known: by a session whose user is proven, a record of their own, or a block.
+pub(super) fn user_standings(runtime: &MeshRuntime) -> Vec<UserStanding> {
+    let store = runtime.trust();
+    let mut identities: Vec<String> = runtime
+        .known_sessions()
+        .into_iter()
+        .map(|(identity, _)| identity)
+        .collect();
+    identities.extend(
+        store
+            .records()
+            .into_iter()
+            .filter(|record| record.tier == Tier::Identity)
+            .map(|record| record.hash),
+    );
+    identities.extend(store.blocked().into_iter().map(|record| record.hash));
+    identities.sort_unstable();
+    identities.dedup();
+    standings_of(runtime, identities)
+}
+
+/// What the trust list holds of each of `identities`.
+pub(super) fn standings_of(runtime: &MeshRuntime, identities: Vec<String>) -> Vec<UserStanding> {
+    let store = runtime.trust();
+    identities
+        .into_iter()
+        .map(|identity| UserStanding {
+            trusted_all: grants_all(&store, &identity),
+            blocked: store.is_blocked_identity(&identity),
+            identity,
+        })
+        .collect()
+}
+
+/// The sessions of `sessions` that `offered` keeps, newest first, each labelled
+/// `<user> / <session> (<short session address>)` with when it was seen, the address left
+/// off when the session part already is it. Yours never.
+pub(super) fn session_choices(
+    namer: &Namer,
+    sessions: &[SessionStanding],
+    offered: impl Fn(&SessionStanding) -> bool,
+    now: SystemTime,
+) -> Vec<(String, String)> {
+    let mut kept: Vec<&SessionStanding> = sessions
+        .iter()
+        .filter(|session| {
+            let yours = session
+                .identity
+                .as_deref()
+                .is_some_and(|identity| namer.is_you(identity))
+                || namer.own_session(&session.destination).is_some();
+            offered(session) && !yours
+        })
+        .collect();
+    kept.sort_by_key(|session| std::cmp::Reverse(session.last_seen));
+    distinct_labels(
+        kept.into_iter()
+            .map(|session| {
+                let seen = session.last_seen.map_or_else(
+                    || "not seen this run".to_string(),
+                    |then| format!("seen {}", age_text(now, then)),
+                );
+                let who = namer.who(session.identity.as_deref(), &session.destination);
+                let address = short(&session.destination);
+                let label = if who.session.eq_ignore_ascii_case(address) {
+                    format!("{who}, {seen}")
+                } else {
+                    format!("{who} ({address}), {seen}")
+                };
+                (label, session.destination.clone())
+            })
+            .collect(),
+    )
+}
+
+/// The users of `users` that `offered` keeps, labelled `<user> (<short user ID>)` and in
+/// label order. You never.
+pub(super) fn user_choices(
+    namer: &Namer,
+    users: &[UserStanding],
+    offered: impl Fn(&UserStanding) -> bool,
+) -> Vec<(String, String)> {
+    let mut choices: Vec<(String, String)> = users
+        .iter()
+        .filter(|user| offered(user) && !namer.is_you(&user.identity))
+        .map(|user| {
+            let label = format!(
+                "{} ({})",
+                namer.user(Some(&user.identity)),
+                short(&user.identity)
+            );
+            (label, user.identity.clone())
+        })
+        .collect();
+    choices.sort();
+    distinct_labels(choices)
+}
+
+/// What `.mesh people info` offers: the sessions seen, newest first, then the users known.
+pub(super) fn info_choices(
+    namer: &Namer,
+    sessions: &[SessionStanding],
+    users: &[UserStanding],
+    now: SystemTime,
+) -> Vec<(String, String)> {
+    let mut choices = session_choices(namer, sessions, |session| session.last_seen.is_some(), now);
+    choices.extend(user_choices(namer, users, |_| true));
+    choices
+}
+
+/// The picked label is the only way back to its hash, so a label two choices share gets
+/// each one's full hash added.
+fn distinct_labels(choices: Vec<(String, String)>) -> Vec<(String, String)> {
+    let shared = |label: &str| {
+        choices
+            .iter()
+            .filter(|(other, _)| other.as_str() == label)
+            .count()
+            > 1
+    };
+    let marked: Vec<bool> = choices.iter().map(|(label, _)| shared(label)).collect();
+    choices
+        .into_iter()
+        .zip(marked)
+        .map(|((label, hash), shared)| {
+            if shared {
+                (format!("{label} {hash}"), hash)
+            } else {
+                (label, hash)
+            }
+        })
+        .collect()
 }
 
 /// The address of a user and, when it named one of their sessions instead, that
@@ -833,7 +1645,7 @@ pub(super) fn user_target(ctx: &RequestContext, token: &str) -> Result<(String, 
 /// The proven identity of the session at `destination`, the only kind a user-wide verb
 /// may act on: a peer row the destination re-derives from, the trust record it is bound
 /// to, or one of the sessions `<user>/<session>` picks from.
-fn proven_identity_of_session(app: &AppState, destination: &str) -> Option<String> {
+pub(super) fn proven_identity_of_session(app: &AppState, destination: &str) -> Option<String> {
     let runtime = app.mesh.get()?;
     if let Some(identity) = runtime.identity_at(destination) {
         return Some(identity);
@@ -866,7 +1678,7 @@ fn named_identity_of_session(app: &AppState, destination: &str) -> Option<String
 }
 
 /// What a confirmation says first when a user was named by one of their sessions.
-fn via_session_clause(namer: &Namer, identity: &str, via: Option<&str>) -> String {
+pub(super) fn via_session_clause(namer: &Namer, identity: &str, via: Option<&str>) -> String {
     match via {
         Some(destination) => format!(
             "{} is a session of {user}, so this acts on {user} and every session of theirs. ",
@@ -916,7 +1728,7 @@ impl UserWords {
 
 /// `<user> / <session>` for the session at `destination`, its user read as
 /// `named_identity_of_session` reads it.
-fn session_who(app: &AppState, store: &TrustStore, destination: &str) -> Who {
+pub(super) fn session_who(app: &AppState, store: &TrustStore, destination: &str) -> Who {
     trust_namer(app, store).who(
         named_identity_of_session(app, destination).as_deref(),
         destination,
@@ -977,11 +1789,7 @@ fn classify_untrust(reach: Option<Reach>, args: MutationArgs) -> Result<Option<U
             return Err(unexpected(target, "access", "revoke"));
         }
         if let Some(reach) = reach {
-            let word = match reach {
-                Reach::User => "user",
-                Reach::Session => "session",
-            };
-            return Err(unexpected(word, "access", "revoke"));
+            return Err(unexpected(reach.word(), "access", "revoke"));
         }
         if args.dry_run && args.confirm.is_some() {
             return Err(unexpected("--dry-run", "access", "revoke"));
@@ -1135,8 +1943,9 @@ fn superseded_line(old: &BindingConflict, identity_grants_all: bool) -> String {
     )
 }
 
-/// The cached requests to be trusted, each row naming the session `<user> / <session>`
-/// with the hashes last, then one line per user whose requests the rate limit dropped
+/// The cached requests to be trusted, one row per session as the walk asks about them,
+/// showing its newest request and naming the session `<user> / <session>` with the
+/// hashes last, then one line per user whose requests the rate limit dropped
 /// within the last refill interval; a user whose every request was dropped is listed
 /// under the empty-list sentence rather than hidden by it. The gate remembers at most
 /// `KNOCK_DROPS_REMEMBERED` drops per user, so a count at that cap reads `N+`. Each
@@ -1156,8 +1965,9 @@ pub(super) fn render_knocks(
             "No requests to be trusted. A session that asks you to trust it appears here.",
         ));
     } else {
+        let sessions = knock_sessions(records);
         let mut table = mesh_table(&KNOCKS_TABLE_HEADER);
-        for knock in records {
+        for (knock, _) in &sessions {
             let age = knock
                 .received_at
                 .time()
@@ -1178,7 +1988,7 @@ pub(super) fn render_knocks(
         lines.push(NoticeText::default().peer(table.to_string()));
         lines.push(NoticeText::from(format!(
             "{}. Names and intros are those sessions' own text; .mesh access trust session <who> trusts one.",
-            plural(records.len(), "request", "requests")
+            plural(sessions.len(), "request", "requests")
         )));
     }
     for drop in dropped {

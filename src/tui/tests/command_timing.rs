@@ -36,6 +36,11 @@ const DISPATCHER_ONLY: &[&str] = &[
     ".mesh envoy brief auto",
     ".mesh envoy brief manual",
     ".mesh envoy brief off",
+    ".mesh steering exclude",
+    ".mesh steering include",
+    ".mesh steering on",
+    ".mesh steering off",
+    ".mesh steering autonomous",
     ".mesh config rotate-identity",
 ];
 
@@ -242,6 +247,9 @@ fn mesh_verbs_run_now_unless_they_switch_the_node_the_brief_mode_or_the_identity
         ".mesh status \"ship the release\"",
         ".mesh status clear",
         ".mesh session name ab12cd34 \"laptop\"",
+        ".mesh connect ab12-cd34",
+        ".mesh connect ab12-cd34 --user",
+        ".mesh doctor",
         ".mesh people",
         ".mesh people list",
         ".mesh people info ab12cd34",
@@ -254,6 +262,11 @@ fn mesh_verbs_run_now_unless_they_switch_the_node_the_brief_mode_or_the_identity
         ".mesh access forget ab12cd34",
         ".mesh access requests",
         ".mesh access ask ab12cd34",
+        ".mesh invite",
+        ".mesh invite create --uses 2",
+        ".mesh invite list",
+        ".mesh invite cancel ab12-cd34",
+        ".mesh invite accept ab12-cd34",
         ".mesh messaging send ab12cd34 \"hi\"",
         ".mesh messaging broadcast \"hi\"",
         ".mesh messaging inbox",
@@ -289,10 +302,15 @@ fn mesh_verbs_run_now_unless_they_switch_the_node_the_brief_mode_or_the_identity
         ".mesh task list",
         ".mesh config",
         ".mesh config show",
+        ".mesh network",
+        ".mesh network find --keep --yes",
+        ".mesh network list",
+        ".mesh network remove Hub --yes",
     ] {
         assert_eq!(timing(line), Some(Timing::Now), "{line}");
     }
     for (line, reason) in [
+        (".mesh setup", "asks questions while it runs"),
         (".mesh on", "changes the tools the model is offered"),
         (".mesh on --fresh", "changes the tools the model is offered"),
         (
@@ -322,8 +340,10 @@ fn mesh_verbs_run_now_unless_they_switch_the_node_the_brief_mode_or_the_identity
 
 /// The `.mesh` commands that run beside a turn, by (group, verb).
 const MESH_NOW: &[(&str, &str)] = &[
+    ("", "connect"),
     ("", "status"),
     ("", "session"),
+    ("", "doctor"),
     ("", "help"),
     ("people", "list"),
     ("people", "name"),
@@ -336,6 +356,17 @@ const MESH_NOW: &[(&str, &str)] = &[
     ("access", "forget"),
     ("access", "requests"),
     ("access", "ask"),
+    ("invite", "create"),
+    ("invite", "list"),
+    ("invite", "cancel"),
+    ("invite", "accept"),
+    ("network", "find"),
+    ("network", "list"),
+    ("network", "remove"),
+    ("steering", "grant"),
+    ("steering", "revoke"),
+    ("steering", "list"),
+    ("steering", "log"),
     ("messaging", "send"),
     ("messaging", "broadcast"),
     ("messaging", "inbox"),
@@ -369,7 +400,17 @@ const MESH_NOW: &[(&str, &str)] = &[
 ];
 
 /// The `.mesh` commands that wait for the turn, by (group, verb).
-const MESH_QUEUED: &[(&str, &str)] = &[("", "on"), ("", "off"), ("config", "rotate-identity")];
+const MESH_QUEUED: &[(&str, &str)] = &[
+    ("", "setup"),
+    ("", "on"),
+    ("", "off"),
+    ("steering", "exclude"),
+    ("steering", "include"),
+    ("steering", "on"),
+    ("steering", "off"),
+    ("steering", "autonomous"),
+    ("config", "rotate-identity"),
+];
 
 /// Every `.mesh` command is classified here on purpose, so one added to the
 /// mesh dispatch fails until someone decides whether it may run beside a turn.

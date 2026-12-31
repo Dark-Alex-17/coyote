@@ -3,8 +3,14 @@ mod access;
 #[cfg(all(test, unix))]
 mod broadcast;
 #[cfg(all(test, unix))]
+mod connects;
+#[cfg(all(test, unix))]
 mod fetch;
+#[cfg(all(test, unix))]
+mod invite;
 #[cfg(all(test, unix))]
 mod message;
 #[cfg(all(test, unix))]
 mod status;
+#[cfg(all(test, unix))]
+mod steering;

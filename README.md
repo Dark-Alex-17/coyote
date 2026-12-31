@@ -66,7 +66,7 @@ Coming from [AIChat](https://github.com/sigoden/aichat)? Follow the [migration g
 * [Agents](https://github.com/Dark-Alex-17/coyote/wiki/Agents): Leverage AI agents to perform complex tasks and workflows, including sub-agent spawning, teammate messaging, and user interaction tools.
     * [Graph Agents](https://github.com/Dark-Alex-17/coyote/wiki/Graph-Agents): Define an agent as a declarative, YAML-driven workflow. A directed graph of typed nodes (LLM calls, scripts, approvals, user input, RAG retrieval, sub-agent spawns).
 * [Background Jobs](https://github.com/Dark-Alex-17/coyote/wiki/Background-Jobs): Run long tool calls (builds, test suites, slow MCP calls) in the background with the `job__*` tools while the model keeps working, and completion arrives as a push notification.
-* [Hooks](https://github.com/Dark-Alex-17/coyote/wiki/Hooks): Run your own fire-and-forget commands when lifecycle events fire. Turns, tools, LLM requests, agents, sub-agent escalations, mesh peers, and more (62 events). Perfect for desktop notifications, activity logging, and downstream automation; hooks never block Coyote or change its behavior.
+* [Hooks](https://github.com/Dark-Alex-17/coyote/wiki/Hooks): Run your own fire-and-forget commands when lifecycle events fire. Turns, tools, LLM requests, agents, sub-agent escalations, mesh peers, and more (65 events). Perfect for desktop notifications, activity logging, and downstream automation; hooks never block Coyote or change its behavior.
 * [Todo System](https://github.com/Dark-Alex-17/coyote/wiki/TODO-System): Built-in task tracking for improved LLM reliability with smaller models.
 * [Environment Variables](https://github.com/Dark-Alex-17/coyote/wiki/Environment-Variables): Override and customize your Coyote configuration at runtime with environment variables.
 * [Client Configurations](https://github.com/Dark-Alex-17/coyote/wiki/Clients): Configuration instructions for various LLM providers.
@@ -100,7 +100,7 @@ Coyote requires the following tools to be installed on your system:
   separately with one command:
   `curl -fsSL https://raw.githubusercontent.com/Dark-Alex-17/coyote/refs/heads/main/scripts/mesh-relay.sh | bash` or
   `powershell -NoProfile -ExecutionPolicy Bypass -Command "iwr -useb https://raw.githubusercontent.com/Dark-Alex-17/coyote/refs/heads/main/scripts/mesh-relay.ps1 | iex"`,
-  or pass `--with-mesh` / `-WithMesh` to the installer.
+  or pass `--with-mesh` / `-WithMesh` to the installer, or let `.mesh setup` install it for you.
   See [Mesh Deployment](https://github.com/Dark-Alex-17/coyote/wiki/Mesh-Deployment).
 
 These tools are used to provide various functionalities within Coyote, such as document processing, JSON manipulation,
@@ -455,7 +455,7 @@ profiles you declare in `mesh.worker`; `.mesh work` grants work and `.mesh task`
 | `mesh.envoy_memory.max_bytes`     | `65536`         | Most bytes of turn text kept per thread; the oldest exchange goes first, and kept turns that do not fit the envoy model's context are left out of the run, oldest first, and stay remembered; must be `1` or more |
 | `mesh.envoy_memory.ttl_hours`     | `168`           | Hours a thread is remembered after its last written exchange; must be `1` or more                                                                                            |
 | `mesh.envoy_memory.prune_unused_after_days` | `null` | Days a session's whole store may go unused (its envoy neither loading nor saving a thread) before any session that joins the mesh deletes it, at join and once a day after, even with memory off; `null` keeps only each session's own pruning; must be `1` or more |
-| `mesh.worker.enabled`             | `false`         | Whether `--worker` may start, running tasks for peers granted work; it refuses to while this is `false`. Every `mesh.worker.*` key is read from the global config only |
+| `mesh.worker.enabled`             | `false`         | Whether `--worker` may start, running tasks for users granted work; it refuses to while this is `false`. Every `mesh.worker.*` key is read from the global config only |
 | `mesh.worker.work_root`           | `null`          | Absolute directory where task sessions and artifacts live; `null` puts them under `<cache dir>/mesh/work`                                                                   |
 | `mesh.worker.default_profile`     | `null`          | The profile a task that names none runs; `null` refuses a task naming no profile                                                                                             |
 | `mesh.worker.max_queued_per_identity` | `4`         | Tasks one requester identity may have queued or running; `0` = unlimited                                                                                                     |
@@ -466,7 +466,22 @@ profiles you declare in `mesh.worker`; `.mesh work` grants work and `.mesh task`
 | `mesh.worker.artifact_retention_days` | `7`         | Days a finished task's artifacts stay fetchable                                                                                                                              |
 | `mesh.worker.artifact_grant_uses` | `3`             | Fetches the requester gets of each of a finished task's artifacts; must be `1` or more                                                                                       |
 | `mesh.worker.session_ttl_days`    | `30`            | Days a task session is kept after its last task                                                                                                                              |
-| `mesh.worker.profiles`            | `[]`            | The kinds of task a peer may name, at most 16, each with a `name` of 1 to 32 characters used once, a non-empty `macro`, and optional `params` (at most 8, names of 1 to 32 characters other than `prompt` and `work_dir`; `type` is `str`, `uint` or `bool`; `max_chars`, `values` of 1 to 8 entries of 1 to 32 characters, `pattern` and `path` are for `str` only), `outputs`, `run_timeout_secs` and `restartable` (default `false`). Every task runs in an sbx box |
+| `mesh.worker.profiles`            | `[]`            | The kinds of task a user may name, at most 16, each with a `name` of 1 to 32 characters used once, a non-empty `macro`, and optional `params` (at most 8, names of 1 to 32 characters other than `prompt` and `work_dir`; `type` is `str`, `uint` or `bool`; `max_chars`, `values` of 1 to 8 entries of 1 to 32 characters, `pattern` and `path` are for `str` only), `outputs`, `run_timeout_secs` and `restartable` (default `false`). Every task runs in an sbx box |
+| `mesh.steering.enabled`           | `false`         | The node opt-in for trusted peers steering this node's sessions; changed only in the config file, no command flips it                                                      |
+| `mesh.steering.max_per_hour`      | `6`             | Steers accepted from one sending identity per hour; `0` = unlimited                                                                                                          |
+| `mesh.steering.autonomous_turns`  | `false`         | Default for whether a steer may start a turn on its own; a session's own setting always wins, and a session without one follows this                                       |
+
+#### Install the mesh service yourself
+`.mesh setup` offers to install the mesh service for you when none is running. It runs the relay script that ships
+with Coyote, then checks that the mesh service answers. To install it yourself instead, install `rnsd`, the program that
+is the mesh service:
+
+1. Install uv (`curl -LsSf https://astral.sh/uv/install.sh | sh`; on Windows `winget install astral-sh.uv`), or pipx.
+2. `uv tool install rns==1.6.2`, or `pipx install rns==1.6.2`.
+3. Start it with `rnsd`. To keep it running in the background, run `nohup rnsd -s >/dev/null 2>&1 &` (Linux, macOS)
+   or `Start-Process rnsd -ArgumentList '-s' -WindowStyle Hidden` (Windows). To start it at every login, use the mesh
+   relay script from [Prerequisites](#prerequisites).
+4. If a step fails, follow the [Reticulum install guide](https://reticulum.network/manual/gettingstartedfast.html).
 
 ---
 
