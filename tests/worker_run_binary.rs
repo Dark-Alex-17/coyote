@@ -14,14 +14,15 @@ mod support;
 mod fake_llm;
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{env, process, thread};
 
-use fake_llm::{FakeLlm, Reply};
+use fake_llm::{FakeLlm, Reply, chat_completion};
 use serde_json::{Value, json};
 use support::bin::{Dirs, DryRunConfig, coyote_command};
 use support::sbx::{BOX_CONFIG_DIR, SbxEnv};
@@ -167,10 +168,21 @@ fn plan(steps: Value) -> Value {
 }
 
 fn outcome(session: &Path, output: &Output) -> Value {
-    let path = session.join(".coyote-work").join(TASK).join("outcome.json");
+    let path = outcome_path(session);
     let bytes = fs::read(&path)
         .unwrap_or_else(|err| panic!("{}: {err}\n{}", path.display(), describe(output)));
     serde_json::from_slice(&bytes).unwrap()
+}
+
+fn outcome_path(session: &Path) -> PathBuf {
+    session.join(".coyote-work").join(TASK).join("outcome.json")
+}
+
+/// The outcome file under `session` as text, for a failure message that says why the
+/// run failed.
+#[cfg(unix)]
+fn outcome_text(session: &Path) -> String {
+    fs::read_to_string(outcome_path(session)).unwrap_or_else(|_| "no outcome file".to_string())
 }
 
 fn dry_run_config(sandbox: &Sandbox) {
@@ -1031,7 +1043,7 @@ fn assert_guarded_outcome(
     label: &str,
     approved: bool,
     marker: &Path,
-    fake: &FakeLlm,
+    bodies: &[String],
     outcome: &Value,
     output: &Output,
 ) {
@@ -1045,12 +1057,15 @@ fn assert_guarded_outcome(
         );
         assert_eq!(outcome["interaction_question"], Value::Null, "{outcome}");
         assert_eq!(outcome["content"], "done e4j", "{outcome}");
-        assert_eq!(fake.served(), 2, "{}", describe(output));
+        assert_eq!(bodies.len(), 2, "{outcome}\n{}", describe(output));
     } else {
         assert!(!marker.exists(), "{label}: {outcome}");
-        let bodies = fake.bodies();
-        assert_eq!(bodies.len(), 2, "{}", describe(output));
-        assert!(bodies[1].contains("Operation aborted"), "{}", bodies[1]);
+        assert_eq!(bodies.len(), 2, "{outcome}\n{}", describe(output));
+        assert!(
+            bodies[1].contains("Operation aborted"),
+            "{outcome}\n{}",
+            bodies[1]
+        );
     }
 }
 
@@ -1076,7 +1091,7 @@ fn worker_run_exec_approves_guarded_tools_only_for_an_auto_confirm_agent() {
         let output = sandbox.exec(&guarded_plan());
 
         let outcome = sandbox.exec_outcome(&output);
-        assert_guarded_outcome(label, approved, &marker, &fake, &outcome, &output);
+        assert_guarded_outcome(label, approved, &marker, &fake.bodies(), &outcome, &output);
     }
 }
 
@@ -1102,7 +1117,7 @@ fn worker_run_exec_launcher_approval_env_does_not_approve_a_plain_agents_guarded
     let output = sandbox.exec_with_env(&guarded_plan(), &APPROVE_ENVS);
 
     let outcome = sandbox.exec_outcome(&output);
-    assert_guarded_outcome(label, approved, &marker, &fake, &outcome, &output);
+    assert_guarded_outcome(label, approved, &marker, &fake.bodies(), &outcome, &output);
 }
 
 /// An `auto_confirm` agent approves its guarded tools, never an interactive question:
@@ -1207,10 +1222,138 @@ fn worker_run_launch_runs_the_exec_stage_in_its_box_and_records_its_outcome_and_
     assert_eq!(usage["tool_calls"], 0, "{usage}");
 }
 
-/// A box config whose model is `fake` on the host, which the box reaches through the
-/// sandbox proxy as `host.docker.internal`.
+/// Answers the N-th POST with the N-th body in `<root>/replies.json` and leaves the
+/// request in `<root>/request-N.json`. It runs in the box itself because a box under
+/// the sandbox's network policy need not reach the host. `ready` appears once it
+/// listens.
 #[cfg(unix)]
-fn fake_box_config(fake: &FakeLlm) -> String {
+const FAKE_MODEL: &str = r#"import http.server
+import json
+import os
+import sys
+
+root = sys.argv[1]
+port = int(sys.argv[2])
+with open(os.path.join(root, "replies.json")) as f:
+    replies = json.load(f)
+served = 0
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        global served
+        body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        index = served
+        served += 1
+        tmp = os.path.join(root, f".request-{index}.json")
+        with open(tmp, "wb") as f:
+            f.write(body)
+        os.replace(tmp, os.path.join(root, f"request-{index}.json"))
+        if index < len(replies):
+            status, data = 200, json.dumps(replies[index]).encode()
+        else:
+            status, data = 500, b'{"error": "no scripted reply left"}'
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *args):
+        pass
+
+
+server = http.server.HTTPServer(("127.0.0.1", port), Handler)
+open(os.path.join(root, "ready"), "w").close()
+server.serve_forever()
+"#;
+
+/// Each box is its own VM, so one fixed port never collides.
+#[cfg(unix)]
+const FAKE_MODEL_PORT: u16 = 18080;
+
+#[cfg(unix)]
+const FAKE_MODEL_START_DEADLINE: Duration = Duration::from_secs(30);
+
+/// The host side of the scripted model in a box, killed on drop. The process in the
+/// box goes when the box is removed.
+#[cfg(unix)]
+struct BoxedModel {
+    child: process::Child,
+    dir: PathBuf,
+}
+
+#[cfg(unix)]
+impl BoxedModel {
+    /// Starts the scripted model with `replies` in the box `box_name`, serving from
+    /// `dir`, a dir in the box's workspace spelled as the box mounts it, and waits
+    /// until it listens.
+    fn start(sbx: &SbxEnv, box_name: &str, dir: PathBuf, replies: &[Reply]) -> Self {
+        fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake_model.py");
+        fs::write(&script, FAKE_MODEL).unwrap();
+        let bodies: Vec<Value> = replies.iter().map(chat_completion).collect();
+        fs::write(dir.join("replies.json"), Value::from(bodies).to_string()).unwrap();
+        let port = FAKE_MODEL_PORT.to_string();
+        let child = sbx
+            .exec_command(
+                box_name,
+                [
+                    OsStr::new("python3"),
+                    script.as_os_str(),
+                    dir.as_os_str(),
+                    OsStr::new(&port),
+                ],
+            )
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut model = Self { child, dir };
+        let deadline = Instant::now() + FAKE_MODEL_START_DEADLINE;
+        while !model.dir.join("ready").exists() {
+            if model.child.try_wait().unwrap().is_some() || Instant::now() >= deadline {
+                panic!(
+                    "the scripted model did not start in the box:\n{}",
+                    model.stop()
+                );
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        model
+    }
+
+    /// The body of every request the model has answered, in arrival order.
+    fn bodies(&self) -> Vec<String> {
+        (0..)
+            .map(|n| self.dir.join(format!("request-{n}.json")))
+            .take_while(|path| path.exists())
+            .map(|path| fs::read_to_string(path).unwrap())
+            .collect()
+    }
+
+    /// Kills the host side and returns what it wrote to stderr.
+    fn stop(&mut self) -> String {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let mut stderr = String::new();
+        if let Some(mut pipe) = self.child.stderr.take() {
+            let _ = pipe.read_to_string(&mut stderr);
+        }
+        stderr
+    }
+}
+
+#[cfg(unix)]
+impl Drop for BoxedModel {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// A box config whose model is `fake`, the scripted model running in the box.
+#[cfg(unix)]
+fn fake_box_config() -> String {
     format!(
         "model: fake:fake-model\n\
          function_calling_support: true\n\
@@ -1218,7 +1361,7 @@ fn fake_box_config(fake: &FakeLlm) -> String {
          clients:\n\
          \x20 - type: openai-compatible\n\
          \x20   name: fake\n\
-         \x20   api_base: '{api_base}'\n\
+         \x20   api_base: 'http://127.0.0.1:{FAKE_MODEL_PORT}/v1'\n\
          \x20   api_key: 'unused'\n\
          \x20   models:\n\
          \x20     - name: fake-model\n\
@@ -1226,7 +1369,6 @@ fn fake_box_config(fake: &FakeLlm) -> String {
          \x20       supports_function_calling: true\n\
          save: false\n\
          workspace_instructions: false\n",
-        api_base = fake.api_base_on("host.docker.internal"),
     )
 }
 
@@ -1252,21 +1394,30 @@ fn worker_run_launch_approves_guarded_tools_in_the_box_only_for_an_auto_confirm_
         )
         .unwrap();
         // The box mounts the workspace at its canonical host path.
-        let marker = fs::canonicalize(sandbox.root.join("work"))
-            .unwrap()
-            .join("marker");
-        let fake = FakeLlm::start(guarded_tool_replies(&marker));
-        let box_name = sbx.create_box(&sandbox.root.join("work"), Some(&fake_box_config(&fake)));
+        let workspace = fs::canonicalize(sandbox.root.join("work")).unwrap();
+        let marker = workspace.join("marker");
+        let box_name = sbx.create_box(&workspace, Some(&fake_box_config()));
         for dir in ["agents", "functions"] {
             sbx.copy_to_config(&box_name, &staged.join(dir));
         }
+        let model = BoxedModel::start(
+            &sbx,
+            &box_name,
+            workspace.join(".fake-model"),
+            &guarded_tool_replies(&marker),
+        );
 
         let output = launch(&sandbox, &sbx, &box_name, &guarded_plan());
 
-        assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
-        assert_eq!(text(&output.stdout), "answered\n", "{}", describe(&output));
-        let outcome = outcome(&sandbox.root.join("work"), &output);
-        assert_guarded_outcome(label, approved, &marker, &fake, &outcome, &output);
+        let report = format!(
+            "{}\noutcome file:\n{}",
+            describe(&output),
+            outcome_text(&workspace)
+        );
+        assert_eq!(output.status.code(), Some(0), "{report}");
+        assert_eq!(text(&output.stdout), "answered\n", "{report}");
+        let outcome = outcome(&workspace, &output);
+        assert_guarded_outcome(label, approved, &marker, &model.bodies(), &outcome, &output);
     }
 }
 
