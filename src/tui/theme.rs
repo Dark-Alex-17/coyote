@@ -14,8 +14,6 @@ use ratatui::style::{Color, Modifier, Style};
 pub(super) const DIM: Style = Style::new().add_modifier(Modifier::DIM);
 const ITALIC: Style = Style::new().add_modifier(Modifier::ITALIC);
 const BOLD: Style = Style::new().add_modifier(Modifier::BOLD);
-/// What the REPL's selection prompts paint the highlighted option with.
-const HIGHLIGHT: Color = Color::LightCyan;
 /// The bright band of the welcome wordmark's startup sweep.
 pub(super) const SWEEP_HIGHLIGHT: Color = Color::White;
 const KNOWN_COMMAND: Color = Color::Green;
@@ -482,7 +480,7 @@ impl Theme {
             heading: paint(BOLD, heading),
             title: paint(BOLD, Color::Reset),
             question: paint(Style::new(), heading),
-            option_highlight: paint(BOLD, HIGHLIGHT),
+            option_highlight: paint(BOLD, rgb(your_turn.accent)),
             cursor: thread(your_turn.accent),
             known_command: paint(BOLD, KNOWN_COMMAND),
             unknown_command: paint(BOLD, UNKNOWN_COMMAND),
@@ -706,6 +704,7 @@ mod tests {
                 ("title", theme.title),
                 ("cursor", theme.cursor),
                 ("status_key", theme.status_key),
+                ("option_highlight", theme.option_highlight),
                 ("hint_key", theme.hint_key),
                 ("hint_label", theme.hint_label),
                 ("footer_field", theme.footer_field),

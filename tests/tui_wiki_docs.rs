@@ -1186,8 +1186,8 @@ fn tui_page_describes_the_drawn_chrome() {
         ),
         (
             &theme,
-            "const HIGHLIGHT: Color = Color::LightCyan;",
-            "bold in the REPL's highlight color (light cyan)",
+            "option_highlight: paint(BOLD, rgb(your_turn.accent)),",
+            "bold in the accent colour",
         ),
         (
             &theme,

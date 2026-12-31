@@ -894,7 +894,6 @@ mod tests {
             ]
         };
         let theme = Theme::fallback(false);
-        assert_ne!(theme.your_turn.fg, theme.option_highlight.fg);
         let draw = |list: &mut FilterList| {
             list.set_items(vec![row(["alpha", "40m"]), row(["beta", "2h"])]);
             let area = Rect::new(0, 0, 20, 3);
