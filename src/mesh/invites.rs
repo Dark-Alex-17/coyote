@@ -812,6 +812,24 @@ mod tests {
     }
 
     #[test]
+    fn cancel_by_id_finds_no_match_in_an_expired_invite_and_prunes_it() {
+        let expired = InviteRecord {
+            expires: Rfc3339::at(t_epoch(1_050)),
+            ..planted("3fa9c1", None)
+        };
+        let (store, _tmp) = plant(
+            "invites-cancel-expired-prefix",
+            &[expired, planted("abcdef", None)],
+        );
+
+        assert_eq!(
+            store.cancel_by_label_or_id("3fa9", t_epoch(1_100)).unwrap(),
+            LabelOrIdCancel::NoMatch
+        );
+        assert_eq!(ids_on_disk(&store), ["abcdef"]);
+    }
+
+    #[test]
     fn cancel_by_label_or_id_on_a_missing_file_touches_nothing() {
         let (store, tmp) = store("invites-cancel-label-missing");
         assert_eq!(

@@ -742,6 +742,44 @@ mod tests {
         assert_eq!(mesh.open_ids().len(), 1);
     }
 
+    /// An invite code from a newer release, found by asking the decoder: the version
+    /// symbol is bumped and the two checksum symbols are searched until they fit.
+    fn newer_version_code() -> String {
+        const SYMBOLS: &str = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+        let current = code().to_string();
+        let mut symbols: Vec<char> = current["mesh-".len()..]
+            .chars()
+            .filter(|&c| c != '-')
+            .collect();
+        symbols[0] = '1';
+        let last = symbols.len() - 1;
+        for first in SYMBOLS.chars() {
+            for second in SYMBOLS.chars() {
+                symbols[last - 1] = first;
+                symbols[last] = second;
+                let text = format!("mesh-{}", symbols.iter().collect::<String>());
+                if InviteCode::decode(&text).err() == Some(CodeError::UnknownVersion) {
+                    return text;
+                }
+            }
+        }
+        panic!("no checksum makes {current} a newer-version invite code");
+    }
+
+    #[test]
+    #[serial]
+    fn cancel_core_gives_a_newer_version_code_the_decoders_refusal_even_when_a_label_matches() {
+        let mesh = OffMesh::new("invite-cancel-newer");
+        let newer = newer_version_code();
+        mesh.open(Some(&newer));
+
+        assert_eq!(
+            mesh.cancel(&newer),
+            Err(CodeError::UnknownVersion.to_string())
+        );
+        assert_eq!(mesh.open_ids().len(), 1);
+    }
+
     #[test]
     #[serial]
     fn cancel_core_takes_an_exact_label_no_code_could_be() {
