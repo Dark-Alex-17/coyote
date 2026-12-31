@@ -3649,6 +3649,55 @@ mod tests {
         assert!(dir.path.join("config.bak").exists());
     }
 
+    /// The add writes a block only under a name the restart check also accepts, so unlike
+    /// a removal a find never reaches the restart check with a name it refuses.
+    #[tokio::test]
+    #[serial]
+    async fn a_find_pick_the_restart_check_would_refuse_is_refused_before_the_write() {
+        let dir = config_dir();
+        let tools = Tools::new(|_| panic!("nothing is detected for a refused pick"));
+        let probe = Probe::new(None);
+        let choice = FindChoice {
+            picks: vec![candidate("B,2", "b.beta.net")],
+            keep: false,
+        };
+
+        let err = core_of(&mac(&dir, "", &tools, &probe), choice, Consent::Yes)
+            .await
+            .err()
+            .unwrap();
+
+        assert!(format!("{err:#}").contains("`B,2`"), "{err:#}");
+        assert_eq!(fs::read_to_string(config_path(&dir)).unwrap(), TEMPLATE);
+        assert!(!dir.path.join("config.bak").exists());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn find_of_a_pick_the_restart_check_would_refuse_errors_before_the_write() {
+        let _capture = capture::install();
+        let _script = prompt_script::install_picks(&[selected(PICK_FOR_ME)]);
+        let dir = config_dir();
+        let url = directory(vec![tcp("B,2", "b.beta.net")]).await;
+        let tools = Tools::new(|_| panic!("nothing is detected for a refused pick"));
+        let probe = Probe::new(None);
+        let run = Run {
+            dir: &dir,
+            url: &url,
+            platform: Platform::MacOs,
+            tools: &tools,
+            probe: &probe,
+            resolver: &NO_NAMES,
+        };
+
+        let err = find(run, false, true).await.unwrap_err();
+
+        assert!(format!("{err:#}").contains("`B,2`"), "{err:#}");
+        assert_eq!(capture::stdout_lines().last().unwrap(), PRIVACY_NOTICE);
+        assert_eq!(fs::read_to_string(config_path(&dir)).unwrap(), TEMPLATE);
+        assert!(!dir.path.join("config.bak").exists());
+    }
+
     #[test]
     #[serial]
     fn a_peer_notice_prints_the_same_bytes_as_the_path_sink() {
