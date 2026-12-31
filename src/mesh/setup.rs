@@ -385,17 +385,19 @@ pub(crate) fn settings_edit(current: &Value, answers: &SettingsAnswers) -> Resul
     Ok(SettingsEdit { block, changes })
 }
 
-/// Whether a changed setting reaches a joined node now or only once it joins again.
+/// Whether a changed setting needs `.mesh off`, then `.mesh on`, to take effect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum KeyEffect {
+    /// Needs no `.mesh off` and `.mesh on`.
     Live,
     /// `.mesh off`, then `.mesh on`, applies it.
     Rejoin,
 }
 
-/// The effect of changing the setting `key`, a preview row's key. `mesh.brief` is read
-/// from the session's settings each time it is served and `mesh.enabled` only when
-/// Coyote starts; the node copies every other key when it joins.
+/// The effect of changing the setting `key`, a preview row's key. Neither `mesh.brief`,
+/// read from the session's settings each time it is served, nor `mesh.enabled`, which
+/// only matters when Coyote starts, needs a rejoin; the node copies every other key
+/// when it joins.
 pub(crate) fn key_effect(key: &str) -> KeyEffect {
     match key {
         "mesh.brief" | "mesh.enabled" => KeyEffect::Live,

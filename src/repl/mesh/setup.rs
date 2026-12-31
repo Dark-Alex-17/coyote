@@ -2011,6 +2011,99 @@ clients:
         assert!(!wizard.backup().exists());
     }
 
+    #[tokio::test]
+    #[serial]
+    async fn saving_the_settings_refuses_in_a_sandbox_or_without_a_config_file() {
+        let wizard = settings_wizard(SETTINGS_BODY);
+        let ctx = ctx();
+        let mut answers = settings_now(&ctx.app);
+        answers.person_name = Some("Ada".to_string());
+
+        {
+            let plan = settings_plan(&ctx.app, answers.clone()).unwrap();
+            let consent = consent_for(&settings_confirm(&plan));
+            let _sandbox = EnvVarGuard::set(SANDBOX_ENV_FLAG, "1");
+            let err = save(&ctx, plan, consent).await.err().unwrap();
+            assert_eq!(err.to_string(), SANDBOX_REFUSAL);
+        }
+        wizard.assert_untouched();
+
+        let plan = settings_plan(&ctx.app, answers).unwrap();
+        let consent = consent_for(&settings_confirm(&plan));
+        fs::remove_file(paths::config_file()).unwrap();
+        let err = save(&ctx, plan, consent).await.err().unwrap().to_string();
+        assert!(err.starts_with("There is no config file at "), "{err}");
+        assert!(!paths::config_file().exists());
+        assert!(!wizard.backup().exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn a_rejoin_change_saved_while_joined_names_off_then_on() {
+        let wizard = settings_wizard(SETTINGS_BODY);
+        let ctx = ctx();
+        let started = crate::mesh::test_support::started_runtime("settings-rejoin").await;
+        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+        let mut answers = settings_now(&ctx.app);
+        answers.person_name = Some("Ada".to_string());
+        answers.limits.concurrency = 3;
+        let plan = settings_plan(&ctx.app, answers).unwrap();
+        let consent = consent_for(&settings_confirm(&plan));
+
+        let saved = save(&ctx, plan, consent).await.unwrap();
+
+        assert_eq!(saved.outcome.text.plain(), WROTE);
+        let warnings: Vec<_> = saved.outcome.warnings.iter().map(|w| w.plain()).collect();
+        assert_eq!(warnings, [APPLY_WITH_OFF_ON]);
+        let effects: Vec<_> = saved
+            .changes
+            .iter()
+            .map(|(change, effect)| (change.key, *effect))
+            .collect();
+        assert_eq!(
+            effects,
+            [
+                ("mesh.person_name", KeyEffect::Rejoin),
+                ("mesh.peer_max_concurrent", KeyEffect::Rejoin),
+            ]
+        );
+        let written = wizard.written();
+        let on_disk = mesh_setup::effective(&mesh_block::current(&written).unwrap()).unwrap();
+        assert_eq!(saved.mesh, Some(on_disk));
+
+        assert!(ctx.app.mesh.stop().await.unwrap());
+        started.relay_handle.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn a_live_change_saved_while_joined_says_nothing_more() {
+        let _wizard = settings_wizard(SETTINGS_BODY);
+        let ctx = ctx();
+        let started = crate::mesh::test_support::started_runtime("settings-live").await;
+        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+        let mut answers = settings_now(&ctx.app);
+        answers.brief = MeshBrief::Off;
+        let plan = settings_plan(&ctx.app, answers).unwrap();
+        let consent = consent_for(&settings_confirm(&plan));
+
+        let saved = save(&ctx, plan, consent).await.unwrap();
+
+        assert_eq!(saved.outcome.text.plain(), WROTE);
+        assert!(saved.outcome.warnings.is_empty());
+        let effects: Vec<_> = saved
+            .changes
+            .iter()
+            .map(|(change, effect)| (change.key, *effect))
+            .collect();
+        assert_eq!(effects, [("mesh.brief", KeyEffect::Live)]);
+
+        assert!(ctx.app.mesh.stop().await.unwrap());
+        started.relay_handle.abort();
+    }
+
     #[test]
     fn a_rejoin_change_while_the_mesh_is_on_names_off_then_on() {
         let rejoin = change("mesh.rnsd.port", None, Some("4242"));
