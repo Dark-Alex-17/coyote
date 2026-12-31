@@ -1524,7 +1524,6 @@ async fn run_process_job(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    super::withhold_auto_approval(command.as_std_mut());
     #[cfg(unix)]
     command.process_group(0);
     let mut attachment = std::mem::take(&mut snapshot.prompt);
@@ -3591,16 +3590,16 @@ mod tests {
     }
 
     /// The snapshot carries the graph agent's `AUTO_CONFIRM` and the process env an
-    /// agent's `auto_confirm` variable; a worker run hands the job neither.
+    /// agent's `auto_confirm` variable, inside a worker run exactly as outside one.
     #[cfg(unix)]
     #[test]
     #[serial_test::serial]
-    fn run_process_job_withholds_auto_approval_only_in_a_worker_run() {
+    fn run_process_job_hands_auto_approval_to_jobs_in_and_out_of_a_worker_run() {
         use crate::function::user_interaction::WorkerRunGuard;
 
         let _no_auto_confirm = crate::testing::EnvVarGuard::unset("AUTO_CONFIRM");
         let _inherited = crate::testing::EnvVarGuard::set("LLM_AGENT_VAR_AUTO_CONFIRM", "true");
-        for (worker_run, expected) in [(true, "unset|unset"), (false, "true|true")] {
+        for worker_run in [true, false] {
             let _worker = WorkerRunGuard::set(worker_run);
             run_async(async {
                 let state = Arc::new(Mutex::new(JobState {
@@ -3624,7 +3623,7 @@ mod tests {
 
                 assert_eq!(
                     result.output,
-                    json!({ "output": expected }),
+                    json!({ "output": "true|true" }),
                     "worker_run={worker_run}"
                 );
             });

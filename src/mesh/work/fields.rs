@@ -14,9 +14,13 @@ pub(crate) type Fields = Value;
 const WORK_KEY: &str = "work";
 
 /// The value under `key` in `fields.work`. A `fields` or `work` that is not a map reads as
-/// an empty `work`.
+/// an empty `work`, and a nil value reads as the key's absence.
 fn work_value<'a>(fields: &'a Fields, key: &str) -> Option<&'a Value> {
-    fields.get(WORK_KEY)?.as_object()?.get(key)
+    fields
+        .get(WORK_KEY)?
+        .as_object()?
+        .get(key)
+        .filter(|value| !value.is_null())
 }
 
 fn wrap(work: Map<String, Value>) -> Fields {
@@ -376,7 +380,32 @@ mod tests {
         assert_eq!(TaskFields::read(&work(json!({}))), defaults);
         assert_eq!(TaskFields::read(&json!({})), defaults);
         assert_eq!(TaskFields::read(&Value::Null), defaults);
-        assert_eq!(TaskFields::read(&json!({"work": "coding"})), defaults);
+        for not_a_map in [
+            json!("coding"),
+            json!(7),
+            json!(["coding"]),
+            json!(true),
+            json!(null),
+        ] {
+            assert_eq!(
+                TaskFields::read(&work(not_a_map.clone())),
+                defaults,
+                "{not_a_map}"
+            );
+        }
+    }
+
+    #[test]
+    fn nil_task_keys_read_as_absent() {
+        for key in ["profile", "params", "expires_at_secs"] {
+            assert_eq!(
+                TaskFields::read(&work(json!({ key: null }))),
+                Ok(TaskFields::default()),
+                "{key}"
+            );
+        }
+        let all_nil = json!({"profile": null, "params": null, "expires_at_secs": null});
+        assert_eq!(TaskFields::read(&work(all_nil)), Ok(TaskFields::default()));
     }
 
     #[test]
@@ -389,7 +418,7 @@ mod tests {
 
     #[test]
     fn a_profile_that_is_not_a_str_is_no_profile() {
-        for profile in [json!(7), json!(true), json!(["coding"]), json!(null)] {
+        for profile in [json!(7), json!(true), json!(["coding"])] {
             assert_eq!(
                 TaskFields::read(&work(json!({ "profile": profile }))),
                 Err(FieldsRefusal::NoProfile),
@@ -438,7 +467,7 @@ mod tests {
 
     #[test]
     fn params_that_are_not_a_map_are_invalid_params() {
-        for params in [json!("repo"), json!(["repo"]), json!(3), json!(null)] {
+        for params in [json!("repo"), json!(["repo"]), json!(3)] {
             assert_eq!(
                 TaskFields::read(&work(json!({ "params": params }))),
                 Err(FieldsRefusal::InvalidParams),
@@ -456,7 +485,7 @@ mod tests {
 
     #[test]
     fn an_expiry_that_is_not_a_uint_is_invalid_params() {
-        for expires in [json!(5.0), json!(-1), json!("5"), json!(true), json!(null)] {
+        for expires in [json!(5.0), json!(-1), json!("5"), json!(true)] {
             assert_eq!(
                 TaskFields::read(&work(json!({ "expires_at_secs": expires }))),
                 Err(FieldsRefusal::InvalidParams),

@@ -146,8 +146,8 @@ async fn run_plan(plan: &RunPlan, session_dir: &Path, abort: AbortSignal) -> Run
         Ok(log_path) => log_path,
         Err(err) => return failed(err, RunUsage::default(), None),
     };
-    // Headless with the approval variables cleared, as `--worker` runs: a tool that asks
-    // for approval is refused, never approved on the requester's behalf.
+    // Headless, and the run starts without approval: a guarded tool is approved only when
+    // the agent the plan loads brings approval, and is refused otherwise.
     HEADLESS.store(true, Ordering::SeqCst);
     clear_inherited_auto_approval();
     let mut ctx = match load_context(log_path, starts_with_agent(plan), abort.clone()).await {
