@@ -40,10 +40,11 @@ use crate::client::{
     list_models, oauth,
 };
 use crate::config::add_client::add_client_cli;
+use crate::config::headless_mesh::{HeadlessMesh, StopCause, headless_stop_budget};
 use crate::config::instructions::WORKSPACE_INSTRUCTIONS_FILE_NAME;
 use crate::config::{
     Agent, AgentListing, AppConfig, AppState, CODE_ROLE, Config, EXPLAIN_SHELL_ROLE, Input,
-    MemoryScope, RenderMode, RequestContext, SHELL_ROLE, TEMP_SESSION_NAME, WorkingMode,
+    MemoryScope, RenderMode, RequestContext, RunStats, SHELL_ROLE, TEMP_SESSION_NAME, WorkingMode,
     ensure_parent_exists, install_builtins, list_agents_for_humans, load_env_file, macro_execute,
     maybe_spawn_models_refresh, publish_mesh_snapshot, register_envoy_source, sync_models,
 };
@@ -58,7 +59,9 @@ use crate::mesh::snapshot::TurnState;
 use crate::prompt::{InquirePrompter, Prompter};
 use crate::render::{prompt_theme, render_error};
 use crate::repl::{EXIT_HOOK_DRAIN_TIMEOUT, Repl, TurnBracket, sweep_stale_pasted_images};
+use crate::tui::job_kill_grace;
 use crate::turn::{SilentSink, TurnDriver, TurnMode};
+use crate::utils::termination::Termination;
 use crate::utils::*;
 use crate::vault::Vault;
 use anyhow::{Context, Result, anyhow, bail};
@@ -78,8 +81,9 @@ use oauth::OAuthProvider;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
+use std::pin::pin;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use std::{env, fs, process, sync::Arc};
 
 const MAIN_STACK_SIZE: usize = 16 * 1024 * 1024;
@@ -281,7 +285,11 @@ async fn async_main() -> Result<()> {
 
     let abort_signal = create_abort_signal();
     let start_mcp_servers = cli.agent.is_none() && cli.role.is_none();
-    let cfg = Config::load_with_interpolation(info_flag, readout_flag).await?;
+    let mut cfg = Config::load_with_interpolation(info_flag, readout_flag).await?;
+    // Before `from_config*`, which refuses `mesh.enabled` without function calling.
+    if cli.no_mesh {
+        cfg.mesh.enabled = false;
+    }
     let mut app_config = if readout_flag {
         AppConfig::from_config_lenient(cfg)?
     } else {
@@ -808,7 +816,9 @@ async fn run(
     if cli.acp_server {
         ctx.render_mode = RenderMode::Silent;
         ctx.ui = Arc::new(SilentSink);
-        return acp::run_acp_server(ctx, abort_signal).await;
+        let result = acp::run_acp_server(ctx, abort_signal).await;
+        hooks::drain_pending(EXIT_HOOK_DRAIN_TIMEOUT).await;
+        return result;
     }
 
     // Dispatch committed (headless directive or REPL): open the top-level
@@ -816,10 +826,23 @@ async fn run(
     // above. The ACP server stays unbracketed deliberately. The headless
     // arm closes the bracket below; the REPL closes it at teardown (or on
     // an interactive agent switch).
-    ctx.top_level_agent_started();
-    let run_stats = ctx.begin_run_stats();
+    let (run_stats, mesh) = begin_run(&mut ctx, !is_repl);
     match is_repl {
         false => {
+            // Armed only around a mesh, which has a farewell to send: arming replaces the
+            // default disposition of TERM, HUP and INT on unix (ctrl_c and ctrl_break on
+            // Windows), and a run without a node keeps dying the old way.
+            let mut termination = mesh.as_ref().and_then(|_| {
+                Termination::arm()
+                    .map_err(|err| warn!("Failed to arm the termination signals: {err}"))
+                    .ok()
+            });
+            let signal = async {
+                match termination.as_mut() {
+                    Some(termination) => termination.recv().await,
+                    None => std::future::pending().await,
+                }
+            };
             let json_report = json_output();
             if json_report {
                 ctx.render_mode = RenderMode::Silent;
@@ -828,15 +851,17 @@ async fn run(
             let model = ctx.current_model().id();
             let session_id = ctx.session.as_ref().map(|s| s.name().to_string());
             publish_mesh_snapshot(&ctx, TurnState::working_now());
-            let result = async {
+            let turn = async {
                 let mut input = create_input(&ctx, text, &cli.file, abort_signal.clone()).await?;
                 input.use_embeddings(abort_signal.clone()).await?;
                 start_directive(&mut ctx, input, cli.code, abort_signal.clone()).await
-            }
-            .await;
+            };
+            // The aborted turn gets what the kill grace leaves after the mesh's stop budget.
+            let abort_wait = job_kill_grace().saturating_sub(headless_stop_budget());
+            let (result, cause) = run_until_signal(turn, signal, &abort_signal, abort_wait).await;
             let elapsed = started_at.elapsed();
             publish_mesh_snapshot(&ctx, TurnState::idle_now());
-            ctx.top_level_agent_finished(result.as_ref().err(), Some(&abort_signal));
+            let result = end_one_shot_run(&mut ctx, mesh, cause, result, &abort_signal).await;
             hooks::drain_pending(EXIT_HOOK_DRAIN_TIMEOUT).await;
             if json_report {
                 cli::json_output::emit(&result, model, session_id, &run_stats, elapsed);
@@ -877,6 +902,66 @@ async fn start_directive(
     bracket.finish(ctx, &abort_signal, result)
 }
 
+/// Opens the top-level agent bracket before a one-shot run starts its mesh, so
+/// `agent.started` fires before `mesh.started`. The REPL starts its mesh itself.
+fn begin_run(ctx: &mut RequestContext, one_shot: bool) -> (Arc<RunStats>, Option<HeadlessMesh>) {
+    ctx.top_level_agent_started();
+    let run_stats = ctx.begin_run_stats();
+    let mesh = one_shot.then(|| HeadlessMesh::begin(ctx)).flatten();
+    (run_stats, mesh)
+}
+
+/// Stops the mesh, saves the session when the turn succeeded, then closes the
+/// top-level agent bracket, so `mesh.stopped` fires before `agent.completed`.
+async fn end_one_shot_run<T>(
+    ctx: &mut RequestContext,
+    mesh: Option<HeadlessMesh>,
+    cause: StopCause,
+    result: Result<T>,
+    abort_signal: &AbortSignal,
+) -> Result<T> {
+    if let Some(mesh) = mesh {
+        mesh.finish(ctx, cause).await;
+    }
+    let result = match cause {
+        // A turn that still finished inside the abort wait was asked to stop, so the
+        // run ends as an aborted turn and saves nothing.
+        StopCause::Signal => result.and_then(|_| Err(aborted_turn())),
+        // After the mesh's stop, so an instance id a late join minted is saved with
+        // the session.
+        StopCause::EndOfRun => result.and_then(|outcome| ctx.exit_session().map(|()| outcome)),
+    };
+    ctx.top_level_agent_finished(result.as_ref().err(), Some(abort_signal));
+    result
+}
+
+fn aborted_turn() -> anyhow::Error {
+    anyhow!("Aborted.")
+}
+
+/// Runs `work` to its end unless `signal` resolves first. Then the work is aborted
+/// the way Ctrl-C aborts it and gets `abort_wait` to end through its own error path;
+/// past that it is dropped, so a turn deaf to the abort cannot hold the exit.
+async fn run_until_signal<T>(
+    work: impl Future<Output = Result<T>>,
+    signal: impl Future<Output = ()>,
+    abort_signal: &AbortSignal,
+    abort_wait: Duration,
+) -> (Result<T>, StopCause) {
+    let mut work = pin!(work);
+    tokio::select! {
+        biased;
+        result = &mut work => (result, StopCause::EndOfRun),
+        () = signal => {
+            abort_signal.set_ctrlc();
+            let result = tokio::time::timeout(abort_wait, work)
+                .await
+                .unwrap_or_else(|_| Err(aborted_turn()));
+            (result, StopCause::Signal)
+        }
+    }
+}
+
 async fn start_directive_inner(
     ctx: &mut RequestContext,
     input: Input,
@@ -899,9 +984,7 @@ async fn start_directive_inner(
         .as_ref()
         .map(|message| message.output.clone())
         .unwrap_or_default();
-    let outcome = DirectiveOutcome::new(ctx, output);
-    ctx.exit_session()?;
-    Ok(outcome)
+    Ok(DirectiveOutcome::new(ctx, output))
 }
 
 /// One model call as a headless directive makes it: build the client, run
@@ -1377,6 +1460,182 @@ mod tests {
         let cli = Cli::try_parse_from(["coyote", "hi"]).unwrap();
 
         reject_unsplit_sandbox(&cli).unwrap();
+    }
+
+    /// `mesh.stopped` fires as a spawned hook task, so an exit path that
+    /// returns without draining can let the runtime shut down before the
+    /// hook's child process starts.
+    #[test]
+    fn the_acp_server_exit_path_drains_pending_hooks_before_returning() {
+        let main = include_str!("main.rs").replace("\r\n", "\n");
+        let main = &main[..main.find("\n#[cfg(test)]\nmod tests").unwrap()];
+        let start = main.find("\n    if cli.acp_server {\n").unwrap();
+        let branch = &main[start..];
+        let branch = &branch[..branch.find("\n    }\n").unwrap()];
+
+        let served = branch
+            .find("let result = acp::run_acp_server(")
+            .unwrap_or_else(|| panic!("the ACP branch keeps the server's result:\n{branch}"));
+        let drained = branch
+            .find("hooks::drain_pending(EXIT_HOOK_DRAIN_TIMEOUT).await;")
+            .unwrap_or_else(|| panic!("the ACP branch drains pending hooks:\n{branch}"));
+        let returned = branch
+            .find("return result;")
+            .unwrap_or_else(|| panic!("the ACP branch returns the server's result:\n{branch}"));
+        assert!(served < drained && drained < returned, "{branch}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_until_signal_without_a_signal_is_an_end_of_run() {
+        let abort = create_abort_signal();
+
+        let (result, cause) = run_until_signal(
+            async { Ok("reply") },
+            std::future::pending(),
+            &abort,
+            Duration::from_secs(1),
+        )
+        .await;
+
+        assert_eq!(result.unwrap(), "reply");
+        assert_eq!(cause, StopCause::EndOfRun);
+        assert!(!abort.aborted());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_until_signal_aborts_the_work_and_keeps_its_error() {
+        let abort = create_abort_signal();
+        let work = async {
+            wait_abort_signal(&abort).await;
+            Err::<(), _>(anyhow!("the turn saw the abort"))
+        };
+
+        let (result, cause) =
+            run_until_signal(work, async {}, &abort, Duration::from_secs(1)).await;
+
+        assert_eq!(result.unwrap_err().to_string(), "the turn saw the abort");
+        assert_eq!(cause, StopCause::Signal);
+        assert!(abort.aborted_ctrlc());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_until_signal_gives_up_on_work_deaf_to_the_abort() {
+        let abort = create_abort_signal();
+        let started = tokio::time::Instant::now();
+
+        let (result, cause) = run_until_signal(
+            std::future::pending::<Result<()>>(),
+            async {},
+            &abort,
+            Duration::from_secs(1),
+        )
+        .await;
+
+        assert_eq!(result.unwrap_err().to_string(), "Aborted.");
+        assert_eq!(cause, StopCause::Signal);
+        assert_eq!(started.elapsed(), Duration::from_secs(1));
+    }
+
+    #[cfg(unix)]
+    const ONE_SHOT_AGENT: &str = "one-shot-agent";
+
+    /// Runs a one-shot bracket whose mesh joins through a loopback relay and returns
+    /// the run's result with every bus event published meanwhile, in firing order.
+    #[cfg(unix)]
+    async fn bracket_a_joined_run(
+        cause: StopCause,
+        result: Result<&'static str>,
+    ) -> (Result<&'static str>, Vec<crate::events::Event>) {
+        use crate::config::{AgentConfig, MeshConfig, Session};
+        use crate::mesh::test_support::{loopback_relay, rnsd_config};
+
+        let _guard = crate::testing::TestConfigDirGuard::new("main-end-one-shot");
+        let _capture = crate::repl::mesh::capture::install();
+        let (addr, relay, _) = loopback_relay().await;
+        let mut app = AppState::test_default();
+        app.config = Arc::new(AppConfig {
+            mesh: MeshConfig {
+                enabled: true,
+                ..rnsd_config(addr.port())
+            },
+            function_calling_support: true,
+            ..(*app.config).clone()
+        });
+        let mut ctx = RequestContext::new(Arc::new(app), WorkingMode::Cmd);
+        let mut session = Session::default();
+        session.set_name("end-one-shot".to_string());
+        ctx.session = Some(session);
+        ctx.agent = Some(Agent::test_new(AgentConfig {
+            name: ONE_SHOT_AGENT.to_string(),
+            ..AgentConfig::default()
+        }));
+        let bus = crate::events::RecordingSink::install();
+
+        let (_, mesh) = begin_run(&mut ctx, true);
+        assert!(mesh.is_some(), "the mesh starts for the session");
+        ctx.app.mesh.await_join(Duration::from_secs(30)).await;
+        let result = end_one_shot_run(&mut ctx, mesh, cause, result, &create_abort_signal()).await;
+
+        relay.abort();
+        (result, bus.drain())
+    }
+
+    /// Asserts the bracket's hook firing order: agent.started, mesh.started,
+    /// mesh.stopped, agent.completed.
+    #[cfg(unix)]
+    fn assert_the_mesh_runs_inside_the_agent_bracket(events: &[crate::events::Event]) {
+        use crate::events::Event;
+
+        let top_level = format!("top-{ONE_SHOT_AGENT}-");
+        let position = |wanted: &dyn Fn(&Event) -> bool| {
+            events
+                .iter()
+                .position(wanted)
+                .unwrap_or_else(|| panic!("every bracket event fires: {events:?}"))
+        };
+        let mesh_hook = |hook: hooks::HookEvent| move |event: &Event| matches!(event, Event::Hook { event, .. } if *event == hook);
+        let order = [
+            position(
+                &|event| matches!(event, Event::AgentStarted { agent_id, .. } if agent_id.starts_with(&top_level)),
+            ),
+            position(&mesh_hook(hooks::HookEvent::MeshStarted)),
+            position(&mesh_hook(hooks::HookEvent::MeshStopped)),
+            position(
+                &|event| matches!(event, Event::AgentFinished { agent_id, .. } if agent_id.starts_with(&top_level)),
+            ),
+        ];
+        assert!(order.is_sorted(), "{order:?} in {events:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn one_shot_run_brackets_the_mesh_inside_the_agent() {
+        let (result, events) = bracket_a_joined_run(StopCause::EndOfRun, Ok("reply")).await;
+
+        assert_eq!(result.unwrap(), "reply");
+        assert_the_mesh_runs_inside_the_agent_bracket(&events);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn one_shot_run_after_a_signal_keeps_the_order_and_the_error() {
+        let (result, events) =
+            bracket_a_joined_run(StopCause::Signal, Err(anyhow!("the turn was aborted"))).await;
+
+        assert_eq!(result.unwrap_err().to_string(), "the turn was aborted");
+        assert_the_mesh_runs_inside_the_agent_bracket(&events);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn one_shot_run_that_finishes_after_a_signal_still_ends_aborted() {
+        let (result, events) = bracket_a_joined_run(StopCause::Signal, Ok("reply")).await;
+
+        assert_eq!(result.unwrap_err().to_string(), "Aborted.");
+        assert_the_mesh_runs_inside_the_agent_bracket(&events);
     }
 
     #[tokio::test]

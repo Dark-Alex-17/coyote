@@ -1,7 +1,9 @@
 use super::*;
 use crate::client::{ExtraConfig, ModelData};
 use crate::config::begin_steer_turn;
+use crate::function::agents::PENDING_TASKS_GUARDRAIL_MAX;
 use crate::mesh::pending::{InboundRecord, SteerProposal};
+use crate::mesh::snapshot::TurnState;
 use crate::mesh::steering::handoff::STEER_OPENING_PREAMBLE;
 use crate::mesh::test_support::{
     PeerSighting, TestNodeHandle, derived_sighting, heard_by, steer_mark, steering_node,
@@ -11,9 +13,10 @@ use crate::rag::{DocumentId, GraphRagConfig, Rag, RagData, RagFile};
 use crate::tui::pager::{ChildEntry, session_entries};
 use crate::tui::rewind::apply_rewind;
 use crate::tui::run_loop::{
-    AfterTurn, ImmediateCommands, SteerWatch, Task, TurnLine, TurnOrigin, finish_turn,
-    start_idle_steer, start_turn,
+    AfterTurn, ImmediateCommands, Task, TurnLine, TurnOrigin, finish_turn, start_idle_steer,
+    start_turn,
 };
+use crate::turn::steer::SteerWatch;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -573,6 +576,81 @@ async fn a_steer_that_reads_as_a_command_goes_to_the_model() {
         .expect("the model got no request");
     assert!(echoed.contains(STEER_OPENING_PREAMBLE), "{echoed}");
     assert!(echoed.contains("leave the session"), "{echoed}");
+    steering.stop().await;
+}
+
+/// Records the turn state the slot has published each time a reply streams in.
+struct StateAtReply {
+    slot: Arc<MeshSlot>,
+    seen: parking_lot::Mutex<Vec<Option<TurnState>>>,
+}
+
+impl EventSink for StateAtReply {
+    fn on_event(&self, event: &Event) {
+        if matches!(event, Event::TextDelta { .. }) {
+            let state = self.slot.snapshot().map(|snapshot| snapshot.state);
+            self.seen.lock().push(state);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn a_steer_turn_is_published_working_while_it_asks_and_idle_after() {
+    let _guard = TestConfigDirGuard::new("tui-steer-publish");
+    let steering = Steering::start("tui-steer-publish").await;
+    steering.file("s1", Some("Tidy the docs"), "tidy the docs");
+    let mut idle = Idle::new(steering.ctx(true));
+    let probe = Arc::new(StateAtReply {
+        slot: Arc::clone(&steering.slot),
+        seen: Default::default(),
+    });
+    let subscription = crate::events::bus().subscribe(Arc::clone(&probe) as Arc<dyn EventSink>);
+
+    let task = idle.start().expect("the open steer started no turn");
+    let outcome = idle.finish(task).await;
+    crate::events::bus().unsubscribe(subscription);
+
+    assert_eq!(outcome.error, None);
+    let seen = probe.seen.lock().clone();
+    assert!(!seen.is_empty(), "no reply streamed in");
+    assert!(
+        seen.iter()
+            .all(|state| matches!(state, Some(TurnState::Working { .. }))),
+        "{seen:?}"
+    );
+    let after = steering.slot.snapshot().map(|snapshot| snapshot.state);
+    assert!(matches!(after, Some(TurnState::Idle { .. })), "{after:?}");
+    steering.stop().await;
+}
+
+/// With the reminder budget spent, the turn's end would cancel the running job at
+/// once; a fresh count reminds the model of it first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn a_steer_turn_starts_with_a_fresh_guardrail_count() {
+    let _guard = TestConfigDirGuard::new("tui-steer-guardrail");
+    let steering = Steering::start("tui-steer-guardrail").await;
+    steering.file("s1", Some("Tidy the docs"), "tidy the docs");
+    let mut ctx = steering.ctx(true);
+    let tasks = supervisor();
+    tasks.write().register(running_job("job-steer")).unwrap();
+    ctx.supervisor = Some(tasks);
+    ctx.pending_tasks_guardrail_count = PENDING_TASKS_GUARDRAIL_MAX;
+    let mut idle = Idle::new(ctx);
+
+    let task = idle.start().expect("the open steer started no turn");
+    assert_eq!(idle.finish(task).await.error, None);
+
+    let output = &idle
+        .ctx
+        .as_ref()
+        .unwrap()
+        .last_message
+        .as_ref()
+        .unwrap()
+        .output;
+    assert!(output.contains("[SYSTEM GUARDRAIL]"), "{output}");
     steering.stop().await;
 }
 

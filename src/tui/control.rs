@@ -21,8 +21,10 @@ use crate::events::NoticeKind;
 use crate::mesh::snapshot::TurnState;
 use crate::prompt::Prompter;
 use crate::repl::mesh::{CoreCx, VerbOutcome, capture_core, with_verb_outcome};
-use crate::repl::{EXIT_CANCEL_WAIT, ask, is_shell_line, run_repl_command_with_prefix};
+use crate::repl::repl_completion_runner;
+use crate::repl::{EXIT_CANCEL_WAIT, is_shell_line, run_repl_command_with_prefix};
 use crate::supervisor::{Supervisor, TaskKind, TaskRow, TaskRowStatus};
+use crate::turn::steer::run_steer_turn;
 use crate::utils::process::ProcessStamp;
 use crate::utils::{AbortSignal, wait_abort_signal};
 use anyhow::Result;
@@ -150,13 +152,9 @@ fn spawn_turn_work(
                 result
             }
             TurnWork::Steer(turn) => {
-                let result = match turn.into_input(&ctx) {
-                    // No query the user typed to retrieve RAG context against.
-                    Ok(input) => Box::pin(ask(&mut ctx, abort, input, false))
-                        .await
-                        .map(|()| false),
-                    Err(err) => Err(err),
-                };
+                let mut runner = repl_completion_runner();
+                let run = run_steer_turn(&mut ctx, abort, turn, &mut runner);
+                let result = Box::pin(run).await.map(|()| false);
                 publish_mesh_snapshot(&ctx, TurnState::idle_now());
                 // A steer turn runs no `.mesh` line.
                 (result, None)

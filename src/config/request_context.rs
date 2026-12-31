@@ -8194,12 +8194,10 @@ impl RequestContext {
             }
             want
         };
+        let builtin = !self.catalog_takes_mesh_tools();
         let want = match self.agent.as_mut() {
-            Some(agent) => {
-                let builtin = agent.is_builtin();
-                reconcile(agent.functions_mut(), builtin)
-            }
-            None => reconcile(&mut self.tool_scope.functions, false),
+            Some(agent) => reconcile(agent.functions_mut(), builtin),
+            None => reconcile(&mut self.tool_scope.functions, builtin),
         };
         if !want {
             self.tool_scope.functions.remove_mesh_functions();
@@ -8208,6 +8206,12 @@ impl RequestContext {
             let builtin = delegate.agent.is_builtin();
             reconcile(delegate.agent.functions_mut(), builtin);
         }
+    }
+
+    /// Whether the active catalog declares the mesh tools while a node is up: every
+    /// catalog but a built-in agent's.
+    pub(crate) fn catalog_takes_mesh_tools(&self) -> bool {
+        !self.agent.as_ref().is_some_and(Agent::is_builtin)
     }
 
     /// Session-scoped: the in-memory config only, never `config.yaml`.
@@ -10851,7 +10855,11 @@ mod steer_delivery_tests {
         assert_eq!(session.unhanded(), slice::from_ref(&handle));
 
         session.ctx.working_mode = WorkingMode::Cmd;
-        assert!(session.unhanded().is_empty(), "a headless run");
+        assert_eq!(
+            session.unhanded(),
+            slice::from_ref(&handle),
+            "a top-level headless run takes it"
+        );
         session.ctx.working_mode = WorkingMode::Repl;
         session.ctx.current_depth = 1;
         session.ctx.self_agent_id = Some("child-1".into());

@@ -776,8 +776,9 @@ async fn a_withheld_context_is_offered_the_steer_by_no_route() {
 }
 
 /// A steer filed while the session could take it is offered by no route once the
-/// working model is switched to one that calls no functions, nor to a headless context,
-/// and the card drops `steer` with the snapshot the switch publishes.
+/// working model is switched to one that calls no functions, and the card drops `steer`
+/// with the snapshot the switch publishes. A headless context is offered it by every
+/// route but an autonomous turn, which only the REPL begins.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn a_context_that_cannot_take_a_steer_is_offered_it_by_no_route() {
@@ -798,7 +799,13 @@ async fn a_context_that_cannot_take_a_steer_is_offered_it_by_no_route() {
 
     owner.ctx.model = function_calling_model();
     owner.ctx.working_mode = WorkingMode::Cmd;
-    assert_eq!(routes_of!(owner.ctx, &ask.content), Routes::NONE);
+    assert_eq!(
+        routes_of!(owner.ctx, &ask.content),
+        Routes {
+            autonomous_turn: false,
+            ..Routes::EVERY
+        }
+    );
 
     owner.ctx.working_mode = WorkingMode::Repl;
     publish!(owner);

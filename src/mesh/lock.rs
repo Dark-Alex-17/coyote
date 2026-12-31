@@ -10,6 +10,7 @@ use crate::utils::fs::{
 };
 
 use anyhow::{Context, Result, bail};
+use std::fmt;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
 use std::path::Path;
@@ -48,17 +49,13 @@ impl InstanceLock {
                 });
             }
             Err(LockFileFailure::Refused(err)) => return Err(err),
-            Err(LockFileFailure::Held(mut file)) => match read_holder_pid(&mut file) {
-                Some(pid) if pid == std::process::id() => bail!(
-                    "This session already has mesh enabled in this Coyote process. Run `.mesh off` first, then `.mesh on` to start it again."
-                ),
-                Some(pid) => bail!(
-                    "This session already has mesh enabled in another Coyote process (pid {pid}). Run `.mesh on --fresh` here to join the mesh with a new session address, or turn mesh off in the other process first."
-                ),
-                None => bail!(
-                    "This session already has mesh enabled in another Coyote process. Run `.mesh on --fresh` here to join the mesh with a new session address, or turn mesh off in the other process first."
-                ),
-            },
+            Err(LockFileFailure::Held(mut file)) => {
+                let holder = match read_holder_pid(&mut file) {
+                    Some(pid) if pid == std::process::id() => LockHolder::ThisProcess,
+                    pid => LockHolder::Other(pid),
+                };
+                return Err(InstanceLockHeld { holder }.into());
+            }
             Err(LockFileFailure::Lock(err)) => {
                 return Err(err).with_context(|| {
                     format!("Failed to take the mesh instance lock '{}'", path.display())
@@ -113,6 +110,60 @@ impl InstanceLock {
         read_holder_pid(&mut self.file)
     }
 }
+
+/// `InstanceLock::acquire` refusing because the session's lock is held. `Display` words
+/// it for someone at the REPL; `headless_text` for a run with no `.mesh` commands.
+#[derive(Debug)]
+pub(crate) struct InstanceLockHeld {
+    holder: LockHolder,
+}
+
+#[derive(Debug)]
+enum LockHolder {
+    ThisProcess,
+    /// `None` when the holder's pid could not be read, as on Windows.
+    Other(Option<u32>),
+}
+
+impl InstanceLockHeld {
+    #[cfg(test)]
+    pub(crate) fn held_by_another(pid: Option<u32>) -> Self {
+        Self {
+            holder: LockHolder::Other(pid),
+        }
+    }
+
+    pub(crate) fn headless_text(&self) -> String {
+        match self.holder {
+            LockHolder::ThisProcess => "This session is already on the mesh in this Coyote process, so this run goes on without joining again.".to_string(),
+            LockHolder::Other(pid) => format!(
+                "This session is already on the mesh in another Coyote process{}, so this run goes on without it. Start the run with `--no-mesh` to skip the join, or with another `--session` name to join at its own address.",
+                pid_suffix(pid)
+            ),
+        }
+    }
+}
+
+fn pid_suffix(pid: Option<u32>) -> String {
+    pid.map(|pid| format!(" (pid {pid})")).unwrap_or_default()
+}
+
+impl fmt::Display for InstanceLockHeld {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.holder {
+            LockHolder::ThisProcess => f.write_str(
+                "This session already has mesh enabled in this Coyote process. Run `.mesh off` first, then `.mesh on` to start it again.",
+            ),
+            LockHolder::Other(pid) => write!(
+                f,
+                "This session already has mesh enabled in another Coyote process{}. Run `.mesh on --fresh` here to join the mesh with a new session address, or turn mesh off in the other process first.",
+                pid_suffix(pid)
+            ),
+        }
+    }
+}
+
+impl std::error::Error for InstanceLockHeld {}
 
 /// What `InstanceLock::try_take_existing` found.
 #[derive(Debug)]
@@ -290,13 +341,18 @@ mod tests {
         let path = lock_path(&cache.path, ID_B);
         let _held = InstanceLock::acquire(&cache.path, ID_B).unwrap();
 
-        let err = InstanceLock::acquire(&cache.path, ID_B)
-            .unwrap_err()
-            .to_string();
+        let refusal = InstanceLock::acquire(&cache.path, ID_B).unwrap_err();
+        let held = refusal
+            .downcast_ref::<InstanceLockHeld>()
+            .expect("a held lock is refused as InstanceLockHeld");
+        let err = refusal.to_string();
 
         assert!(err.contains("in this Coyote process"), "{err}");
         assert!(err.contains(".mesh off"), "{err}");
         assert!(!err.contains("--fresh"), "{err}");
+        let headless = held.headless_text();
+        assert!(headless.contains("in this Coyote process"), "{headless}");
+        assert!(!headless.contains(".mesh"), "{headless}");
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             std::process::id().to_string(),
@@ -309,9 +365,9 @@ mod tests {
         let cache = TempDir::new("lock-held-portable");
         let mut held = InstanceLock::acquire(&cache.path, ID_B).unwrap();
 
-        let err = InstanceLock::acquire(&cache.path, ID_B)
-            .unwrap_err()
-            .to_string();
+        let refusal = InstanceLock::acquire(&cache.path, ID_B).unwrap_err();
+        assert!(refusal.downcast_ref::<InstanceLockHeld>().is_some());
+        let err = refusal.to_string();
 
         assert!(err.contains("already has mesh enabled"), "{err}");
         assert!(
@@ -322,6 +378,29 @@ mod tests {
             held.holder_pid(),
             Some(std::process::id()),
             "a refused acquire must leave the holder's pid alone"
+        );
+    }
+
+    #[test]
+    fn a_lock_held_by_another_process_reads_the_same_at_the_repl_and_points_a_run_at_its_flags() {
+        let with_pid = InstanceLockHeld::held_by_another(Some(4242));
+        assert_eq!(
+            with_pid.to_string(),
+            "This session already has mesh enabled in another Coyote process (pid 4242). Run `.mesh on --fresh` here to join the mesh with a new session address, or turn mesh off in the other process first."
+        );
+        assert_eq!(
+            with_pid.headless_text(),
+            "This session is already on the mesh in another Coyote process (pid 4242), so this run goes on without it. Start the run with `--no-mesh` to skip the join, or with another `--session` name to join at its own address."
+        );
+
+        let without_pid = InstanceLockHeld::held_by_another(None);
+        assert_eq!(
+            without_pid.to_string(),
+            "This session already has mesh enabled in another Coyote process. Run `.mesh on --fresh` here to join the mesh with a new session address, or turn mesh off in the other process first."
+        );
+        assert_eq!(
+            without_pid.headless_text(),
+            "This session is already on the mesh in another Coyote process, so this run goes on without it. Start the run with `--no-mesh` to skip the join, or with another `--session` name to join at its own address."
         );
     }
 

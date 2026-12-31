@@ -57,6 +57,7 @@ use crate::prompt::PromptAction;
 use crate::render::{render_command_error, render_error};
 use crate::supervisor::Supervisor;
 use crate::turn::driver::{PreflightError, autoname_with_notice, emit_pause_banner};
+use crate::turn::steer::{self, run_steer_turn};
 use crate::turn::{TurnDriver, TurnMode};
 use crate::utils::{
     AbortSignal, ClipboardContent, IMAGE_SLOT, IS_STDOUT_TERMINAL, LineEditorGuard, SHELL,
@@ -655,6 +656,8 @@ pub struct Repl {
     prompt: ReplPrompt,
     abort_signal: AbortSignal,
     deferred_steers: DeferredSteers,
+    /// The epoch gate the idle driver's steer watch polls through.
+    steers: Arc<parking_lot::Mutex<steer::SteerWatch>>,
     mesh_host: MeshHost,
     macro_names: MacroNames,
 }
@@ -691,16 +694,15 @@ impl Repl {
         let prompt = ReplPrompt::new(Arc::clone(&ctx));
         let abort_signal = create_abort_signal();
         let deferred_steers = DeferredSteers::default();
-        // Last, so a failed editor set-up leaves no loop task behind.
-        let mesh_host = mesh_host.start_workers_with_steering(
+        let steer_watch = SteerWatch::new(
             Arc::clone(&ctx),
-            SteerWatch::new(
-                Arc::clone(&ctx),
-                steer_break,
-                deferred_steers.clone(),
-                DraftView::new(snapshot),
-            ),
+            steer_break,
+            deferred_steers.clone(),
+            DraftView::new(snapshot),
         );
+        let steers = steer_watch.steers();
+        // Last, so a failed editor set-up leaves no loop task behind.
+        let mesh_host = mesh_host.start_workers_with_steering(Arc::clone(&ctx), steer_watch);
 
         Ok(Self {
             ctx,
@@ -708,6 +710,7 @@ impl Repl {
             prompt,
             abort_signal,
             deferred_steers,
+            steers,
             mesh_host,
             macro_names,
         })
@@ -719,7 +722,8 @@ impl Repl {
 
     /// Runs one turn between the snapshot's working and idle marks, and points the
     /// envoy, the hooks and the digest at the context the turn may have replaced.
-    /// Returns whether the REPL should exit.
+    /// Ends the turn on the steer watch, since a typed line can make a steer ready
+    /// without moving the steer epoch. Returns whether the REPL should exit.
     async fn bracketed_turn(&self, ctx: &mut RequestContext, start: TurnStart) -> Result<bool> {
         publish_mesh_snapshot(ctx, TurnState::working_now());
         let result = match start {
@@ -731,8 +735,12 @@ impl Repl {
                 &mut repl_completion_runner(),
             )
             .await
-            .map(|()| false),
+            .map(|()| {
+                println!();
+                false
+            }),
         };
+        self.steers.lock().turn_ended();
         self.mesh_host.refresh(&ctx.app);
         self.mesh_host.digest.lock().observe_session(ctx);
         publish_mesh_snapshot(ctx, TurnState::idle_now());
@@ -2310,7 +2318,7 @@ fn select_transport(input: &Input) -> Transport {
 /// or `guard_images` failure is wrapped in `PreflightError`: nothing was
 /// sent, so neither the compress-and-retry nor the INTERRUPTED bookkeeping
 /// applies to it.
-fn repl_completion_runner()
+pub(crate) fn repl_completion_runner()
 -> impl for<'a> FnMut(&'a Input, &'a mut RequestContext, AbortSignal) -> CompletionFuture<'a> + Send
 {
     repl_completion_runner_with(repl_transport)
@@ -2402,22 +2410,6 @@ fn steer_turn_banner(turn: &SteerTurn) -> String {
     dimmed_text(&turn.header)
 }
 
-/// Sends the steer's opening down the plain-text path, never the command parser, so a
-/// steer cannot run a dot-command. Not a user turn, so the todo list's user-turn mark
-/// is left alone, and with no query of the owner's there is nothing to retrieve on.
-async fn run_steer_turn(
-    ctx: &mut RequestContext,
-    abort_signal: AbortSignal,
-    turn: SteerTurn,
-    runner: &mut CompletionRunner<'_>,
-) -> Result<()> {
-    ctx.pending_tasks_guardrail_count = 0;
-    let input = turn.into_input(ctx)?;
-    ask_with_branch_with_runner(ctx, abort_signal, input, false, None, runner).await?;
-    println!();
-    Ok(())
-}
-
 pub(crate) fn provider_refusal(err: &anyhow::Error) -> Option<&ProviderRefusal> {
     err.chain()
         .find_map(|c| c.downcast_ref::<ProviderRefusal>())
@@ -2460,7 +2452,7 @@ async fn ask_with_branch(
     .await
 }
 
-async fn ask_with_branch_with_runner(
+pub(crate) async fn ask_with_branch_with_runner(
     ctx: &mut RequestContext,
     abort_signal: AbortSignal,
     input: Input,
@@ -10589,11 +10581,18 @@ local_hello() {\n\
             ],
         );
         assert_in_order(
-            "the TUI host's digest must observe after its envoy and hook refresh",
+            "the TUI host's line end runs the shared host's turn end",
             &[
-                in_host(&["fn after_", "line_then("].concat()),
-                in_host(&["self.", "refresh(&ctx.app);"].concat()),
-                in_host(
+                in_host(&["pub(super) fn after_", "line(&self"].concat()),
+                in_host(&["self.after_", "turn(ctx, &self.notes, exiting);"].concat()),
+            ],
+        );
+        assert_in_order(
+            "the shared host's digest must observe after its envoy and hook refresh",
+            &[
+                in_shared(&["fn after_", "turn_then("].concat()),
+                in_shared(&["self.", "refresh(&ctx.app);"].concat()),
+                in_shared(
                     &[
                         "let mut digest = self.digest.",
                         "lock(); digest.observe_session(ctx);",
@@ -16551,6 +16550,176 @@ mod steer_turn_tests {
         assert!(request.starts_with(STEER_OPENING_PREAMBLE), "{request}");
         assert!(request.contains(".help"), "{request}");
         assert!(steer_mark(&steering.mesh, "s1").delivered);
+        steering.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_steer_opening_that_reads_as_exit_reaches_the_model_and_ends_nothing() {
+        let (steering, mut ctx) = SteeringNode::start("repl-steer-exit").await;
+        autonomous(&mut ctx);
+        steering.file_steer("s1", ".exit\nleave the session");
+
+        let (_, requests) = run_break_at_empty_prompt(&mut ctx).await;
+
+        let [request] = &requests[..] else {
+            panic!("{requests:?}");
+        };
+        assert!(request.starts_with(STEER_OPENING_PREAMBLE), "{request}");
+        assert!(request.contains(".exit"), "{request}");
+        assert!(request.contains("leave the session"), "{request}");
+        assert!(steer_mark(&steering.mesh, "s1").delivered);
+        steering.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_steer_turn_asks_with_a_fresh_guardrail_count() {
+        let (steering, mut ctx) = SteeringNode::start("repl-steer-guardrail").await;
+        autonomous(&mut ctx);
+        steering.file_steer("s1", "guardrail-probe");
+        ctx.pending_tasks_guardrail_count = 2;
+        let turn = steer_turn_at_break(&ctx, "", &DeferredSteers::default()).unwrap();
+        let counts = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&counts);
+        let mut runner = completion_runner(move |_input, ctx, _abort| {
+            seen.lock().push(ctx.pending_tasks_guardrail_count);
+            boxed_completion(async { Ok(("on it".to_string(), vec![])) })
+        });
+
+        run_steer_turn(&mut ctx, create_abort_signal(), turn, &mut runner)
+            .await
+            .unwrap();
+
+        assert_eq!(*counts.lock(), [0]);
+        steering.stop().await;
+    }
+
+    /// Turning autonomous turns on at the prompt moves no steer epoch, but flipping
+    /// the switch makes the next poll ask the slot again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn typing_autonomous_on_while_a_steer_waits_breaks_for_it_on_the_next_poll() {
+        let (steering, mut ctx) = SteeringNode::start("repl-steer-typed").await;
+        let model = ctx.model.clone();
+        ctx.session = Some(crate::config::Session::default());
+        ctx.role_like_mut().unwrap().set_model(model);
+        let handle = steering.file_steer("s1", "typed-probe");
+        let ctx = Arc::new(RwLock::new(ctx));
+        let flag = Arc::new(AtomicBool::new(false));
+        let deferred = DeferredSteers::default();
+        let watch = SteerWatch::new(
+            Arc::clone(&ctx),
+            Arc::clone(&flag),
+            deferred.clone(),
+            draft_of("").1,
+        );
+        watch.poll();
+        assert!(!flag.load(Ordering::Acquire), "autonomous turns are off");
+
+        {
+            let mut turn = ctx.write();
+            let exit = run_typed_line(&mut turn, ".mesh steering autonomous on");
+            assert!(!exit.unwrap());
+            watch.steers().lock().turn_ended();
+        }
+        watch.poll();
+
+        assert!(
+            flag.load(Ordering::Acquire),
+            "the typed line lets the waiting steer break"
+        );
+        let turn = steer_turn_at_break(&ctx.read(), "", &deferred).expect("the steer turn");
+        assert_eq!(turn.handle, handle);
+        steering.stop().await;
+    }
+
+    /// Runs `line` as typed at the prompt, on a thread with the stack a typed turn
+    /// needs; returns whether the REPL should exit.
+    fn run_typed_line(ctx: &mut RequestContext, line: &str) -> Result<bool> {
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(8 * 1024 * 1024)
+                .spawn_scoped(scope, || {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap()
+                        .block_on(run_repl_command(ctx, create_abort_signal(), line))
+                })
+                .unwrap()
+                .join()
+                .unwrap()
+        })
+    }
+
+    #[test]
+    fn every_repl_turn_ends_on_the_steer_watch() {
+        let bracket = loop_arm(
+            &["async fn bracketed_", "turn("].concat(),
+            &["fn after_", "turn("].concat(),
+        );
+        assert!(
+            bracket.contains("self.steers.lock().turn_ended()"),
+            "the turn bracket leaves the steer watch as it was: {bracket}"
+        );
+    }
+
+    /// The autonomous switch alone, with no turn ended on the watch and no steer epoch
+    /// moved, lets a waiting steer break on the next poll.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_autonomous_switch_alone_breaks_for_a_waiting_steer_on_the_next_poll() {
+        let (steering, ctx) = SteeringNode::start("repl-steer-switch-only").await;
+        let handle = steering.file_steer("s1", "switch-probe");
+        let ctx = Arc::new(RwLock::new(ctx));
+        let flag = Arc::new(AtomicBool::new(false));
+        let deferred = DeferredSteers::default();
+        let watch = SteerWatch::new(
+            Arc::clone(&ctx),
+            Arc::clone(&flag),
+            deferred.clone(),
+            draft_of("").1,
+        );
+        watch.poll();
+        watch.poll();
+        assert!(!flag.load(Ordering::Acquire), "autonomous turns are off");
+
+        autonomous(&mut ctx.write());
+        watch.poll();
+
+        assert!(
+            flag.load(Ordering::Acquire),
+            "the switch lets the steer break"
+        );
+        let turn = steer_turn_at_break(&ctx.read(), "", &deferred).expect("the steer turn");
+        assert_eq!(turn.handle, handle);
+        steering.stop().await;
+    }
+
+    /// `runs_autonomous_turns` is the single predicate, so a Cmd context with autonomous
+    /// turns configured never breaks for a steer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cmd_context_with_autonomous_turns_on_never_breaks_for_a_steer() {
+        let (steering, mut ctx) = SteeringNode::start("repl-steer-cmd").await;
+        ctx.working_mode = WorkingMode::Cmd;
+        autonomous(&mut ctx);
+        steering.file_steer("s1", "cmd-probe");
+        let ctx = Arc::new(RwLock::new(ctx));
+        let flag = Arc::new(AtomicBool::new(false));
+        let deferred = DeferredSteers::default();
+        let watch = SteerWatch::new(
+            Arc::clone(&ctx),
+            Arc::clone(&flag),
+            deferred.clone(),
+            draft_of("").1,
+        );
+        watch.poll();
+        watch.steers().lock().turn_ended();
+        watch.poll();
+
+        assert!(
+            !flag.load(Ordering::Acquire),
+            "a Cmd context runs no steer turn"
+        );
+        assert!(steer_turn_at_break(&ctx.read(), "", &deferred).is_none());
+        assert!(!steer_mark(&steering.mesh, "s1").turn_begun);
         steering.stop().await;
     }
 
