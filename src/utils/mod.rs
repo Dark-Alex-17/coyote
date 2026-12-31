@@ -18,6 +18,7 @@ mod request;
 pub(crate) mod spill;
 mod spinner;
 mod task_cancel_guard;
+pub(crate) mod termination;
 pub(crate) mod untrusted_content;
 mod variables;
 #[cfg(windows)]

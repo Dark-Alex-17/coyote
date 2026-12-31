@@ -36,11 +36,19 @@ impl SteerTurn {
     }
 }
 
+impl RequestContext {
+    /// Whether this session begins turns of its own for steers: the REPL with autonomous
+    /// turns switched on. A one-shot run never does, since nobody is left to see a turn
+    /// begun after its last.
+    pub(crate) fn runs_autonomous_turns(&self) -> bool {
+        self.working_mode.is_repl() && self.autonomous_turns().0
+    }
+}
+
 /// The steers an autonomous turn may be begun for now, newest first: `unhanded_steers`,
-/// or none unless the session takes autonomous turns. Steer turns read that switch
-/// only here.
+/// or none unless `runs_autonomous_turns`. Steer turns read it only here.
 pub(crate) fn autonomous_candidates(ctx: &RequestContext, now: SystemTime) -> Vec<SteerRef> {
-    if !ctx.autonomous_turns().0 {
+    if !ctx.runs_autonomous_turns() {
         return Vec::new();
     }
     ctx.unhanded_steers(now)

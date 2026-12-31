@@ -199,7 +199,7 @@ pub struct Cli {
             "dangerously_skip_permissions", "agent_variable", "git_host", "filter",
             "install_force", "yes", "force", "transport", "url", "scope", "env", "header", "cwd",
             "client_id", "client_secret", "callback_port", "redirect_host", "mcp_force",
-            "disable_log_colors", "mcp_command", "tui", "repl", "json",
+            "disable_log_colors", "mcp_command", "tui", "repl", "no_mesh", "json",
             "add_client", "runs_daemon", "runs_exec", "runs_child_of",
             "run", "run_group", "run_label", "run_after", "run_delay", "run_stashed",
             "run_immediate", "run_env", "run_cwd", "run_priority", "list_runs", "run_all",
@@ -667,6 +667,9 @@ pub struct Cli {
     /// Start the plain line-editor REPL instead of the full-screen UI for this interactive run
     #[arg(long, help_heading = "Shell")]
     pub repl: bool,
+    /// Do not start the mesh node automatically for this run; `.mesh on` still joins
+    #[arg(long, help_heading = "Shell")]
+    pub no_mesh: bool,
 
     /// Stdio command for --mcp-add: everything after `--` is passed to the server verbatim
     #[arg(
@@ -1802,6 +1805,31 @@ mod tests {
                     .unwrap_or_else(|| panic!("{args:?} did not take the sandbox relaunch"));
                 assert_eq!(invocation.forwarded, [flag], "{args:?}");
             }
+        }
+    }
+
+    #[test]
+    fn no_mesh_parses_with_every_mode_flag() {
+        assert!(!parse(&[]).no_mesh);
+        for mode in [
+            &[][..],
+            &["--tui"],
+            &["--repl"],
+            &["--headless", "hi"],
+            &["--acp-server"],
+            &["hi"],
+            &["-f", "x"],
+            &["--macro", "m"],
+            &["-e", "hi"],
+            &["--json", "hi"],
+            &["--session", "s", "hi"],
+            &["--agent", "a"],
+        ] {
+            let mut args = vec!["coyote", "--no-mesh"];
+            args.extend_from_slice(mode);
+            let cli =
+                Cli::try_parse_from(&args).unwrap_or_else(|err| panic!("{args:?}: {}", err.kind()));
+            assert!(cli.no_mesh, "{args:?}");
         }
     }
 }

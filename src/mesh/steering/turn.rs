@@ -118,7 +118,8 @@ mod tests {
     use super::*;
     use crate::client::{Model, ModelData};
     use crate::config::{
-        AppState, Session, WorkingMode, begin_steer_turn, create_test_ctx, steer_turn_ready,
+        AppState, Session, WorkingMode, begin_steer_turn, claimable_steers, create_test_ctx,
+        steer_turn_ready,
     };
     use crate::mesh::Rfc3339;
     use crate::mesh::idle::IdleSink;
@@ -218,9 +219,11 @@ mod tests {
         assert!(claimed(&slot, "s2"));
 
         ctx.working_mode = WorkingMode::Cmd;
-        assert!(!ctx.steering_capable());
+        assert!(ctx.steering_capable());
+        assert!(!ctx.runs_autonomous_turns());
         assert!(!steer_turn_ready(&ctx, now));
         assert!(begin_steer_turn(&ctx, now).is_none());
+        assert!(claimable_steers(&ctx, now).is_empty());
         assert!(!claimed(&slot, "s1"));
 
         ctx.working_mode = WorkingMode::Repl;
