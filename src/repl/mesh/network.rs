@@ -18,7 +18,7 @@ use crate::mesh::service_restart::{
     ConfigProbe, Detection, InterfaceProbe, ServiceTools, SystemTools, Unidentified, detect,
 };
 
-use log::warn;
+use log::{Level, log, warn};
 
 const LOOKING_UP: &str = "Looking up public entries...";
 const LIVE_LIST: &str = "Public entries from directory.rns.recipes, fetched just now.";
@@ -649,7 +649,7 @@ async fn remove_confirm_with(
             NoticeText::default().peer(discovery_question(&entry.name)),
         ))));
     }
-    let plan = removal_plan(deps, &rns, &entry, choice);
+    let plan = removal_plan(deps, &rns, &entry, choice, Level::Warn);
     if let Detection::NotFound(Unidentified::OtherConfig(service)) =
         detect(deps.tools, deps.platform, rns.path()).await
     {
@@ -711,7 +711,7 @@ fn apply_removal(
     let Some(entry) = added_entry(&rns, &choice.name) else {
         bail!(STALE_REMOVE);
     };
-    let plan = removal_plan(deps, &rns, &entry, choice);
+    let plan = removal_plan(deps, &rns, &entry, choice, Level::Debug);
     let token = preview_token(&preview_text(rns.path(), &plan.rows));
     if !matches!(&consent, Consent::Token(given) if *given == token) {
         bail!(STALE_REMOVE);
@@ -746,16 +746,20 @@ fn apply_removal(
 }
 
 /// The change removing `entry` makes, turning discovery off only when `choice` says so
-/// and it is the last entry Coyote added with discovery on.
+/// and it is the last entry Coyote added with discovery on. A record of what Coyote
+/// wrote that cannot be read counts as empty and is logged at `read_failure`, so a
+/// remove that plans twice over the same record warns only once.
 fn removal_plan(
     deps: &RemoveDeps<'_>,
     rns: &RnsConfig,
     entry: &AddedEntry,
     choice: &RemoveChoice,
+    read_failure: Level,
 ) -> RemovePlan {
     let discovery_off = choice.discovery_off == Some(true) && is_last_with_discovery(rns, entry);
     let written = deps.writes.written(rns.target()).unwrap_or_else(|err| {
-        warn!(
+        log!(
+            read_failure,
             "Failed to read what Coyote wrote into the mesh service config: {}",
             redact_hashes(&format!("{err:#}"))
         );
@@ -3513,6 +3517,39 @@ mod tests {
 
         assert_eq!(format!("{err:#}"), STALE_REMOVE);
         assert_eq!(fs::read_to_string(config_path(&dir)).unwrap(), before);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn an_unreadable_record_of_what_coyote_wrote_still_previews_and_removes() {
+        let dir = config_with(&[("A", "a.alpha.org", false)]);
+        let path = config_path(&dir);
+        fs::remove_file(dir.path.join("config.bak")).unwrap();
+        let tools = agent_in(&dir.path);
+        let probe = Probe::new(None);
+        let run = mac_removal(&dir, &tools, &probe);
+        let choice = removing("A", Some(true));
+        let readable = write_asked(remove_confirm_of(&run, &choice).await);
+        fs::create_dir_all(dir.path.join("coyote-config/mesh/rnsd-writes.jsonl")).unwrap();
+        assert!(writes(&dir).written(&path).is_err());
+
+        let unreadable = write_asked(remove_confirm_of(&run, &choice).await);
+        assert_eq!(unreadable.confirm.text().plain(), preview_of_last(&path));
+        assert_eq!(token_of(unreadable.confirm), token_of(readable.confirm));
+        let consent = remove_consent(&run, &choice).await;
+        let done = remove_core_of(&run, choice, consent).await.unwrap();
+
+        assert_eq!(
+            done.outcome.text.plain(),
+            format!(
+                "Wrote the change to {}; the old file is config.bak.",
+                path.display()
+            )
+        );
+        let written = fs::read_to_string(&path).unwrap();
+        assert!(!written.contains("Coyote: A"), "{written}");
+        assert!(written.contains("discover_interfaces = No"), "{written}");
+        assert!(dir.path.join("config.bak").exists());
     }
 
     #[tokio::test]
