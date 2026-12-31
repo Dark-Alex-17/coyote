@@ -27,6 +27,9 @@ const ASKS_FOR_TRUST: &str = "asks for trust";
 const STEERS: &str = "steers";
 /// The tag of a session kept out of steering the user's.
 const NO_STEERING: &str = "no steering";
+/// What a tab in a peer's text becomes on a line of its own.
+const TAB: &str = "    ";
+const ZERO_WIDTH_JOINER: char = '\u{200d}';
 
 /// What a row of the tree stands for.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -605,13 +608,74 @@ fn age(at: SystemTime, now: SystemTime) -> String {
 /// sequence in it never reaches the terminal; line breaks and tabs become
 /// blanks, as a row is one line.
 pub(super) fn printable(text: &str) -> String {
-    text.chars()
-        .filter_map(|c| match c {
-            '\n' | '\r' | '\t' => Some(' '),
-            c if c.is_control() => None,
-            c => Some(c),
+    sanitised(text)
+        .chars()
+        .map(|c| match c {
+            '\n' | '\r' | '\t' => ' ',
+            c => c,
         })
         .collect()
+}
+
+/// `text` from a peer cleaned as `printable` cleans it, one entry per line:
+/// `\r\n` and a lone `\r` break a line as `\n` does, blank lines are kept
+/// and a tab becomes blanks.
+pub(super) fn printable_lines(text: &str) -> Vec<String> {
+    sanitised(text)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .split('\n')
+        .map(|line| line.replace('\t', TAB))
+        .collect()
+}
+
+/// `text` without control characters other than line breaks and tabs, and
+/// without the format characters that reorder or hide the text around
+/// them; a zero-width joiner stays where it joins two emoji.
+fn sanitised(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let joins_emoji = |at: usize| {
+        at.checked_sub(1)
+            .and_then(|before| chars.get(before))
+            .is_some_and(|&c| emoji(c))
+            && chars.get(at + 1).is_some_and(|&c| emoji(c))
+    };
+    chars
+        .iter()
+        .enumerate()
+        .filter(|&(at, &c)| match c {
+            '\n' | '\r' | '\t' => true,
+            ZERO_WIDTH_JOINER => joins_emoji(at),
+            c => !c.is_control() && !hides_text(c),
+        })
+        .map(|(_, &c)| c)
+        .collect()
+}
+
+/// Bidirectional controls, which reorder what follows them, and zero-width
+/// characters, which draw nothing.
+fn hides_text(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061c}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{feff}'
+    )
+}
+
+/// Emoji, and the variation selector and tag characters that end one.
+fn emoji(c: char) -> bool {
+    matches!(
+        c,
+        '\u{2600}'..='\u{27bf}'
+            | '\u{2b00}'..='\u{2bff}'
+            | '\u{fe0f}'
+            | '\u{1f000}'..='\u{1faff}'
+            | '\u{e0020}'..='\u{e007f}'
+    )
 }
 
 #[cfg(test)]
@@ -984,6 +1048,40 @@ mod tests {
             tree.row(docs)
                 .line(false)
                 .ends_with("pushed[2J]0;owned31m next")
+        );
+    }
+
+    /// A peer's text with every bidirectional control and zero-width
+    /// character in it, and the joiners of a family emoji, which stay.
+    const HIDDEN: &str = "a\u{202a}b\u{202b}c\u{202c}d\u{202d}e\u{202e}f\u{2066}g\u{2067}h\
+                          \u{2068}i\u{2069}j\u{200b}k\u{200d}l\u{feff}m \
+                          \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+    const SHOWN: &str = "abcdefghijklm \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+
+    #[test]
+    fn printable_drops_the_format_characters_that_reorder_or_hide_text() {
+        assert_eq!(printable(HIDDEN), SHOWN);
+        assert_eq!(printable("\u{200d}\u{1f468}\u{200d}"), "\u{1f468}");
+    }
+
+    #[test]
+    fn printable_lines_keeps_each_line_and_blank_line_of_a_message() {
+        assert_eq!(
+            printable_lines("first line\n\nsecond paragraph\n- item"),
+            ["first line", "", "second paragraph", "- item"]
+        );
+        assert_eq!(
+            printable_lines("one\r\ntwo\rthree\n\tindented"),
+            ["one", "two", "three", "    indented"]
+        );
+        assert_eq!(printable("first line\n\nsecond"), "first line  second");
+    }
+
+    #[test]
+    fn printable_lines_drops_what_printable_drops() {
+        assert_eq!(
+            printable_lines(&format!("red\u{1b}[31m\u{7}\n{HIDDEN}")),
+            ["red[31m", SHOWN]
         );
     }
 }

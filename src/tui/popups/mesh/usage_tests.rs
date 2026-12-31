@@ -157,8 +157,12 @@ const INJECTED: &str = "\u{1b}[2J\u{1b}]0;owned\u{7}x\u{9b}31m\u{8}\u{0}y";
 
 /// Every peer-controlled string in `view` carries an escape sequence.
 fn poisoned() -> MeshView {
-    let mut view = fixtures::view();
-    let bad = |text: &mut String| *text = format!("{text}{INJECTED}");
+    poisoned_with(fixtures::view(), INJECTED)
+}
+
+/// Every peer-controlled string in `view` with `injected` after it.
+fn poisoned_with(mut view: MeshView, injected: &str) -> MeshView {
+    let bad = |text: &mut String| *text = format!("{text}{injected}");
     for person in &mut view.people {
         bad(&mut person.name);
         for session in &mut person.sessions {
@@ -196,7 +200,7 @@ fn poisoned() -> MeshView {
                 bad(reason);
             }
             RequestKind::Contact { intro } => {
-                *intro = Some(format!("hello{INJECTED}"));
+                *intro = Some(format!("hello{injected}"));
             }
         }
     }
@@ -205,6 +209,10 @@ fn poisoned() -> MeshView {
         if let Some(answer) = &mut sent.answer {
             bad(answer);
         }
+    }
+    for review in &mut view.steering.settled {
+        bad(&mut review.text);
+        bad(&mut review.answer);
     }
     view
 }
@@ -238,6 +246,59 @@ fn peer_text_never_puts_a_control_character_on_any_tab() {
                 key(&mut harness, KeyCode::Down, KeyModifiers::NONE);
             }
             key(&mut harness, KeyCode::Tab, KeyModifiers::NONE);
+        }
+    }
+}
+
+/// Peer text over several lines, with an escape sequence, a bell, a tab
+/// and format characters that would reorder or hide what follows them.
+const INJECTED_LINES: &str = "\r\nfirst line\r\n\r\nsecond\u{1b}[31m paragraph\r- item\u{7}\n\
+                              \t\u{202e}desrever\u{2066}x\u{2069}\u{200b}\u{200d}\u{feff}";
+
+fn assert_plain(screen: &str, at: &str) {
+    assert_clean(screen, at);
+    let hidden = screen.chars().find(|ch| {
+        matches!(
+            ch,
+            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200b}' | '\u{200d}' | '\u{feff}'
+        )
+    });
+    assert_eq!(hidden, None, "{at}: reached the screen:\n{screen:?}");
+}
+
+/// Peer text over several lines reaches no tab, the Steers view included,
+/// with a control or format character in it, list or reading pane.
+#[test]
+fn multi_line_peer_text_never_puts_a_control_or_format_character_on_any_tab() {
+    for view in [fixtures::view(), fixtures::steer_view()] {
+        let view = poisoned_with(view, INJECTED_LINES);
+        for (width, height) in [(120, 36), (80, 24)] {
+            for (start, tabs) in [(None, 8), (Some('3'), 1)] {
+                let open = || {
+                    let mut harness = open_on(width, height, view.clone());
+                    if let Some(chord) = start {
+                        key(&mut harness, KeyCode::Char(chord), KeyModifiers::NONE);
+                    }
+                    harness
+                };
+                let mut harness = open();
+                for tab in 0..tabs {
+                    for row in 0..30 {
+                        let at = format!("{width}x{height} {start:?} tab {tab} row {row}");
+                        assert_plain(&harness.draw(), &at);
+                        if width < 100 {
+                            key(&mut harness, KeyCode::Enter, KeyModifiers::NONE);
+                            assert_plain(&harness.draw(), &format!("{at} detail"));
+                            key(&mut harness, KeyCode::Esc, KeyModifiers::NONE);
+                            if harness.app.top_popup() != Some(PopupId::Mesh) {
+                                harness = open();
+                            }
+                        }
+                        key(&mut harness, KeyCode::Down, KeyModifiers::NONE);
+                    }
+                    key(&mut harness, KeyCode::Tab, KeyModifiers::NONE);
+                }
+            }
         }
     }
 }

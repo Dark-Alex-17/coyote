@@ -233,7 +233,7 @@ fn sent_pane(
             format!("{sender} {verb}"),
             mine.add_modifier(Modifier::BOLD),
         )],
-        &printable(&sent.text),
+        &sent.text,
         mine,
     );
     let pane = DetailPane::new(format!(
@@ -477,6 +477,30 @@ mod tests {
             .filter(|row| row.starts_with(BAR.trim_end()))
             .cloned()
             .collect()
+    }
+
+    #[test]
+    fn a_sent_message_and_its_answer_keep_their_lines_in_the_pane_and_one_row_in_the_list() {
+        const LINES: &str = "first line\n\nsecond paragraph\n- item";
+        let view = fixtures::view_with(|view| {
+            for sent in &mut view.sent {
+                sent.text = LINES.to_string();
+                if let Some(answer) = &mut sent.answer {
+                    *answer = LINES.to_string();
+                }
+            }
+        });
+        let lines: Vec<String> = ["first line", "", "second paragraph", "- item"]
+            .iter()
+            .map(|line| format!("{BAR}{line}").trim_end().to_string())
+            .collect();
+        let said = said(&rows(&view, &answered()));
+        assert_eq!(said.len(), 2 + 2 * lines.len(), "{said:#?}");
+        assert_eq!(said[1..=lines.len()], lines[..], "{said:#?}");
+        assert_eq!(said[lines.len() + 2..], lines[..], "{said:#?}");
+        for item in items(&view) {
+            assert_eq!(item.text, "first line  second paragraph - item");
+        }
     }
 
     #[test]
