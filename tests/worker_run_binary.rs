@@ -14,15 +14,14 @@ mod support;
 mod fake_llm;
 
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{env, process, thread};
 
-use fake_llm::{FakeLlm, Reply, chat_completion};
+use fake_llm::{FakeLlm, Reply};
 use serde_json::{Value, json};
 use support::bin::{Dirs, DryRunConfig, coyote_command};
 use support::sbx::{BOX_CONFIG_DIR, SbxEnv};
@@ -1289,6 +1288,9 @@ impl BoxedModel {
     /// `dir`, a dir in the box's workspace spelled as the box mounts it, and waits
     /// until it listens.
     fn start(sbx: &SbxEnv, box_name: &str, dir: PathBuf, replies: &[Reply]) -> Self {
+        use fake_llm::chat_completion;
+        use std::ffi::OsStr;
+
         fs::create_dir_all(&dir).unwrap();
         let script = dir.join("fake_model.py");
         fs::write(&script, FAKE_MODEL).unwrap();
@@ -1305,6 +1307,7 @@ impl BoxedModel {
                     OsStr::new(&port),
                 ],
             )
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
@@ -1334,6 +1337,8 @@ impl BoxedModel {
 
     /// Kills the host side and returns what it wrote to stderr.
     fn stop(&mut self) -> String {
+        use std::io::Read;
+
         let _ = self.child.kill();
         let _ = self.child.wait();
         let mut stderr = String::new();
