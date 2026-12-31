@@ -3,6 +3,7 @@
 //! prints nothing and writes nothing; `config::mesh_block::write` writes the block.
 
 use crate::config::mesh_config::{MeshBrief, MeshConfig, MeshRnsd};
+use crate::mesh::limits::PeerLimitConfig;
 use crate::mesh::platform::Platform;
 use crate::mesh::service_install::{self, Relay, served_by_relay};
 use crate::mesh::{DialAdvice, DialFailure, InterfaceState, LocalEndpoint};
@@ -10,6 +11,7 @@ use crate::mesh::{DialAdvice, DialFailure, InterfaceState, LocalEndpoint};
 use anyhow::{Context, Result};
 use serde_json::{Map, Value, json};
 use std::io;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::net::TcpStream;
 
@@ -264,6 +266,156 @@ pub(crate) fn plan(
     })
 }
 
+/// What the settings form answered: the setup answers less the wider-network question,
+/// plus the peer limits and where fetched files are staged.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SettingsAnswers {
+    pub display_name: Option<String>,
+    pub person_name: Option<String>,
+    pub rnsd: MeshRnsd,
+    /// A mailbox server address to add to `mesh.propagation_nodes`; `None` leaves the
+    /// list as it is.
+    pub mailbox_server: Option<String>,
+    pub join_at_startup: bool,
+    pub brief: MeshBrief,
+    /// The four `mesh.peer_max_*` ceilings.
+    pub limits: PeerLimitConfig,
+    /// `mesh.fetch.inbox_dir`, where fetched files are staged.
+    pub inbox_dir: Option<PathBuf>,
+}
+
+impl SettingsAnswers {
+    /// The answers that keep `mesh` as it is.
+    pub(crate) fn of(mesh: &MeshConfig) -> Self {
+        Self {
+            display_name: mesh.display_name.clone(),
+            person_name: mesh.person_name.clone(),
+            rnsd: mesh.rnsd.clone(),
+            mailbox_server: None,
+            join_at_startup: mesh.enabled,
+            brief: mesh.brief,
+            limits: PeerLimitConfig::from(mesh),
+            inbox_dir: mesh.fetch.inbox_dir.clone(),
+        }
+    }
+}
+
+/// The new `mesh:` block the settings form writes and the settings that change.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SettingsEdit {
+    pub block: Value,
+    /// The setup rows in question order, then the limits and `mesh.fetch.inbox_dir`.
+    pub changes: Vec<SettingChange>,
+}
+
+/// The settings form's edit of `current`: [`plan`] as it runs with the mesh off and the
+/// service unchecked, so it adds no next steps, then the limits and `mesh.fetch.inbox_dir`
+/// in the same block. A limit or folder left at what the block loads as now is not
+/// touched, so its spelling in config.yaml stays as written.
+pub(crate) fn settings_edit(current: &Value, answers: &SettingsAnswers) -> Result<SettingsEdit> {
+    let setup = SetupAnswers {
+        display_name: answers.display_name.clone(),
+        person_name: answers.person_name.clone(),
+        rnsd: answers.rnsd.clone(),
+        mailbox_server: answers.mailbox_server.clone(),
+        join_at_startup: answers.join_at_startup,
+        brief: answers.brief,
+        reach_wider_network: false,
+    };
+    let SetupPlan {
+        block, mut changes, ..
+    } = plan(
+        current,
+        &setup,
+        false,
+        ServiceSeen::Unknown,
+        Platform::current(),
+    )?;
+    let before = effective(&block)?;
+    let limits = answers.limits;
+    // Checked before the block holds them: a cost that is not a number has no JSON form.
+    let mut joined = before.clone();
+    joined.enabled = true;
+    joined.peer_max_messages_per_hour = limits.messages_per_hour;
+    joined.peer_max_concurrent = limits.concurrency;
+    joined.peer_max_tokens_per_hour = limits.tokens_per_hour;
+    joined.peer_max_cost_usd_per_hour = limits.cost_usd_per_hour;
+    joined.fetch.inbox_dir = answers.inbox_dir.clone();
+    joined.validate(true)?;
+
+    let mut block = block.as_object().cloned().unwrap_or_default();
+    let defaults = MeshConfig::default();
+    for (key, value, now, default) in [
+        (
+            "peer_max_messages_per_hour",
+            json!(limits.messages_per_hour),
+            json!(before.peer_max_messages_per_hour),
+            json!(defaults.peer_max_messages_per_hour),
+        ),
+        (
+            "peer_max_concurrent",
+            json!(limits.concurrency),
+            json!(before.peer_max_concurrent),
+            json!(defaults.peer_max_concurrent),
+        ),
+        (
+            "peer_max_tokens_per_hour",
+            json!(limits.tokens_per_hour),
+            json!(before.peer_max_tokens_per_hour),
+            json!(defaults.peer_max_tokens_per_hour),
+        ),
+        (
+            "peer_max_cost_usd_per_hour",
+            json!(limits.cost_usd_per_hour),
+            json!(before.peer_max_cost_usd_per_hour),
+            json!(defaults.peer_max_cost_usd_per_hour),
+        ),
+    ] {
+        if value != now {
+            set_unless_default(&mut block, key, value, default);
+        }
+    }
+    if answers.inbox_dir != before.fetch.inbox_dir {
+        set_inbox_dir(&mut block, answers.inbox_dir.as_deref())?;
+    }
+
+    let block = Value::Object(block);
+    let after = effective(&block)?;
+    changes.extend(limit_changes(&before, &after));
+    Ok(SettingsEdit { block, changes })
+}
+
+/// Whether a changed setting needs `.mesh off`, then `.mesh on`, to take effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeyEffect {
+    /// Needs no `.mesh off` and `.mesh on`.
+    Live,
+    /// `.mesh off`, then `.mesh on`, applies it.
+    Rejoin,
+}
+
+/// The effect of changing the setting `key`, a preview row's key. Neither `mesh.brief`,
+/// read from the session's settings each time it is served, nor `mesh.enabled`, which
+/// only matters when Coyote starts, needs a rejoin; the node copies every other key
+/// when it joins.
+pub(crate) fn key_effect(key: &str) -> KeyEffect {
+    match key {
+        "mesh.brief" | "mesh.enabled" => KeyEffect::Live,
+        _ => KeyEffect::Rejoin,
+    }
+}
+
+/// [`APPLY_WITH_OFF_ON`] when the mesh is on and a change waits for it to join again.
+pub(crate) fn apply_note(
+    mesh_on: bool,
+    changes: &[(SettingChange, KeyEffect)],
+) -> Option<&'static str> {
+    let rejoin = changes
+        .iter()
+        .any(|(_, effect)| *effect == KeyEffect::Rejoin);
+    (mesh_on && rejoin).then_some(APPLY_WITH_OFF_ON)
+}
+
 pub(crate) fn install_command(windows: bool) -> &'static str {
     if windows {
         INSTALL_COMMAND_WINDOWS
@@ -364,6 +516,33 @@ fn add_mailbox_server(block: &mut Map<String, Value>, server: &str) {
     block.insert("propagation_nodes".to_string(), Value::Array(list));
 }
 
+/// `mesh.fetch.inbox_dir` set to `dir`, or removed without touching the other `fetch`
+/// keys; a `fetch` left with no keys is removed rather than written as `{}`.
+fn set_inbox_dir(block: &mut Map<String, Value>, dir: Option<&Path>) -> Result<()> {
+    let mut fetch = block.get("fetch").and_then(Value::as_object).cloned();
+    match dir {
+        Some(dir) => {
+            let dir = serde_json::to_value(dir).context("mesh.fetch.inbox_dir is not UTF-8")?;
+            fetch
+                .get_or_insert_default()
+                .insert("inbox_dir".to_string(), dir);
+        }
+        None => {
+            if let Some(keys) = &mut fetch {
+                keys.remove("inbox_dir");
+                if keys.is_empty() {
+                    block.remove("fetch");
+                    return Ok(());
+                }
+            }
+        }
+    }
+    if let Some(fetch) = fetch {
+        block.insert("fetch".to_string(), Value::Object(fetch));
+    }
+    Ok(())
+}
+
 /// A previewed setting: its key and how to read it.
 type PreviewRow = (&'static str, fn(&MeshConfig) -> Option<String>);
 
@@ -381,8 +560,40 @@ fn changes(before: &MeshConfig, after: &MeshConfig) -> Vec<SettingChange> {
         ("mesh.enabled", |mesh| Some(mesh.enabled.to_string())),
         ("mesh.brief", |mesh| Some(mesh.brief.to_string())),
     ];
-    rows.into_iter()
-        .filter_map(|(key, read)| {
+    changed_rows(&rows, before, after)
+}
+
+fn limit_changes(before: &MeshConfig, after: &MeshConfig) -> Vec<SettingChange> {
+    let rows: [PreviewRow; 5] = [
+        ("mesh.peer_max_messages_per_hour", |mesh| {
+            Some(mesh.peer_max_messages_per_hour.to_string())
+        }),
+        ("mesh.peer_max_concurrent", |mesh| {
+            Some(mesh.peer_max_concurrent.to_string())
+        }),
+        ("mesh.peer_max_tokens_per_hour", |mesh| {
+            Some(mesh.peer_max_tokens_per_hour.to_string())
+        }),
+        ("mesh.peer_max_cost_usd_per_hour", |mesh| {
+            Some(mesh.peer_max_cost_usd_per_hour.to_string())
+        }),
+        ("mesh.fetch.inbox_dir", |mesh| {
+            mesh.fetch
+                .inbox_dir
+                .as_ref()
+                .map(|dir| dir.display().to_string())
+        }),
+    ];
+    changed_rows(&rows, before, after)
+}
+
+fn changed_rows(
+    rows: &[PreviewRow],
+    before: &MeshConfig,
+    after: &MeshConfig,
+) -> Vec<SettingChange> {
+    rows.iter()
+        .filter_map(|&(key, read)| {
             let (before, after) = (read(before), read(after));
             (before != after).then_some(SettingChange { key, before, after })
         })
@@ -901,6 +1112,206 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    fn settings() -> SettingsAnswers {
+        SettingsAnswers {
+            display_name: Some("Ada's laptop".to_string()),
+            person_name: Some("Ada".to_string()),
+            join_at_startup: true,
+            ..SettingsAnswers::of(&MeshConfig::default())
+        }
+    }
+
+    #[test]
+    fn the_settings_edit_writes_the_limits_and_inbox_dir_after_the_setup_rows() {
+        let current = json!({ "display_name": "old", "fetch": { "max_bytes": 1024 } });
+        let answers = SettingsAnswers {
+            limits: PeerLimitConfig {
+                messages_per_hour: 7,
+                concurrency: 3,
+                tokens_per_hour: 9000,
+                cost_usd_per_hour: 2.5,
+            },
+            inbox_dir: Some(PathBuf::from("/srv/inbox")),
+            ..settings()
+        };
+        let defaults = MeshConfig::default();
+
+        let edit = settings_edit(&current, &answers).unwrap();
+
+        assert_eq!(
+            edit.block,
+            json!({
+                "display_name": "Ada's laptop",
+                "fetch": { "max_bytes": 1024, "inbox_dir": "/srv/inbox" },
+                "person_name": "Ada",
+                "enabled": true,
+                "peer_max_messages_per_hour": 7,
+                "peer_max_concurrent": 3,
+                "peer_max_tokens_per_hour": 9000,
+                "peer_max_cost_usd_per_hour": 2.5,
+            })
+        );
+        let messages = defaults.peer_max_messages_per_hour.to_string();
+        let concurrent = defaults.peer_max_concurrent.to_string();
+        let tokens = defaults.peer_max_tokens_per_hour.to_string();
+        let cost = defaults.peer_max_cost_usd_per_hour.to_string();
+        assert_eq!(
+            edit.changes,
+            [
+                change("mesh.display_name", Some("old"), Some("Ada's laptop")),
+                change("mesh.person_name", None, Some("Ada")),
+                change("mesh.enabled", Some("false"), Some("true")),
+                change(
+                    "mesh.peer_max_messages_per_hour",
+                    Some(&messages),
+                    Some("7")
+                ),
+                change("mesh.peer_max_concurrent", Some(&concurrent), Some("3")),
+                change("mesh.peer_max_tokens_per_hour", Some(&tokens), Some("9000")),
+                change("mesh.peer_max_cost_usd_per_hour", Some(&cost), Some("2.5")),
+                change("mesh.fetch.inbox_dir", None, Some("/srv/inbox")),
+            ]
+        );
+    }
+
+    #[test]
+    fn limits_left_as_they_are_add_no_keys_and_a_written_default_stays() {
+        let edit = settings_edit(&Value::Null, &settings()).unwrap();
+        assert_eq!(
+            edit.block,
+            json!({ "display_name": "Ada's laptop", "person_name": "Ada", "enabled": true })
+        );
+
+        let defaults = MeshConfig::default();
+        let current = json!({ "peer_max_concurrent": 9 });
+        let answers = SettingsAnswers {
+            limits: PeerLimitConfig::from(&defaults),
+            ..settings()
+        };
+        let edit = settings_edit(&current, &answers).unwrap();
+        assert_eq!(
+            edit.block["peer_max_concurrent"],
+            json!(defaults.peer_max_concurrent)
+        );
+        assert!(edit.block.get("peer_max_messages_per_hour").is_none());
+    }
+
+    #[test]
+    fn an_unset_inbox_dir_removes_only_that_key() {
+        let current = json!({ "fetch": { "max_bytes": 1024, "inbox_dir": "/srv/inbox" } });
+        let edit = settings_edit(&current, &settings()).unwrap();
+        assert_eq!(edit.block["fetch"], json!({ "max_bytes": 1024 }));
+        assert!(
+            edit.changes
+                .contains(&change("mesh.fetch.inbox_dir", Some("/srv/inbox"), None))
+        );
+    }
+
+    #[test]
+    fn unsetting_the_only_fetch_key_removes_fetch_and_other_fetch_keys_stay() {
+        let current = json!({ "display_name": "old", "fetch": { "inbox_dir": "/srv/inbox" } });
+        let edit = settings_edit(&current, &settings()).unwrap();
+        assert!(edit.block.get("fetch").is_none(), "{}", edit.block);
+        assert!(
+            edit.changes
+                .contains(&change("mesh.fetch.inbox_dir", Some("/srv/inbox"), None))
+        );
+
+        let current = json!({ "fetch": { "inbox_dir": "/srv/inbox", "max_bytes": 1024 } });
+        let edit = settings_edit(&current, &settings()).unwrap();
+        assert_eq!(edit.block["fetch"], json!({ "max_bytes": 1024 }));
+    }
+
+    #[test]
+    fn a_cost_out_of_range_or_a_relative_inbox_dir_is_refused() {
+        for (cost, shown) in [(-1.0, "-1"), (f64::NAN, "NaN")] {
+            let mut answers = settings();
+            answers.limits.cost_usd_per_hour = cost;
+            let err = settings_edit(&Value::Null, &answers).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "mesh.peer_max_cost_usd_per_hour is {shown}, which is out of range; use 0 (no ceiling) or a positive amount"
+                )
+            );
+        }
+        let answers = SettingsAnswers {
+            inbox_dir: Some(PathBuf::from("inbox")),
+            ..settings()
+        };
+        let err = settings_edit(&Value::Null, &answers).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "mesh.fetch.inbox_dir is 'inbox', which is not absolute; use an absolute path"
+        );
+    }
+
+    #[test]
+    fn every_previewed_key_has_a_chosen_effect() {
+        let expected = [
+            ("mesh.display_name", KeyEffect::Rejoin),
+            ("mesh.person_name", KeyEffect::Rejoin),
+            ("mesh.rnsd.instance", KeyEffect::Rejoin),
+            ("mesh.rnsd.port", KeyEffect::Rejoin),
+            ("mesh.propagation_nodes", KeyEffect::Rejoin),
+            ("mesh.enabled", KeyEffect::Live),
+            ("mesh.brief", KeyEffect::Live),
+            ("mesh.peer_max_messages_per_hour", KeyEffect::Rejoin),
+            ("mesh.peer_max_concurrent", KeyEffect::Rejoin),
+            ("mesh.peer_max_tokens_per_hour", KeyEffect::Rejoin),
+            ("mesh.peer_max_cost_usd_per_hour", KeyEffect::Rejoin),
+            ("mesh.fetch.inbox_dir", KeyEffect::Rejoin),
+        ];
+        let before = MeshConfig::default();
+        let mut after = before.clone();
+        after.display_name = Some("node".to_string());
+        after.person_name = Some("Ada".to_string());
+        after.rnsd.instance = Some("other".to_string());
+        after.rnsd.port = Some(4243);
+        after.propagation_nodes = vec![SERVER.to_string()];
+        after.enabled = !before.enabled;
+        after.brief = MeshBrief::Off;
+        after.peer_max_messages_per_hour = before.peer_max_messages_per_hour + 1;
+        after.peer_max_concurrent = before.peer_max_concurrent + 1;
+        after.peer_max_tokens_per_hour = before.peer_max_tokens_per_hour + 1;
+        after.peer_max_cost_usd_per_hour = before.peer_max_cost_usd_per_hour + 1.0;
+        after.fetch.inbox_dir = Some(PathBuf::from("/srv/inbox"));
+
+        let produced: Vec<&str> = changes(&before, &after)
+            .into_iter()
+            .chain(limit_changes(&before, &after))
+            .map(|change| change.key)
+            .collect();
+
+        assert_eq!(produced.len(), 12, "{produced:?}");
+        let produced: std::collections::BTreeSet<&str> = produced.into_iter().collect();
+        let listed: std::collections::BTreeSet<&str> =
+            expected.iter().map(|(key, _)| *key).collect();
+        assert_eq!(produced, listed);
+        for (key, effect) in expected {
+            assert_eq!(key_effect(key), effect, "{key}");
+        }
+    }
+
+    #[test]
+    fn the_apply_note_is_for_a_change_that_waits_while_the_mesh_is_on() {
+        let live = (
+            change("mesh.brief", Some("auto"), Some("off")),
+            KeyEffect::Live,
+        );
+        let rejoin = (
+            change("mesh.display_name", None, Some("Ada")),
+            KeyEffect::Rejoin,
+        );
+        assert_eq!(
+            apply_note(true, &[live.clone(), rejoin.clone()]),
+            Some(APPLY_WITH_OFF_ON)
+        );
+        assert_eq!(apply_note(true, &[live]), None);
+        assert_eq!(apply_note(false, &[rejoin]), None);
+        assert_eq!(apply_note(true, &[]), None);
     }
 
     fn on_port(port: u16) -> MeshRnsd {
