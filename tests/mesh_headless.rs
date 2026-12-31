@@ -444,3 +444,81 @@ fn a_run_that_ends_before_a_post_join_request_still_says_it_joined_once() {
         "{text}"
     );
 }
+
+fn wait_for_count(probe: &Probe, marker: &str, times: usize) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + common::runs::mesh::MARKER_DEADLINE;
+    while probe.count(marker) < times {
+        if std::time::Instant::now() >= deadline {
+            return Err(format!(
+                "timed out waiting for {times} x {marker}; hooks so far: {:?}",
+                probe.markers()
+            ));
+        }
+        std::thread::sleep(common::runs::mesh::POLL);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_join_refused_because_another_run_holds_the_session_points_at_run_flags() {
+    let probe = Probe::new();
+    let relay = SilentRelay::start();
+
+    // A saved session keeps its mesh address, so a second run of it claims the same one.
+    let first = FakeLlm::start(vec![Reply::Text(REPLY.to_string())]);
+    probe.write_config(&first, &relay);
+    let saved = probe
+        .command(&["--headless", "--save-session", "--session", SESSION, "hi"])
+        .output()
+        .unwrap();
+    let text = transcript(&saved, &probe);
+    assert!(saved.status.success(), "{text}");
+    wait_for_count(&probe, MESH_STOPPED, 1).unwrap_or_else(|why| panic!("{why}\n{text}"));
+
+    let holder_model = FakeLlm::start(vec![Reply::After {
+        gate: probe.gate(),
+        reply: Box::new(Reply::Text(REPLY.to_string())),
+    }]);
+    let _release = OpenOnDrop(probe.gate());
+    probe.write_config(&holder_model, &relay);
+    let holder = probe
+        .command(&["--headless", "--session", SESSION, "hi"])
+        .spawn()
+        .unwrap();
+    if let Err(why) = wait_for_count(&probe, MESH_STARTED, 2) {
+        fail_with(holder, &probe, &why);
+    }
+
+    let refused_model = FakeLlm::start(vec![Reply::Text(REPLY.to_string())]);
+    probe.write_config(&refused_model, &relay);
+    let refused = probe
+        .command(&["--headless", "--session", SESSION, "hi"])
+        .output()
+        .unwrap();
+    fs::write(probe.gate(), "open").unwrap();
+    let held = holder.wait_with_output().unwrap();
+
+    let text = format!(
+        "{}\n--- holder ---\n{}",
+        transcript(&refused, &probe),
+        transcript(&held, &probe)
+    );
+    assert!(refused.status.success(), "{text}");
+    assert_eq!(
+        String::from_utf8_lossy(&refused.stdout).trim_end(),
+        REPLY,
+        "{text}"
+    );
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("another Coyote process"), "{text}");
+    assert!(stderr.contains("--no-mesh"), "{text}");
+    assert!(stderr.contains("--session"), "{text}");
+    assert!(!stderr.contains(".mesh on"), "{text}");
+    assert!(!stderr.contains("--fresh"), "{text}");
+    assert!(
+        !stderr.contains("turn mesh off in the other process"),
+        "{text}"
+    );
+    assert_eq!(joined_lines(&refused), 0, "{text}");
+    assert!(held.status.success(), "{text}");
+}

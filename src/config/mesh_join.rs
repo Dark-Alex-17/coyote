@@ -3,6 +3,7 @@
 use super::mesh_snapshot::refresh_mesh_snapshot;
 use super::{Input, RequestContext};
 use crate::function::mesh::is_mesh_tool;
+use crate::mesh::InstanceLockHeld;
 use crate::repl::mesh::{JoinedNode, err_text};
 
 use std::sync::Arc;
@@ -23,7 +24,9 @@ impl RequestContext {
     /// The join parked on the slot, once its task has finished: a node that came up is
     /// adopted and handed back, a refused join is one stderr line and `None`, as is a
     /// join still running or none parked. A refused join also republishes the snapshot,
-    /// which said the session could be steered while the join was parked.
+    /// which said the session could be steered while the join was parked. A session
+    /// already on the mesh elsewhere is told the run's own remedies rather than the
+    /// REPL's `.mesh` commands.
     pub(crate) fn adopt_finished_join(&mut self) -> Option<JoinedNode> {
         match self.app.mesh.take_joined()? {
             Ok(node) => {
@@ -31,7 +34,11 @@ impl RequestContext {
                 Some(node)
             }
             Err(err) => {
-                err_text(&format!("{err:#}"));
+                let text = err
+                    .chain()
+                    .find_map(|cause| cause.downcast_ref::<InstanceLockHeld>())
+                    .map_or_else(|| format!("{err:#}"), InstanceLockHeld::headless_text);
+                err_text(&text);
                 refresh_mesh_snapshot(self);
                 None
             }

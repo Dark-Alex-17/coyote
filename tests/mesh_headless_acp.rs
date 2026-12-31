@@ -310,3 +310,73 @@ fn a_session_that_ends_before_a_post_join_request_says_it_joined_once_on_stderr(
     let stderr = String::from_utf8_lossy(&acp.stderr.lock().unwrap()).into_owned();
     assert_eq!(joined_lines(&stderr), 1, "{text}");
 }
+
+fn wait_for_count(probe: &Probe, marker: &str, times: usize) {
+    let deadline = Instant::now() + common::runs::mesh::MARKER_DEADLINE;
+    while probe.count(marker) < times {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {times} x {marker}; hooks so far: {:?}",
+            probe.markers()
+        );
+        thread::sleep(POLL);
+    }
+}
+
+#[test]
+fn loading_a_session_another_run_holds_points_at_flags_not_repl_commands() {
+    let probe = Probe::new();
+    let relay = SilentRelay::start();
+
+    let first = FakeLlm::start(vec![Reply::Text(REPLY.to_string())]);
+    probe.write_config(&first, &relay);
+    let saved = probe
+        .command(&["--headless", "--save-session", "--session", "held", "hi"])
+        .output()
+        .unwrap();
+    assert!(saved.status.success(), "{saved:?}");
+    wait_for_count(&probe, MESH_STOPPED, 1);
+
+    let holder_model = FakeLlm::start(vec![Reply::After {
+        gate: probe.gate(),
+        reply: Box::new(Reply::Text(REPLY.to_string())),
+    }]);
+    let _release = OpenOnDrop(probe.gate());
+    probe.write_config(&holder_model, &relay);
+    let holder = probe
+        .command(&["--headless", "--session", "held", "hi"])
+        .spawn()
+        .unwrap();
+    wait_for_count(&probe, MESH_STARTED, 2);
+
+    let acp_model = FakeLlm::start(vec![Reply::Text(REPLY.to_string())]);
+    probe.write_config(&acp_model, &relay);
+    let mut acp = AcpChild::spawn(&probe);
+    acp.send(INITIALIZE);
+    acp.send(r#"{"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":"held"}}"#);
+    let loaded = acp.response(2, &probe);
+    acp.send(SESSION_PROMPT);
+    let prompt = acp.response(3, &probe);
+    let refused_before_reply =
+        String::from_utf8_lossy(&acp.stderr.lock().unwrap()).contains("another Coyote process");
+    acp.close_stdin();
+    let status = acp.wait_for_exit(&probe);
+    fs::write(probe.gate(), "open").unwrap();
+    let held = holder.wait_with_output().unwrap();
+
+    let text = format!("{}\n--- holder ---\n{held:?}", acp.transcript(&probe));
+    assert!(loaded.get("result").is_some(), "{text}");
+    assert_eq!(prompt["result"]["output"], REPLY, "{text}");
+    assert!(refused_before_reply, "{text}");
+    assert!(status.success(), "{status:?}\n{text}");
+    let stderr = String::from_utf8_lossy(&acp.stderr.lock().unwrap()).into_owned();
+    assert!(stderr.contains("another Coyote process"), "{text}");
+    assert!(stderr.contains("--no-mesh"), "{text}");
+    assert!(!stderr.contains(".mesh on"), "{text}");
+    assert!(
+        !stderr.contains("turn mesh off in the other process"),
+        "{text}"
+    );
+    assert_eq!(joined_lines(&stderr), 0, "{text}");
+    assert!(held.status.success(), "{text}");
+}

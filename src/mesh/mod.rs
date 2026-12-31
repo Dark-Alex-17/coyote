@@ -80,6 +80,7 @@ pub(crate) use fsio::{
 };
 pub(crate) use instances::InstanceSession;
 pub(crate) use lan_count::ReadEffort;
+pub(crate) use lock::InstanceLockHeld;
 #[cfg(test)]
 pub(crate) use node::MESH_PROGRESS_MIN_INTERVAL;
 #[cfg(test)]

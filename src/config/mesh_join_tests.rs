@@ -1,6 +1,7 @@
 use super::{AppState, Input, RequestContext, Session, WorkingMode};
+use crate::mesh::InstanceLockHeld;
 use crate::repl::mesh::{JoinedNode, capture};
-use anyhow::anyhow;
+use anyhow::{Context, anyhow};
 use serial_test::serial;
 use std::sync::Arc;
 use std::time::Duration;
@@ -143,4 +144,32 @@ async fn a_refused_join_stops_the_published_snapshot_saying_capable() {
     ctx.settle_mesh_join(&mut input);
 
     assert!(!published_capable(&ctx));
+}
+
+#[tokio::test]
+#[serial]
+async fn a_session_held_by_another_process_is_pointed_at_the_run_s_flags() {
+    let refusals: [fn() -> anyhow::Result<JoinedNode>; 2] = [
+        || Err(InstanceLockHeld::held_by_another(Some(4242)).into()),
+        || Err(InstanceLockHeld::held_by_another(Some(4242))).context("Failed to start the node"),
+    ];
+    for refusal in refusals {
+        let _capture = capture::install();
+        let mut ctx = ctx_with_session();
+        let mut input = Input::from_str(&ctx, "hi", None).unwrap();
+        ctx.app
+            .mesh
+            .begin_join(tokio::spawn(async move { refusal() }));
+        ctx.app.mesh.await_join(Duration::from_secs(5)).await;
+
+        ctx.settle_mesh_join(&mut input);
+
+        let stderr = capture::stderr_lines();
+        assert_eq!(stderr.len(), 1, "{stderr:?}");
+        assert!(stderr[0].contains("(pid 4242)"), "{stderr:?}");
+        assert!(stderr[0].contains("--no-mesh"), "{stderr:?}");
+        assert!(stderr[0].contains("--session"), "{stderr:?}");
+        assert!(!stderr[0].contains(".mesh on"), "{stderr:?}");
+        assert!(!ctx.app.config.mesh.enabled);
+    }
 }
