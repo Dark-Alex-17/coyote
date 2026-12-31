@@ -29,9 +29,13 @@ const STEERS: &str = "steers";
 const NO_STEERING: &str = "no steering";
 /// What a tab in a peer's text becomes on a line of its own.
 const TAB: &str = "    ";
+/// Kept in a peer's text only between two emoji, as in a family emoji.
 const ZERO_WIDTH_JOINER: char = '\u{200d}';
+/// Ends an emoji, so it counts as one for a joiner beside it.
 const VARIATION_SELECTOR: char = '\u{fe0f}';
+/// Breaks a line of a peer's text the way a newline does.
 const LINE_SEPARATOR: char = '\u{2028}';
+/// Breaks a line of a peer's text the way a newline does.
 const PARAGRAPH_SEPARATOR: char = '\u{2029}';
 /// The only base of an emoji tag sequence, as in a subdivision flag.
 const BLACK_FLAG: char = '\u{1f3f4}';
@@ -695,7 +699,8 @@ fn flag_tags(run: &[char]) -> bool {
 
 /// Bidirectional controls, which reorder what follows them, and the
 /// zero-width, invisible operator and annotation characters, which draw
-/// nothing.
+/// nothing. The zero-width non-joiner is not one: Persian and Indic words
+/// need it.
 fn hides_text(c: char) -> bool {
     matches!(
         c,
@@ -703,7 +708,8 @@ fn hides_text(c: char) -> bool {
             | '\u{034f}'
             | '\u{061c}'
             | '\u{180e}'
-            | '\u{200b}'..='\u{200f}'
+            | '\u{200b}'
+            | '\u{200d}'..='\u{200f}'
             | '\u{202a}'..='\u{202e}'
             | '\u{2060}'..='\u{2064}'
             | '\u{2066}'..='\u{206f}'
@@ -1107,9 +1113,12 @@ mod tests {
     const HIDDEN: &str = "a\u{202a}b\u{202b}c\u{202c}d\u{202d}e\u{202e}f\u{2066}g\u{2067}h\
                           \u{2068}i\u{2069}j\u{200b}k\u{200d}l\u{feff}m\u{00ad}n\u{034f}o\
                           \u{180e}p\u{2061}q\u{2064}r\u{206a}s\u{206f}t\u{fff9}u\u{fffb}v\
-                          \u{e0041}w \
+                          \u{e0041}w\u{061c}x\u{200e}y\u{200f}z\u{2060}. \
                           \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
-    const SHOWN: &str = "abcdefghijklmnopqrstuvw \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+    const SHOWN: &str = "abcdefghijklmnopqrstuvwxyz. \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+    /// "I want" in Persian, whose zero-width non-joiner keeps the first two
+    /// letters from joining the rest.
+    const PERSIAN: &str = "\u{0645}\u{06cc}\u{200c}\u{062e}\u{0648}\u{0627}\u{0645}";
     /// The flag of England: a black flag, the tags for "gbeng" and a cancel tag.
     const ENGLAND: &str = "\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}";
     const SCOTLAND: &str = "\u{1f3f4}\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}";
@@ -1119,6 +1128,15 @@ mod tests {
     fn printable_drops_the_format_characters_that_reorder_or_hide_text() {
         assert_eq!(printable(HIDDEN), SHOWN);
         assert_eq!(printable("\u{200d}\u{1f468}\u{200d}"), "\u{1f468}");
+    }
+
+    #[test]
+    fn a_zero_width_non_joiner_inside_a_word_stays() {
+        assert_eq!(printable(&format!("{PERSIAN} x")), format!("{PERSIAN} x"));
+        assert_eq!(
+            printable_lines(&format!("a\n{PERSIAN}")),
+            ["a".to_string(), PERSIAN.to_string()]
+        );
     }
 
     #[test]

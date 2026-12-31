@@ -1721,6 +1721,8 @@ mod tests {
         }
         let family = "Maki\u{1f468}\u{200d}\u{1f469}";
         assert_eq!(named(family), family);
+        let persian = "\u{0645}\u{06cc}\u{200c}\u{062e}\u{0648}\u{0627}\u{0645}";
+        assert_eq!(named(persian), persian);
     }
 
     #[test]

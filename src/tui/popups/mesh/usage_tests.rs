@@ -256,7 +256,8 @@ fn peer_text_never_puts_a_control_character_on_any_tab() {
 const INJECTED_LINES: &str = "\r\nfirst line\r\n\r\nsecond\u{1b}[31m paragraph\r- item\u{7}\n\
                               \t\u{202e}desrever\u{2066}x\u{2069}\u{200b}\u{200d}\u{feff}\
                               \u{2028}after\u{2029}\u{00ad}\u{034f}\u{180e}\u{2061}\u{2064}\
-                              \u{206a}\u{206f}\u{fff9}\u{fffb}\u{e0041}tagged";
+                              \u{206a}\u{206f}\u{fff9}\u{fffb}\u{e0041}tagged\u{061c}\u{200e}\
+                              \u{200f}\u{2060}";
 
 fn assert_plain(screen: &str, at: &str) {
     assert_clean(screen, at);
@@ -267,7 +268,8 @@ fn assert_plain(screen: &str, at: &str) {
                 | '\u{034f}'
                 | '\u{061c}'
                 | '\u{180e}'
-                | '\u{200b}'..='\u{200f}'
+                | '\u{200b}'
+                | '\u{200d}'..='\u{200f}'
                 | '\u{2028}'
                 | '\u{2029}'
                 | '\u{202a}'..='\u{202e}'

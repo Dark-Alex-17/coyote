@@ -131,6 +131,7 @@ struct Menu {
     /// The names filling the title's `{}` slots in turn, shortened to the
     /// width the box is drawn at.
     title_names: Vec<String>,
+    /// The body drawn as a scrolling quote under a lead, set by `quoted`.
     quote: Option<Quote>,
 }
 
