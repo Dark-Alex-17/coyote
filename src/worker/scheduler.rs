@@ -1428,6 +1428,7 @@ mod tests {
     use crate::mesh::message::{
         CoreRefusal, IntakeDecision, PEER_CONTENT_MAX_CHARS, PeerKind, PeerVia, RawPart, WorkInbox,
     };
+    use crate::mesh::shares::PeerRef;
     use crate::mesh::test_support::work::{
         BOXED_PROFILE, HOST_PROFILE, UNGRANTED_PROFILE, WORK_NOW, WorkPeer, WorkerFixture,
     };
@@ -3019,7 +3020,6 @@ mod tests {
     }
 
     /// How another process on the worker's config dir takes a requester's grant away.
-    #[cfg(unix)]
     #[derive(Debug, Clone, Copy)]
     enum GrantRemoval {
         Revoke,
@@ -3028,7 +3028,6 @@ mod tests {
         Forget,
     }
 
-    #[cfg(unix)]
     impl GrantRemoval {
         fn apply(self, driver: &Driver) {
             let trust = driver.fixture.other_process_trust();
@@ -3048,6 +3047,151 @@ mod tests {
                     trust.forget_identity(&mesh, identity, false).unwrap();
                 }
             }
+        }
+    }
+
+    /// A task of `peer` answered with a file too big to go inline, so its reply grants it.
+    fn answered_with_a_granted_file(
+        driver: &Driver,
+        scheduler: &Scheduler<Fake>,
+        peer: &WorkPeer,
+        id: &str,
+    ) -> TaskRecord {
+        let record = advanced(
+            driver.task(peer, id, BOXED_PROFILE),
+            vec![TaskEvent::Finish(TerminalOutcome::Answered {})],
+        );
+        let session = driver.session_dir(scheduler, &record);
+        let written = session.join(outcome_rel_path(&task_id(id)));
+        fs::create_dir_all(written.parent().unwrap()).unwrap();
+        let reported = outcome(RunOutcomeStatus::Answered);
+        fs::write(&written, reported.to_json().unwrap()).unwrap();
+        fs::create_dir_all(session.join("out")).unwrap();
+        let too_big_to_inline = vec![b'l'; DEFAULT_INLINE_MAX_BYTES as usize + 1];
+        fs::write(session.join("out/build.log"), too_big_to_inline).unwrap();
+        record
+    }
+
+    fn granted_paths(driver: &Driver, peer: &WorkPeer) -> Vec<String> {
+        driver
+            .grants
+            .list()
+            .unwrap()
+            .into_iter()
+            .filter(|record| record.peer == peer.destination)
+            .flat_map(|record| record.paths)
+            .map(|granted| granted.path)
+            .collect()
+    }
+
+    /// Whether a fetch of `path` by `peer` would be served on a grant rather than
+    /// refused `not_shared`.
+    fn serves_on_grant(driver: &Driver, peer: &WorkPeer, path: &str) -> bool {
+        let peer = PeerRef {
+            identity: &peer.identity,
+            destination: &peer.destination,
+        };
+        driver
+            .grants
+            .is_granted(&peer, path, t_epoch(WORK_NOW + 1))
+            .unwrap()
+    }
+
+    /// Two answered tasks of the requester and one of the other requester, each reply
+    /// granting a file, then the requester's grant taken away by `removal` and a tick.
+    /// Returns the scheduler and the paths granted to the requester and to the other.
+    async fn artifacts_granted_then(
+        driver: &Driver,
+        removal: GrantRemoval,
+    ) -> (Scheduler<Fake>, Vec<String>, Vec<String>) {
+        let mut scheduler = driver.scheduler();
+        let (requester, other) = (&driver.fixture.requester, &driver.fixture.other);
+        driver.seed(vec![
+            answered_with_a_granted_file(driver, &scheduler, requester, "t1"),
+            answered_with_a_granted_file(driver, &scheduler, requester, "t2"),
+            answered_with_a_granted_file(driver, &scheduler, other, "t3"),
+        ]);
+        driver.fixture.settle_trust_file();
+        scheduler.tick(WORK_NOW).await.unwrap();
+        let (theirs, others) = (
+            granted_paths(driver, requester),
+            granted_paths(driver, other),
+        );
+        assert_eq!((theirs.len(), others.len()), (2, 1), "{removal:?}");
+        removal.apply(driver);
+        scheduler.tick(WORK_NOW + 1).await.unwrap();
+        (scheduler, theirs, others)
+    }
+
+    async fn assert_artifact_grants_end(tag: &str, removal: GrantRemoval) {
+        let driver = Driver::new(tag).await;
+        let (scheduler, theirs, others) = artifacts_granted_then(&driver, removal).await;
+
+        for path in &theirs {
+            assert!(
+                !serves_on_grant(&driver, &driver.fixture.requester, path),
+                "{removal:?} {path}"
+            );
+        }
+        for path in &others {
+            assert!(
+                serves_on_grant(&driver, &driver.fixture.other, path),
+                "{removal:?} {path}"
+            );
+        }
+        assert_eq!(
+            scheduler.setup.index.identities().unwrap(),
+            BTreeSet::from([driver.fixture.other.identity.clone()]),
+            "{removal:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_work_grant_revoked_in_another_process_ends_the_artifact_grants_of_earlier_tasks() {
+        assert_artifact_grants_end("scheduler-artifacts-revoke", GrantRemoval::Revoke).await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_requester_untrusted_in_another_process_loses_the_artifact_grants_of_earlier_tasks() {
+        assert_artifact_grants_end("scheduler-artifacts-untrust", GrantRemoval::Untrust).await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_requester_blocked_in_another_process_loses_the_artifact_grants_of_earlier_tasks() {
+        assert_artifact_grants_end("scheduler-artifacts-block", GrantRemoval::Block).await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_requester_forgotten_in_another_process_loses_the_artifact_grants_of_earlier_tasks() {
+        assert_artifact_grants_end("scheduler-artifacts-forget", GrantRemoval::Forget).await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn another_requesters_artifact_grants_outlast_a_revoke_over_later_ticks() {
+        let driver = Driver::new("scheduler-artifacts-other").await;
+        let (mut scheduler, _, others) =
+            artifacts_granted_then(&driver, GrantRemoval::Revoke).await;
+        let granted = driver.grants.list().unwrap();
+
+        for later in 2..5 {
+            scheduler.tick(WORK_NOW + later).await.unwrap();
+        }
+
+        assert_eq!(driver.grants.list().unwrap(), granted);
+        assert_eq!(
+            scheduler.setup.index.identities().unwrap(),
+            BTreeSet::from([driver.fixture.other.identity.clone()])
+        );
+        for path in &others {
+            assert!(
+                serves_on_grant(&driver, &driver.fixture.other, path),
+                "{path}"
+            );
         }
     }
 
