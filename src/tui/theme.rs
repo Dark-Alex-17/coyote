@@ -467,7 +467,7 @@ impl Theme {
             hint_label: ITALIC.patch(faded),
             status_runtime: paint(DIM, tool_fn),
             throbber: paint(Style::new(), tool_fn),
-            status_key: paint(DIM, HIGHLIGHT),
+            status_key: paint(DIM, rgb(your_turn.soft)),
             footer_field: faded,
             footer_separator: if no_color {
                 DIM
@@ -705,6 +705,7 @@ mod tests {
                 ("your_turn", theme.your_turn),
                 ("title", theme.title),
                 ("cursor", theme.cursor),
+                ("status_key", theme.status_key),
                 ("hint_key", theme.hint_key),
                 ("hint_label", theme.hint_label),
                 ("footer_field", theme.footer_field),
