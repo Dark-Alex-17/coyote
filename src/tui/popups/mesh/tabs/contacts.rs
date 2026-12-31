@@ -539,15 +539,17 @@ fn find_session<'a>(view: &'a MeshView, id: &SessionId) -> Option<(&'a Person, &
 /// How a command line names `person`: their name when the REPL would resolve
 /// it to them alone, as one shell word, else their whole identity hash.
 /// Session names share the namespace, so a clash with one also rules the
-/// name out.
+/// name out, and so does a control or format character, which `printable`
+/// would drop from what the user reads.
 pub(in crate::tui::popups::mesh) fn who(view: &MeshView, person: &Person) -> String {
     let name = person.name.as_str();
     let one_word = !name.is_empty()
         && !name.starts_with('-')
         && !name.chars().all(|c| c.is_ascii_hexdigit())
+        && printable(name) == name
         && !name
             .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '"' | '\''));
+            .any(|c| c.is_whitespace() || matches!(c, '/' | '"' | '\''));
     let spelled = name.to_lowercase();
     let names = view.people.iter().flat_map(|other| {
         std::iter::once(other.name.as_str())
@@ -1689,6 +1691,38 @@ mod tests {
             });
             assert_eq!(named(&odd), maki.as_str(), "{name:?}");
         }
+    }
+
+    #[test]
+    fn a_name_with_a_format_character_in_it_never_reaches_a_command_line() {
+        let maki = user_id("Maki");
+        let named = |name: &str| {
+            let view = fixtures::view_with(|view| {
+                let person = view
+                    .people
+                    .iter_mut()
+                    .find(|person| person.id == maki)
+                    .unwrap();
+                person.name = name.into();
+            });
+            let person = view.people.iter().find(|person| person.id == maki).unwrap();
+            who(&view, person)
+        };
+        for name in [
+            "Ma\u{202e}ik",
+            "Ma\u{2066}ki\u{2069}",
+            "Ma\u{200b}ki",
+            "Ma\u{200d}ki",
+            "\u{feff}Maki",
+            "Maki\u{e0041}",
+            "Ma\u{00ad}ki",
+        ] {
+            assert_eq!(named(name), maki.as_str(), "{name:?}");
+        }
+        let family = "Maki\u{1f468}\u{200d}\u{1f469}";
+        assert_eq!(named(family), family);
+        let persian = "\u{0645}\u{06cc}\u{200c}\u{062e}\u{0648}\u{0627}\u{0645}";
+        assert_eq!(named(persian), persian);
     }
 
     #[test]

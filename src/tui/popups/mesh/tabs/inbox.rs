@@ -4,7 +4,7 @@ use super::super::MOVE;
 use super::super::actions::{ActionSpec, Target};
 use super::super::dialogs::{answer, compose};
 use super::super::glyphs;
-use super::super::tree::{Item, RowKey, Tone, printable};
+use super::super::tree::{Item, RowKey, Tone, printable, printable_lines};
 use super::super::view::{
     MeshView, MessageKind, Received, Request, RequestKey, RequestKind, SessionId, SteerProgress,
 };
@@ -373,17 +373,22 @@ fn question_pane(
 ) -> DetailPane {
     let sender = Sender::of(view, &request.from);
     let holds = model_holds(view, request);
+    // A steer's question id stays in a short pane, which leaves out the
+    // facts: answering it from the composer needs the id.
     let mut facts = match holds {
-        Some(_) => Section::new("").needs_rows(FACTS_ROWS),
+        Some(_) => Section::new(""),
         None => sender.facts(view, tone),
     };
     if let RequestKey::Inbound(id) = &request.key {
         facts = facts.field("Question", printable(id.as_str()));
     }
     const TOLD: &str = "was told you will answer";
-    let (headline, title_style, facts, steering, closing) = match holds {
+    let (headline, title_style, sections, closing) = match holds {
         Some(progress) => {
             let progress = capitalized(progress.text());
+            let told = Section::new("")
+                .needs_rows(FACTS_ROWS)
+                .field(sender.user.clone(), TOLD);
             // Outside the facts, which a short pane leaves out: who holds the
             // steer is the one thing the pane must still say there.
             let steering = Section::new("").field_line(
@@ -399,8 +404,7 @@ fn question_pane(
             (
                 progress,
                 tone(Tone::Kind).add_modifier(Modifier::BOLD),
-                facts.field(sender.user.clone(), TOLD),
-                Some(steering),
+                vec![facts, told, steering],
                 format!(
                     "{} may steer you, so this went to your model, which may answer it or \
                      leave it for you; you are told either way. Answering it yourself first \
@@ -412,12 +416,11 @@ fn question_pane(
         None => (
             "Envoy needs you".to_string(),
             tone(Tone::Attention),
-            facts.field_styled(
+            vec![facts.field_styled(
                 "Waiting",
                 format!("{} {TOLD}", sender.user),
                 tone(Tone::Attention),
-            ),
-            None,
+            )],
             "Nothing more is sent until you answer or dismiss it.".to_string(),
         ),
     };
@@ -433,10 +436,9 @@ fn question_pane(
         .title_style(title_style)
         .status(Span::styled(ago(request.at, now), tone(Tone::Faded)))
         .footer(QUESTION_FOOTER)
-        .section(sender.from(tone))
-        .section(facts);
-    if let Some(steering) = steering {
-        pane = pane.section(steering);
+        .section(sender.from(tone));
+    for section in sections {
+        pane = pane.section(section);
     }
     pane.section(sender.details()).section(said)
 }
@@ -524,7 +526,7 @@ impl<'a> Sender<'a> {
             Section::new("").rule(),
             tone(Tone::Text),
             heading,
-            &printable(text),
+            text,
             tone(Tone::Text),
         )
     }
@@ -545,12 +547,13 @@ pub(super) fn envoy_said(
             heading.to_string(),
             voice.add_modifier(Modifier::BOLD),
         )],
-        &printable(text),
+        text,
         voice,
     )
 }
 
-/// `heading`, then `text` wrapped, each line led by the bar.
+/// `heading`, then each line of a peer's `text` wrapped, every row led by
+/// the bar.
 pub(super) fn barred(
     section: Section,
     bar: Style,
@@ -558,9 +561,12 @@ pub(super) fn barred(
     text: &str,
     style: Style,
 ) -> Section {
-    section
-        .line(Line::from([vec![Span::styled(BAR, bar)], heading].concat()))
-        .wrapped(Span::styled(BAR, bar), text, style)
+    let section = section.line(Line::from([vec![Span::styled(BAR, bar)], heading].concat()));
+    printable_lines(text)
+        .into_iter()
+        .fold(section, |section, line| {
+            section.wrapped(Span::styled(BAR, bar), line, style)
+        })
 }
 
 /// Quiet words about what happened, indented to the said text.
@@ -720,6 +726,62 @@ mod tests {
             assert!(screen.contains(essential), "{essential}: {screen}");
         }
         insta::assert_snapshot!("inbox_steer_80x24", screen);
+    }
+
+    #[test]
+    fn the_open_steer_keeps_its_question_id_at_80x24() {
+        let mut harness = open_on(80, 24, fixtures::steer_view());
+        select(state_of(&mut harness), &needs_you());
+        press(&mut harness, KeyCode::Enter);
+        let screen = harness.draw();
+        let question = screen
+            .lines()
+            .find(|row| row.contains("Question "))
+            .unwrap_or_else(|| panic!("no Question field: {screen}"));
+        assert!(question.contains("q3"), "{screen}");
+    }
+
+    const LINES: &str = "first line\n\nsecond paragraph\n- item";
+    const ONE_ROW: &str = "first line  second paragraph - item";
+
+    /// Where `LINES` stands in `rows`, each line under the bar.
+    fn lines_at(rows: &[String]) -> Vec<usize> {
+        let quoted: Vec<String> = ["first line", "", "second paragraph", "- item"]
+            .iter()
+            .map(|line| format!("{BAR}{line}").trim_end().to_string())
+            .collect();
+        (0..rows.len())
+            .filter(|&at| rows[at..].starts_with(&quoted))
+            .collect()
+    }
+
+    #[test]
+    fn a_message_and_a_question_keep_their_lines_in_the_pane_and_one_row_in_the_list() {
+        let docs = RowKey::Received(MessageId::new("m-docs"));
+        let view = fixtures::view_with(|view| {
+            for received in &mut view.received {
+                received.text = LINES.to_string();
+            }
+            for request in &mut view.requests {
+                if let RequestKind::Question {
+                    text,
+                    envoy_question,
+                } = &mut request.kind
+                {
+                    *text = LINES.to_string();
+                    *envoy_question = LINES.to_string();
+                }
+            }
+        });
+        for key in [&docs, &needs_you()] {
+            let rows = rows(&drawn(&view, key));
+            assert_eq!(lines_at(&rows).len(), 1, "{key:?}: {rows:#?}");
+            let row = items(&view)
+                .into_iter()
+                .find(|item| item.key == *key)
+                .expect("the item has a row");
+            assert_eq!(row.text, ONE_ROW);
+        }
     }
 
     #[test]

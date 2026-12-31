@@ -15,6 +15,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::Span;
 use ratatui::widgets::{Block, Clear, Widget};
 use ratatui_textarea::TextArea;
+use std::cell::Cell;
 use unicode_width::UnicodeWidthStr;
 
 const SELECTED_MARK: &str = "▸";
@@ -130,6 +131,94 @@ struct Menu {
     /// The names filling the title's `{}` slots in turn, shortened to the
     /// width the box is drawn at.
     title_names: Vec<String>,
+    /// The body drawn as a scrolling quote under a lead, set by `quoted`.
+    quote: Option<Quote>,
+}
+
+/// A menu's body quoted under a lead, scrolled by the page keys when it
+/// does not fit. The rows are laid out as the box is drawn, so what the
+/// last frame showed is kept for the next key.
+#[derive(Debug, Clone)]
+struct Quote {
+    lead: String,
+    /// The first row in view.
+    top: Cell<usize>,
+    /// Rows in view in the last frame, what a page step moves by.
+    page: Cell<usize>,
+    /// Rows of the whole body in the last frame.
+    total: Cell<usize>,
+}
+
+impl Quote {
+    /// Each paragraph of `body` wrapped `width` columns wide, the lead
+    /// before every row.
+    fn lines(&self, body: &[String], width: u16) -> Vec<String> {
+        let lead = u16::try_from(self.lead.width()).unwrap_or(u16::MAX);
+        wrapped(body, width.saturating_sub(lead))
+            .into_iter()
+            .map(|line| format!("{}{line}", self.lead))
+            .collect()
+    }
+
+    /// `lines` in at most `room` rows: all of them, a blank under them when
+    /// there is room, or else the rows in view and a row saying which they
+    /// are and how to see the rest.
+    fn rows(&self, lines: Vec<String>, room: usize) -> Vec<Row<'static>> {
+        let total = lines.len();
+        self.total.set(total);
+        if total <= room {
+            self.page.set(total);
+            self.top.set(0);
+            let mut rows: Vec<Row> = lines.into_iter().map(Row::Text).collect();
+            if total < room {
+                rows.push(Row::Text(String::new()));
+            }
+            return rows;
+        }
+        let page = if room >= 2 { room - 1 } else { room };
+        self.page.set(page);
+        let top = self.top.get().min(self.bottom());
+        self.top.set(top);
+        let mut rows: Vec<Row> = lines
+            .into_iter()
+            .skip(top)
+            .take(page)
+            .map(Row::Text)
+            .collect();
+        if page < room {
+            let keys = match (top > 0, top + page < total) {
+                (true, true) => "PgUp/PgDn for more",
+                (false, _) => "PgDn for more",
+                (true, false) => "PgUp for more",
+            };
+            rows.push(Row::Note(format!(
+                "Lines {}-{} of {total}, {keys}",
+                top + 1,
+                top + page
+            )));
+        }
+        rows
+    }
+
+    /// Moves the rows in view by `pages` pages, a page keeping one row of
+    /// the last in view.
+    fn scroll(&self, pages: isize) {
+        let step = isize::try_from(self.page.get().saturating_sub(1).max(1)).unwrap_or(isize::MAX);
+        let top = self
+            .top
+            .get()
+            .saturating_add_signed(pages.saturating_mul(step));
+        self.top.set(top.min(self.bottom()));
+    }
+
+    /// The highest `top` that still fills the last frame; before any frame
+    /// there is no bound yet.
+    fn bottom(&self) -> usize {
+        if self.page.get() == 0 {
+            return usize::MAX;
+        }
+        self.total.get().saturating_sub(self.page.get())
+    }
 }
 
 impl Dialog {
@@ -251,6 +340,7 @@ impl Dialog {
                 wrap_details: false,
                 bold_span: None,
                 title_names: Vec::new(),
+                quote: None,
             })
         })
     }
@@ -283,6 +373,21 @@ impl Dialog {
         self
     }
 
+    /// The menu's body quoted: each paragraph starts a row, every row
+    /// wrapped to the box with `lead` before it, the note left out first
+    /// when the whole body does not fit, and what still does not fit
+    /// scrolled by PgUp and PgDn under a row saying where the view stands,
+    /// rather than cut short. A quoted menu shows no preview.
+    pub(crate) fn quoted(mut self, lead: impl Into<String>) -> Self {
+        self.drawn_as_menu().quote = Some(Quote {
+            lead: lead.into(),
+            top: Cell::new(0),
+            page: Cell::new(0),
+            total: Cell::new(0),
+        });
+        self
+    }
+
     pub(crate) fn highlighted(&self) -> usize {
         self.selected
     }
@@ -305,9 +410,17 @@ impl Dialog {
                 }
             }
             PopupKey::Esc => return Some(DialogAnswer::Dismissed),
+            PopupKey::PageDown => self.scroll_quote(1),
+            PopupKey::PageUp => self.scroll_quote(-1),
             _ => {}
         }
         None
+    }
+
+    fn scroll_quote(&self, pages: isize) {
+        if let Some(quote) = self.menu.as_ref().and_then(|menu| menu.quote.as_ref()) {
+            quote.scroll(pages);
+        }
     }
 
     fn danger(&self) -> bool {
@@ -352,7 +465,8 @@ impl Dialog {
     /// The body, each option with its detail under it, then the note, in at
     /// most `height` rows. The body is cut first, then the note and then the
     /// details are left out, and options that still do not fit are windowed
-    /// to keep the selected one shown.
+    /// to keep the selected one shown. A quoted body scrolls rather than
+    /// being cut, and the note makes way for it.
     fn menu_rows<'a>(&'a self, menu: &'a Menu, width: u16, height: usize) -> Vec<Row<'a>> {
         let mut note: Vec<Row> = Vec::new();
         if !menu.note.is_empty() {
@@ -371,7 +485,12 @@ impl Dialog {
             .collect();
         let with_details = self.options.len() + detail_rows.iter().map(Vec::len).sum::<usize>();
         let details = with_details <= height;
-        if with_details + note.len() > height {
+        let quoted = menu
+            .quote
+            .as_ref()
+            .map(|quote| (quote, quote.lines(&self.body, width)));
+        let quote_rows = quoted.as_ref().map_or(0, |(_, lines)| lines.len() + 1);
+        if with_details + note.len() + quote_rows > height {
             note.clear();
         }
         let options = self.options.len().min(height);
@@ -395,13 +514,16 @@ impl Dialog {
         }
         tail.extend(note);
         let room = height - tail.len();
-        let mut rows = lead_rows(
-            &self.body,
-            self.preview.as_ref(),
-            !self.options.is_empty(),
-            width,
-            room,
-        );
+        let mut rows = match quoted {
+            Some((quote, lines)) => quote.rows(lines, room),
+            None => lead_rows(
+                &self.body,
+                self.preview.as_ref(),
+                !self.options.is_empty(),
+                width,
+                room,
+            ),
+        };
         rows.extend(tail);
         rows
     }
@@ -1212,6 +1334,119 @@ mod tests {
                 "Line 1.", "Line 2.", "Line 3.", "Line 4.", "Line 5.", "Line 6.", ""
             ]
         );
+    }
+
+    fn quoted(lines: Vec<String>) -> Dialog {
+        let mut dialog = delete_docs_token().menu().quoted("| ");
+        dialog.body = lines;
+        dialog
+    }
+
+    fn numbered(lines: usize) -> Vec<String> {
+        (1..=lines).map(|n| format!("Line {n}.")).collect()
+    }
+
+    #[test]
+    fn a_quoted_body_wraps_under_its_lead_and_keeps_its_blank_lines() {
+        let dialog = quoted(vec![
+            "one two three four".to_string(),
+            String::new(),
+            "five".to_string(),
+        ]);
+        assert_eq!(
+            described(dialog.rows(12, 20)),
+            [
+                "| one two",
+                "| three four",
+                "| ",
+                "| five",
+                "",
+                "> Keep it",
+                "> Delete 'DOCS_TOKEN'"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_quoted_body_too_long_pages_under_where_it_stands_and_is_never_cut() {
+        let dialog = quoted(numbered(10));
+        let shown = |dialog: &Dialog| {
+            let rows = described(dialog.rows(40, 6));
+            assert!(!rows.iter().any(|row| row.contains(CUT_MARK)), "{rows:?}");
+            assert_eq!(rows[4..], ["> Keep it", "> Delete 'DOCS_TOKEN'"]);
+            rows[..4].to_vec()
+        };
+        assert_eq!(
+            shown(&dialog),
+            [
+                "| Line 1.",
+                "| Line 2.",
+                "| Line 3.",
+                "Lines 1-3 of 10, PgDn for more"
+            ]
+        );
+        let mut dialog = dialog;
+        dialog.on_key(PopupKey::PageDown);
+        assert_eq!(
+            shown(&dialog),
+            [
+                "| Line 3.",
+                "| Line 4.",
+                "| Line 5.",
+                "Lines 3-5 of 10, PgUp/PgDn for more"
+            ]
+        );
+        for _ in 0..10 {
+            dialog.on_key(PopupKey::PageDown);
+        }
+        assert_eq!(
+            shown(&dialog),
+            [
+                "| Line 8.",
+                "| Line 9.",
+                "| Line 10.",
+                "Lines 8-10 of 10, PgUp for more"
+            ]
+        );
+        for _ in 0..10 {
+            dialog.on_key(PopupKey::PageUp);
+        }
+        assert_eq!(shown(&dialog)[0], "| Line 1.");
+    }
+
+    #[test]
+    fn a_quoted_body_takes_the_notes_rows_before_it_would_page() {
+        let dialog = quoted(numbered(3)).note(vec!["Same as /vault delete".to_string()]);
+        assert_eq!(
+            described(dialog.rows(40, 6)),
+            [
+                "| Line 1.",
+                "| Line 2.",
+                "| Line 3.",
+                "",
+                "> Keep it",
+                "> Delete 'DOCS_TOKEN'"
+            ]
+        );
+        assert_eq!(
+            described(dialog.rows(40, 8))[4..],
+            [
+                "> Keep it",
+                "> Delete 'DOCS_TOKEN'",
+                "",
+                "Same as /vault delete"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_page_keys_leave_a_dialog_that_quotes_nothing_as_it_was() {
+        let mut dialog = delete_docs_token();
+        dialog.body = numbered(6);
+        let before = described(dialog.rows(40, 6));
+        assert_eq!(dialog.on_key(PopupKey::PageDown), None);
+        assert_eq!(dialog.on_key(PopupKey::PageUp), None);
+        assert_eq!(described(dialog.rows(40, 6)), before);
     }
 
     #[test]

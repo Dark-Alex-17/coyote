@@ -416,7 +416,7 @@ fn files_pane(
             asks.line(Line::default()),
             tone(Tone::Text),
             heading,
-            &printable(asked.reason),
+            asked.reason,
             tone(Tone::Text),
         );
     }
@@ -917,6 +917,42 @@ mod tests {
             assert!(!screen.contains('\u{7}'), "{screen}");
             assert!(screen.contains("owned"), "{screen}");
         }
+    }
+
+    #[test]
+    fn a_requests_reason_and_intro_keep_their_lines_in_the_pane_and_one_row_in_the_list() {
+        const LINES: &str = "first line\n\nsecond paragraph\n- item";
+        let view = fixtures::view_with(|view| {
+            for request in &mut view.requests {
+                match &mut request.kind {
+                    RequestKind::Contact { intro } => *intro = Some(LINES.to_string()),
+                    RequestKind::Files { reason, .. } => *reason = LINES.to_string(),
+                    RequestKind::Question { .. } => {}
+                }
+            }
+        });
+        let lines = ["first line", "", "second paragraph", "- item"];
+        for row in [knock(), file_ask()] {
+            let mut harness = open_on(120, 36, view.clone());
+            press(&mut harness, KeyCode::Tab);
+            select(state_of(&mut harness), &row);
+            press(&mut harness, KeyCode::Right);
+            let screen = harness.draw();
+            let said: Vec<&str> = screen
+                .lines()
+                .filter_map(|line| line.split_once(inbox::BAR.trim_end()))
+                .map(|(_, said)| said.split('│').next().unwrap_or_default().trim()) // debris-exempt: the border is drawn
+                .collect();
+            assert!(
+                said.windows(lines.len()).any(|window| window == lines),
+                "{row:?}: {said:#?}\n{screen}"
+            );
+        }
+        let item = items(&view)
+            .into_iter()
+            .find(|item| item.key == knock())
+            .expect("the contact request has a row");
+        assert_eq!(item.text, "first line  second paragraph - item");
     }
 
     #[test]

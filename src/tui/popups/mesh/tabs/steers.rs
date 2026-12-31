@@ -148,7 +148,7 @@ fn answer_said(said: Section, review: &SteerReview, tone: &dyn Fn(Tone) -> Style
         said.line(Line::default()),
         voice,
         vec![Span::styled(format!("{speaker} {verb}"), voice)],
-        &printable(&review.answer),
+        &review.answer,
         voice.remove_modifier(Modifier::BOLD),
     )
 }
@@ -499,6 +499,30 @@ mod tests {
                     rows(&buf)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_steers_question_and_answer_keep_their_lines_in_the_pane_and_one_row_in_the_list() {
+        const LINES: &str = "first line\n\nsecond paragraph\n- item";
+        let mut view = fixtures::steer_view();
+        for review in &mut view.steering.settled {
+            review.text = LINES.to_string();
+            review.answer = LINES.to_string();
+        }
+        for item in items(&view) {
+            assert_eq!(item.text, "first line  second paragraph - item");
+        }
+        let lines: Vec<String> = ["first line", "", "second paragraph", "- item"]
+            .iter()
+            .map(|line| format!("{BAR}{line}").trim_end().to_string())
+            .collect();
+        for key in [pinned(), skipped()] {
+            let rows = rows(&drawn(&view, &key));
+            let found = (0..rows.len())
+                .filter(|&at| rows[at..].starts_with(&lines))
+                .count();
+            assert_eq!(found, 2, "{key:?}: {rows:#?}");
         }
     }
 

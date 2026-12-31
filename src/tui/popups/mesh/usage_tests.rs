@@ -157,8 +157,12 @@ const INJECTED: &str = "\u{1b}[2J\u{1b}]0;owned\u{7}x\u{9b}31m\u{8}\u{0}y";
 
 /// Every peer-controlled string in `view` carries an escape sequence.
 fn poisoned() -> MeshView {
-    let mut view = fixtures::view();
-    let bad = |text: &mut String| *text = format!("{text}{INJECTED}");
+    poisoned_with(fixtures::view(), INJECTED)
+}
+
+/// Every peer-controlled string in `view` with `injected` after it.
+fn poisoned_with(mut view: MeshView, injected: &str) -> MeshView {
+    let bad = |text: &mut String| *text = format!("{text}{injected}");
     for person in &mut view.people {
         bad(&mut person.name);
         for session in &mut person.sessions {
@@ -196,7 +200,7 @@ fn poisoned() -> MeshView {
                 bad(reason);
             }
             RequestKind::Contact { intro } => {
-                *intro = Some(format!("hello{INJECTED}"));
+                *intro = Some(format!("hello{injected}"));
             }
         }
     }
@@ -205,6 +209,10 @@ fn poisoned() -> MeshView {
         if let Some(answer) = &mut sent.answer {
             bad(answer);
         }
+    }
+    for review in &mut view.steering.settled {
+        bad(&mut review.text);
+        bad(&mut review.answer);
     }
     view
 }
@@ -239,6 +247,223 @@ fn peer_text_never_puts_a_control_character_on_any_tab() {
             }
             key(&mut harness, KeyCode::Tab, KeyModifiers::NONE);
         }
+    }
+}
+
+/// Peer text over several lines, with an escape sequence, a bell, a tab
+/// and format characters that would reorder or hide what follows them, the
+/// Unicode line and paragraph separators and a lone tag character among them.
+const INJECTED_LINES: &str = "\r\nfirst line\r\n\r\nsecond\u{1b}[31m paragraph\r- item\u{7}\n\
+                              \t\u{202e}desrever\u{2066}x\u{2069}\u{200b}\u{200d}\u{feff}\
+                              \u{2028}after\u{2029}\u{00ad}\u{034f}\u{180e}\u{2061}\u{2064}\
+                              \u{206a}\u{206f}\u{fff9}\u{fffb}\u{e0041}tagged\u{061c}\u{200e}\
+                              \u{200f}\u{2060}";
+
+fn assert_plain(screen: &str, at: &str) {
+    assert_clean(screen, at);
+    let hidden = screen.chars().find(|ch| {
+        matches!(
+            ch,
+            '\u{00ad}'
+                | '\u{034f}'
+                | '\u{061c}'
+                | '\u{180e}'
+                | '\u{200b}'
+                | '\u{200d}'..='\u{200f}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{206f}'
+                | '\u{feff}'
+                | '\u{fff9}'..='\u{fffb}'
+                | '\u{e0000}'..='\u{e007f}'
+        )
+    });
+    assert_eq!(hidden, None, "{at}: reached the screen:\n{screen:?}");
+}
+
+/// Peer text over several lines reaches no tab, the Steers view included,
+/// with a control or format character in it, list or reading pane.
+#[test]
+fn multi_line_peer_text_never_puts_a_control_or_format_character_on_any_tab() {
+    for view in [fixtures::view(), fixtures::steer_view()] {
+        let view = poisoned_with(view, INJECTED_LINES);
+        for (width, height) in [(120, 36), (80, 24)] {
+            for (start, tabs) in [(None, 8), (Some('3'), 1)] {
+                let open = || {
+                    let mut harness = open_on(width, height, view.clone());
+                    if let Some(chord) = start {
+                        key(&mut harness, KeyCode::Char(chord), KeyModifiers::NONE);
+                    }
+                    harness
+                };
+                let mut harness = open();
+                for tab in 0..tabs {
+                    for row in 0..30 {
+                        let at = format!("{width}x{height} {start:?} tab {tab} row {row}");
+                        assert_plain(&harness.draw(), &at);
+                        if width < 100 {
+                            key(&mut harness, KeyCode::Enter, KeyModifiers::NONE);
+                            assert_plain(&harness.draw(), &format!("{at} detail"));
+                            key(&mut harness, KeyCode::Esc, KeyModifiers::NONE);
+                            if harness.app.top_popup() != Some(PopupId::Mesh) {
+                                harness = open();
+                            }
+                        }
+                        key(&mut harness, KeyCode::Down, KeyModifiers::NONE);
+                    }
+                    key(&mut harness, KeyCode::Tab, KeyModifiers::NONE);
+                }
+            }
+        }
+    }
+}
+
+/// The rows inside the answer dialog's border, whatever is drawn beside it
+/// left out.
+fn answer_dialog_rows(screen: &str) -> Vec<String> {
+    let [top_left, top_right, bottom_left] = ['┌', '┐', '└']; // debris-exempt: the border is drawn
+    let rows: Vec<Vec<char>> = screen.lines().map(|row| row.chars().collect()).collect();
+    let top = rows
+        .iter()
+        .position(|row| String::from_iter(row).contains("Answer ephemeris (Maki)"))
+        .unwrap_or_else(|| panic!("no answer dialog:\n{screen}"));
+    let left = rows[top].iter().position(|&c| c == top_left).unwrap();
+    let right = rows[top].iter().rposition(|&c| c == top_right).unwrap();
+    rows[top + 1..]
+        .iter()
+        .take_while(|row| row.get(left) != Some(&bottom_left))
+        .map(|row| String::from_iter(&row[left + 1..right]))
+        .collect()
+}
+
+/// Peer text over several lines, quoted in the answer dialog and paged
+/// through to its last row, reaches the screen without a control or format
+/// character and keeps its blank line.
+#[test]
+fn a_multi_line_question_in_the_answer_dialog_reaches_the_screen_plain() {
+    use super::test_support::{press, select};
+    let bar = '▌'; // debris-exempt: the quote bar is drawn
+    let view = fixtures::view_with(|view| {
+        for request in &mut view.requests {
+            if let RequestKind::Question { text, .. } = &mut request.kind {
+                let numbered: Vec<String> = (1..=60).map(|n| format!("Line {n:02}")).collect();
+                *text = format!("{INJECTED_LINES}\n{}", numbered.join("\n"));
+            }
+        }
+    });
+    for (width, height) in [(80, 24), (120, 36)] {
+        let mut harness = open_on(width, height, view.clone());
+        select(state_of(&mut harness), &open_steer());
+        press(&mut harness, KeyCode::Enter);
+        press(&mut harness, KeyCode::Char('a'));
+        let mut after_first = false;
+        let mut before_second = false;
+        let mut last_reached = false;
+        let mut paged = false;
+        let mut drawn = Vec::new();
+        for page in 0..60 {
+            let screen = harness.draw();
+            assert_plain(&screen, &format!("{width}x{height} page {page}"));
+            let rows = answer_dialog_rows(&screen);
+            drawn.push(screen);
+            let quote: Vec<&str> = rows
+                .iter()
+                .filter_map(|row| row.split_once(bar))
+                .map(|(_, text)| text.trim())
+                .collect();
+            for pair in quote.windows(2) {
+                after_first |= pair[0] == "first line" && pair[1].is_empty();
+                before_second |= pair[0].is_empty() && pair[1].starts_with("second");
+            }
+            last_reached |= quote.contains(&"Line 60");
+            if !rows.iter().any(|row| row.contains("PgDn for more")) {
+                break;
+            }
+            paged = true;
+            press(&mut harness, KeyCode::PageDown);
+        }
+        assert!(paged, "{width}x{height}: the question never paged");
+        let drawn = drawn.join("\n");
+        let blank_kept = after_first && before_second;
+        assert!(
+            blank_kept,
+            "{width}x{height}: the blank line was lost\n{drawn}"
+        );
+        assert!(last_reached, "{width}x{height}: no last line\n{drawn}");
+    }
+}
+
+/// Checks the quote rows of the answer dialog on a question of 60 numbered
+/// lines against the status row under them, with every option in view, and
+/// returns the number of the first line in view.
+fn assert_quote_valid(screen: &str, at: &str) -> usize {
+    let bar = '▌'; // debris-exempt: the quote bar is drawn
+    let rows = answer_dialog_rows(screen);
+    let quote: Vec<&str> = rows
+        .iter()
+        .filter_map(|row| row.split_once(bar))
+        .map(|(_, text)| text.trim())
+        .collect();
+    let status = rows
+        .iter()
+        .map(|row| row.trim())
+        .find(|row| row.starts_with("Lines ") && row.ends_with(" for more"))
+        .unwrap_or_else(|| panic!("{at}: no status row:\n{screen}"));
+    let (span, keys) = status["Lines ".len()..].split_once(", ").unwrap();
+    let (first, last) = span
+        .split_once(" of 60")
+        .unwrap()
+        .0
+        .split_once('-')
+        .unwrap();
+    let [first, last]: [usize; 2] = [first.parse().unwrap(), last.parse().unwrap()];
+    assert!(first >= 1 && last <= 60, "{at}: {status}\n{screen}");
+    let expected: Vec<String> = (first..=last).map(|n| format!("Line {n:02}")).collect();
+    assert_eq!(quote, expected, "{at}: {status}\n{screen}");
+    assert_eq!(keys.contains("PgUp"), first > 1, "{at}: {status}");
+    assert_eq!(keys.contains("PgDn"), last < 60, "{at}: {status}");
+    let drawn = rows.join("\n");
+    for option in [
+        "1  Answer",
+        "2  Answer and attach a file",
+        "3  Dismiss",
+        "4  Dismiss silently",
+    ] {
+        assert!(drawn.contains(option), "{at}: {option}\n{screen}");
+    }
+    first
+}
+
+/// A quote paged down and then drawn on a larger and again a smaller
+/// screen still shows rows of the question that match its status row.
+#[test]
+fn a_paged_question_stays_valid_when_the_screen_is_resized() {
+    use super::test_support::{press, select};
+    let view = fixtures::view_with(|view| {
+        for request in &mut view.requests {
+            if let RequestKind::Question { text, .. } = &mut request.kind {
+                let numbered: Vec<String> = (1..=60).map(|n| format!("Line {n:02}")).collect();
+                *text = numbered.join("\n");
+            }
+        }
+    });
+    let mut harness = open_on(80, 24, view);
+    select(state_of(&mut harness), &open_steer());
+    press(&mut harness, KeyCode::Enter);
+    press(&mut harness, KeyCode::Char('a'));
+    press(&mut harness, KeyCode::PageDown);
+    press(&mut harness, KeyCode::PageDown);
+    let first = assert_quote_valid(&harness.draw(), "80x24 paged");
+    assert!(first > 1, "the question never paged");
+    for (width, height) in [(160, 48), (80, 24)] {
+        // A resize only schedules a frame, so the same app drawn on a
+        // terminal of the new size is what the user sees after one.
+        let mut resized = Harness::with_control(width, height);
+        std::mem::swap(&mut resized.app, &mut harness.app);
+        harness = resized;
+        assert_quote_valid(&harness.draw(), &format!("{width}x{height} resized"));
     }
 }
 

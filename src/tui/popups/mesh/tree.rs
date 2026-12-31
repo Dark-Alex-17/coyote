@@ -27,6 +27,21 @@ const ASKS_FOR_TRUST: &str = "asks for trust";
 const STEERS: &str = "steers";
 /// The tag of a session kept out of steering the user's.
 const NO_STEERING: &str = "no steering";
+/// What a tab in a peer's text becomes on a line of its own.
+const TAB: &str = "    ";
+/// Kept in a peer's text only between two emoji, as in a family emoji.
+const ZERO_WIDTH_JOINER: char = '\u{200d}';
+/// Ends an emoji, so it counts as one for a joiner beside it.
+const VARIATION_SELECTOR: char = '\u{fe0f}';
+/// Breaks a line of a peer's text the way a newline does.
+const LINE_SEPARATOR: char = '\u{2028}';
+/// Breaks a line of a peer's text the way a newline does.
+const PARAGRAPH_SEPARATOR: char = '\u{2029}';
+/// The only base of an emoji tag sequence, as in a subdivision flag.
+const BLACK_FLAG: char = '\u{1f3f4}';
+const CANCEL_TAG: char = '\u{e007f}';
+/// The most tag characters a subdivision flag carries before its cancel tag.
+const MOST_FLAG_TAGS: usize = 6;
 
 /// What a row of the tree stands for.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -605,13 +620,118 @@ fn age(at: SystemTime, now: SystemTime) -> String {
 /// sequence in it never reaches the terminal; line breaks and tabs become
 /// blanks, as a row is one line.
 pub(super) fn printable(text: &str) -> String {
-    text.chars()
-        .filter_map(|c| match c {
-            '\n' | '\r' | '\t' => Some(' '),
-            c if c.is_control() => None,
-            c => Some(c),
+    sanitised(text)
+        .chars()
+        .map(|c| match c {
+            '\n' | '\r' | '\t' => ' ',
+            c => c,
         })
         .collect()
+}
+
+/// `text` from a peer cleaned as `printable` cleans it, one entry per line:
+/// `\r\n` and a lone `\r` break a line as `\n` does, blank lines are kept
+/// and a tab becomes blanks. A message ending in a line break draws no
+/// blank line after it, and an empty message is one empty line.
+pub(super) fn printable_lines(text: &str) -> Vec<String> {
+    let mut lines: Vec<String> = sanitised(text)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .split('\n')
+        .map(|line| line.replace('\t', TAB))
+        .collect();
+    if lines.len() > 1 && lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+    lines
+}
+
+/// `text` without control characters other than line breaks and tabs, and
+/// without the format characters that reorder or hide the text around
+/// them; a zero-width joiner stays where it joins two emoji, and tag
+/// characters stay only as a whole subdivision flag sequence, any other run
+/// of them being dropped whole. The Unicode line and paragraph separators
+/// become `\n`.
+fn sanitised(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let joins_emoji = |at: usize| {
+        at.checked_sub(1)
+            .and_then(|before| chars.get(before))
+            .is_some_and(|&c| emoji(c))
+            && chars.get(at + 1).is_some_and(|&c| emoji(c))
+    };
+    let mut kept = String::with_capacity(text.len());
+    let mut at = 0;
+    while let Some(&c) = chars.get(at) {
+        if tag(c) {
+            let run = chars[at..].iter().take_while(|&&c| tag(c)).count();
+            let led_by_flag =
+                at.checked_sub(1).and_then(|before| chars.get(before)) == Some(&BLACK_FLAG);
+            if led_by_flag && flag_tags(&chars[at..at + run]) {
+                kept.extend(&chars[at..at + run]);
+            }
+            at += run;
+            continue;
+        }
+        match c {
+            '\n' | '\r' | '\t' => kept.push(c),
+            LINE_SEPARATOR | PARAGRAPH_SEPARATOR => kept.push('\n'),
+            ZERO_WIDTH_JOINER if joins_emoji(at) => kept.push(c),
+            c if !c.is_control() && !hides_text(c) => kept.push(c),
+            _ => {}
+        }
+        at += 1;
+    }
+    kept
+}
+
+/// Whether `run` is the tag part of a subdivision flag: one to
+/// `MOST_FLAG_TAGS` printable-ASCII tags, then the cancel tag.
+fn flag_tags(run: &[char]) -> bool {
+    match run.split_last() {
+        Some((&CANCEL_TAG, tags)) => {
+            (1..=MOST_FLAG_TAGS).contains(&tags.len())
+                && tags.iter().all(|c| ('\u{e0020}'..='\u{e007e}').contains(c))
+        }
+        _ => false,
+    }
+}
+
+/// Bidirectional controls, which reorder what follows them, and the
+/// zero-width, invisible operator and annotation characters, which draw
+/// nothing. The zero-width non-joiner is not one: Persian and Indic words
+/// need it.
+fn hides_text(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00ad}'
+            | '\u{034f}'
+            | '\u{061c}'
+            | '\u{180e}'
+            | '\u{200b}'
+            | '\u{200d}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+    )
+}
+
+/// Emoji, and the variation selector that ends one.
+fn emoji(c: char) -> bool {
+    matches!(
+        c,
+        '\u{2600}'..='\u{27bf}'
+            | '\u{2b00}'..='\u{2bff}'
+            | VARIATION_SELECTOR
+            | '\u{1f000}'..='\u{1faff}'
+    )
+}
+
+/// The tag characters, invisible on their own.
+fn tag(c: char) -> bool {
+    matches!(c, '\u{e0000}'..='\u{e007f}')
 }
 
 #[cfg(test)]
@@ -984,6 +1104,129 @@ mod tests {
             tree.row(docs)
                 .line(false)
                 .ends_with("pushed[2J]0;owned31m next")
+        );
+    }
+
+    /// A peer's text with every bidirectional control, zero-width and other
+    /// invisible format character in it, a lone tag character, and the
+    /// joiners of a family emoji, which stay.
+    const HIDDEN: &str = "a\u{202a}b\u{202b}c\u{202c}d\u{202d}e\u{202e}f\u{2066}g\u{2067}h\
+                          \u{2068}i\u{2069}j\u{200b}k\u{200d}l\u{feff}m\u{00ad}n\u{034f}o\
+                          \u{180e}p\u{2061}q\u{2064}r\u{206a}s\u{206f}t\u{fff9}u\u{fffb}v\
+                          \u{e0041}w\u{061c}x\u{200e}y\u{200f}z\u{2060}. \
+                          \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+    const SHOWN: &str = "abcdefghijklmnopqrstuvwxyz. \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+    /// "I want" in Persian, whose zero-width non-joiner keeps the first two
+    /// letters from joining the rest.
+    const PERSIAN: &str = "\u{0645}\u{06cc}\u{200c}\u{062e}\u{0648}\u{0627}\u{0645}";
+    /// The flag of England: a black flag, the tags for "gbeng" and a cancel tag.
+    const ENGLAND: &str = "\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}";
+    const SCOTLAND: &str = "\u{1f3f4}\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}";
+    const WALES: &str = "\u{1f3f4}\u{e0067}\u{e0062}\u{e0077}\u{e006c}\u{e0073}\u{e007f}";
+
+    #[test]
+    fn printable_drops_the_format_characters_that_reorder_or_hide_text() {
+        assert_eq!(printable(HIDDEN), SHOWN);
+        assert_eq!(printable("\u{200d}\u{1f468}\u{200d}"), "\u{1f468}");
+    }
+
+    #[test]
+    fn a_zero_width_non_joiner_inside_a_word_stays() {
+        assert_eq!(printable(&format!("{PERSIAN} x")), format!("{PERSIAN} x"));
+        assert_eq!(
+            printable_lines(&format!("a\n{PERSIAN}")),
+            ["a".to_string(), PERSIAN.to_string()]
+        );
+    }
+
+    #[test]
+    fn a_subdivision_flag_keeps_its_tag_characters() {
+        for flag in [ENGLAND, SCOTLAND, WALES] {
+            assert_eq!(printable(&format!("go {flag}!")), format!("go {flag}!"));
+            assert_eq!(printable_lines(&format!("{flag}\n")), [flag]);
+            assert_eq!(
+                printable_lines(&format!("a\n{flag}{flag} b")),
+                ["a".to_string(), format!("{flag}{flag} b")]
+            );
+        }
+    }
+
+    #[test]
+    fn a_tag_run_that_is_not_a_subdivision_flag_is_dropped_whole() {
+        assert_eq!(printable("a\u{e0041}\u{e0042}b"), "ab");
+        assert_eq!(printable("a\u{e0041}\u{200d}\u{1f468}"), "a\u{1f468}");
+        assert_eq!(printable("\u{fe0f}\u{e0041}"), "\u{fe0f}");
+        assert_eq!(printable("\u{1f3f4}\u{200b}\u{e0067}"), "\u{1f3f4}");
+        assert_eq!(printable("\u{1f3f4}\u{e007f}"), "\u{1f3f4}");
+        assert_eq!(printable_lines("\u{e0001}\u{e0068}i"), ["i"]);
+    }
+
+    #[test]
+    fn tags_after_an_emoji_other_than_the_black_flag_are_dropped() {
+        assert_eq!(
+            printable("\u{1f600}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}!"),
+            "\u{1f600}!"
+        );
+        assert_eq!(
+            printable_lines("\u{1f468}\u{e0068}\u{e0069}\u{e007f}\nb"),
+            ["\u{1f468}", "b"]
+        );
+    }
+
+    #[test]
+    fn a_black_flag_with_more_than_six_tags_loses_the_whole_run() {
+        let payload =
+            "\u{1f3f4}\u{e0073}\u{e0065}\u{e0063}\u{e0072}\u{e0065}\u{e0074}\u{e0073}\u{e007f}x";
+        assert_eq!(printable(payload), "\u{1f3f4}x");
+        assert_eq!(printable_lines(payload), ["\u{1f3f4}x"]);
+    }
+
+    #[test]
+    fn a_tag_run_without_a_cancel_tag_is_dropped_whole() {
+        assert_eq!(
+            printable("\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}x"),
+            "\u{1f3f4}x"
+        );
+        assert_eq!(printable(&format!("{ENGLAND}\u{e0041}")), "\u{1f3f4}");
+    }
+
+    #[test]
+    fn the_unicode_line_and_paragraph_separators_break_a_line() {
+        assert_eq!(printable("a\u{2028}b\u{2029}c"), "a b c");
+        assert_eq!(
+            printable_lines("a\u{2028}b\u{2029}\u{2029}c"),
+            ["a", "b", "", "c"]
+        );
+    }
+
+    #[test]
+    fn a_message_ending_in_a_line_break_draws_no_blank_line_after_it() {
+        assert_eq!(printable_lines("a\n"), ["a"]);
+        assert_eq!(printable_lines("a\r\n"), ["a"]);
+        assert_eq!(printable_lines("a\u{2029}"), ["a"]);
+        assert_eq!(printable_lines("a\n\n"), ["a", ""]);
+        assert_eq!(printable_lines("\n"), [""]);
+        assert_eq!(printable_lines(""), [""]);
+    }
+
+    #[test]
+    fn printable_lines_keeps_each_line_and_blank_line_of_a_message() {
+        assert_eq!(
+            printable_lines("first line\n\nsecond paragraph\n- item"),
+            ["first line", "", "second paragraph", "- item"]
+        );
+        assert_eq!(
+            printable_lines("one\r\ntwo\rthree\n\tindented"),
+            ["one", "two", "three", "    indented"]
+        );
+        assert_eq!(printable("first line\n\nsecond"), "first line  second");
+    }
+
+    #[test]
+    fn printable_lines_drops_what_printable_drops() {
+        assert_eq!(
+            printable_lines(&format!("red\u{1b}[31m\u{7}\n{HIDDEN}")),
+            ["red[31m", SHOWN]
         );
     }
 }

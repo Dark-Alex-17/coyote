@@ -2,7 +2,7 @@
 //! do with it, then the box the answer is written in.
 
 use super::super::actions::{ActionSpec, Target};
-use super::super::tree::{RowKey, printable};
+use super::super::tree::{RowKey, printable, printable_lines};
 use super::super::view::{MessageId, RequestKey, RequestKind};
 use super::super::{STRIP, Tab};
 use super::{Answer, Body, DialogSpec, Modal, Next, OpenModal, choosing};
@@ -44,8 +44,6 @@ const CHOICE_WIDTH: u16 = 78;
 const WRITE_ROWS: usize = 4;
 /// The answer's text the write box's `Same as` line quotes, cut to this.
 const QUOTE_WIDTH: usize = 32;
-/// The question's lines past the borders, the blanks inside them and the bar.
-const BODY_WIDTH: usize = 72;
 /// The write box's To and Answering values, cut to one row of their column.
 const VALUE_WIDTH: usize = 48;
 /// The label column of the write box's To and Answering rows. They are
@@ -290,10 +288,6 @@ fn choice(target: &Target<'_>, selected: usize) -> OpenModal {
             danger: spec.danger,
         })
         .collect();
-    let body = textwrap::wrap(&printable(question.text), BODY_WIDTH)
-        .into_iter()
-        .map(|line| format!("{BAR}{line}"))
-        .collect();
     let user = &question.user;
     let details = [
         format!("Write a reply; it goes to {user} as your answer"),
@@ -301,8 +295,10 @@ fn choice(target: &Target<'_>, selected: usize) -> OpenModal {
         format!("{user} hears that you declined"),
         format!("{user} hears nothing"),
     ];
+    let body = printable_lines(question.text);
     let mut dialog = Dialog::new(question.title(), body, options, CHOICE_HINTS)
         .menu()
+        .quoted(BAR)
         .width(CHOICE_WIDTH)
         .selected(selected)
         .note(vec![
@@ -797,6 +793,116 @@ mod tests {
             Some(Modal::Answer)
         );
         assert_eq!(highlighted(state), Some(ANSWER));
+    }
+
+    /// The fixtures with q3 asking a question of sixty lines, each naming
+    /// its number.
+    fn long_question() -> MeshView {
+        fixtures::view_with(|view| {
+            for request in &mut view.requests {
+                if let (RequestKey::Inbound(id), RequestKind::Question { text, .. }) =
+                    (&request.key, &mut request.kind)
+                    && *id == MessageId::new("q3")
+                {
+                    *text = (1..=60)
+                        .map(|n| format!("Line {n:02} of the question."))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                }
+            }
+        })
+    }
+
+    /// The rows of the dialog titled `title` on `screen`, its borders and
+    /// hint row included and whatever is drawn beside it left out.
+    fn dialog_rows(screen: &str, title: &str) -> Vec<String> {
+        let [top_left, top_right, bottom_left] = ['┌', '┐', '└']; // debris-exempt: the border is drawn
+        let rows: Vec<Vec<char>> = screen.lines().map(|row| row.chars().collect()).collect();
+        let top = rows
+            .iter()
+            .position(|row| String::from_iter(row).contains(title))
+            .unwrap_or_else(|| panic!("no dialog titled {title}:\n{screen}"));
+        let left = rows[top].iter().position(|&c| c == top_left).unwrap();
+        let right = rows[top].iter().rposition(|&c| c == top_right).unwrap();
+        let mut dialog = Vec::new();
+        for row in &rows[top..] {
+            dialog.push(String::from_iter(&row[left..=right]));
+            if row[left] == bottom_left {
+                break;
+            }
+        }
+        dialog
+    }
+
+    #[test]
+    fn every_line_of_a_long_question_is_reached_by_paging_with_the_options_in_view() {
+        for (width, height) in [(80, 24), (120, 36), (160, 48)] {
+            let mut harness = open_on(width, height, long_question());
+            select(state_of(&mut harness), &question());
+            press(&mut harness, KeyCode::Enter);
+            press(&mut harness, KeyCode::Char('a'));
+            let mut seen = std::collections::BTreeSet::new();
+            for _ in 0..60 {
+                let screen = harness.draw();
+                let dialog = dialog_rows(&screen, "Answer ephemeris (Maki)");
+                let drawn = dialog.join("\n");
+                for shown in [
+                    "1  Answer",
+                    "2  Answer and attach a file",
+                    "3  Dismiss",
+                    "4  Dismiss silently",
+                    " for more",
+                    "Esc cancel",
+                ] {
+                    assert!(drawn.contains(shown), "{width}x{height} {shown}:\n{screen}");
+                }
+                for row in &dialog {
+                    let text = row.trim_end_matches(['│', ' ']); // debris-exempt: the border is drawn
+                    assert!(!text.ends_with('…'), "{width}x{height}:\n{screen}"); // debris-exempt: the cut mark
+                }
+                seen.extend((1..=60).filter(|n| drawn.contains(&format!("{BAR}Line {n:02} "))));
+                press(&mut harness, KeyCode::PageDown);
+            }
+            assert_eq!(seen.len(), 60, "{width}x{height}: {seen:?}");
+            for _ in 0..60 {
+                press(&mut harness, KeyCode::PageUp);
+            }
+            let screen = harness.draw();
+            let dialog = dialog_rows(&screen, "Answer ephemeris (Maki)").join("\n");
+            assert!(dialog.contains(&format!("{BAR}Line 01 ")), "{screen}");
+        }
+    }
+
+    const ONE_LINE_QUESTION: &str = "Should I rebase parser-fix onto main first?";
+
+    /// A question that fits on one row draws as it did before the quote
+    /// could scroll: one quoted row, the `Same as` note, no paging status.
+    #[test]
+    fn a_one_line_question_keeps_its_note_and_does_not_page() {
+        let view = fixtures::view_with(|view| {
+            for request in &mut view.requests {
+                if let RequestKind::Question { text, .. } = &mut request.kind {
+                    *text = ONE_LINE_QUESTION.to_string();
+                }
+            }
+        });
+        for (width, height) in [(80, 24), (120, 36), (160, 48)] {
+            let mut harness = open_on(width, height, view.clone());
+            select(state_of(&mut harness), &question());
+            press(&mut harness, KeyCode::Enter);
+            press(&mut harness, KeyCode::Char('a'));
+            let screen = harness.draw();
+            let dialog = dialog_rows(&screen, "Answer ephemeris (Maki)");
+            let quoted: Vec<&String> = dialog.iter().filter(|row| row.contains(BAR)).collect();
+            assert_eq!(quoted.len(), 1, "{width}x{height}:\n{screen}");
+            assert!(
+                quoted[0].contains(&format!("{BAR}{ONE_LINE_QUESTION}")),
+                "{width}x{height}:\n{screen}"
+            );
+            let drawn = dialog.join("\n");
+            assert!(drawn.contains("Same as "), "{width}x{height}:\n{screen}");
+            assert!(!drawn.contains(" for more"), "{width}x{height}:\n{screen}");
+        }
     }
 
     #[test]
