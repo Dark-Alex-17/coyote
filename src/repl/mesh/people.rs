@@ -1,4 +1,5 @@
 use super::*;
+use crate::mesh::doctor::AWAITING_REPLY;
 #[cfg(test)]
 pub(super) use crate::mesh::people::listing::{HeardFacts, unheard_label, unheard_rows};
 pub(super) use crate::mesh::people::listing::{
@@ -858,7 +859,7 @@ fn render_table(
             if !cells[3].is_empty() {
                 cells[3].push('\n');
             }
-            cells[3].push_str(AWAITING_REPLY_STATE);
+            cells[3].push_str(&awaiting_reply_state());
         }
         built.push((proven, who, cells));
     }
@@ -1333,12 +1334,11 @@ pub(super) const ENDED_SESSION_MARK: &str = " (ended)";
 /// The `state` of a marked trust record no heard row announces from.
 pub(super) const NOT_HEARD_STATE: &str = "(not seen)";
 
-/// What `.mesh people info` says of a session whose invite you replied to with `.mesh
-/// connect` and that has not answered this node since.
-pub(super) const AWAITING_REPLY: &str = "waiting for them to accept your reply code";
-
-/// The last line of the `state` of such a session in `.mesh people list`.
-pub(super) const AWAITING_REPLY_STATE: &str = "(waiting for them to accept your reply code)";
+/// The last line of the `state` in `.mesh people list` of a session that has not accepted
+/// your reply code yet.
+fn awaiting_reply_state() -> String {
+    format!("({AWAITING_REPLY})")
+}
 
 /// The standing of a deny-only record: a block with no heard peer to judge is the
 /// `DestinationDenied` verdict whatever the identity's standing.
