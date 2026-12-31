@@ -2,7 +2,7 @@
 //! run in a box.
 
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::iter;
 use std::path::{Path, PathBuf};
@@ -178,8 +178,18 @@ impl SbxEnv {
     }
 
     fn sh_command(&self, name: &str, script: &str) -> Command {
+        self.exec_command(name, ["sh", "-c", script])
+    }
+
+    /// `argv` to run in the box `name` as the in-box user. `sbx exec` has no detach, so
+    /// a process meant to outlive the call is spawned from this and held.
+    pub fn exec_command<I, S>(&self, name: &str, argv: I) -> Command
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
         let mut command = self.command();
-        command.args(["exec", name, "sh", "-c", script]);
+        command.args(["exec", name]).args(argv);
         command
     }
 }
