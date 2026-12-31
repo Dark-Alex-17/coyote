@@ -82,7 +82,7 @@ pub(crate) fn hub_frame(upper: Rect, buf: &mut Buffer, frame: &HubFrame, theme: 
     let command = format!(" {} ", live_prefix().spell(frame.command));
     let fits_command = title.width() + command.width() + HINT_CHROME <= usize::from(area.width);
     let mut block = Block::bordered()
-        .title(Span::styled(title, theme.heading))
+        .title(Span::styled(title, theme.your_turn))
         .title_bottom(hint_line(frame.hints, area.width, theme));
     if fits_command {
         block = block.title(Line::styled(command, theme.faded).right_aligned());
@@ -579,6 +579,6 @@ mod tests {
             Style::new().add_modifier(move_key.modifier),
             Style::new().add_modifier(theme.hint_key.add_modifier)
         );
-        assert_ne!(theme.hint_key.fg, theme.hint_label.fg);
+        assert_eq!(theme.hint_key.fg, theme.faded.fg);
     }
 }

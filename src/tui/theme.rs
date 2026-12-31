@@ -7,7 +7,7 @@
 use super::composer_markdown::Mark;
 use crate::events::NoticeKind;
 use crate::render::MarkdownRender;
-use crate::utils::{tool_dim_color, tool_fn_color, tool_key_color};
+use crate::utils::{tool_dim_color, tool_fn_color};
 use ratatui::backend::FromCrossterm;
 use ratatui::style::{Color, Modifier, Style};
 
@@ -31,9 +31,6 @@ const TODO_OPEN: Color = Color::LightGreen;
 const TODO_DONE: Color = Color::Gray;
 /// The queued strip's header, apart from the footer's fields under it.
 const QUEUED_HEADER: Color = Color::LightBlue;
-/// The footer's ` . ` between its fields, apart from the dim queued
-/// lines above the composer.
-const FOOTER_SEPARATOR: Color = Color::DarkGray;
 
 type Rgb = (u8, u8, u8);
 
@@ -366,11 +363,15 @@ pub(super) struct Theme {
     pub(super) todo_removed: Style,
     /// The key help's title and section headings, and the todo goal.
     pub(super) heading: Style,
+    /// A pop-up's title, in the text colour whatever its border's.
+    pub(super) title: Style,
     /// A question's text where its markdown sets no colour of its own,
     /// in the REPL's question colour.
     pub(super) question: Style,
     /// The option under a question's cursor.
     pub(super) option_highlight: Style,
+    /// The caret in a pop-up's text field.
+    pub(super) cursor: Style,
     pub(super) known_command: Style,
     pub(super) unknown_command: Style,
     pub(super) palette: RowStyles,
@@ -431,7 +432,6 @@ impl Theme {
         };
         let heading = heading_color(markdown);
         let tool_fn = from_repl(tool_fn_color(), markdown);
-        let tool_key = from_repl(tool_key_color(), markdown);
         let palette = if light { &LIGHT_PALETTE } else { &DARK_PALETTE };
         let rgb = |(r, g, b): Rgb| Color::from_crossterm(markdown.rgb_color(r, g, b));
         let surface = |colour: Rgb| {
@@ -463,21 +463,27 @@ impl Theme {
             rule: paint(BOLD, if light { RULE_LIGHT } else { RULE_DARK }),
             your_turn: paint(BOLD, rgb(your_turn.accent)),
             your_turn_soft: paint(BOLD, rgb(your_turn.soft)),
-            hint_key: paint(ITALIC.add_modifier(Modifier::BOLD), HIGHLIGHT),
+            hint_key: ITALIC.patch(faded),
             hint_label: ITALIC.patch(faded),
             status_runtime: paint(DIM, tool_fn),
             throbber: paint(Style::new(), tool_fn),
             status_key: paint(DIM, HIGHLIGHT),
-            footer_field: paint(DIM, tool_key),
-            footer_separator: paint(DIM, FOOTER_SEPARATOR),
+            footer_field: faded,
+            footer_separator: if no_color {
+                DIM
+            } else {
+                Style::new().fg(rgb(palette.separator))
+            },
             queued_header: paint(Style::new(), QUEUED_HEADER),
             queued_text: faded,
             todo_done: paint(DIM, TODO_DONE),
             todo_open: paint(Style::new(), TODO_OPEN),
             todo_removed: paint(DIM.add_modifier(Modifier::CROSSED_OUT), TODO_DONE),
             heading: paint(BOLD, heading),
+            title: paint(BOLD, Color::Reset),
             question: paint(Style::new(), heading),
             option_highlight: paint(BOLD, HIGHLIGHT),
+            cursor: thread(your_turn.accent),
             known_command: paint(BOLD, KNOWN_COMMAND),
             unknown_command: paint(BOLD, UNKNOWN_COMMAND),
             palette: if no_color { PLAIN_ROWS } else { PALETTE_ROWS },
@@ -687,6 +693,34 @@ mod tests {
         }
     }
 
+    /// The pop-up kit and the chrome's titles, option marks, hint rows
+    /// and footer draw only in the design palette's colours.
+    #[test]
+    fn the_kit_and_chrome_styles_draw_in_token_colours() {
+        let truecolor = renderer(true);
+        for light in [false, true] {
+            let theme = Theme::new(truecolor.markdown_render(), false, light);
+            let tokens: Vec<Color> = theme.tokens().into_iter().filter_map(|(_, c)| c).collect();
+            let styles = [
+                ("your_turn", theme.your_turn),
+                ("title", theme.title),
+                ("cursor", theme.cursor),
+                ("hint_key", theme.hint_key),
+                ("hint_label", theme.hint_label),
+                ("footer_field", theme.footer_field),
+                ("footer_separator", theme.footer_separator),
+                ("faded", theme.faded),
+                ("separator", theme.separator),
+                ("danger option mark", theme.thread_failed),
+            ];
+            for (name, style) in styles {
+                if let Some(fg) = style.fg {
+                    assert!(tokens.contains(&fg), "{name}: {fg:?} is no token's colour");
+                }
+            }
+        }
+    }
+
     /// The thread states take their side's colours, and none at all
     /// under `NO_COLOR`.
     #[test]
@@ -787,22 +821,19 @@ mod tests {
         let plain = Theme::fallback(true);
         assert_eq!(coloured.rule, BOLD.fg(RULE_DARK));
         assert_eq!(coloured.heading.fg, Some(HEADING_FALLBACK));
-        assert_eq!(coloured.hint_key.fg, Some(HIGHLIGHT));
         let pairs = [
             (coloured.rule, plain.rule),
             (coloured.your_turn, plain.your_turn),
             (coloured.your_turn_soft, plain.your_turn_soft),
-            (coloured.hint_key, plain.hint_key),
             (coloured.status_runtime, plain.status_runtime),
             (coloured.throbber, plain.throbber),
             (coloured.status_key, plain.status_key),
-            (coloured.footer_field, plain.footer_field),
-            (coloured.footer_separator, plain.footer_separator),
             (coloured.queued_header, plain.queued_header),
             (coloured.todo_done, plain.todo_done),
             (coloured.todo_open, plain.todo_open),
             (coloured.todo_removed, plain.todo_removed),
             (coloured.heading, plain.heading),
+            (coloured.title, plain.title),
             (coloured.question, plain.question),
             (coloured.option_highlight, plain.option_highlight),
             (coloured.known_command, plain.known_command),
@@ -824,10 +855,17 @@ mod tests {
         assert!(coloured.faded.fg.is_some());
         assert_eq!(coloured.faded.add_modifier, Modifier::empty());
         assert_eq!(coloured.hint_label, ITALIC.fg(coloured.faded.fg.unwrap()));
+        assert_eq!(coloured.hint_key, coloured.hint_label);
         assert_eq!(coloured.queued_text, coloured.faded);
+        assert_eq!(coloured.footer_field, coloured.faded);
+        assert_eq!(coloured.footer_separator.fg, coloured.separator.fg);
+        assert_eq!(coloured.footer_separator.add_modifier, Modifier::empty());
         assert_eq!(plain.faded, DIM);
         assert_eq!(plain.hint_label, ITALIC.add_modifier(Modifier::DIM));
+        assert_eq!(plain.hint_key, plain.hint_label);
         assert_eq!(plain.queued_text, DIM);
+        assert_eq!(plain.footer_field, DIM);
+        assert_eq!(plain.footer_separator, DIM);
         for surface in [
             coloured.surface_base,
             coloured.surface_raised,

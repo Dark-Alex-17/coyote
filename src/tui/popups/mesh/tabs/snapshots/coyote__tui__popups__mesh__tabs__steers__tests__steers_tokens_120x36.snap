@@ -3,7 +3,7 @@ source: src/tui/popups/mesh/tabs/steers.rs
 expression: "token_screen(&mut harness, 120, 36)"
 ---
 a tttt ttt tttttt ttttt ttttttttttttt                                                                                   
- a ???? aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ff fff ffff ff ffffffffff a 
+ a aaaa aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ff fff ffff ff ffffffffff a 
 ta  ttttt oo   ffffffff oo   ffffffff   fffff   ff                                                                    a 
  apaaaaaaaaaapppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppa 
 ta  ffffffff   ffff   aaaaaa                        fffff f  a aaaaaaaa aa aaaa aaaaa                       ff f fff  a 
@@ -28,13 +28,13 @@ ta         a tttt ttt ttttt ttttt      ffffffff ff fff ff f  t tttt ttttttttttt 
  a                                                        f                                                           a 
  a                                                        f  ppppppppppppppppppppppppppppppppppppppppppppppppppppppp  a 
  a                                                        f  aaaaa fffff ff ffffff   a fffffff   aaa ffff             a 
- a ??? ffff fff  ?? ffff  ????? ffff  ????? fffff  ? ffff  ??? fffff aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 
+ a fff ffff fff  ff ffff  fffff ffff  fffff fffff  f ffff  fff fffff aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 
                                                                                                                         
 uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu
-????? f fffff ffff  ? f ffff  ????? f fffffffffffff                                                                     
+fffff f fffff ffff  f f ffff  fffff f fffffffffffff                                                                     
 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa aaaa aaaa 
  ffff f ffffff ff f fffffffff fffff fffff                                                                               
                                                                                                                         
                                                                                                                         
 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-????????????????? ? ?? ??????? ? ?????? ? ? ???? ?
+fffffffffffffffff p ff fffffff p ffffff f p ffff f

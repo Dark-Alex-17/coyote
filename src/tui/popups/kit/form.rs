@@ -1143,7 +1143,7 @@ impl FormView<'_> {
         let focused = focus == Some(stop);
         if focused {
             let marker_x = line.x.saturating_add(self.state.label_width);
-            buf.set_stringn(marker_x, line.y, MARK, MARK.width(), theme.option_highlight);
+            buf.set_stringn(marker_x, line.y, MARK, MARK.width(), theme.your_turn);
         }
         let x = self.value_x(line);
         let room = usize::from(line.right().saturating_sub(x));
@@ -1217,7 +1217,7 @@ impl FormView<'_> {
             .saturating_sub(mark.width() + 1)
             .min(usize::from(line.width));
         let style = if focused {
-            theme.option_highlight
+            theme.your_turn
         } else if field.locked {
             theme.faded
         } else {
@@ -1274,7 +1274,7 @@ impl FormView<'_> {
         }
         let (x, _) = buf.set_stringn(x, y, before, room, style);
         let room = room.saturating_sub(before.width());
-        let (x, _) = buf.set_stringn(x, y, CURSOR, room, self.theme.option_highlight);
+        let (x, _) = buf.set_stringn(x, y, CURSOR, room, self.theme.cursor);
         let room = room.saturating_sub(CURSOR.width());
         match placeholder {
             Some(placeholder) if shown.is_empty() => {
@@ -1371,7 +1371,7 @@ impl FormView<'_> {
 
     fn draw_well_label(&self, field: usize, line: Rect, buf: &mut Buffer) {
         let style = if self.is_focused(field) {
-            self.theme.option_highlight
+            self.theme.your_turn
         } else {
             self.theme.faded
         };
@@ -1475,7 +1475,7 @@ impl FormView<'_> {
         let (before, after) = text.split_at(split);
         let (x, _) = buf.set_stringn(x, line.y, before, room, Style::new());
         let room = room.saturating_sub(before.width());
-        let (x, _) = buf.set_stringn(x, line.y, CURSOR, room, self.theme.option_highlight);
+        let (x, _) = buf.set_stringn(x, line.y, CURSOR, room, self.theme.cursor);
         let room = room.saturating_sub(CURSOR.width());
         buf.set_stringn(x, line.y, after, room, Style::new());
     }
@@ -1489,7 +1489,7 @@ impl FormView<'_> {
         if pick.highlighted == Some(row) {
             let band = Rect::new(line.x.saturating_sub(1), line.y, line.width + 2, 1);
             buf.set_style(band, self.theme.selection);
-            buf.set_stringn(band.x, line.y, MARK, 1, self.theme.option_highlight);
+            buf.set_stringn(band.x, line.y, MARK, 1, self.theme.your_turn);
         }
         let (text, tag) = pick.rows.draw(row, self.theme);
         let x = line
@@ -1926,7 +1926,7 @@ impl Widget for FormDialogView<'_> {
         };
         let mut block = Block::bordered()
             .border_style(frame_style)
-            .title(Span::styled(format!(" {} ", dialog.title), theme.heading))
+            .title(Span::styled(format!(" {} ", dialog.title), theme.title))
             .title_bottom(hint_line(hints, width, theme));
         if !dialog.note.is_empty() {
             block = block
@@ -2600,10 +2600,10 @@ mod tests {
         let theme = Theme::fallback(false);
         let terminal = draw(&mcp_add_http(), &MCP_ADD, 120, 36, false);
         let roles = [
-            ("▸", theme.option_highlight),
-            ("▏", theme.option_highlight),
+            ("▸", theme.your_turn), // debris-exempt
+            ("▏", theme.cursor),    // debris-exempt
             ("┃", theme.option_highlight),
-            ("Name", theme.option_highlight),
+            ("Name", theme.your_turn),
             ("✗ Use only", theme.thread_failed),
             ("*", theme.thread_running),
             ("Sets which", theme.faded),

@@ -3173,9 +3173,6 @@ fn the_chrome_parts_are_told_apart_by_colour() {
     assert_ne!(fg("rule"), Color::Reset);
     assert_ne!(fg("todo goal"), Color::Reset);
     for (a, b) in [
-        ("hint key", "hint label"),
-        ("footer field", "hint key"),
-        ("footer field", "hint label"),
         ("footer field", "footer separator"),
         ("runtime", "interrupt key"),
         ("queued header", "queued text"),
@@ -3209,7 +3206,10 @@ fn no_color_strips_the_chrome_colours_and_keeps_the_attributes() {
     let plain = chrome_styles(true);
     for ((name, (_, modifier)), (_, (fg, plain_modifier))) in coloured.iter().zip(&plain) {
         assert_eq!(*fg, Color::Reset, "{name}");
-        let faded = matches!(*name, "hint label" | "queued text");
+        let faded = matches!(
+            *name,
+            "hint key" | "hint label" | "queued text" | "footer field" | "footer separator"
+        );
         let expected = if faded {
             *modifier | Modifier::DIM
         } else {

@@ -859,7 +859,7 @@ fn render_frame<'a>(
                 " {} ",
                 fit_title(framing.title, framing.title_names, usize::from(text_width))
             ),
-            theme.heading.patch(frame_style),
+            theme.title.patch(frame_style),
         ))
         .title_bottom(hint_line(framing.hints, width, theme));
     buf.set_style(area, theme.surface_raised);
@@ -888,7 +888,8 @@ fn render_frame<'a>(
                 buf.set_stringn(x, y, RULE.repeat(room), room, theme.separator);
             }
             Row::Heading(text) => {
-                buf.set_stringn(x, y, cut(text, room), room, theme.heading);
+                let style = theme.faded.add_modifier(Modifier::BOLD);
+                buf.set_stringn(x, y, cut(text, room), room, style);
             }
             Row::Option(option, selected) if framing.menu => {
                 number += 1;
@@ -978,7 +979,7 @@ fn draw_option(buf: &mut Buffer, area: Rect, option: &DialogOption, selected: bo
     };
     if selected {
         buf.set_style(area, theme.selection);
-        buf.set_stringn(area.x, area.y, SELECTED_MARK, 1, theme.option_highlight);
+        buf.set_stringn(area.x, area.y, SELECTED_MARK, 1, theme.your_turn);
         style = style.add_modifier(Modifier::BOLD);
     }
     let room = usize::from(area.width.saturating_sub(2));
@@ -1014,16 +1015,16 @@ fn draw_menu_option(
     } else {
         Style::new()
     };
-    let mark_style = if radio {
-        theme.your_turn
-    } else {
-        theme.option_highlight
-    };
     if selected {
         buf.set_style(inner, theme.selection);
-        buf.set_stringn(inner.x, inner.y, SELECTED_MARK, 1, mark_style);
+        buf.set_stringn(inner.x, inner.y, SELECTED_MARK, 1, theme.your_turn);
         style = style.add_modifier(Modifier::BOLD);
     }
+    let mark_style = if option.danger && !radio {
+        theme.thread_failed.add_modifier(Modifier::BOLD)
+    } else {
+        theme.your_turn
+    };
     let room = |x: u16| usize::from(inner.right().saturating_sub(x));
     let number_x = inner.x + 2;
     let mark = match (radio, selected) {
@@ -1056,8 +1057,8 @@ fn draw_menu_option(
 /// `area`, the cursor kept in view by dropping text from the left.
 fn draw_typed(buf: &mut Buffer, area: Rect, token: &str, input: &TextArea, theme: &Theme) {
     let room = |x: u16| usize::from(area.right().saturating_sub(x));
-    let (x, _) = buf.set_stringn(area.x, area.y, TYPE_LABEL, room(area.x), Style::new());
-    let (x, _) = buf.set_stringn(x, area.y, token, room(x), theme.heading);
+    let (x, _) = buf.set_stringn(area.x, area.y, TYPE_LABEL, room(area.x), theme.your_turn);
+    let (x, _) = buf.set_stringn(x, area.y, token, room(x), theme.your_turn);
     let x = x.saturating_add(FIELD_GAP).min(area.right());
     let field = Rect::new(x, area.y, area.right() - x, 1);
     if field.is_empty() {
@@ -1079,7 +1080,7 @@ fn draw_typed(buf: &mut Buffer, area: Rect, token: &str, input: &TextArea, theme
         before = chars.as_str();
     }
     let (x, _) = buf.set_stringn(x, area.y, before, room(x), Style::new());
-    let (x, _) = buf.set_stringn(x, area.y, CURSOR, room(x), theme.option_highlight);
+    let (x, _) = buf.set_stringn(x, area.y, CURSOR, room(x), theme.cursor);
     buf.set_stringn(x, area.y, after, room(x), Style::new());
 }
 
