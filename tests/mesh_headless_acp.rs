@@ -272,3 +272,41 @@ fn a_prompt_exchange_with_the_mesh_on_writes_only_json_rpc_to_stdout() {
     assert_eq!(probe.count(MESH_STARTED), 1, "{}", acp.transcript(&probe));
     assert_eq!(probe.count(MESH_STOPPED), 1, "{}", acp.transcript(&probe));
 }
+
+fn joined_lines(stderr: &str) -> usize {
+    stderr
+        .lines()
+        .filter(|line| line.starts_with("Joined the mesh as"))
+        .count()
+}
+
+#[test]
+fn a_session_that_ends_before_a_post_join_request_says_it_joined_once_on_stderr() {
+    let probe = Probe::new();
+    let fake = FakeLlm::start(vec![Reply::After {
+        gate: probe.gate(),
+        reply: Box::new(Reply::Text(REPLY.to_string())),
+    }]);
+    let _release = OpenOnDrop(probe.gate());
+    let relay = SilentRelay::start();
+    probe.write_config(&fake, &relay);
+
+    let mut acp = AcpChild::spawn(&probe);
+    acp.send(INITIALIZE);
+    acp.send(SESSION_NEW);
+    acp.send(SESSION_PROMPT);
+    acp.response(2, &probe);
+    acp.wait_for_markers(&[MESH_STARTED], &probe);
+    fs::write(probe.gate(), "open").unwrap();
+    acp.response(3, &probe);
+    acp.close_stdin();
+    let status = acp.wait_for_exit(&probe);
+    acp.wait_for_markers(&[MESH_STOPPED], &probe);
+    let lines = acp.json_rpc_lines(&probe);
+
+    let text = acp.transcript(&probe);
+    assert!(status.success(), "{status:?}\n{text}");
+    assert_eq!(ids(&lines), [1, 2, 3], "{text}");
+    let stderr = String::from_utf8_lossy(&acp.stderr.lock().unwrap()).into_owned();
+    assert_eq!(joined_lines(&stderr), 1, "{text}");
+}

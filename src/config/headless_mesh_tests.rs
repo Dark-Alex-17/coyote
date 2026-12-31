@@ -1,4 +1,4 @@
-use super::headless_mesh::{HeadlessMesh, StopCause, headless_stop_budget};
+use super::headless_mesh::{HeadlessMesh, StopCause, headless_stop_budget, join_and_report};
 use super::mesh_config::MeshConfig;
 use super::{AppConfig, AppState, RequestContext, Session, WorkingMode};
 use crate::mesh::idle::{IdleNotify, NoticeOrigin};
@@ -145,6 +145,45 @@ async fn a_join_refused_up_front_is_one_stderr_line_and_installs_nothing() {
     assert_nothing_installed(&ctx);
 }
 
+#[tokio::test]
+#[serial]
+async fn a_join_that_comes_up_prints_its_lines_then_warnings_and_hands_them_over() {
+    let _capture = capture::install();
+
+    let node = join_and_report(async {
+        Ok(JoinedNode {
+            instance_id: Some("joined-id".to_string()),
+            lines: vec!["joined-line".to_string(), "self-trust-notice".to_string()],
+            warnings: vec!["interface-warning".to_string()],
+        })
+    })
+    .await
+    .expect("the join came up");
+
+    assert_eq!(
+        capture::stderr_lines(),
+        ["joined-line", "self-trust-notice", "interface-warning"]
+    );
+    assert!(capture::stdout_lines().is_empty());
+    assert_eq!(node.instance_id.as_deref(), Some("joined-id"));
+    assert!(node.lines.is_empty());
+    assert!(node.warnings.is_empty());
+}
+
+#[tokio::test]
+#[serial]
+async fn a_join_that_fails_prints_nothing_and_hands_back_the_error() {
+    let _capture = capture::install();
+
+    let err = join_and_report(async { Err(anyhow::anyhow!("refused-join-probe")) })
+        .await
+        .err()
+        .expect("the join failed");
+
+    assert_eq!(err.to_string(), "refused-join-probe");
+    assert!(capture::lines().is_empty(), "{:?}", capture::lines());
+}
+
 /// The join runs on a task the slot holds, and the stop settles it into the context
 /// before the node leaves, so the session keeps the id the node ran under.
 #[cfg(unix)]
@@ -168,6 +207,12 @@ async fn begin_joins_on_a_task_and_finish_lands_the_id_in_the_session() {
     ctx.role_like_mut()
         .unwrap()
         .set_model(function_calling_model());
+    let joined_lines = || {
+        capture::stderr_lines()
+            .into_iter()
+            .filter(|line| line.starts_with("Joined the mesh as"))
+            .count()
+    };
     let published_capable = |ctx: &RequestContext| {
         ctx.app
             .mesh
@@ -183,6 +228,7 @@ async fn begin_joins_on_a_task_and_finish_lands_the_id_in_the_session() {
     assert!(ctx.app.mesh.envoy_attached());
     assert!(published_capable(&ctx), "while the join runs");
     ctx.app.mesh.await_join(Duration::from_secs(30)).await;
+    assert_eq!(joined_lines(), 1, "{:?}", capture::lines());
     assert!(!ctx.steering_capable());
     refresh_mesh_snapshot(&ctx);
     assert!(published_capable(&ctx), "once the join has landed");
@@ -195,6 +241,7 @@ async fn begin_joins_on_a_task_and_finish_lands_the_id_in_the_session() {
 
     mesh.finish(&mut ctx, StopCause::EndOfRun).await;
 
+    assert_eq!(joined_lines(), 1, "{:?}", capture::lines());
     assert_eq!(
         ctx.session.as_ref().unwrap().mesh_instance_id(),
         Some(instance_id.as_str())

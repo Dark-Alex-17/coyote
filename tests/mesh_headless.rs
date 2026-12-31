@@ -371,3 +371,76 @@ fn usage_probe_a_saving_mesh_run_saves_its_session_only_when_the_turn_succeeds()
         .unwrap_or_else(|why| panic!("{why}\n{text}"));
     assert!(session_files(&probe).is_empty(), "{text}");
 }
+
+fn joined_lines(output: &Output) -> usize {
+    String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .filter(|line| line.starts_with("Joined the mesh as"))
+        .count()
+}
+
+#[test]
+fn a_turn_with_a_post_join_request_still_says_it_joined_exactly_once() {
+    let probe = Probe::new();
+    let fake = FakeLlm::start(vec![
+        Reply::After {
+            gate: probe.gate(),
+            reply: Box::new(Reply::ToolCall {
+                name: "no_such_tool".to_string(),
+                arguments: "{}".to_string(),
+            }),
+        },
+        Reply::Text(REPLY.to_string()),
+    ]);
+    let _release = OpenOnDrop(probe.gate());
+    let relay = SilentRelay::start();
+    probe.write_config(&fake, &relay);
+
+    let child = probe
+        .command(&["--headless", "--session", SESSION, "hi"])
+        .spawn()
+        .unwrap();
+    if let Err(why) = probe.wait_for_markers(&[MESH_STARTED]) {
+        fail_with(child, &probe, &why);
+    }
+    fs::write(probe.gate(), "open").unwrap();
+    let output = child.wait_with_output().unwrap();
+
+    let text = transcript(&output, &probe);
+    assert!(output.status.success(), "{text}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim_end(),
+        REPLY,
+        "{text}"
+    );
+    assert_eq!(joined_lines(&output), 1, "{text}");
+}
+
+#[test]
+fn a_json_run_that_ends_before_a_post_join_request_says_it_joined_on_stderr_only() {
+    let (output, probe) = run_with_mesh_up(&["--headless", "--json", "--session", SESSION, "hi"]);
+
+    let text = transcript(&output, &probe);
+    assert!(output.status.success(), "{text}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("Joined the mesh"), "{text}");
+    let reports: Vec<Value> = serde_json::Deserializer::from_str(&stdout)
+        .into_iter::<Value>()
+        .collect::<Result<_, _>>()
+        .unwrap_or_else(|err| panic!("{err}\n{text}"));
+    assert_eq!(reports.len(), 1, "{text}");
+    assert_eq!(joined_lines(&output), 1, "{text}");
+}
+
+#[test]
+fn a_run_that_ends_before_a_post_join_request_still_says_it_joined_once() {
+    let (output, probe) = run_with_mesh_up(&["--headless", "--session", SESSION, "hi"]);
+
+    let text = transcript(&output, &probe);
+    assert!(output.status.success(), "{text}");
+    assert_eq!(joined_lines(&output), 1, "{text}");
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains("Joined the mesh"),
+        "{text}"
+    );
+}

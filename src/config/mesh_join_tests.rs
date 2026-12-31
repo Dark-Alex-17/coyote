@@ -48,7 +48,7 @@ fn settling_with_nothing_parked_changes_nothing() {
 
 #[tokio::test]
 #[serial]
-async fn a_finished_join_puts_its_id_in_the_session_and_its_lines_then_warnings_on_stderr() {
+async fn a_finished_join_puts_its_id_in_the_session_and_prints_nothing() {
     let _capture = capture::install();
     let mut ctx = ctx_with_session();
     let mut input = Input::from_str(&ctx, "hi", None).unwrap();
@@ -61,11 +61,7 @@ async fn a_finished_join_puts_its_id_in_the_session_and_its_lines_then_warnings_
 
     assert_eq!(session_id(&ctx).as_deref(), Some(MINTED_ID));
     assert!(ctx.app.config.mesh.enabled);
-    assert_eq!(
-        capture::stderr_lines(),
-        ["joined-line", "self-trust-notice", "interface-warning"]
-    );
-    assert!(capture::stdout_lines().is_empty());
+    assert!(capture::lines().is_empty(), "{:?}", capture::lines());
     assert!(ctx.app.mesh.take_joined().is_none());
 }
 
@@ -90,7 +86,7 @@ async fn a_join_still_running_is_left_parked_for_a_later_request() {
     ctx.app.mesh.await_join(Duration::from_secs(5)).await;
     ctx.settle_mesh_join(&mut input);
     assert_eq!(session_id(&ctx).as_deref(), Some(MINTED_ID));
-    assert_eq!(capture::stderr_lines().len(), 3);
+    assert!(capture::lines().is_empty(), "{:?}", capture::lines());
 }
 
 #[tokio::test]

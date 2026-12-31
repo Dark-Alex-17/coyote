@@ -40,14 +40,15 @@ impl RequestContext {
 
     /// Settles the join parked on the slot once its task has finished; nothing happens
     /// while it runs or when none is parked. A node that came up is adopted, its mesh
-    /// tools are declared on `input` from this request on, the published snapshot is
-    /// refreshed so peers see the session can be steered, and the join's lines go to
-    /// stderr. A refused join is one stderr line, the published snapshot stops saying
-    /// the session can be steered, and the session goes on without the mesh.
+    /// tools are declared on `input` from this request on and the published snapshot is
+    /// refreshed so peers see the session can be steered. The join's own lines were
+    /// printed by the task when the node came up. A refused join is one stderr line, the
+    /// published snapshot stops saying the session can be steered, and the session goes
+    /// on without the mesh.
     pub(crate) fn settle_mesh_join(&mut self, input: &mut Input) {
-        let Some(node) = self.adopt_finished_join() else {
+        if self.adopt_finished_join().is_none() {
             return;
-        };
+        }
         let mesh_tools = self
             .select_functions(input.role())
             .into_iter()
@@ -57,8 +58,5 @@ impl RequestContext {
             input.set_declared(declaration, true);
         }
         refresh_mesh_snapshot(self);
-        for line in node.lines.iter().chain(&node.warnings) {
-            err_text(line);
-        }
     }
 }

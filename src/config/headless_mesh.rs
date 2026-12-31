@@ -6,9 +6,12 @@ use super::mesh_host::{MeshHost, SessionQueue};
 use super::mesh_snapshot::refresh_mesh_snapshot;
 use crate::mesh::notify::MeshVerbError;
 use crate::render::render_command_error;
-use crate::repl::mesh::{JoinPlan, autostart_wanted, err_text};
+use crate::repl::mesh::{JoinPlan, JoinedNode, autostart_wanted, err_text};
 use crate::tui::job_kill_grace;
 
+use anyhow::Result;
+use std::future::Future;
+use std::mem;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,6 +24,20 @@ const END_OF_RUN_JOIN_WAIT: Duration = Duration::from_secs(1);
 /// shorten that grace.
 pub(crate) fn headless_stop_budget() -> Duration {
     job_kill_grace().saturating_sub(Duration::from_secs(1))
+}
+
+/// Runs the join and prints its lines, then its warnings, to stderr as soon as the node
+/// is up, so they show even when the run ends before a request settles the join. The
+/// node comes back with both taken.
+pub(super) async fn join_and_report(
+    join: impl Future<Output = Result<JoinedNode>>,
+) -> Result<JoinedNode> {
+    let mut node = join.await?;
+    let lines = mem::take(&mut node.lines);
+    for line in lines.iter().chain(&mem::take(&mut node.warnings)) {
+        err_text(line);
+    }
+    Ok(node)
 }
 
 /// Why a headless run is stopping its mesh.
@@ -48,7 +65,8 @@ impl HeadlessMesh {
     /// installed: without a session, with the mesh off for this run (`--no-mesh` among
     /// the ways), or when the join is refused up front, which is one stderr line. The
     /// join itself runs on a task parked on the slot, so the first turn never waits for
-    /// it; each round settles it once it has finished.
+    /// it, and prints its lines when the node comes up; each round settles it once it
+    /// has finished.
     pub(crate) fn begin(ctx: &RequestContext) -> Option<Self> {
         if ctx.session.is_none() || !autostart_wanted(ctx) {
             return None;
@@ -64,7 +82,7 @@ impl HeadlessMesh {
             }
         };
         let mesh = Self::attach(ctx);
-        let join = tokio::spawn(plan.start(Arc::clone(&ctx.app.mesh)));
+        let join = tokio::spawn(join_and_report(plan.start(Arc::clone(&ctx.app.mesh))));
         ctx.app.mesh.begin_join(join);
         refresh_mesh_snapshot(ctx);
         Some(mesh)
