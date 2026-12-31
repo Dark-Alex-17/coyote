@@ -516,10 +516,7 @@ async fn install_service(
 }
 
 /// The questions and options the settings form asks, worded as `.mesh setup` words them.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "TASK-1951: the settings form runs it")
-)]
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1951: settings form"))]
 pub(crate) struct SettingsQuestions {
     pub(crate) display_name: &'static str,
     pub(crate) person_name: &'static str,
@@ -552,10 +549,7 @@ const SETTINGS_QUESTIONS: SettingsQuestions = SettingsQuestions {
 };
 
 /// The `mesh:` settings as config.yaml holds them, with the questions that edit them.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "TASK-1951: the settings form runs it")
-)]
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1951: settings form"))]
 pub(crate) struct SettingsForm {
     /// Answers that change nothing.
     pub(crate) now: SettingsAnswers,
@@ -572,10 +566,7 @@ pub(crate) struct SettingsPlan {
 }
 
 /// What saving the settings form did.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "TASK-1951: the settings form runs it")
-)]
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1951: settings form"))]
 pub(crate) struct SettingsSaved {
     pub(crate) outcome: CoreOutcome,
     /// The settings written, for the session to take up; `None` when nothing was written.
@@ -585,10 +576,7 @@ pub(crate) struct SettingsSaved {
 
 /// The settings form's current values and questions, refused where `.mesh setup` refuses
 /// before it asks.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "TASK-1951: the settings form runs it")
-)]
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1951: settings form"))]
 pub(crate) fn settings_form(_app: &AppState) -> Result<SettingsForm> {
     let (_, current) = read_settings()?;
     let now = mesh_setup::effective(&current)?;
@@ -600,10 +588,7 @@ pub(crate) fn settings_form(_app: &AppState) -> Result<SettingsForm> {
 }
 
 /// What saving `answers` would change, refusing an answer `.mesh setup` would ask again.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "TASK-1951: the settings form runs it")
-)]
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1951: settings form"))]
 pub(crate) fn settings_plan(_app: &AppState, answers: SettingsAnswers) -> Result<SettingsPlan> {
     refuse_settings_answers(&answers)?;
     let (original, current) = read_settings()?;
@@ -617,10 +602,7 @@ pub(crate) fn settings_plan(_app: &AppState, answers: SettingsAnswers) -> Result
 
 /// The table of what changes and the question, with a token naming config.yaml as the
 /// plan read it.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "TASK-1951: the settings form runs it")
-)]
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1951: settings form"))]
 pub(crate) fn settings_confirm(plan: &SettingsPlan) -> Confirm {
     Confirm::Preview {
         token: config_token(&plan.original),
@@ -630,13 +612,10 @@ pub(crate) fn settings_confirm(plan: &SettingsPlan) -> Confirm {
     }
 }
 
-/// Writes the plan's `mesh:` block when `consent` carries the token of config.yaml as it
-/// is now; a stale or missing token writes nothing. `.mesh off` then `.mesh on` is named
-/// only when the mesh is on and a written key waits for it.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "TASK-1951: the settings form runs it")
-)]
+/// Writes the plan's `mesh:` block when config.yaml is still the text the plan read and
+/// `consent` carries its token; otherwise writes nothing. `.mesh off` then `.mesh on` is
+/// named only when the mesh is on and a written key waits for it.
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1951: settings form"))]
 pub(crate) async fn settings_core(
     cx: &CoreCx<'_>,
     plan: SettingsPlan,
@@ -646,7 +625,8 @@ pub(crate) async fn settings_core(
     refuse_unless_settable(&path)?;
     let now =
         fs::read_to_string(&path).with_context(|| format!("Failed to read {}", path.display()))?;
-    if !matches!(&consent, Consent::Token(given) if *given == config_token(&now)) {
+    let token_matches = matches!(&consent, Consent::Token(given) if *given == config_token(&now));
+    if !token_matches || now != plan.original {
         bail!(SETTINGS_CHANGED);
     }
     if plan.changes.is_empty() {
@@ -2009,6 +1989,26 @@ clients:
         assert_eq!(err.to_string(), SETTINGS_CHANGED);
         wizard.assert_untouched();
         assert_glossary(SETTINGS_CHANGED);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_stale_plan_with_the_token_of_a_fresh_plan_is_refused_and_left_alone() {
+        let wizard = settings_wizard(SETTINGS_BODY);
+        let ctx = ctx();
+        let mut answers = settings_now(&ctx.app);
+        answers.person_name = Some("Ada".to_string());
+        let stale = settings_plan(&ctx.app, answers.clone()).unwrap();
+        let edited = format!("{}# edited\n", wizard.original);
+        fs::write(paths::config_file(), &edited).unwrap();
+        let fresh = settings_plan(&ctx.app, answers).unwrap();
+        let consent = consent_for(&settings_confirm(&fresh));
+
+        let err = save(&ctx, stale, consent).await.err().unwrap();
+
+        assert_eq!(err.to_string(), SETTINGS_CHANGED);
+        assert_eq!(wizard.written(), edited);
+        assert!(!wizard.backup().exists());
     }
 
     #[test]

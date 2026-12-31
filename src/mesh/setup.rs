@@ -515,7 +515,7 @@ fn add_mailbox_server(block: &mut Map<String, Value>, server: &str) {
 }
 
 /// `mesh.fetch.inbox_dir` set to `dir`, or removed without touching the other `fetch`
-/// keys.
+/// keys; a `fetch` left with no keys is removed rather than written as `{}`.
 fn set_inbox_dir(block: &mut Map<String, Value>, dir: Option<&Path>) -> Result<()> {
     let mut fetch = block.get("fetch").and_then(Value::as_object).cloned();
     match dir {
@@ -526,8 +526,12 @@ fn set_inbox_dir(block: &mut Map<String, Value>, dir: Option<&Path>) -> Result<(
                 .insert("inbox_dir".to_string(), dir);
         }
         None => {
-            if let Some(fetch) = &mut fetch {
-                fetch.remove("inbox_dir");
+            if let Some(keys) = &mut fetch {
+                keys.remove("inbox_dir");
+                if keys.is_empty() {
+                    block.remove("fetch");
+                    return Ok(());
+                }
             }
         }
     }
@@ -1201,6 +1205,21 @@ mod tests {
             edit.changes
                 .contains(&change("mesh.fetch.inbox_dir", Some("/srv/inbox"), None))
         );
+    }
+
+    #[test]
+    fn unsetting_the_only_fetch_key_removes_fetch_and_other_fetch_keys_stay() {
+        let current = json!({ "display_name": "old", "fetch": { "inbox_dir": "/srv/inbox" } });
+        let edit = settings_edit(&current, &settings()).unwrap();
+        assert!(edit.block.get("fetch").is_none(), "{}", edit.block);
+        assert!(
+            edit.changes
+                .contains(&change("mesh.fetch.inbox_dir", Some("/srv/inbox"), None))
+        );
+
+        let current = json!({ "fetch": { "inbox_dir": "/srv/inbox", "max_bytes": 1024 } });
+        let edit = settings_edit(&current, &settings()).unwrap();
+        assert_eq!(edit.block["fetch"], json!({ "max_bytes": 1024 }));
     }
 
     #[test]
