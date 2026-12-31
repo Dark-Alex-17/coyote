@@ -14059,10 +14059,10 @@ mod lan_silent_note_tests {
     }
 
     #[test]
-    fn the_note_points_at_the_deployment_page_section() {
+    fn the_note_points_at_the_troubleshooting_page_section() {
         assert_eq!(
             LAN_SILENT_NOTE,
-            "No one seen yet. If another host on your network should be here, many Wi-Fi routers block the multicast Coyote uses to find them; a relay works instead - see https://github.com/Dark-Alex-17/coyote/wiki/Mesh-Deployment#when-the-lan-is-silent."
+            "No one seen yet. If another host on your network should be here, many Wi-Fi routers block the multicast Coyote uses to find them; a relay works instead - see https://github.com/Dark-Alex-17/coyote/wiki/Mesh-Troubleshooting#when-the-lan-is-silent."
         );
     }
 }

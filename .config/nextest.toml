@@ -49,6 +49,14 @@ retries = 1
 filter = "binary(mesh_relay_script)"
 test-group = "loopback-4242"
 
+# A mesh test that drives coyote in a pty and hangs, such as one waiting on a
+# child that never exits, is killed after five minutes instead of stalling the
+# lane until the job times out. Every single wait inside one is bounded at 90
+# seconds.
+[[profile.default.overrides]]
+filter = "binary(/^mesh_.*_(repl|tui)$/) | binary(tui_mesh_screen)"
+slow-timeout = { period = "60s", terminate-after = 5 }
+
 [profile.ci]
 fail-fast = false
 

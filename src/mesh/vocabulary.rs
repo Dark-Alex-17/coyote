@@ -86,9 +86,34 @@ const ALLOW: &[(&str, &str, &str)] = &[
         "the envoy prompt's Via value, a model-facing machine value",
     ),
     (
+        "src/mesh/service_install.rs",
+        "reticulum",
+        "the steps by hand link the upstream install guide, which the user opens by that name",
+    ),
+    (
+        "src/mesh/service_install.rs",
+        "rnsd",
+        "the steps by hand name the program the user starts, as typed at a shell",
+    ),
+    (
+        "src/mesh/service_restart.rs",
+        "rnsd",
+        "the scheduled task name the relay script registers, which a restart must name exactly",
+    ),
+    (
         "src/repl/mesh/help.rs",
         "reticulum",
         "the overview names what the mesh runs on, once",
+    ),
+    (
+        "src/repl/mesh/network.rs",
+        "reticulum",
+        "the steps by hand name the config section [reticulum] the settings go under",
+    ),
+    (
+        "src/repl/mesh/network.rs",
+        "rnsd",
+        "the preview names the program behind the mesh service once, so its config can be found",
     ),
 ];
 
@@ -241,8 +266,8 @@ fn literal_hits_in(
 }
 
 /// The production files the scan reads: every file under `src/mesh` and
-/// `src/function/mesh`, the REPL's `mesh` module and the `src/config/mesh*.rs` files that
-/// hold the mesh config, without the test-only ones.
+/// `src/function/mesh`, the REPL's `mesh` module, the `src/config/mesh*.rs` files that
+/// hold the mesh config and `src/config/rns_block.rs`, without the test-only ones.
 fn sources(root: &Path) -> Vec<PathBuf> {
     let src = root.join("src");
     let mut files =
@@ -259,6 +284,7 @@ fn sources(root: &Path) -> Vec<PathBuf> {
                         .is_some_and(|name| name.to_string_lossy().starts_with("mesh"))
             }),
     );
+    files.push(config.join("rns_block.rs"));
     files.retain(|path| !source_scan::is_test_file(path));
     files
 }
@@ -377,6 +403,35 @@ fn no_production_mesh_string_spells_a_retired_term() {
         unused.is_empty(),
         "allowed entries no literal needs: {unused:?}"
     );
+}
+
+#[test]
+fn the_scan_reads_the_invite_setup_network_and_service_modules() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let read: BTreeSet<String> = sources(root)
+        .iter()
+        .map(|path| source_scan::crate_relative(path))
+        .collect();
+    for file in [
+        "src/mesh/service_install.rs",
+        "src/mesh/public_nodes.rs",
+        "src/mesh/service_restart.rs",
+        "src/repl/mesh/network.rs",
+        "src/repl/mesh/service_restart.rs",
+        "src/mesh/invite.rs",
+        "src/mesh/invites.rs",
+        "src/mesh/doctor.rs",
+        "src/mesh/setup.rs",
+        "src/mesh/overview.rs",
+        "src/repl/mesh/invite.rs",
+        "src/repl/mesh/doctor.rs",
+        "src/repl/mesh/setup.rs",
+        "src/repl/mesh/overview.rs",
+        "src/config/mesh_block.rs",
+        "src/config/rns_block.rs",
+    ] {
+        assert!(read.contains(file), "the scan does not read {file}");
+    }
 }
 
 #[test]

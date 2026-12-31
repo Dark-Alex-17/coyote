@@ -10,7 +10,9 @@ mod card_memory;
 pub(crate) mod card_refusals;
 #[cfg(test)]
 pub(crate) mod conformance;
+pub(crate) mod connects;
 pub(crate) mod decline;
+pub(crate) mod doctor;
 pub(crate) mod envoy;
 pub(crate) mod envoy_sessions;
 pub(crate) mod events;
@@ -24,6 +26,8 @@ pub(crate) mod identity;
 pub(crate) mod idle;
 pub(crate) mod inbox;
 mod instances;
+pub(crate) mod invite;
+pub(crate) mod invites;
 mod jsonl;
 pub(crate) mod knock;
 pub(crate) mod knocks;
@@ -35,6 +39,7 @@ pub(crate) mod message;
 mod node;
 pub(crate) mod notify;
 mod ordered_snapshot;
+pub(crate) mod overview;
 mod peer_facts;
 mod peers;
 pub(crate) mod pending;
@@ -42,18 +47,24 @@ pub(crate) mod people;
 mod periodic;
 #[cfg(test)]
 mod pins;
+pub(crate) mod platform;
 mod propagation;
 mod propagation_fetch;
 mod propagation_nodes;
 mod protocol;
+pub(crate) mod public_nodes;
 pub(crate) mod request;
 mod rfc3339;
+pub(crate) mod rnsd_writes;
 mod route;
 mod routes;
 // pub(crate): the REPL pins the shared refusal wording in its tests.
 pub(crate) mod schema;
 mod sent_threads;
+pub(crate) mod service_install;
+pub(crate) mod service_restart;
 mod session_directory;
+pub(crate) mod setup;
 pub(crate) mod shares;
 pub(crate) mod snapshot;
 pub(crate) mod steering;
@@ -73,13 +84,15 @@ pub(crate) mod wire_path;
 
 pub(crate) use announce::{HEARTBEAT_PERIOD_SECS, HEARTBEAT_SECS, PATH_REQUEST_TIMEOUT};
 pub(crate) use format::{
-    age_text, decode_hex, hex_lower, human_size, parse_rfc3339, rfc3339_utc, span_text,
+    age_text, decode_hex, hex_lower, human_size, parse_rfc3339, quoted_names, rfc3339_utc,
+    span_text, span_text_nearest,
 };
 pub(crate) use fsio::{
     canonicalize, mesh_cache_dir, mesh_config_dir, refuse_symlink, write_atomically,
 };
 pub(crate) use instances::InstanceSession;
 pub(crate) use lan_count::ReadEffort;
+pub(crate) use lan_count::RnsdLocator;
 pub(crate) use lock::InstanceLockHeld;
 #[cfg(test)]
 pub(crate) use node::MESH_PROGRESS_MIN_INTERVAL;
@@ -116,6 +129,8 @@ pub(crate) use request::{RequestOptions, redact_hashes, short};
 pub(crate) use rfc3339::Rfc3339;
 #[cfg(test)]
 pub(crate) use routes::say_progress;
+#[cfg(all(test, unix))]
+pub(crate) use routes::stale_route_sentence;
 pub(crate) use routes::with_progress;
 #[cfg(test)]
 pub(crate) use text::CUT_MARKER;

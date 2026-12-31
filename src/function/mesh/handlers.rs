@@ -1,6 +1,9 @@
 use super::*;
+use crate::mesh::doctor::reply_code_waiting_tail;
+use crate::mesh::message::PeerVia;
 use crate::mesh::pending::SentBy;
 use crate::mesh::steering::answer;
+use crate::repl::mesh::reply_code_failure_tail;
 
 /// Command hints in the result's top-level prose (`message`, `next_action`) are written
 /// in the session's prefix; nested values carry peer content and are never touched. Of
@@ -500,10 +503,82 @@ pub(super) async fn handle_send(
                 };
                 result["departed"] = departed_result(&who, departed, held, SystemTime::now());
             }
+            if let Some(warning) = held_reply_code_warning(
+                runtime,
+                &naming,
+                identity.as_deref(),
+                &destination,
+                outcome.via,
+            ) {
+                result["warning"] = json!(warning);
+            }
             Ok(result)
         }
-        Err(err) => Ok(named_send_error(&err, &naming, identity.as_deref())),
+        Err(err) => Ok(failed_send_result(
+            runtime,
+            &err,
+            &naming,
+            identity.as_deref(),
+            &destination,
+        )),
     }
+}
+
+/// The warning a send, an ask or a failed fetch to `destination` carries while that
+/// session still holds this session's reply code, `tail` saying what follows from that.
+/// Each reads it after the call, since an answer from the session clears it.
+fn reply_code_warning(
+    runtime: &MeshRuntime,
+    naming: &Naming,
+    identity: Option<&str>,
+    destination: &str,
+    tail: String,
+) -> Option<String> {
+    runtime.pending_connect(destination)?;
+    Some(format!("{}{tail}", naming.local(identity, destination)))
+}
+
+/// The warning a send or an unwaited ask that went `via` carries: none for a delivery
+/// over a link, which was the session answering.
+fn held_reply_code_warning(
+    runtime: &MeshRuntime,
+    naming: &Naming,
+    identity: Option<&str>,
+    destination: &str,
+    via: PeerVia,
+) -> Option<String> {
+    match via {
+        PeerVia::Direct => None,
+        PeerVia::StoreAndForward => reply_code_warning(
+            runtime,
+            naming,
+            identity,
+            destination,
+            reply_code_waiting_tail(),
+        ),
+    }
+}
+
+/// The result of a send or an ask that failed with `err`, with the reply code note when
+/// the session still holds this one's reply code.
+fn failed_send_result(
+    runtime: &MeshRuntime,
+    err: &SendError,
+    naming: &Naming,
+    identity: Option<&str>,
+    destination: &str,
+) -> Value {
+    let mut result = named_send_error(err, naming, identity);
+    if let Some(warning) = reply_code_warning(
+        runtime,
+        naming,
+        identity,
+        destination,
+        reply_code_failure_tail(err),
+    ) {
+        result["warning"] = json!(warning);
+    }
+    result
 }
 
 /// A `to` or `peer` that is not a full session address names no session the call could
@@ -588,7 +663,15 @@ pub(super) async fn handle_ask(
         .await?;
     let outcome = match sent {
         Ok(outcome) => outcome,
-        Err(err) => return Ok(named_send_error(&err, &naming, identity.as_deref())),
+        Err(err) => {
+            return Ok(failed_send_result(
+                runtime,
+                &err,
+                &naming,
+                identity.as_deref(),
+                &destination,
+            ));
+        }
     };
 
     // A peer that said it left answers nothing until it is back, so the wait would only run
@@ -601,6 +684,18 @@ pub(super) async fn handle_ask(
         {
             let who = naming.local(identity.as_deref(), &destination);
             result["departed"] = departed_result(&who, departed, Held::Message, SystemTime::now());
+        }
+        // A reply clears the reply code, and proves they heard this session.
+        if result.is_object()
+            && let Some(warning) = reply_code_warning(
+                runtime,
+                &naming,
+                identity.as_deref(),
+                &destination,
+                reply_code_waiting_tail(),
+            )
+        {
+            result["warning"] = json!(warning);
         }
         return Ok(result);
     }
@@ -620,6 +715,15 @@ pub(super) async fn handle_ask(
     if let Some(departed) = outcome.departed {
         let who = naming.local(identity.as_deref(), &destination);
         result["departed"] = departed_result(&who, departed, Held::Message, SystemTime::now());
+    }
+    if let Some(warning) = held_reply_code_warning(
+        runtime,
+        &naming,
+        identity.as_deref(),
+        &destination,
+        outcome.via,
+    ) {
+        result["warning"] = json!(warning);
     }
     Ok(result)
 }
@@ -662,6 +766,48 @@ fn name_open_question(slot: &MeshSlot, id: &str, result: &mut Value) {
     Naming::of(slot).name(result, identity.as_deref(), &destination);
 }
 
+enum SlicedWait<T> {
+    /// The last outcome: settled, or the one in hand when the deadline passed.
+    Done(T),
+    Interrupted,
+    Escalations(Vec<Value>),
+}
+
+/// Runs `wait` in slices of at most `COLLECT_WAIT_SLICE` until `settled` holds or
+/// `timeout` passes. Between slices a user interrupt ends the wait, and so do pending
+/// child escalations, which are handed back so the caller can return them.
+async fn sliced_wait<T, F, Fut>(
+    ctx: &RequestContext,
+    timeout: Duration,
+    mut wait: F,
+    settled: impl Fn(&T) -> bool,
+) -> SlicedWait<T>
+where
+    F: FnMut(Duration) -> Fut,
+    Fut: Future<Output = T>,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let slice = remaining.min(COLLECT_WAIT_SLICE);
+        let outcome = tokio::select! {
+            outcome = wait(slice) => outcome,
+            _ = wait_user_interrupt(ctx.session_abort.as_ref()) => return SlicedWait::Interrupted,
+        };
+        if settled(&outcome) {
+            return SlicedWait::Done(outcome);
+        }
+        if let Some(queue) = ctx.root_escalation_queue()
+            && queue.has_pending()
+        {
+            return SlicedWait::Escalations(queue.pending_summary());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return SlicedWait::Done(outcome);
+        }
+    }
+}
+
 async fn wait_for_reply(ctx: &RequestContext, id: &str, timeout: Duration) -> Value {
     let correlations = ctx.app.mesh.correlations();
     if let Some(correlation) = correlations.get(id)
@@ -669,36 +815,30 @@ async fn wait_for_reply(ctx: &RequestContext, id: &str, timeout: Duration) -> Va
     {
         return message_has_nothing_to_collect(id, &correlation.record.thread);
     }
-    let deadline = tokio::time::Instant::now() + timeout;
-    let outcome = loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let slice = remaining.min(COLLECT_WAIT_SLICE);
-        let outcome = tokio::select! {
-            outcome = correlations.wait(id, slice) => outcome,
-            _ = wait_user_interrupt(ctx.session_abort.as_ref()) => {
-                return json!({
-                    "status": "interrupted",
-                    "id": id,
-                    "message": "mesh__collect was interrupted; the question stays open. Collect it again later.",
-                });
-            }
-        };
-        if outcome != WaitOutcome::Pending {
-            break outcome;
+    let waited = sliced_wait(
+        ctx,
+        timeout,
+        |slice| correlations.wait(id, slice),
+        |outcome| *outcome != WaitOutcome::Pending,
+    )
+    .await;
+    let outcome = match waited {
+        SlicedWait::Done(outcome) => outcome,
+        SlicedWait::Interrupted => {
+            return json!({
+                "status": "interrupted",
+                "id": id,
+                "message": "mesh__collect was interrupted; the question stays open. Collect it again later.",
+            });
         }
-        if let Some(queue) = ctx.root_escalation_queue()
-            && queue.has_pending()
-        {
+        SlicedWait::Escalations(pending) => {
             return json!({
                 "status": "pending",
                 "id": id,
                 "next_action": collect_next_action(id),
-                "pending_escalations": queue.pending_summary(),
+                "pending_escalations": pending,
                 "message": "The question is still open, but child agents have pending escalations that need your reply. Reply via agent__reply_escalation, then call mesh__collect again.",
             });
-        }
-        if tokio::time::Instant::now() >= deadline {
-            break outcome;
         }
     };
     match outcome {
@@ -825,6 +965,213 @@ pub(super) fn collected_by_another_call(id: &str) -> Value {
             "The reply to '{id}' was collected by another call before this one could read it. mesh__check_inbox lists what is still waiting."
         ),
     })
+}
+
+/// How many of the newest open question ids an unknown-id refusal lists.
+const RECENT_QUESTIONS_SHOWN: usize = 10;
+
+/// Waits like `mesh__collect`, sliced, interruptible and yielding to pending child
+/// escalations, but for any of several questions, and takes no reply: each ready one is
+/// still there for `mesh__collect`.
+pub(super) async fn handle_wait(ctx: &RequestContext, args: &Value) -> Result<Value> {
+    // Counted as given, before `wait_ids_arg` drops repeats.
+    let given = args
+        .get("ids")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    if given > MAX_WAIT_IDS {
+        return Ok(json!({
+            "status": "error",
+            "kind": "too_many_ids",
+            "message": format!(
+                "mesh__wait watches at most {MAX_WAIT_IDS} ids and {given} were given; nothing was waited on. Pass fewer ids, or leave `ids` out to watch every open question."
+            ),
+        }));
+    }
+    let requested = wait_ids_arg(args)?;
+    let timeout = collect_timeout(args)?;
+    let slot = &ctx.app.mesh;
+    let listed = slot.correlations().list();
+    let watched = match watched_questions(&listed, requested) {
+        Ok(watched) => watched,
+        Err(refusal) => return Ok(refusal),
+    };
+    if watched.is_empty() {
+        return Ok(json!({
+            "status": "none",
+            "ready": [],
+            "waiting": [],
+            "message": "Nothing to wait for: this session has no open question. mesh__ask opens one.",
+        }));
+    }
+
+    let correlations = slot.correlations();
+    let waited = sliced_wait(
+        ctx,
+        timeout,
+        |slice| correlations.wait_any(&watched, slice),
+        |readiness| wait_any_settled(readiness),
+    )
+    .await;
+    let readiness = match waited {
+        SlicedWait::Done(readiness) => readiness,
+        SlicedWait::Interrupted => {
+            return Ok(json!({
+                "status": "interrupted",
+                "ready": [],
+                "waiting": watched,
+                "message": "mesh__wait was interrupted; the questions stay open. Wait again later or collect them with mesh__collect.",
+            }));
+        }
+        SlicedWait::Escalations(pending) => {
+            return Ok(json!({
+                "status": "pending",
+                "ready": [],
+                "waiting": watched,
+                "pending_escalations": pending,
+                "message": "The questions are still open, but child agents have pending escalations that need your reply. Reply via agent__reply_escalation, then call mesh__wait again.",
+            }));
+        }
+    };
+    Ok(wait_result(slot, &listed, readiness, timeout))
+}
+
+/// The ids `mesh__wait` watches: the `requested` ones, each an open question of this
+/// session, or every open question when none is requested. `Err` is the refusal, given
+/// before anything is waited on.
+fn watched_questions(listed: &[Correlation], requested: Vec<String>) -> Result<Vec<String>, Value> {
+    let questions: Vec<&str> = listed
+        .iter()
+        .filter(|correlation| correlation.record.kind == CorrelationKind::Ask)
+        .map(|correlation| correlation.record.id.as_str())
+        .collect();
+    if requested.is_empty() {
+        return Ok(questions.into_iter().map(String::from).collect());
+    }
+    for id in &requested {
+        match listed
+            .iter()
+            .find(|correlation| &correlation.record.id == id)
+        {
+            Some(correlation) if correlation.record.kind == CorrelationKind::Message => {
+                let thread = &correlation.record.thread;
+                return Err(json!({
+                    "status": "error",
+                    "kind": "not_a_question",
+                    "id": id,
+                    "thread": thread,
+                    "next_action": CHECK_INBOX_NEXT_ACTION,
+                    "message": format!(
+                        "'{id}' is a message, not a question, so mesh__wait has nothing to wait for; its reply lands in the inbox in thread {thread}. Read it with mesh__check_inbox. Nothing was waited on."
+                    ),
+                }));
+            }
+            Some(_) => {}
+            None => {
+                let recent = &questions[..questions.len().min(RECENT_QUESTIONS_SHOWN)];
+                let more = questions.len() - recent.len();
+                let shown = if recent.is_empty() {
+                    "none".to_string()
+                } else if more == 0 {
+                    recent.join(", ")
+                } else {
+                    format!("{} (+{more} more)", recent.join(", "))
+                };
+                return Err(json!({
+                    "status": "error",
+                    "kind": "unknown_id",
+                    "id": id,
+                    "recent_ids": recent,
+                    "message": format!(
+                        "No open question '{id}' in this session; recent ids: {shown}. Nothing was waited on. It may have been collected already; mesh__check_inbox lists answered questions awaiting collection."
+                    ),
+                }));
+            }
+        }
+    }
+    Ok(requested)
+}
+
+/// The `mesh__wait` result for where each watched question stood when the wait ended.
+/// A question gone meanwhile was collected by another call or closed; it is listed
+/// apart so it is not waited on again.
+fn wait_result(
+    slot: &MeshSlot,
+    listed: &[Correlation],
+    readiness: Vec<(String, Readiness)>,
+    timeout: Duration,
+) -> Value {
+    let naming = Naming::of(slot);
+    let mut ready = Vec::new();
+    let mut waiting = Vec::new();
+    let mut gone = Vec::new();
+    for (id, readiness) in readiness {
+        let state = match readiness {
+            Readiness::Answered => "answered",
+            Readiness::Escalated => "escalated",
+            Readiness::Waiting => {
+                waiting.push(id);
+                continue;
+            }
+            Readiness::Gone => {
+                gone.push(id);
+                continue;
+            }
+        };
+        let mut row = json!({
+            "id": id,
+            "state": state,
+            "next_action": collect_next_action(&id),
+        });
+        if let Some(destination) = listed
+            .iter()
+            .find(|correlation| correlation.record.id == id)
+            .map(|correlation| correlation.record.peer_destination.as_str())
+        {
+            row["to"] = json!(destination);
+            naming.name(
+                &mut row,
+                slot.identity_at(destination).as_deref(),
+                destination,
+            );
+        }
+        ready.push(row);
+    }
+
+    let mut result = if !ready.is_empty() {
+        let ids = ready
+            .iter()
+            .filter_map(|row| row["id"].as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        json!({
+            "status": "ready",
+            "ready": ready,
+            "waiting": waiting,
+            "message": format!("Ready: {ids}. Collect each one with the command in its `next_action`; mesh__wait did not consume any reply."),
+        })
+    } else if waiting.is_empty() {
+        json!({
+            "status": "none",
+            "ready": [],
+            "waiting": [],
+            "message": "Nothing left to wait for: the watched questions were collected or closed meanwhile.",
+        })
+    } else {
+        json!({
+            "status": "timeout",
+            "ready": [],
+            "waiting": waiting,
+            "message": format!(
+                "No watched question was ready after {} s. They stay open; you will get a system_notifications entry when a reply lands. Continue with other work or wait again.",
+                timeout.as_secs()
+            ),
+        })
+    };
+    if !gone.is_empty() {
+        result["gone"] = json!(gone);
+    }
+    result
 }
 
 /// The inbox as the model reads it: the messages it has not read yet, which stay in the
@@ -1010,31 +1357,48 @@ pub(super) async fn handle_fetch(runtime: &MeshRuntime, args: &Value) -> Result<
         naming.name(&mut result, identity.as_deref(), &destination);
         return Ok(result);
     }
-    let route = match resolved_destination(runtime, &destination, first_contact).await {
-        Ok(route) => route,
-        Err(refusal) => return Ok(refusal),
-    };
-    let outcome = runtime.fetch_file(route, path, if_sha256).await;
-    let peer = &record.destination_hash;
-    if let Err(err) = &outcome {
-        debug!(
-            "Mesh tool fetch from {} failed: {}",
-            short(peer),
-            redact_hashes(&err.log_text())
-        );
+    let (mut result, failed) =
+        match resolved_destination(runtime, &destination, first_contact).await {
+            Err(refusal) => (refusal, true),
+            Ok(route) => {
+                let outcome = runtime.fetch_file(route, path, if_sha256).await;
+                let failed = outcome.is_err();
+                let peer = &record.destination_hash;
+                if let Err(err) = &outcome {
+                    debug!(
+                        "Mesh tool fetch from {} failed: {}",
+                        short(peer),
+                        redact_hashes(&err.log_text())
+                    );
+                }
+                let reason = match outcome {
+                    Ok(Fetched::NotShared) => not_shared_reason(
+                        runtime.memory(),
+                        peer,
+                        &record.identity_hash,
+                        path,
+                        SystemTime::now(),
+                    ),
+                    _ => NotSharedReason::Unknown,
+                };
+                let mut result = fetch_result(peer, &who, path, outcome, &reason).await;
+                naming.name(&mut result, identity.as_deref(), peer);
+                (result, failed)
+            }
+        };
+    // Only a fetch that found no route or failed warns; one that came back has already
+    // cleared the row.
+    if failed
+        && let Some(warning) = reply_code_warning(
+            runtime,
+            &naming,
+            identity.as_deref(),
+            &destination,
+            reply_code_waiting_tail(),
+        )
+    {
+        result["warning"] = json!(warning);
     }
-    let reason = match outcome {
-        Ok(Fetched::NotShared) => not_shared_reason(
-            runtime.memory(),
-            peer,
-            &record.identity_hash,
-            path,
-            SystemTime::now(),
-        ),
-        _ => NotSharedReason::Unknown,
-    };
-    let mut result = fetch_result(peer, &who, path, outcome, &reason).await;
-    naming.name(&mut result, identity.as_deref(), peer);
     Ok(result)
 }
 

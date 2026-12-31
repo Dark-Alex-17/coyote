@@ -2985,6 +2985,37 @@ impl RequestContext {
         let _ = self.checkpoint_session_to_disk(app.dry_run);
     }
 
+    /// Writes a named session to its file once the mesh gave it an instance id, so its
+    /// mesh address, and the invites made under it, outlive an exit that saves nothing.
+    /// Temp and auto-named sessions are left to their exit, and `save_session: false`
+    /// writes nothing. Quiet like a flush: a failed write is logged and the mesh stays on.
+    pub(crate) fn save_session_for_mesh_id(&mut self) {
+        if !self.persists_session {
+            return;
+        }
+        let save_default = self.app.config.save_session;
+        let (name, path) = match &self.session {
+            Some(session)
+                if session.name() != TEMP_SESSION_NAME
+                    && session.name() != AUTONAME_PLACEHOLDER
+                    && session.resolved_save_session(save_default) != Some(false) =>
+            {
+                let name = session.name().to_string();
+                let path = session
+                    .path()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| self.session_file_for(&name, session.scope()));
+                (name, path)
+            }
+            _ => return,
+        };
+        if let Some(session) = self.session.as_mut()
+            && let Err(err) = session.save(&name, &path, false)
+        {
+            warn!("Failed to save session '{name}' after the mesh came on: {err:#}");
+        }
+    }
+
     /// Writes a dirty, auto-saving session to disk. A failed write is
     /// logged; it is also returned for a child context, whose session file
     /// is the record its spawner resumes from, so the child's run ends
@@ -30095,11 +30126,12 @@ mod tests {
             .collect()
     }
 
-    const ALL_MESH_TOOLS: [&str; 10] = [
+    const ALL_MESH_TOOLS: [&str; 11] = [
         "mesh__peers",
         "mesh__send",
         "mesh__ask",
         "mesh__collect",
+        "mesh__wait",
         "mesh__check_inbox",
         "mesh__broadcast",
         "mesh__list",

@@ -411,6 +411,7 @@ fn carries_peer_text(result: &ToolResult) -> bool {
         | MeshTool::Send
         | MeshTool::Ask
         | MeshTool::Collect
+        | MeshTool::Wait
         | MeshTool::CheckInbox
         | MeshTool::Broadcast
         | MeshTool::List

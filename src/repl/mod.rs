@@ -223,7 +223,7 @@ impl TurnBracket {
     }
 }
 
-static REPL_COMMANDS: LazyLock<[ReplCommand; 85]> = LazyLock::new(|| {
+static REPL_COMMANDS: LazyLock<[ReplCommand; 90]> = LazyLock::new(|| {
     [
         ReplCommand::new(".help", "Show this help guide", AssertState::pass()),
         ReplCommand::new(".info", "Show system info", AssertState::pass()),
@@ -267,9 +267,10 @@ static REPL_COMMANDS: LazyLock<[ReplCommand; 85]> = LazyLock::new(|| {
             "Disable a single MCP server in the current context",
             AssertState::pass(),
         ),
+        ReplCommand::new(".mesh", mesh::OVERVIEW_SUMMARY, AssertState::pass()),
         ReplCommand::new(
-            ".mesh",
-            "List the mesh commands by group",
+            ".mesh setup",
+            "Answer a few questions and write the `mesh:` block of config.yaml",
             AssertState::pass(),
         ),
         ReplCommand::new(
@@ -283,6 +284,11 @@ static REPL_COMMANDS: LazyLock<[ReplCommand; 85]> = LazyLock::new(|| {
             AssertState::pass(),
         ),
         ReplCommand::new(
+            ".mesh connect",
+            "Use an invite code someone sent you: trust them and get a reply code to send back",
+            AssertState::pass(),
+        ),
+        ReplCommand::new(
             ".mesh status",
             "Show your session's status card or set its objective",
             AssertState::pass(),
@@ -290,6 +296,11 @@ static REPL_COMMANDS: LazyLock<[ReplCommand; 85]> = LazyLock::new(|| {
         ReplCommand::new(
             ".mesh session",
             "Give one session the label you call it, or clear it; the user's name is `.mesh people name`",
+            AssertState::pass(),
+        ),
+        ReplCommand::new(
+            ".mesh doctor",
+            "Check this session's mesh, or what stands between you and one session",
             AssertState::pass(),
         ),
         ReplCommand::new(
@@ -305,6 +316,16 @@ static REPL_COMMANDS: LazyLock<[ReplCommand; 85]> = LazyLock::new(|| {
         ReplCommand::new(
             ".mesh access",
             "Decide whom you trust, block or forget, and answer requests to be trusted",
+            AssertState::pass(),
+        ),
+        ReplCommand::new(
+            ".mesh invite",
+            "Make invite codes for people you want to trust, accept the codes they send back, and see or cancel the open ones",
+            AssertState::pass(),
+        ),
+        ReplCommand::new(
+            ".mesh network",
+            "Find, list and remove public entries that connect this machine to sessions beyond this network",
             AssertState::pass(),
         ),
         ReplCommand::new(
@@ -10391,8 +10412,8 @@ local_hello() {\n\
     }
 
     #[test]
-    fn repl_commands_has_85_entries() {
-        assert_eq!(REPL_COMMANDS.len(), 85);
+    fn repl_commands_has_90_entries() {
+        assert_eq!(REPL_COMMANDS.len(), 90);
     }
 
     #[test]
@@ -10405,23 +10426,21 @@ local_hello() {\n\
     #[test]
     fn mesh_verbs_and_repl_commands_never_drift() {
         let top_level = || mesh::COMMANDS.iter().filter(|spec| spec.group.is_empty());
-        let help = top_level()
-            .find(|spec| spec.verb == "help")
-            .expect("`.mesh help` is a top-level verb");
-        let expected: Vec<(String, &str)> = std::iter::once((".mesh".to_string(), help.summary))
-            .chain(top_level().map(|spec| (format!(".mesh {}", spec.verb), spec.summary)))
-            .chain(
-                mesh::GROUPS
-                    .iter()
-                    .map(|group| (format!(".mesh {}", group.name), group.summary)),
-            )
-            .collect();
+        let expected: Vec<(String, &str)> =
+            std::iter::once((".mesh".to_string(), mesh::OVERVIEW_SUMMARY))
+                .chain(top_level().map(|spec| (format!(".mesh {}", spec.verb), spec.summary)))
+                .chain(
+                    mesh::GROUPS
+                        .iter()
+                        .map(|group| (format!(".mesh {}", group.name), group.summary)),
+                )
+                .collect();
         let rows: Vec<(String, &str)> = REPL_COMMANDS
             .iter()
             .filter(|cmd| cmd.name == ".mesh" || cmd.name.starts_with(".mesh "))
             .map(|cmd| (cmd.name.to_string(), cmd.description))
             .collect();
-        assert_eq!(rows.len(), 13);
+        assert_eq!(rows.len(), 18);
         assert_eq!(rows, expected);
     }
 

@@ -40,6 +40,37 @@ fn indented_lines(text: &str) -> Vec<&str> {
         .collect()
 }
 
+/// `<who>` is missing from a send line that is empty, holds only the send's flags, or
+/// whose text opens with a quote; any other first word is the target.
+#[test]
+fn a_send_line_leaves_who_off_only_without_a_leading_word() {
+    for missing in [
+        "",
+        "--yes",
+        "\"hi\"",
+        "--yes \"hi\"",
+        "\"hi\" --yes",
+        "--attach notes.md",
+        "--attach notes.md --force",
+        "--yes --attach notes.md \"hi\"",
+        "--attach notes.md --yes",
+    ] {
+        assert!(send_target_missing(missing), "{missing:?}");
+    }
+    for typed in [
+        "bob \"hi\"",
+        "bob hi",
+        "--yes bob \"hi\"",
+        "abababab \"hi\" --attach notes.md",
+        "--attach notes.md bob \"hi\"",
+        "--force",
+        "--attach",
+        "--bogus \"hi\"",
+    ] {
+        assert!(!send_target_missing(typed), "{typed:?}");
+    }
+}
+
 #[test]
 fn inbox_block_message_renders_header_body_and_thread() {
     assert_eq!(render_inbox(&[], &[], 60, false), "Inbox is empty.");
@@ -1176,15 +1207,34 @@ fn pending_lists_access_requests_apart_from_questions_and_never_their_paths() {
         &lines[access_title + 1..],
         [
             "  1. carol (12121212) asked 3m ago . expires in 6d . id acc-1",
+            "     \"need the struct\"",
             "     2 paths",
             "`.mesh files help` says what access requests and grants mean.",
             "Asked by your sessions: none",
         ],
         "{text}"
     );
-    for secret in ["secret/plan.md", "src/x.rs", "need the struct"] {
+    for secret in ["secret/plan.md", "src/x.rs"] {
         assert!(!text.contains(secret), "{secret} leaked: {text}");
     }
+
+    let mut no_reason = access_record("acc-2");
+    no_reason.reason = String::new();
+    let row = QuestionRow::access(&no_reason, "carol".to_string(), now);
+    let text = render_pending_lists(&[], &[], &[row], now, 80, false).plain();
+    let lines: Vec<&str> = text.lines().collect();
+    let title = lines
+        .iter()
+        .position(|line| line.starts_with("Access requests (1)"))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert_eq!(
+        &lines[title + 1..title + 3],
+        [
+            "  1. carol (12121212) asked 3m ago . expires in 6d . id acc-2",
+            "     2 paths",
+        ],
+        "{text}"
+    );
 
     let questions_only = render_pending_lists(&[], &[question], &[], now, 80, false).plain();
     assert!(
@@ -1262,6 +1312,7 @@ mod pending_layout_tests {
                 "`.mesh envoy help` says what escalated questions and their states mean.",
                 "Access requests (1)         grant: .mesh files grant <id> [--standing] . refuse: .mesh files refuse <id>",
                 "  1. carol (12121212) asked 3m ago . expires in 6d . id 1046c2c6",
+                "     \"need the struct\"",
                 "     2 paths",
                 "`.mesh files help` says what access requests and grants mean.",
                 "Asked by your sessions (1)  collect: mesh__collect --id <id> (the model) . follow up: .mesh messaging follow-up <id> \"<text>\"",

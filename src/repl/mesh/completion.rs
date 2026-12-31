@@ -1,3 +1,4 @@
+use crate::config::rns_block::{self, RnsConfig};
 use crate::config::{RequestContext, map_completion_values, paths};
 use crate::mesh::card::DISPLAY_NAME_MAX_CHARS;
 use crate::mesh::envoy_sessions::EnvoySessions;
@@ -12,8 +13,9 @@ use crate::mesh::trust::{
 };
 use crate::mesh::wire_path::WIRE_PATH_MAX_BYTES;
 use crate::mesh::{
-    AddressName, MeshPaths, MeshRuntime, NameTarget, PeerRecord, Rfc3339, age_text, canonical_hash,
-    capped_peer_text, display_text, peer_session_name, redact_hashes, rfc3339_utc, short,
+    AddressName, MeshPaths, MeshRuntime, NameTarget, PeerRecord, Rfc3339, RnsdLocator, age_text,
+    canonical_hash, capped_peer_text, display_text, peer_session_name, redact_hashes, rfc3339_utc,
+    short,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -36,8 +38,10 @@ mod mesh_path {
 
     pub(super) const ON: (&str, &str) = ("", "on");
     pub(super) const OFF: (&str, &str) = ("", "off");
+    pub(super) const CONNECT: (&str, &str) = ("", "connect");
     pub(super) const STATUS: (&str, &str) = ("", "status");
     pub(super) const SESSION: (&str, &str) = ("", "session");
+    pub(super) const DOCTOR: (&str, &str) = ("", "doctor");
     pub(super) const PEOPLE_NAME: (&str, &str) = ("people", "name");
     pub(super) const PEOPLE_INFO: (&str, &str) = ("people", "info");
     pub(super) const PEOPLE_STATUS: (&str, &str) = ("people", "status");
@@ -47,6 +51,9 @@ mod mesh_path {
     pub(super) const ACCESS_UNBLOCK: (&str, &str) = ("access", "unblock");
     pub(super) const ACCESS_FORGET: (&str, &str) = ("access", "forget");
     pub(super) const ACCESS_ASK: (&str, &str) = ("access", "ask");
+    pub(super) const INVITE_CREATE: (&str, &str) = ("invite", "create");
+    pub(super) const NETWORK_FIND: (&str, &str) = ("network", "find");
+    pub(super) const NETWORK_REMOVE: (&str, &str) = ("network", "remove");
     pub(super) const STEERING_GRANT: (&str, &str) = (GROUP, GRANT);
     pub(super) const STEERING_REVOKE: (&str, &str) = (GROUP, REVOKE);
     pub(super) const STEERING_EXCLUDE: (&str, &str) = (GROUP, EXCLUDE);
@@ -74,8 +81,10 @@ mod mesh_path {
     pub(super) const ALL: &[(&str, &str)] = &[
         ON,
         OFF,
+        CONNECT,
         STATUS,
         SESSION,
+        DOCTOR,
         PEOPLE_NAME,
         PEOPLE_INFO,
         PEOPLE_STATUS,
@@ -85,6 +94,9 @@ mod mesh_path {
         ACCESS_UNBLOCK,
         ACCESS_FORGET,
         ACCESS_ASK,
+        INVITE_CREATE,
+        NETWORK_FIND,
+        NETWORK_REMOVE,
         STEERING_GRANT,
         STEERING_REVOKE,
         STEERING_EXCLUDE,
@@ -130,6 +142,92 @@ fn access_reach_values(verb: &str) -> Vec<(String, Option<String>)> {
         ],
         _ => vec![user, session],
     }
+}
+
+/// The flags an access verb takes once `reach` and who are given, `after` being the words
+/// since then with the token being typed last: each offered once, nothing while a value is
+/// being typed, and `--yes`, `--dry-run` and `--confirm`, which are alternatives, all
+/// dropping once one is present.
+fn access_flag_values(verb: &str, reach: &str, after: &[&str]) -> Vec<(String, Option<String>)> {
+    let Some((_, prior)) = after.split_last() else {
+        return Vec::new();
+    };
+    if matches!(prior.last(), Some(&("--note" | "--confirm"))) {
+        return Vec::new();
+    }
+    let flags: &[&str] = match (verb, reach) {
+        ("trust" | "unblock", _) => &["--yes"],
+        ("block", _) => &["--yes", "--note "],
+        ("revoke", "session") => &["--yes", "--dry-run"],
+        ("revoke" | "forget", "user") => &["--dry-run", "--confirm "],
+        _ => &[],
+    };
+    let alternatives = ["--yes", "--dry-run", "--confirm"];
+    let decided = prior.iter().any(|word| alternatives.contains(word));
+    flags
+        .iter()
+        .map(|flag| (*flag, flag.trim_end()))
+        .filter(|(_, flag)| !(prior.contains(flag) || decided && alternatives.contains(flag)))
+        .map(|(flag, _)| (flag.to_string(), None))
+        .collect()
+}
+
+/// `--user` and `--session` for `.mesh connect` once a word of the code is typed, `rest`
+/// being everything after the verb; neither once one is given, since they are
+/// alternatives.
+fn mesh_completion_connect(rest: &[&str]) -> Vec<(String, Option<String>)> {
+    let Some((_, prior)) = rest.split_last() else {
+        return Vec::new();
+    };
+    let has_code = prior.iter().any(|word| !word.starts_with("--"));
+    if !has_code || prior.contains(&"--user") || prior.contains(&"--session") {
+        return Vec::new();
+    }
+    map_completion_values(vec!["--user", "--session"])
+}
+
+/// Words for `.mesh invite create`, `rest` being everything after the verb: the flags not
+/// yet given, `--user` and `--session` both dropping once either is present, and after
+/// `--expires` a few lifetimes. `--uses` and `--label` take a value nothing suggests.
+fn mesh_completion_invite_create(rest: &[&str]) -> Vec<(String, Option<String>)> {
+    let Some((_, prior)) = rest.split_last() else {
+        return Vec::new();
+    };
+    match prior.last() {
+        Some(&"--expires") => return map_completion_values(vec!["1h", "24h", "7d"]),
+        Some(&("--uses" | "--label")) => return Vec::new(),
+        _ => {}
+    }
+    let scoped = prior.contains(&"--user") || prior.contains(&"--session");
+    ["--user", "--session", "--expires ", "--uses ", "--label "]
+        .into_iter()
+        .filter(|flag| match *flag {
+            "--user" | "--session" => !scoped,
+            flag => !prior.contains(&flag.trim_end()),
+        })
+        .map(|flag| (flag.to_string(), None))
+        .collect()
+}
+
+/// The flags of `.mesh network find` not given yet, `rest` being everything after the verb.
+fn mesh_completion_network_find(rest: &[&str]) -> Vec<(String, Option<String>)> {
+    let Some((_, prior)) = rest.split_last() else {
+        return Vec::new();
+    };
+    ["--keep", "--yes"]
+        .into_iter()
+        .filter(|flag| !prior.contains(flag))
+        .map(|flag| (flag.to_string(), None))
+        .collect()
+}
+
+/// The entries Coyote added to `rns`, by name, then `--yes`.
+fn network_remove_values(rns: Option<&RnsConfig>) -> Vec<(String, Option<String>)> {
+    let mut values: Vec<(String, Option<String>)> = rns
+        .map(|rns| rns.added().map(|name| (name.to_string(), None)).collect())
+        .unwrap_or_default();
+    values.push(("--yes".to_string(), None));
+    values
 }
 
 /// Words for `.mesh messaging inbox`, `rest` being everything after the verb: `clear` and
@@ -960,18 +1058,27 @@ impl RequestContext {
     }
 
     /// Completions after `.mesh`, `args` ending with the token being typed: a group's
-    /// verbs right after the group, then the arguments of the command its path names.
+    /// verbs right after the group, with its default command's flags when it has one, then
+    /// the arguments of the command its path names. A flag right after such a group is
+    /// read as the default command's.
     pub(crate) fn mesh_completion(&self, args: &[&str]) -> Vec<(String, Option<String>)> {
         let ((group, verb), rest) = match args {
             [group, _] if crate::repl::mesh::is_group(group) => {
-                return crate::repl::mesh::COMMANDS
+                let mut values: Vec<(String, Option<String>)> = crate::repl::mesh::COMMANDS
                     .iter()
                     .filter(|spec| spec.group == *group)
                     .map(|spec| (format!("{} ", spec.verb), Some(spec.summary.to_string())))
                     .collect();
+                if let Some(default) = crate::repl::mesh::group_default(group) {
+                    values.extend(self.mesh_completion(&[*group, default, ""]));
+                }
+                return values;
             }
             [group, verb, rest @ ..] if crate::repl::mesh::is_group(group) => {
-                ((*group, *verb), rest)
+                match crate::repl::mesh::group_default(group) {
+                    Some(default) if verb.starts_with("--") => ((*group, default), &args[1..]),
+                    _ => ((*group, *verb), rest),
+                }
             }
             [verb, rest @ ..] => (("", *verb), rest),
             [] => return Vec::new(),
@@ -984,7 +1091,7 @@ impl RequestContext {
                 | mesh_path::FILES_LIST,
                 [_, ..],
             ) => self.mesh_completion_share_verb(verb, rest),
-            (mesh_path::PEOPLE_INFO, [_]) => {
+            (mesh_path::PEOPLE_INFO | mesh_path::DOCTOR, [_]) => {
                 self.mesh_completion_destinations(DestinationFilter::HeardOrKnocked)
             }
             (mesh_path::PEOPLE_NAME, [_]) => {
@@ -1023,6 +1130,13 @@ impl RequestContext {
             (mesh_path::FILES_FETCH, [_, ..]) => self.mesh_completion_fetch(rest),
             (mesh_path::FILES_REQUEST, [_, ..]) => self.mesh_completion_request(rest),
             (mesh_path::MESSAGING_INBOX, [_, ..]) => mesh_completion_inbox(rest),
+            (mesh_path::INVITE_CREATE, [_, ..]) => mesh_completion_invite_create(rest),
+            (mesh_path::NETWORK_FIND, [_, ..]) => mesh_completion_network_find(rest),
+            (mesh_path::NETWORK_REMOVE, [_]) => network_remove_values(
+                rns_block::locate(&RnsdLocator::default(), &self.app.config.mesh.rnsd)
+                    .ok()
+                    .as_ref(),
+            ),
             (mesh_path::ENVOY_MEMORY, [_]) => map_completion_values(vec!["forget "]),
             (mesh_path::ENVOY_MEMORY, ["forget", forget @ ..]) if !forget.is_empty() => {
                 self.mesh_completion_memory_forget(forget)
@@ -1064,6 +1178,15 @@ impl RequestContext {
                 self.mesh_completion_destinations(DestinationFilter::Denied)
             }
             (mesh_path::ACCESS_UNBLOCK, ["user", _]) => self.mesh_completion_blocked(),
+            (
+                mesh_path::ACCESS_TRUST
+                | mesh_path::ACCESS_REVOKE
+                | mesh_path::ACCESS_BLOCK
+                | mesh_path::ACCESS_UNBLOCK
+                | mesh_path::ACCESS_FORGET,
+                [reach @ ("user" | "session"), _, after @ ..],
+            ) => access_flag_values(verb, reach, after),
+            (mesh_path::CONNECT, [_, ..]) => mesh_completion_connect(rest),
             (mesh_path::STEERING_GRANT | mesh_path::STEERING_REVOKE, [_]) => {
                 map_completion_values(vec!["user "])
             }
@@ -1087,9 +1210,7 @@ impl RequestContext {
                 self.mesh_completion_escalated_questions("envoy answer", SystemTime::now())
             }
             (mesh_path::MESSAGING_FOLLOW_UP, [_]) => self.mesh_completion_asked_questions(),
-            (mesh_path::ENVOY_DISMISS, [_]) => {
-                self.mesh_completion_escalated_questions("envoy dismiss", SystemTime::now())
-            }
+            (mesh_path::ENVOY_DISMISS, [_, ..]) => self.mesh_completion_dismiss(rest),
             (mesh_path::ENVOY_BRIEF, [_]) => {
                 map_completion_values(vec!["note ", "auto", "manual", "off"])
             }
@@ -1173,6 +1294,36 @@ impl RequestContext {
                 (record.id, Some(description))
             })
             .collect()
+    }
+
+    /// Words for `.mesh envoy dismiss`, `rest` being everything after the verb: the
+    /// escalated questions and `--all` until one is given; after an id, `--silent`; after
+    /// `--all`, `--silent`, `--yes` and `--dry-run`, the last two dropping once either is
+    /// present.
+    fn mesh_completion_dismiss(&self, rest: &[&str]) -> Vec<(String, Option<String>)> {
+        let Some((_, prior)) = rest.split_last() else {
+            return Vec::new();
+        };
+        let all = prior.contains(&"--all");
+        let has_id = prior.iter().any(|word| !word.starts_with("--"));
+        let (mut values, flags): (_, &[&str]) = if all {
+            (Vec::new(), &["--silent", "--yes", "--dry-run"])
+        } else if has_id {
+            (Vec::new(), &["--silent"])
+        } else {
+            let mut ids =
+                self.mesh_completion_escalated_questions("envoy dismiss", SystemTime::now());
+            ids.push(("--all".to_string(), None));
+            (ids, &[])
+        };
+        let decided = prior.contains(&"--yes") || prior.contains(&"--dry-run");
+        for flag in flags {
+            if prior.contains(flag) || (decided && matches!(*flag, "--yes" | "--dry-run")) {
+                continue;
+            }
+            values.push(((*flag).to_string(), None));
+        }
+        values
     }
 
     /// Ids for `.mesh messaging follow-up <TAB>`: the questions this node asked, each a
@@ -1453,7 +1604,9 @@ impl RequestContext {
     /// `list`, the sessions it can ask, until a flag that reads your own rules is typed),
     /// then the flags not yet used, each of `--global`/`--workspace`, `--yes`/`--dry-run` and
     /// `--peer`/`--force` dropping once its partner is present, and `--force` once the
-    /// positional is a glob, since an override names one exact file.
+    /// positional is a glob, since an override names one exact file. `list` offers
+    /// `--prefix` and `--next` only once its session is given, and nothing while the value
+    /// of either is typed.
     fn mesh_completion_share_verb(
         &self,
         verb: &str,
@@ -1476,9 +1629,13 @@ impl RequestContext {
             push_missing(&mut values, self.mesh_completion_trusted_identities());
             return values;
         }
+        if matches!(prior.last(), Some(&("--prefix" | "--next"))) {
+            return Vec::new();
+        }
         let positional = prior.iter().enumerate().find_map(|(index, token)| {
-            (!token.starts_with("--") && (index == 0 || prior[index - 1] != "--peer"))
-                .then_some(*token)
+            let is_flag_value =
+                index > 0 && matches!(prior[index - 1], "--peer" | "--prefix" | "--next");
+            (!token.starts_with("--") && !is_flag_value).then_some(*token)
         });
         let mut values = match verb {
             "allow" | "deny" if positional.is_none() && self.app.mesh.get().is_some() => {
@@ -1505,7 +1662,7 @@ impl RequestContext {
                 "--dry-run",
             ],
             "deny" | "unshare" => &["--global", "--workspace", "--yes", "--dry-run"],
-            _ => &["--peer ", "--effective", "--all"],
+            _ => &["--peer ", "--effective", "--all", "--prefix ", "--next "],
         };
         let excluded = |flag: &str| match flag {
             "--global" => prior.contains(&"--workspace"),
@@ -1514,6 +1671,7 @@ impl RequestContext {
             "--dry-run" => prior.contains(&"--yes"),
             "--peer " => prior.contains(&"--force"),
             "--all" => !prior.contains(&"--effective"),
+            "--prefix " | "--next " => positional.is_none(),
             "--force" => {
                 prior.contains(&"--peer")
                     || positional.is_some_and(|token| token.contains(GLOB_METACHARACTERS))
@@ -2502,6 +2660,162 @@ mod tests {
         }
     }
 
+    /// The words typed after a command before one of the flags it declares is offered,
+    /// one list per place a flag can come; a command not listed offers its flags straight
+    /// after the verb.
+    #[cfg(unix)]
+    fn words_before_flags(group: &str, verb: &str) -> &'static [&'static [&'static str]] {
+        match (group, verb) {
+            ("", "connect") => &[&["mesh-ab12"]],
+            ("", "session") => &[&["name", "ann/laptop"]],
+            ("people", "name") => &[&["ann"]],
+            ("access", "trust" | "block" | "unblock") => &[&["user", "ann"]],
+            ("access", "revoke") => &[&["session", "ann"], &["user", "ann"], &[], &["--stale"]],
+            ("access", "forget") => &[&["user", "ann"]],
+            ("messaging", "send") => &[&[], &["ann", "hi"], &["ann", "hi", "--attach", "a.md"]],
+            ("messaging", "follow-up") | ("envoy", "answer") => {
+                &[&["p1", "hi"], &["p1", "hi", "--attach", "a.md"]]
+            }
+            ("messaging", "inbox") => &[&[], &["clear"], &["--purge-files"]],
+            ("envoy", "memory") => &[&["forget", "all"]],
+            ("envoy", "dismiss") => &[&[], &["--all"]],
+            ("files", "list") => &[&[], &["--effective"], &["ann"]],
+            ("files", "grant") => &[&["r1"], &["r1", "--standing"]],
+            ("files", "request" | "fetch") => &[&["ann"]],
+            _ => &[&[]],
+        }
+    }
+
+    /// Completion offers every flag a command row declares, so a flag added to the table
+    /// cannot go without it.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn every_flag_a_command_declares_completes() {
+        let _guard = HelperConfigDirGuard::new();
+        let fixture = seed_mesh_completion_fixture("rc-mesh-complete-declared-flags").await;
+        for spec in crate::repl::mesh::COMMANDS {
+            let path: Vec<&str> = [spec.group, spec.verb]
+                .into_iter()
+                .filter(|word| !word.is_empty())
+                .collect();
+            for flag in spec.flags {
+                let offered = words_before_flags(spec.group, spec.verb)
+                    .iter()
+                    .any(|words| {
+                        fixture
+                            .complete(&[&path[..], words, &[""]].concat())
+                            .iter()
+                            .any(|(value, _)| value.trim_end() == *flag)
+                    });
+                assert!(offered, "`.mesh {}` never offers {flag}", path.join(" "));
+            }
+        }
+        fixture.stop().await;
+    }
+
+    #[test]
+    fn repl_complete_mesh_invite_offers_its_commands_then_the_create_flags() {
+        let ctx = create_test_ctx();
+        let values = |args: &[&str]| -> Vec<String> {
+            crate::testing::completion_pairs(ctx.repl_complete(".mesh", args, ""))
+                .into_iter()
+                .map(|(value, _)| value)
+                .collect()
+        };
+        let flags = ["--user", "--session", "--expires ", "--uses ", "--label "];
+
+        let mut bare = vec!["create ", "list ", "cancel ", "accept "];
+        bare.extend(flags);
+        assert_eq!(values(&["invite", ""]), bare);
+        assert_eq!(values(&["invite", "create", ""]), flags);
+        assert_eq!(
+            values(&["invite", "--user", ""]),
+            ["--expires ", "--uses ", "--label "],
+            "a flag first reads as `create`'s, and one scope drops both"
+        );
+        assert_eq!(
+            values(&["invite", "create", "--session", "--uses", "2", ""]),
+            ["--expires ", "--label "]
+        );
+        assert_eq!(values(&["invite", "--expires", ""]), ["1h", "24h", "7d"]);
+        assert!(values(&["invite", "--uses", ""]).is_empty());
+        assert!(values(&["invite", "create", "--label", ""]).is_empty());
+        assert!(values(&["invite", "cancel", ""]).is_empty());
+        assert!(values(&["invite", "accept", ""]).is_empty());
+        assert!(values(&["invite", "list", ""]).is_empty());
+        assert!(
+            values(&["people", "--yes", ""]).is_empty(),
+            "a group without a default command reads no flag first"
+        );
+    }
+
+    #[test]
+    fn repl_complete_mesh_connect_offers_one_scope_after_the_code() {
+        let ctx = create_test_ctx();
+        let values = |args: &[&str]| -> Vec<String> {
+            crate::testing::completion_pairs(ctx.repl_complete(".mesh", args, ""))
+                .into_iter()
+                .map(|(value, _)| value)
+                .collect()
+        };
+        assert!(values(&["connect", ""]).is_empty(), "the code comes first");
+        assert_eq!(
+            values(&["connect", "mesh-ab12", ""]),
+            ["--user", "--session"]
+        );
+        assert!(
+            values(&["connect", "mesh-ab12", "--user", ""]).is_empty(),
+            "one scope drops both"
+        );
+        assert!(values(&["connect", "mesh-ab12", "--session", ""]).is_empty());
+    }
+
+    #[test]
+    fn repl_complete_mesh_network_offers_find_then_its_flags_once_each() {
+        let ctx = create_test_ctx();
+        let values = |args: &[&str]| -> Vec<String> {
+            crate::testing::completion_pairs(ctx.repl_complete(".mesh", args, ""))
+                .into_iter()
+                .map(|(value, _)| value)
+                .collect()
+        };
+        assert_eq!(
+            values(&["network", ""]),
+            ["find ", "list ", "remove ", "--keep", "--yes"]
+        );
+        assert_eq!(values(&["network", "find", ""]), ["--keep", "--yes"]);
+        assert_eq!(values(&["network", "--yes", ""]), ["--keep"]);
+        assert!(values(&["network", "find", "--keep", "--yes", ""]).is_empty());
+        assert!(values(&["network", "list", ""]).is_empty());
+        assert_eq!(
+            values(&["network", "remove", ""]),
+            ["--yes"],
+            "a test names no mesh service config, so no entry name completes"
+        );
+    }
+
+    #[test]
+    fn network_remove_completes_the_names_coyote_added_then_yes() {
+        let dir = crate::mesh::test_support::TempDir::new("completion-network-remove");
+        fs::write(
+            dir.path.join("config"),
+            "[interfaces]\n  # Added by Coyote (managed entry)\n  [[Coyote: Hub One]]\n    \
+             type = TCPClientInterface\n  [[Other]]\n    type = AutoInterface\n",
+        )
+        .unwrap();
+        let locator = RnsdLocator {
+            dir_override: Some(dir.path.clone()),
+        };
+        let rns = rns_block::locate(&locator, &Default::default()).unwrap();
+        let names: Vec<String> = network_remove_values(Some(&rns))
+            .into_iter()
+            .map(|(value, _)| value)
+            .collect();
+        assert_eq!(names, ["Hub One", "--yes"]);
+        assert_eq!(network_remove_values(None), [("--yes".to_string(), None)]);
+    }
+
     /// The flat verbs the grouped paths replaced, each of which used to complete flags or
     /// destinations.
     const RETIRED_MESH_VERBS: [&str; 16] = [
@@ -2547,6 +2861,19 @@ mod tests {
             let offered = fixture.complete(&[verb, ""]);
             assert!(offered.is_empty(), "{verb}: {offered:?}");
         }
+        fixture.stop().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn repl_complete_mesh_doctor_offers_the_sessions_people_info_does() {
+        let _guard = HelperConfigDirGuard::new();
+        let fixture = seed_mesh_completion_fixture("rc-mesh-complete-doctor").await;
+        let info = fixture.complete(&["people", "info", ""]);
+        assert!(!info.is_empty(), "the fixture has sessions to offer");
+        assert_eq!(fixture.complete(&["doctor", ""]), info);
+        assert!(fixture.complete(&["doctor", "x", ""]).is_empty());
         fixture.stop().await;
     }
 
@@ -5012,7 +5339,7 @@ mod tests {
             "an access request is decided, not answered: {ids:?}"
         );
 
-        // `.mesh envoy dismiss <TAB>` offers the questions peers escalated and nothing else:
+        // `.mesh envoy dismiss <TAB>` offers the questions peers escalated and `--all`:
         // not this node's own question (only the peer's reply closes it), not the access
         // request (`grant`/`refuse` decide it), each row the shape the answer row has.
         let dismissals = crate::testing::completion_pairs(ctx.repl_complete(
@@ -5020,6 +5347,9 @@ mod tests {
             &["envoy", "dismiss", ""],
             "",
         ));
+        let (all, dismissals): (Vec<_>, Vec<_>) =
+            dismissals.into_iter().partition(|(id, _)| id == "--all");
+        assert_eq!(all, [("--all".to_string(), None)]);
         let mut offered: Vec<&str> = dismissals.iter().map(|(id, _)| id.as_str()).collect();
         offered.sort_unstable();
         assert_eq!(offered, ["p1", "p2", "p3"], "{dismissals:?}");
@@ -5036,23 +5366,25 @@ mod tests {
                 .unwrap_or_else(|| panic!("{id} is also an answer row: {answers:?}"));
             assert_eq!(description, &twin, "one row shape for both verbs: {id}");
         }
-        assert!(
-            crate::testing::completion_pairs(ctx.repl_complete(
-                ".mesh",
-                &["envoy", "dismiss", "p1", ""],
-                ""
-            ))
-            .is_empty(),
-            "nothing is offered after the id"
+        let flags = |args: &[&str]| -> Vec<String> {
+            crate::testing::completion_pairs(ctx.repl_complete(".mesh", args, ""))
+                .into_iter()
+                .map(|(value, _)| value)
+                .collect()
+        };
+        assert_eq!(
+            flags(&["envoy", "dismiss", "p1", ""]),
+            ["--silent"],
+            "no id after the id, only the flag that goes with it"
         );
-        assert!(
-            crate::testing::completion_pairs(ctx.repl_complete(
-                ".mesh",
-                &["envoy", "dismiss", "--all", ""],
-                ""
-            ))
-            .is_empty(),
-            "nothing is offered after --all"
+        assert_eq!(
+            flags(&["envoy", "dismiss", "--all", ""]),
+            ["--silent", "--yes", "--dry-run"],
+            "no id after --all, only the flags that go with it"
+        );
+        assert_eq!(
+            flags(&["envoy", "dismiss", "--all", "--dry-run", ""]),
+            ["--silent"]
         );
 
         assert!(ctx.app.mesh.stop().await.unwrap());
@@ -5599,6 +5931,38 @@ mod tests {
                 ""
             ])),
             ["--effective"]
+        );
+
+        fixture.stop().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn repl_complete_mesh_files_list_never_takes_a_prefix_or_next_value_for_the_session() {
+        let _guard = HelperConfigDirGuard::new();
+        let fixture = seed_mesh_completion_fixture("rc-mesh-complete-list-prefix").await;
+        let session = fixture.trusted_destination.clone();
+
+        assert_eq!(
+            completion_values(&fixture.complete(&["files", "list", "--prefix", "a/", ""])),
+            [session.as_str(), "--peer ", "--effective"]
+        );
+        assert_eq!(
+            completion_values(&fixture.complete(&["files", "list", "--next", "c1", ""])),
+            [session.as_str(), "--peer ", "--effective"]
+        );
+        assert_eq!(
+            completion_values(
+                &fixture.complete(&["files", "list", "--prefix", "a/", &session, ""])
+            ),
+            ["--peer ", "--effective", "--next "]
+        );
+        assert_eq!(
+            completion_values(
+                &fixture.complete(&["files", "list", &session, "--prefix", "a/", ""])
+            ),
+            ["--peer ", "--effective", "--next "]
         );
 
         fixture.stop().await;

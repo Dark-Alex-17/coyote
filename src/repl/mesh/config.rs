@@ -84,7 +84,8 @@ async fn join(ctx: &mut RequestContext, options: JoinOptions) -> Result<()> {
     let config = ctx.app.config.mesh.clone();
     let mut shown = Vec::new();
     if preview {
-        let text = render_on_preview(&config, &plan.session_name, fresh, shared_count(ctx));
+        let open_invites = fresh.then(|| open_invite_count(ctx));
+        let text = render_on_preview(&config, &plan.session_name, open_invites, shared_count(ctx));
         shown.push(out_text_shown(&text));
     }
     // Taken so the join's report does not repeat it.
@@ -237,6 +238,7 @@ pub(crate) async fn turn_on_core(
 ) -> Result<CoreOutcome> {
     let node = plan.start(Arc::clone(&ctx.app.mesh)).await?;
     ctx.adopt_joined_node(&node);
+    ctx.save_session_for_mesh_id();
     let JoinedNode {
         mut lines,
         warnings,
@@ -807,11 +809,12 @@ pub(super) fn preview_count(count: MatchCount) -> MatchCount {
     }
 }
 
-/// What `.mesh on` prints before anything leaves the machine.
+/// What `.mesh on` prints before anything leaves the machine. `fresh` holds how many
+/// invites are still open when `--fresh` gives the session a new address.
 pub(super) fn render_on_preview(
     config: &MeshConfig,
     session_name: &str,
-    fresh: bool,
+    fresh: Option<usize>,
     shared: Option<MatchCount>,
 ) -> String {
     let mut lines = vec![
@@ -863,10 +866,15 @@ pub(super) fn render_on_preview(
             "  files: {n} path(s) are shared with trusted sessions (`.mesh files list`)"
         ));
     }
-    if fresh {
-        lines.push(
-            "  fresh id: this session gets a new mesh id and address; whoever trusted the old address must trust the new one".to_string(),
-        );
+    if let Some(open_invites) = fresh {
+        let still_open = if open_invites > 0 {
+            format!(" ({open_invites} still open: `.mesh invite list`)")
+        } else {
+            String::new()
+        };
+        lines.push(format!(
+            "  fresh id: this session gets a new mesh id and address; whoever trusted the old address must trust the new one, and invite codes made before it name the old address{still_open}"
+        ));
     }
     lines.push("To whom:".to_string());
     lines.push(format!(
@@ -1082,8 +1090,8 @@ pub(crate) const RNSD_ROW_GAP: &str = "  ";
 /// and no line, when the rnsd runs none or the count could not be read.
 fn render_lan_line(hosts: Option<u64>) -> Option<String> {
     hosts.map(|hosts| match hosts {
-        1 => "sessions on this network: 1".to_string(),
-        hosts => format!("sessions on this network: {hosts}"),
+        1 => "other machines on this network: 1".to_string(),
+        hosts => format!("other machines on this network: {hosts}"),
     })
 }
 
