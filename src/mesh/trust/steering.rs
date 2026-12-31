@@ -21,17 +21,18 @@ impl SteeringGrant {
     }
 }
 
-/// The steering records of an identity that a sweep of it takes, or would take.
+/// The delegations of an identity that a sweep of it takes, or would take.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct DroppedDelegations {
     pub(crate) steering_grant: bool,
     /// How many of its sessions were kept out of steering.
     pub(crate) exclusions: usize,
+    pub(crate) work_grant: bool,
 }
 
 impl DroppedDelegations {
     pub(crate) fn is_empty(&self) -> bool {
-        !self.steering_grant && self.exclusions == 0
+        !self.steering_grant && self.exclusions == 0 && !self.work_grant
     }
 }
 
@@ -219,23 +220,19 @@ pub(super) fn drop_delegations_of(file: &mut TrustFile, identity: &str) -> Dropp
     dropped
 }
 
-/// Whether the identity holds a delegation of any kind or a steering exclusion. Wider
-/// than `DroppedDelegations::is_empty`, which reports steering only and so misses a
-/// lone work grant.
-pub(super) fn holds_delegations(file: &TrustFile, identity: &str) -> bool {
-    file.delegations.contains_key(identity) || file.steering_exclusions.contains_key(identity)
-}
-
 fn delegations_in(file: &TrustFile, identity: &str) -> DroppedDelegations {
+    let grants = file.delegations.get(identity);
     DroppedDelegations {
-        steering_grant: file
-            .delegations
-            .get(identity)
-            .is_some_and(|grants| grants.iter().any(is_steering)),
+        steering_grant: grants.is_some_and(|grants| grants.iter().any(is_steering)),
         exclusions: file
             .steering_exclusions
             .get(identity)
             .map_or(0, BTreeSet::len),
+        work_grant: grants.is_some_and(|grants| {
+            grants
+                .iter()
+                .any(|grant| matches!(grant.kind, DelegationKind::Work(_)))
+        }),
     }
 }
 

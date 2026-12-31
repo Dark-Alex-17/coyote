@@ -191,7 +191,7 @@ pub struct MeshConfig {
     pub propagation_nodes: Vec<String>,
     pub fetch: MeshFetch,
     pub envoy_memory: EnvoyMemoryConfig,
-    /// Worker mode: the profiles this node runs as tasks for peers granted work.
+    /// Worker mode: the profiles this machine's worker runs as tasks for users granted work.
     pub worker: WorkerConfig,
     /// Whether and how often trusted peers may steer this node's sessions.
     pub steering: SteeringConfig,
@@ -288,8 +288,8 @@ impl Default for EnvoyMemoryConfig {
     }
 }
 
-/// The `mesh.worker:` block: whether this node runs tasks for peers, and the profiles
-/// those tasks name.
+/// The `mesh.worker:` block: whether this machine's worker runs tasks for other users,
+/// and the profiles those tasks name.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorkerConfig {
@@ -299,13 +299,13 @@ pub struct WorkerConfig {
     pub work_root: Option<PathBuf>,
     /// The profile a task naming none runs; unset refuses such a task.
     pub default_profile: Option<String>,
-    /// Tasks one requester identity may have queued; 0 = unlimited.
+    /// Tasks one requester user may have queued; 0 = unlimited.
     pub max_queued_per_identity: u32,
     /// Tasks queued across all requesters; 0 = unlimited.
     pub queue_max: u32,
-    /// Model tokens one requester identity may cost per day; 0 = unlimited.
+    /// Model tokens one requester user may cost per day; 0 = unlimited.
     pub max_tokens_per_day: u64,
-    /// USD one requester identity may cost per day; 0 = unlimited.
+    /// USD one requester user may cost per day; 0 = unlimited.
     pub max_cost_usd_per_day: f64,
     /// Seconds a task's run may take before it is stopped; 0 = unlimited.
     pub run_timeout_secs: u64,

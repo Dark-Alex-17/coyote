@@ -648,6 +648,9 @@ fn forget_erased_lines(
     if let Some((records, _)) = steering_records("their", &forgotten.delegations) {
         lines.push(format!("  {records}"));
     }
+    if forgotten.delegations.work_grant {
+        lines.push("  their work grant".to_string());
+    }
     if knocks > 0 {
         lines.push(format!(
             "  {}",

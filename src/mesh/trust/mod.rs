@@ -97,8 +97,8 @@ pub(crate) use key_change::{
 use names::{apply_label, namer_of};
 use reload::Reloaded;
 pub(crate) use reload::{DiskStamp, SiblingTrustSink, TrustChanges};
+use steering::drop_delegations_of;
 pub(crate) use steering::{DroppedDelegations, SteeringAct, SteeringGrant};
-use steering::{drop_delegations_of, holds_delegations};
 
 use crate::mesh::announce::is_control_or_invisible;
 use crate::mesh::bounded_fifo::BoundedFifo;
@@ -275,7 +275,7 @@ pub(crate) struct RevokedUser {
     pub was_granting: bool,
     /// Every destination record bound to the identity, on disk and for the session.
     pub removed: Vec<String>,
-    /// The steering grant and exclusions the revoke took, or for a dry run would.
+    /// The delegations and steering exclusions the revoke took, or for a dry run would.
     pub delegations: DroppedDelegations,
 }
 
@@ -332,7 +332,7 @@ pub(crate) struct Forgotten {
     /// The people section held names of the identity or of its sessions, which revoke
     /// and block leave in place.
     pub names: bool,
-    /// The steering grant and exclusions the sweep took, or with `dry_run` would.
+    /// The delegations and steering exclusions the sweep took, or with `dry_run` would.
     pub delegations: DroppedDelegations,
 }
 
@@ -1789,18 +1789,18 @@ impl TrustStore {
             .collect();
         let mut removed = removed_on_disk.clone();
         removed.extend(in_session_bound.iter().cloned());
-        let steering = holds_delegations(&file, &identity);
         let delegations = drop_delegations_of(&mut file, &identity);
+        let delegated = !delegations.is_empty();
         // The file names the identity of every destination it binds, and a session
         // record has its session twin, so no record means nothing is bound either.
-        if !on_disk && !in_session && !steering {
+        if !on_disk && !in_session && !delegated {
             return Err(nothing_to_untrust_identity(
                 &namer_of(&file, state.own_identity.as_deref()),
                 &identity,
                 file.blocked_identities.contains_key(&identity),
             ));
         }
-        if !was_granting && removed.is_empty() && !steering {
+        if !was_granting && removed.is_empty() && !delegated {
             bail!(
                 "{} is known but not trusted already: no grant and no trusted session is recorded for them, so there is nothing to revoke. .mesh access trust user {identity} trusts them, .mesh access forget user {identity} erases them.",
                 namer_of(&file, state.own_identity.as_deref()).user(Some(&identity))
@@ -1820,7 +1820,7 @@ impl TrustStore {
         if let Some(twin) = state.session_identities.get_mut(&identity) {
             twin.all_destinations = false;
         }
-        if on_disk || steering {
+        if on_disk || delegated {
             self.commit(
                 &mut state,
                 file,
@@ -2099,8 +2099,8 @@ impl TrustStore {
             }
             let blocked = file.blocked_identities.remove(&identity).is_some();
             let names = file.people.remove(&identity).is_some();
-            let delegated = holds_delegations(&file, &identity);
             let delegations = drop_delegations_of(&mut file, &identity);
+            let delegated = !delegations.is_empty();
             let forgotten = Forgotten {
                 identity_record,
                 instances,
@@ -6227,6 +6227,7 @@ mod tests {
             DroppedDelegations {
                 steering_grant: true,
                 exclusions: 0,
+                work_grant: false,
             }
         );
         assert_eq!(fx.reopen().steering_grant(&identity), None);
@@ -6277,6 +6278,7 @@ mod tests {
             DroppedDelegations {
                 steering_grant: true,
                 exclusions: 1,
+                work_grant: false,
             }
         );
         let reopened = fx.reopen();
@@ -6318,6 +6320,7 @@ mod tests {
         let all = DroppedDelegations {
             steering_grant: true,
             exclusions: 1,
+            work_grant: false,
         };
 
         let dry = fx
@@ -6348,6 +6351,7 @@ mod tests {
         let all = DroppedDelegations {
             steering_grant: true,
             exclusions: 1,
+            work_grant: false,
         };
 
         let fx = Fixture::new("trust-steering-report-revoke");
@@ -6686,8 +6690,7 @@ mod tests {
         assert!(fx.store.work_grant(identity).is_some());
     }
 
-    /// A work grant reports nothing in `DroppedDelegations`, so it is the held grant itself
-    /// that keeps the revoke from refusing and makes it write.
+    /// The work grant alone keeps the revoke from refusing and makes it write.
     #[test]
     fn revoking_an_identity_whose_only_record_is_a_work_grant_takes_the_grant() {
         let fx = Fixture::new("trust-work-orphaned-untrust");
@@ -6706,6 +6709,11 @@ mod tests {
         let fx = Fixture::new("trust-work-orphaned-forget");
         let identity = fake_hash(0x11);
         work_grant_only(&fx, &identity);
+
+        let dry = fx.store.forget_identity(&fx.mesh, &identity, true).unwrap();
+        assert!(!dry.is_empty());
+        assert!(dry.delegations.work_grant);
+        assert!(fx.store.work_grant(&identity).is_some());
 
         fx.store
             .forget_identity(&fx.mesh, &identity, false)
