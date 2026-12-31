@@ -266,7 +266,7 @@ impl CompiledProfile {
     }
 
     /// Refuses an undeclared key, a missing required param and a value the param's schema
-    /// rejects.
+    /// rejects. A nil value reads as absent.
     pub(crate) fn validate(
         &self,
         raw: &Map<String, Value>,
@@ -282,7 +282,7 @@ impl CompiledProfile {
         let mut accepted = Map::new();
         for schema in &self.params {
             let name = &schema.descriptor.name;
-            match raw.get(name) {
+            match raw.get(name).filter(|value| !value.is_null()) {
                 None if schema.descriptor.required => {
                     return Err(InvalidParams::Missing {
                         param: name.clone(),
@@ -1831,6 +1831,36 @@ mod tests {
         assert_eq!(optional.validate(&Map::new()).unwrap().get("r"), None);
     }
 
+    #[test]
+    fn validate_reads_a_nil_param_as_absent() {
+        let optional = compile_one(profile(&["hi"]));
+        let validated = optional.validate(&params(json!({"r": null}))).unwrap();
+        assert_eq!(validated.get("r"), None);
+        assert_eq!(
+            optional.validate(&params(json!({"extra": null}))),
+            Err(InvalidParams::Undeclared {
+                param: "extra".to_string()
+            })
+        );
+        let required = compile_one(profile_with(
+            "p",
+            &["{{s}}"],
+            vec![(
+                "s",
+                ParamConfig {
+                    required: true,
+                    ..param(ConfigType::Str)
+                },
+            )],
+        ));
+        assert_eq!(
+            required.validate(&params(json!({"s": null}))),
+            Err(InvalidParams::Missing {
+                param: "s".to_string()
+            })
+        );
+    }
+
     fn one_param(config: ParamConfig, line: &str) -> CompiledProfile {
         compile_one(profile_with("p", &[line], vec![("x", config)]))
     }
@@ -2560,7 +2590,11 @@ mod tests {
             let generated: Vec<Value> = (0..300).map(|_| values.value()).collect();
             for value in fixed.iter().chain(&generated) {
                 let validated = compiled.validate(&params(json!({ "x": value }))).is_ok();
-                let checked = descriptor.check(value).is_ok();
+                let checked = if value.is_null() {
+                    !descriptor.required
+                } else {
+                    descriptor.check(value).is_ok()
+                };
                 assert!(!validated || checked, "{config:?} {value}");
                 if !descriptor.pattern {
                     assert_eq!(validated, checked, "{config:?} {value}");
@@ -2599,6 +2633,10 @@ mod tests {
                 let raw = json!({ descriptor.name.as_str(): value });
                 let context = format!("{config:?} in_command={in_command} {value}");
                 let validated = compiled.validate(&params(raw.clone()));
+                if value.is_null() {
+                    assert_eq!(validated, compiled.validate(&Map::new()), "{context}");
+                    continue;
+                }
                 if descriptor.check(value).is_err() {
                     assert!(validated.is_err(), "{context}");
                 }

@@ -104,7 +104,13 @@ impl FakeLlm {
     }
 
     pub fn api_base(&self) -> String {
-        format!("http://127.0.0.1:{}/v1", self.port)
+        self.api_base_on("127.0.0.1")
+    }
+
+    /// The api base spelled with `host`, a name that reaches this host's loopback from
+    /// wherever the client runs.
+    pub fn api_base_on(&self, host: &str) -> String {
+        format!("http://{host}:{}/v1", self.port)
     }
 
     pub fn served(&self) -> usize {

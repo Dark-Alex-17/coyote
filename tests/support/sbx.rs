@@ -156,17 +156,20 @@ impl SbxEnv {
                     "sudo mkdir -p {BOX_CONFIG_DIR} && sudo chown agent:agent {BOX_CONFIG_DIR}"
                 ),
             ));
-            let mut copy = self.command();
-            copy.arg("cp")
-                .arg(&file)
-                .arg(format!("{name}:{BOX_CONFIG_DIR}/"));
-            run_ok(&mut copy);
-            run_ok(&mut self.sh_command(
-                &name,
-                &format!("sudo chown -R agent:agent {BOX_CONFIG_DIR}"),
-            ));
+            self.copy_to_config(&name, &file);
         }
         name
+    }
+
+    /// Copies the file or dir at `source` into the config dir of the box `name`, which
+    /// must have been created with a config, owned by the in-box user.
+    pub fn copy_to_config(&self, name: &str, source: &Path) {
+        let mut copy = self.command();
+        copy.arg("cp")
+            .arg(source)
+            .arg(format!("{name}:{BOX_CONFIG_DIR}/"));
+        run_ok(&mut copy);
+        run_ok(&mut self.sh_command(name, &format!("sudo chown -R agent:agent {BOX_CONFIG_DIR}")));
     }
 
     /// Runs `script` with `sh -c` in the box `name`, as the in-box user.

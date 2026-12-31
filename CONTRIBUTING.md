@@ -148,7 +148,7 @@ running (use `--platform linux/amd64` on an x86_64 host):
 mkdir -p target/sbx-dev-kit/kit/coyote
 docker run --rm --platform linux/arm64 -v "$PWD":/src -w /src -e CARGO_TARGET_DIR=/src/target/sbx-dev-kit \
   rust:1-trixie sh -c 'apt-get update && apt-get install -y cmake clang libclang-dev pkg-config libssl-dev \
-  && cargo build --locked --bin coyote \
+  && cargo build --locked --bin coyote --features rust-embed/debug-embed \
   && objcopy --strip-debug target/sbx-dev-kit/debug/coyote target/sbx-dev-kit/kit/coyote/coyote'
 cp assets/sbx-kit/coyote/coyote.yaml assets/sbx-kit/coyote/coyote.dockerfile target/sbx-dev-kit/kit/coyote/
 echo 'COPY --chmod=0755 coyote /home/agent/.cargo/bin/coyote' >> target/sbx-dev-kit/kit/coyote/coyote.dockerfile
@@ -157,6 +157,8 @@ cargo run -- --sandbox --sandbox-name coyote-dev --info </dev/null
 ```
 
 The Linux build takes about ten minutes, and its own `CARGO_TARGET_DIR` keeps it from invalidating the host build.
+A debug build without `--features rust-embed/debug-embed` reads its assets from the build host's source path, which
+does not exist in the box.
 Stripping the debug info takes the binary from well over a gigabyte to a few hundred megabytes. The kit dir must be
 named `coyote`, because the loader expects exactly one `<dirname>.yaml` beside a `<dirname>.dockerfile`. The dev
 dockerfile is the shipped one plus a `COPY` of your binary over the released one, so it cannot drift from the shipped

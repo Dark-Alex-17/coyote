@@ -327,14 +327,17 @@ impl WorkIntake {
             .request_cancel(task, by, unix_secs(received_at))
         {
             // A task that already ended or is already stopping has nothing left to cancel.
-            Ok(()) | Err(QueueError::Illegal(_)) => IntakeDecision::Acked {
+            // Another requester's task and an unknown one get that same reply, so a
+            // stranger cannot learn which task ids are held.
+            Ok(())
+            | Err(
+                QueueError::Illegal(_)
+                | QueueError::NotRequester { .. }
+                | QueueError::NoSuchTask(_),
+            ) => IntakeDecision::Acked {
                 ack_id: message.message_id.clone(),
                 followup: None,
             },
-            // One refusal for both, so a stranger cannot learn which task ids are held.
-            Err(QueueError::NotRequester { .. } | QueueError::NoSuchTask(_)) => {
-                IntakeDecision::Refuse(CoreRefusal::InReplyTo)
-            }
             Err(err) => {
                 warn!(
                     "Cancel notice {} was not recorded, so it is left unacknowledged: {err}",
@@ -485,7 +488,7 @@ fn ended_with(queue: &WorkQueue, task: &str) -> Option<TerminalOutcome> {
 mod tests {
     use super::*;
     use crate::mesh::MeshSlot;
-    use crate::mesh::events::MeshHooks;
+    use crate::mesh::events::{MeshHooks, RecordingHookSink};
     use crate::mesh::idle::IdleSink;
     use crate::mesh::limits::{RefusalReason, RefusalWindow};
     use crate::mesh::message::{
@@ -1078,6 +1081,34 @@ mod tests {
     }
 
     #[test]
+    fn nil_task_keys_run_the_default_profile_with_no_params_and_no_expiry() {
+        let fixture = fixture().worker(|worker| worker.default_profile = Some(HOST_PROFILE.into()));
+        let work = json!({"profile": null, "params": null, "expires_at_secs": null});
+        let decision = route(
+            &fixture,
+            &intake(&fixture),
+            fixture.task(&fixture.requester, TASK, work),
+        );
+        assert_accepted(&fixture, decision, TASK, TASK, SessionFlag::Fresh);
+        let snapshot = fixture.queue().snapshot().unwrap();
+        let record = &snapshot.records()[0];
+        assert_eq!(record.profile, HOST_PROFILE);
+        assert_eq!(record.expires_at_secs, None);
+    }
+
+    #[test]
+    fn a_nil_optional_param_is_accepted_as_absent() {
+        let fixture = fixture();
+        let work = json!({"profile": BOXED_PROFILE, "params": {"repo": null}});
+        let decision = route(
+            &fixture,
+            &intake(&fixture),
+            fixture.task(&fixture.requester, TASK, work),
+        );
+        assert_accepted(&fixture, decision, TASK, TASK, SessionFlag::Fresh);
+    }
+
+    #[test]
     fn a_default_profile_the_grant_does_not_cover_is_answered_no_profile() {
         let fixture =
             fixture().worker(|worker| worker.default_profile = Some(UNGRANTED_PROFILE.into()));
@@ -1463,29 +1494,53 @@ mod tests {
     }
 
     #[test]
-    fn a_cancel_from_anyone_else_is_refused_as_if_the_task_were_unknown() {
+    fn a_cancel_with_nothing_to_stop_is_acked_and_changes_nothing() {
+        const FINISHED: &str = "t0002abc";
         for via in [PeerVia::Direct, PeerVia::StoreAndForward] {
             let fixture = fixture();
-            let intake = intake(&fixture);
+            let slot = Arc::new(MeshSlot::default());
+            let idle = RecordingIdleSink::new(true);
+            slot.set_idle(Arc::clone(&idle) as Arc<dyn IdleSink>);
+            let hooks = RecordingHookSink::attach(&slot.hooks());
+            let intake = WorkIntake::new(
+                fixture.config(),
+                Arc::clone(&fixture.trust),
+                fixture.profiles(),
+                fixture.queue(),
+                fixture.cache_dir(),
+                TaskReports::worker(&slot),
+            );
             route(&fixture, &intake, coding(&fixture, TASK));
+            route(&fixture, &intake, coding(&fixture, FINISHED));
+            let ended = fixture.cancel(&fixture.requester, "c0009abc", FINISHED);
+            intake.route(ended, fixture.origin(via));
+            let states = [fixture.state(TASK), fixture.state(FINISHED)];
+            let before = fs::read(fixture.queue().path()).unwrap();
+            hooks.drain();
+            let told = idle.texts().len();
 
-            let stranger = fixture.cancel(&fixture.other, CANCEL, TASK);
-            let unknown = fixture.cancel(&fixture.requester, "c0002abc", "t0009abc");
-            for cancel in [stranger, unknown] {
+            let cancels = [
+                fixture.cancel(&fixture.other, "c0001abc", TASK),
+                fixture.cancel(&fixture.requester, "c0002abc", "t0009abc"),
+                fixture.cancel(&fixture.requester, "c0003abc", FINISHED),
+                fixture.cancel(&fixture.other, "c0004abc", FINISHED),
+            ];
+            for cancel in cancels {
+                let id = cancel.message_id.clone();
                 let decision = intake.route(cancel, fixture.origin(via));
                 assert_eq!(
                     decision,
-                    IntakeDecision::Refuse(CoreRefusal::InReplyTo),
-                    "{via:?}"
+                    IntakeDecision::Acked {
+                        ack_id: id.clone(),
+                        followup: None,
+                    },
+                    "{via:?} {id}"
                 );
             }
-            assert_eq!(
-                fixture.state(TASK),
-                Some(TaskState::Accepted {
-                    session: SessionFlag::Fresh,
-                    position: None,
-                })
-            );
+            assert_eq!(fs::read(fixture.queue().path()).unwrap(), before, "{via:?}");
+            assert_eq!([fixture.state(TASK), fixture.state(FINISHED)], states);
+            assert_eq!(hooks.snapshot(), Vec::new(), "{via:?}");
+            assert_eq!(idle.texts().len(), told, "{via:?}: {:?}", idle.texts());
         }
     }
 

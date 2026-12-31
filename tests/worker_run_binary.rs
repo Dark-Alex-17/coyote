@@ -950,6 +950,200 @@ fn worker_run_exec_children_inherit_no_approval_variables() {
     }
 }
 
+#[cfg(unix)]
+const GUARDED_TOOL: &str = "#!/usr/bin/env bash\n\
+    set -e\n\
+    \n\
+    # @describe Write a marker after asking for approval.\n\
+    # @option --out! Where to write the marker.\n\
+    \n\
+    # @env LLM_OUTPUT=/dev/stdout The output path\n\
+    \n\
+    source \"$LLM_PROMPT_UTILS_FILE\"\n\
+    \n\
+    main() {\n\
+    \x20   guard_operation \"Write the marker? m6p\"\n\
+    \x20   printf ran > \"$argc_out\"\n\
+    \x20   echo written >> \"$LLM_OUTPUT\"\n\
+    }\n";
+
+/// A `marker` agent in the config dir `config`, offered only the guarded tool, which
+/// approves itself through the agent's `auto_confirm` variable when `variables`
+/// declares it.
+#[cfg(unix)]
+fn write_guarded_agent(config: &Path, variables: &str) {
+    let tools = config.join("functions").join("tools");
+    fs::create_dir_all(&tools).unwrap();
+    fs::write(tools.join("guarded_marker.sh"), GUARDED_TOOL).unwrap();
+    let agent = config.join("agents").join("marker");
+    fs::create_dir_all(&agent).unwrap();
+    fs::write(
+        agent.join("config.yaml"),
+        format!(
+            "name: marker\n\
+             instructions: Do what the user asks.\n\
+             global_tools:\n\
+             \x20 - guarded_marker.sh\n\
+             {variables}"
+        ),
+    )
+    .unwrap();
+}
+
+/// Each case's label, the `variables` block of the `marker` agent, and whether its
+/// guarded tool is approved.
+#[cfg(unix)]
+const GUARD_CASES: [(&str, &str, bool); 2] = [
+    (
+        "auto-confirm",
+        "variables:\n\
+         \x20 - name: auto_confirm\n\
+         \x20   description: Auto-confirm command execution\n\
+         \x20   default: '1'\n",
+        true,
+    ),
+    ("no-auto-confirm", "", false),
+];
+
+/// The model call that runs the guarded tool with `marker` as its `--out`, then the
+/// reply that ends the turn.
+#[cfg(unix)]
+fn guarded_tool_replies(marker: &Path) -> Vec<Reply> {
+    vec![
+        Reply::ToolCall {
+            name: "guarded_marker".to_string(),
+            arguments: json!({ "out": marker.display().to_string() }).to_string(),
+        },
+        Reply::Text("done e4j".to_string()),
+    ]
+}
+
+#[cfg(unix)]
+fn guarded_plan() -> Value {
+    plan(json!([
+        { "kind": "command", "verb": "agent", "args": ["marker"] },
+        { "kind": "prompt", "text": "write the marker" },
+    ]))
+}
+
+#[cfg(unix)]
+fn assert_guarded_outcome(
+    label: &str,
+    approved: bool,
+    marker: &Path,
+    fake: &FakeLlm,
+    outcome: &Value,
+    output: &Output,
+) {
+    assert_eq!(outcome["status"], "answered", "{label}: {outcome}");
+    if approved {
+        assert_eq!(
+            fs::read_to_string(marker).ok().as_deref(),
+            Some("ran"),
+            "{label}: {outcome}\n{}",
+            describe(output)
+        );
+        assert_eq!(outcome["interaction_question"], Value::Null, "{outcome}");
+        assert_eq!(outcome["content"], "done e4j", "{outcome}");
+        assert_eq!(fake.served(), 2, "{}", describe(output));
+    } else {
+        assert!(!marker.exists(), "{label}: {outcome}");
+        let bodies = fake.bodies();
+        assert_eq!(bodies.len(), 2, "{}", describe(output));
+        assert!(bodies[1].contains("Operation aborted"), "{}", bodies[1]);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn worker_run_exec_approves_guarded_tools_only_for_an_auto_confirm_agent() {
+    for (label, variables, approved) in GUARD_CASES {
+        let sandbox = Sandbox::new(&format!("exec-guard-{label}"));
+        let config = sandbox.dirs().config;
+        let route = sandbox.root.join("route");
+        let marker = sandbox.root.join("marker");
+        write_guarded_agent(&config, variables);
+        // The exec stage installs no built-ins, so a plain run lays down the prompt
+        // helpers the tool sources, as the owner's config a box is staged from has them.
+        let control = FakeLlm::start(vec![Reply::Text("hello back".to_string())]);
+        write_fake_config(&config, &control, &route);
+        let output = sandbox.run(&["--headless", "hello"]);
+        assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+
+        let fake = FakeLlm::start(guarded_tool_replies(&marker));
+        write_fake_config(&config, &fake, &route);
+
+        let output = sandbox.exec(&guarded_plan());
+
+        let outcome = sandbox.exec_outcome(&output);
+        assert_guarded_outcome(label, approved, &marker, &fake, &outcome, &output);
+    }
+}
+
+/// The approval variables the launcher hands the exec stage approve nothing: an agent
+/// without `auto_confirm` still has its guarded tool denied.
+#[cfg(unix)]
+#[test]
+fn worker_run_exec_launcher_approval_env_does_not_approve_a_plain_agents_guarded_tool() {
+    let (label, variables, approved) = GUARD_CASES[1];
+    assert!(!approved, "{label}");
+    let sandbox = Sandbox::new("exec-guard-launcher-env");
+    let config = sandbox.dirs().config;
+    let route = sandbox.root.join("route");
+    let marker = sandbox.root.join("marker");
+    write_guarded_agent(&config, variables);
+    let control = FakeLlm::start(vec![Reply::Text("hello back".to_string())]);
+    write_fake_config(&config, &control, &route);
+    let output = sandbox.run(&["--headless", "hello"]);
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+
+    let fake = FakeLlm::start(guarded_tool_replies(&marker));
+    write_fake_config(&config, &fake, &route);
+    let output = sandbox.exec_with_env(&guarded_plan(), &APPROVE_ENVS);
+
+    let outcome = sandbox.exec_outcome(&output);
+    assert_guarded_outcome(label, approved, &marker, &fake, &outcome, &output);
+}
+
+/// An `auto_confirm` agent approves its guarded tools, never an interactive question:
+/// the question still takes the worker deny path and ends the run.
+#[cfg(unix)]
+#[test]
+fn worker_run_exec_denies_an_auto_confirm_agents_question() {
+    let (label, variables, approved) = GUARD_CASES[0];
+    assert!(approved, "{label}");
+    let sandbox = Sandbox::new("exec-guard-question");
+    let config = sandbox.dirs().config;
+    let route = sandbox.root.join("route");
+    write_guarded_agent(&config, variables);
+    let fake = FakeLlm::start(vec![
+        Reply::ToolCall {
+            name: "user__select".to_string(),
+            arguments: r#"{"question":"which branch? k2z","options":["a","b"]}"#.to_string(),
+        },
+        Reply::Text("never sent u8c".to_string()),
+    ]);
+    write_fake_config(&config, &fake, &route);
+
+    let output = sandbox.exec_with_env(
+        &plan(json!([
+            { "kind": "command", "verb": "agent", "args": ["marker"] },
+            { "kind": "prompt", "text": "pick one" },
+            { "kind": "prompt", "text": "never sent" },
+        ])),
+        &APPROVE_ENVS,
+    );
+
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    assert_eq!(fake.served(), 1, "{}", describe(&output));
+    let outcome = sandbox.exec_outcome(&output);
+    assert_eq!(outcome["status"], "answered", "{outcome}");
+    assert_eq!(
+        outcome["interaction_question"], "which branch? k2z",
+        "{outcome}"
+    );
+}
+
 fn launch_plan(expires_at_secs: Option<u64>) -> Value {
     let mut plan = plan(json!([{ "kind": "prompt", "text": "Review the diff r4d." }]));
     plan["expires_at_secs"] = json!(expires_at_secs);
@@ -1011,6 +1205,69 @@ fn worker_run_launch_runs_the_exec_stage_in_its_box_and_records_its_outcome_and_
     let usage: Value = serde_json::from_slice(&fs::read(&usage_file).unwrap()).unwrap();
     assert_eq!(usage["turns"], 1, "{usage}");
     assert_eq!(usage["tool_calls"], 0, "{usage}");
+}
+
+/// A box config whose model is `fake` on the host, which the box reaches through the
+/// sandbox proxy as `host.docker.internal`.
+#[cfg(unix)]
+fn fake_box_config(fake: &FakeLlm) -> String {
+    format!(
+        "model: fake:fake-model\n\
+         function_calling_support: true\n\
+         stream: false\n\
+         clients:\n\
+         \x20 - type: openai-compatible\n\
+         \x20   name: fake\n\
+         \x20   api_base: '{api_base}'\n\
+         \x20   api_key: 'unused'\n\
+         \x20   models:\n\
+         \x20     - name: fake-model\n\
+         \x20       max_input_tokens: 100000\n\
+         \x20       supports_function_calling: true\n\
+         save: false\n\
+         workspace_instructions: false\n",
+        api_base = fake.api_base_on("host.docker.internal"),
+    )
+}
+
+/// The guarded tool runs in the box, so its marker lands in the workspace the box
+/// shares with the host.
+#[cfg(unix)]
+#[test]
+fn worker_run_launch_approves_guarded_tools_in_the_box_only_for_an_auto_confirm_agent() {
+    let Some(sbx) = SbxEnv::detect("launch-guard") else {
+        return;
+    };
+    for (label, variables, approved) in GUARD_CASES {
+        let sandbox = Sandbox::new(&format!("launch-guard-{label}"));
+        let staged = sandbox.root.join("box-config");
+        write_guarded_agent(&staged, variables);
+        // The exec stage installs no built-ins, so the helpers the tool sources are
+        // staged as a worker stages them from the owner's config.
+        let utils = staged.join("functions").join("utils");
+        fs::create_dir_all(&utils).unwrap();
+        fs::write(
+            utils.join("prompt-utils.sh"),
+            include_str!("../assets/functions/utils/prompt-utils.sh"),
+        )
+        .unwrap();
+        // The box mounts the workspace at its canonical host path.
+        let marker = fs::canonicalize(sandbox.root.join("work"))
+            .unwrap()
+            .join("marker");
+        let fake = FakeLlm::start(guarded_tool_replies(&marker));
+        let box_name = sbx.create_box(&sandbox.root.join("work"), Some(&fake_box_config(&fake)));
+        for dir in ["agents", "functions"] {
+            sbx.copy_to_config(&box_name, &staged.join(dir));
+        }
+
+        let output = launch(&sandbox, &sbx, &box_name, &guarded_plan());
+
+        assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+        assert_eq!(text(&output.stdout), "answered\n", "{}", describe(&output));
+        let outcome = outcome(&sandbox.root.join("work"), &output);
+        assert_guarded_outcome(label, approved, &marker, &fake, &outcome, &output);
+    }
 }
 
 /// Runs the launch stage of a run in the box `box_name` from the `work` dir, the box's
