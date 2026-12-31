@@ -1430,6 +1430,7 @@ mod tests {
     };
     use crate::mesh::test_support::work::{
         BOXED_PROFILE, HOST_PROFILE, UNGRANTED_PROFILE, WORK_NOW, WorkPeer, WorkerFixture,
+        served_on_grant, work_root_share_set,
     };
     use crate::mesh::test_support::{TestNode, t_epoch};
     use crate::mesh::work::constants::WORK_SESSION_TTL_SECS;
@@ -3019,7 +3020,6 @@ mod tests {
     }
 
     /// How another process on the worker's config dir takes a requester's grant away.
-    #[cfg(unix)]
     #[derive(Debug, Clone, Copy)]
     enum GrantRemoval {
         Revoke,
@@ -3028,7 +3028,6 @@ mod tests {
         Forget,
     }
 
-    #[cfg(unix)]
     impl GrantRemoval {
         fn apply(self, driver: &Driver) {
             let trust = driver.fixture.other_process_trust();
@@ -3049,6 +3048,196 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A task of `peer` answered with a file too big to go inline, so its reply grants it.
+    fn answered_with_a_granted_file(
+        driver: &Driver,
+        scheduler: &Scheduler<Fake>,
+        peer: &WorkPeer,
+        id: &str,
+    ) -> TaskRecord {
+        let record = advanced(
+            driver.task(peer, id, BOXED_PROFILE),
+            vec![TaskEvent::Finish(TerminalOutcome::Answered {})],
+        );
+        let session = driver.session_dir(scheduler, &record);
+        let written = session.join(outcome_rel_path(&task_id(id)));
+        fs::create_dir_all(written.parent().unwrap()).unwrap();
+        let reported = outcome(RunOutcomeStatus::Answered);
+        fs::write(&written, reported.to_json().unwrap()).unwrap();
+        fs::create_dir_all(session.join("out")).unwrap();
+        let too_big_to_inline = vec![b'l'; DEFAULT_INLINE_MAX_BYTES as usize + 1];
+        fs::write(session.join("out/build.log"), too_big_to_inline).unwrap();
+        record
+    }
+
+    fn granted_paths(driver: &Driver, peer: &WorkPeer) -> Vec<String> {
+        driver
+            .grants
+            .list()
+            .unwrap()
+            .into_iter()
+            .filter(|record| record.peer == peer.destination)
+            .flat_map(|record| record.paths)
+            .map(|granted| granted.path)
+            .collect()
+    }
+
+    /// Whether a fetch of `path` by `peer` is served on a grant rather than refused
+    /// `not_shared`; serving spends one of the grant's uses.
+    fn fetch_served(driver: &Driver, peer: &WorkPeer, path: &str) -> bool {
+        let set = work_root_share_set(
+            &driver.fixture.tmp.path.join("config"),
+            &driver.fixture.cache_dir(),
+        );
+        served_on_grant(
+            &set,
+            &driver.grants,
+            &peer.identity,
+            &peer.destination,
+            path,
+            t_epoch(WORK_NOW + 1),
+        )
+    }
+
+    /// Two answered tasks of the requester and one of the other requester, each reply
+    /// granting a file, then the requester's grant taken away by `removal` and a tick.
+    /// Returns the scheduler and the paths granted to the requester and to the other.
+    async fn artifacts_granted_then(
+        driver: &Driver,
+        removal: GrantRemoval,
+    ) -> (Scheduler<Fake>, Vec<String>, Vec<String>) {
+        let mut scheduler = driver.scheduler();
+        let (requester, other) = (&driver.fixture.requester, &driver.fixture.other);
+        driver.seed(vec![
+            answered_with_a_granted_file(driver, &scheduler, requester, "t1"),
+            answered_with_a_granted_file(driver, &scheduler, requester, "t2"),
+            answered_with_a_granted_file(driver, &scheduler, other, "t3"),
+        ]);
+        driver.fixture.settle_trust_file();
+        scheduler.tick(WORK_NOW).await.unwrap();
+        let (theirs, others) = (
+            granted_paths(driver, requester),
+            granted_paths(driver, other),
+        );
+        assert_eq!((theirs.len(), others.len()), (2, 1), "{removal:?}");
+        for path in &theirs {
+            assert!(fetch_served(driver, requester, path), "{removal:?} {path}");
+        }
+        removal.apply(driver);
+        scheduler.tick(WORK_NOW + 1).await.unwrap();
+        (scheduler, theirs, others)
+    }
+
+    async fn assert_artifact_grants_end(tag: &str, removal: GrantRemoval) {
+        let driver = Driver::new(tag).await;
+        let (scheduler, theirs, others) = artifacts_granted_then(&driver, removal).await;
+
+        for path in &theirs {
+            assert!(
+                !fetch_served(&driver, &driver.fixture.requester, path),
+                "{removal:?} {path}"
+            );
+        }
+        assert!(
+            granted_paths(&driver, &driver.fixture.requester).is_empty(),
+            "{removal:?}"
+        );
+        for path in &others {
+            assert!(
+                fetch_served(&driver, &driver.fixture.other, path),
+                "{removal:?} {path}"
+            );
+        }
+        assert_eq!(
+            scheduler.setup.index.identities().unwrap(),
+            BTreeSet::from([driver.fixture.other.identity.clone()]),
+            "{removal:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_work_grant_revoked_in_another_process_ends_the_artifact_grants_of_earlier_tasks() {
+        assert_artifact_grants_end("scheduler-artifacts-revoke", GrantRemoval::Revoke).await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_requester_untrusted_in_another_process_loses_the_artifact_grants_of_earlier_tasks() {
+        assert_artifact_grants_end("scheduler-artifacts-untrust", GrantRemoval::Untrust).await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_requester_blocked_in_another_process_loses_the_artifact_grants_of_earlier_tasks() {
+        assert_artifact_grants_end("scheduler-artifacts-block", GrantRemoval::Block).await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_requester_forgotten_in_another_process_loses_the_artifact_grants_of_earlier_tasks() {
+        assert_artifact_grants_end("scheduler-artifacts-forget", GrantRemoval::Forget).await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn another_requesters_artifact_grants_outlast_a_revoke_over_later_ticks() {
+        let driver = Driver::new("scheduler-artifacts-other").await;
+        let (mut scheduler, _, others) =
+            artifacts_granted_then(&driver, GrantRemoval::Revoke).await;
+        let granted = driver.grants.list().unwrap();
+
+        for later in 2..5 {
+            scheduler.tick(WORK_NOW + later).await.unwrap();
+        }
+
+        assert_eq!(driver.grants.list().unwrap(), granted);
+        assert_eq!(
+            scheduler.setup.index.identities().unwrap(),
+            BTreeSet::from([driver.fixture.other.identity.clone()])
+        );
+        for path in &others {
+            assert!(fetch_served(&driver, &driver.fixture.other, path), "{path}");
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_fresh_scheduler_ends_the_artifact_grants_of_a_requester_revoked_while_none_ran() {
+        let driver = Driver::new("scheduler-artifacts-restart").await;
+        let requester = &driver.fixture.requester;
+        let identity = driver.identity(requester);
+        let mut first = driver.scheduler();
+        driver.seed(vec![answered_with_a_granted_file(
+            &driver, &first, requester, "t1",
+        )]);
+        driver.fixture.settle_trust_file();
+        first.tick(WORK_NOW).await.unwrap();
+        let granted = granted_paths(&driver, requester);
+        assert_eq!(granted.len(), 1);
+        assert!(fetch_served(&driver, requester, &granted[0]));
+        drop(first);
+        let work_dir = WorkArea::identity_dir(
+            &driver
+                .fixture
+                .config()
+                .work_root_in(&driver.fixture.cache_dir()),
+            &identity,
+        );
+        fs::remove_dir_all(work_dir).unwrap();
+        let mut sessions = driver.sessions();
+        sessions.purge_identity(&identity);
+        sessions.save().unwrap();
+        GrantRemoval::Revoke.apply(&driver);
+        let mut fresh = driver.scheduler();
+
+        fresh.tick(WORK_NOW + 1).await.unwrap();
+
+        assert!(!fetch_served(&driver, requester, &granted[0]));
+        assert!(granted_paths(&driver, requester).is_empty());
+        assert!(fresh.setup.index.identities().unwrap().is_empty());
     }
 
     /// `t2` running in its box as run 1 and seen by a tick, then `t1` queued, then the
