@@ -1,6 +1,6 @@
 use super::*;
 use crate::mesh::connects::{CONNECT_RECORD_VERSION, ConnectRecord, ConnectStore};
-use crate::mesh::invite::{self, ConnectTrust, InviteCode, OWN_INVITE_CODE};
+use crate::mesh::invite::{self, ConnectTrust, InviteCode, OWN_INVITE_CODE, ReplyCode};
 use crate::mesh::invites::InviteScope;
 
 use crate::config::AppState;
@@ -497,15 +497,31 @@ pub(super) fn fetch_cards_after_grant(app: &AppState, identity: &str, destinatio
     }
 }
 
-const CONNECT_ONLY_SESSION: &str = "Only this session";
-const CONNECT_EVERY_SESSION: &str = "Every session of this user";
-const CONNECT_WAITING: &str = "Send this reply code back to whoever invited you, for them to enter with `.mesh invite accept <reply-code>`. You are waiting for them to accept: until they enter it, their session does not answer yours.";
-const CONNECT_LOST_CODE: &str =
+pub(crate) const CONNECT_SCOPE_QUESTION: &str =
+    "Trust only the session that invited you, or every session of its user?";
+pub(crate) const CONNECT_ONLY_SESSION: &str = "Only this session";
+pub(crate) const CONNECT_EVERY_SESSION: &str = "Every session of this user";
+pub(crate) const CONNECT_SCOPE_HELP: &str =
+    "Put --session or --user on the line to skip this question.";
+/// The scope question's options, in the order they are offered, with the scope each picks.
+pub(crate) const CONNECT_SCOPES: [(&str, InviteScope); 2] = [
+    (CONNECT_ONLY_SESSION, InviteScope::Session),
+    (CONNECT_EVERY_SESSION, InviteScope::User),
+];
+pub(crate) const CONNECT_WAITING: &str = "Send this reply code back to whoever invited you, for them to enter with `.mesh invite accept <reply-code>`. You are waiting for them to accept: until they enter it, their session does not answer yours.";
+pub(crate) const CONNECT_LOST_CODE: &str =
     "Lost the reply code? Run `.mesh connect` with the same invite code again to see it.";
 
+/// The scope an option of the scope question picks; `None` for text that is not one.
+pub(crate) fn connect_scope_of(option: &str) -> Option<InviteScope> {
+    CONNECT_SCOPES
+        .iter()
+        .find_map(|&(text, scope)| (text == option).then_some(scope))
+}
+
 /// Trusts whoever sent the invite code on the line and prints the reply code that lets
-/// them trust this session back. The inviter is not asked for its card here, since it
-/// does not answer until it has entered the reply code.
+/// them trust this session back. An unseen inviter is looked for before the scope is
+/// asked.
 pub(super) async fn connect(
     ctx: &RequestContext,
     abort_signal: &AbortSignal,
@@ -516,25 +532,8 @@ pub(super) async fn connect(
         MeshOutput.usage("", "connect");
         return Ok(());
     }
-    let invite = InviteCode::decode(&code)?;
-    let runtime = live(ctx)?;
-    let destination = hex_lower(invite.session_address());
-    if runtime.is_own_destination(&destination) {
-        bail!(OWN_INVITE_CODE);
-    }
-    let store = trust_store(&ctx.app)?;
-    if session_blocked(&store, &destination) {
-        let who = session_who(&ctx.app, &store, &destination);
-        bail!(
-            "You blocked this session ({who}). Unblock it with `.mesh access unblock session {}` first if you want to connect.",
-            short(&destination)
-        );
-    }
-    if runtime.peer_row(&destination).is_none()
-        && heard_or_asked(&runtime, &destination, TRUST_REFUSAL_TAIL, abort_signal)
-            .await?
-            .is_none()
-    {
+    let mut pending = connect_confirm(&ctx.app, &code)?;
+    if !pending.wait_heard(abort_signal).await? {
         return Ok(());
     }
     let scope = match scope {
@@ -544,11 +543,128 @@ pub(super) async fn connect(
             None => return Ok(()),
         },
     };
+    let cx = CoreCx {
+        app: &ctx.app,
+        abort: abort_signal,
+        prompter: ctx.prompter.as_ref(),
+    };
+    let Some(connected) = connect_core(&cx, pending, scope, Consent::Yes).await? else {
+        return Ok(());
+    };
+    out_text(&connected.text());
+    if let Some(warning) = connected.warning() {
+        err_text(&warning);
+    }
+    Ok(())
+}
+
+/// An invite code that passed the checks made before the mesh is asked about its session.
+pub(crate) struct PendingConnect {
+    runtime: Arc<MeshRuntime>,
+    invite: InviteCode,
+    destination: String,
+    heard: bool,
+}
+
+impl PendingConnect {
+    /// Looks for the invite's session when the peer table lacks it. False when Ctrl-C
+    /// ended the wait, which has been said. Once heard it is not looked for again, so a
+    /// caller that waits before asking the scope leaves `connect_core` nothing to wait on.
+    pub(crate) async fn wait_heard(&mut self, abort: &AbortSignal) -> Result<bool> {
+        if !self.heard
+            && self.runtime.peer_row(&self.destination).is_none()
+            && heard_or_asked(&self.runtime, &self.destination, TRUST_REFUSAL_TAIL, abort)
+                .await?
+                .is_none()
+        {
+            return Ok(false);
+        }
+        self.heard = true;
+        Ok(true)
+    }
+}
+
+/// The checks `.mesh connect` makes before it waits on the mesh. It asks nothing: the
+/// scope is the only question, and it comes after the wait. A blocked session is refused
+/// because trusting it would lift the block.
+pub(crate) fn connect_confirm(app: &AppState, code: &str) -> Result<PendingConnect> {
+    let invite = InviteCode::decode(code)?;
+    let runtime = live_runtime(app)?;
+    let destination = hex_lower(invite.session_address());
+    if runtime.is_own_destination(&destination) {
+        bail!(OWN_INVITE_CODE);
+    }
+    let store = runtime.trust();
+    if session_blocked(&store, &destination) {
+        bail!(
+            "You blocked this session ({}). Unblock it with `.mesh access unblock session {}` first if you want to connect.",
+            session_who(app, &store, &destination),
+            short(&destination)
+        );
+    }
+    Ok(PendingConnect {
+        runtime,
+        invite,
+        destination,
+        heard: false,
+    })
+}
+
+/// What a connect that went through reports. The names in `trust_lines` are quoted as
+/// they stand.
+pub(crate) struct Connected {
+    pub(crate) trust_lines: Vec<String>,
+    pub(crate) reply: ReplyCode,
+    /// Why the reply code could not be noted as waiting. The trust is already given, so
+    /// this only costs the waiting mark in `.mesh people list`.
+    pub(crate) recorded_error: Option<String>,
+}
+
+impl Connected {
+    /// What `.mesh connect` prints on stdout.
+    pub(crate) fn text(&self) -> String {
+        let mut lines = self.trust_lines.clone();
+        lines.push(format!("Your reply code: {}", self.reply));
+        lines.push(CONNECT_WAITING.to_string());
+        lines.push(CONNECT_LOST_CODE.to_string());
+        lines.join("\n")
+    }
+
+    /// What `.mesh connect` prints on stderr when the reply code was not noted as waiting.
+    pub(crate) fn warning(&self) -> Option<String> {
+        self.recorded_error.as_ref().map(|err| {
+            format!(
+                "Your reply code could not be noted as waiting for them to accept, so `.mesh people list` will not show it: {err}."
+            )
+        })
+    }
+}
+
+/// Waits to hear the invite's session when it is unheard, then trusts the session or its
+/// user and makes the reply code. `None` when Ctrl-C ended the wait, which has been said.
+/// The inviter is not asked for its card, since it does not answer until it has entered
+/// the reply code.
+pub(crate) async fn connect_core(
+    cx: &CoreCx<'_>,
+    mut pending: PendingConnect,
+    scope: InviteScope,
+    _consent: Consent,
+) -> Result<Option<Connected>> {
+    if !pending.wait_heard(cx.abort).await? {
+        return Ok(None);
+    }
+    let PendingConnect {
+        runtime,
+        invite,
+        destination,
+        ..
+    } = pending;
+    let store = runtime.trust();
     let own_session: [u8; 16] = decode_hex(&runtime.current_destination_hash())
         .and_then(|bytes| bytes.try_into().ok())
         .ok_or_else(|| anyhow!("This session's address could not be read."))?;
     let now = SystemTime::now();
-    let outcome = invite::connect(&store, &*ctx.app.mesh, &own_session, &invite, scope, now)?;
+    let outcome = invite::connect(&store, &*cx.app.mesh, &own_session, &invite, scope, now)?;
     let identity = match &outcome.trusted {
         ConnectTrust::Session(trusted) => canonical_hash(&trusted.identity_hash),
         ConnectTrust::User { identity_hash, .. } => Some(identity_hash.clone()),
@@ -560,17 +676,17 @@ pub(super) async fn connect(
         scope,
         created: Rfc3339::at(now),
     });
-    let namer = trust_namer(&ctx.app, &store);
-    let mut lines = match &outcome.trusted {
+    let namer = trust_namer(cx.app, &store);
+    let trust_lines = match &outcome.trusted {
         ConnectTrust::Session(trusted) => {
-            reset_knock_surfacing(&ctx.app, &trusted.identity_hash);
+            reset_knock_surfacing(cx.app, &trusted.identity_hash);
             trusted_session_lines(&store, &namer, trusted)
         }
         ConnectTrust::User {
             identity_hash,
             change,
         } => {
-            reset_knock_surfacing(&ctx.app, identity_hash);
+            reset_knock_surfacing(cx.app, identity_hash);
             let UserWords { user, theirs, .. } = UserWords::of(&namer, identity_hash);
             vec![format!(
                 "Trusted {user}, every session of {theirs}, now and later - {}.",
@@ -578,18 +694,11 @@ pub(super) async fn connect(
             )]
         }
     };
-    lines.push(format!("Your reply code: {}", outcome.reply));
-    lines.push(CONNECT_WAITING.to_string());
-    lines.push(CONNECT_LOST_CODE.to_string());
-    out_text(&lines.join("\n"));
-    // The trust is already given, so a list that could not be written only costs the
-    // waiting mark in `.mesh people list`.
-    if let Err(err) = recorded {
-        err_text(&format!(
-            "Your reply code could not be noted as waiting for them to accept, so `.mesh people list` will not show it: {err:#}."
-        ));
-    }
-    Ok(())
+    Ok(Some(Connected {
+        trust_lines,
+        reply: outcome.reply,
+        recorded_error: recorded.err().map(|err| format!("{err:#}")),
+    }))
 }
 
 /// The code and the scope flag of a `.mesh connect` line. A code may be typed with spaces
@@ -620,18 +729,15 @@ fn pick_connect_scope(ctx: &RequestContext) -> Result<Option<InviteScope>> {
     let pick = Pick {
         group: "",
         verb: "connect",
-        question: "Trust only the session that invited you, or every session of its user?",
-        options: [CONNECT_ONLY_SESSION, CONNECT_EVERY_SESSION]
-            .map(str::to_string)
-            .to_vec(),
-        help: Some("Put --session or --user on the line to skip this question.".to_string()),
+        question: CONNECT_SCOPE_QUESTION,
+        options: CONNECT_SCOPES
+            .iter()
+            .map(|(text, _)| text.to_string())
+            .collect(),
+        help: Some(CONNECT_SCOPE_HELP.to_string()),
     };
-    Ok(
-        pick_one(ctx.prompter.as_ref(), pick)?.map(|choice| match choice.as_str() {
-            CONNECT_EVERY_SESSION => InviteScope::User,
-            _ => InviteScope::Session,
-        }),
-    )
+    Ok(pick_one(ctx.prompter.as_ref(), pick)?
+        .map(|choice| connect_scope_of(&choice).unwrap_or(InviteScope::Session)))
 }
 
 /// The preview and the write are two store calls, so a change between them shows in the
