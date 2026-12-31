@@ -213,9 +213,8 @@ pub(super) async fn find_with(
         Confirmation::Needed(None) => Consent::Yes,
     };
     let done = find_core_with(&deps, choice, consent).await?;
-    let restart = done.restart?;
     say_outcome_skipping_default(done.outcome);
-    say_restart(prompter, deps.tools, deps.probe, restart, yes).await
+    say_restart(prompter, deps.tools, deps.probe, done.restart?, yes).await
 }
 
 /// Locates the config first, so a config that cannot be found fails before the lookup
@@ -625,9 +624,8 @@ pub(super) async fn remove_with(
         return Ok(());
     }
     let done = remove_core_with(&deps, choice, ask.confirm.consent_for(None)).await?;
-    let restart = done.restart?;
     say_outcome_skipping_default(done.outcome);
-    say_restart(prompter, deps.tools, deps.probe, restart, yes).await
+    say_restart(prompter, deps.tools, deps.probe, done.restart?, yes).await
 }
 
 async fn remove_confirm_with(
@@ -3614,6 +3612,81 @@ mod tests {
         let written = fs::read_to_string(&path).unwrap();
         assert!(!written.contains("Coyote: B"), "{written}");
         assert!(written.contains("[[Coyote: A]]"), "{written}");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn remove_prints_the_written_line_before_a_failed_restart_check_errors() {
+        let _capture = capture::install();
+        let _script = prompt_script::install(&[]);
+        let dir = config_with(&[("A", "a.alpha.org", false), ("B", "b.beta.net", false)]);
+        let path = config_path(&dir);
+        let by_hand = fs::read_to_string(&path)
+            .unwrap()
+            .replace("[[Coyote: B]]", "[[Coyote: B,2]]");
+        fs::write(&path, by_hand).unwrap();
+        let tools = agent_in(&dir.path);
+        let probe = Probe::new(None);
+        let run = Removal {
+            dir: &dir,
+            platform: Platform::MacOs,
+            tools: &tools,
+            probe: &probe,
+        };
+
+        let err = remove(run, Some("B,2"), true).await.unwrap_err();
+
+        assert!(format!("{err:#}").contains("`B,2`"), "{err:#}");
+        assert_eq!(
+            capture::stdout_lines().last().unwrap(),
+            &format!(
+                "Wrote the change to {}; the old file is config.bak.",
+                path.display()
+            )
+        );
+        let written = fs::read_to_string(&path).unwrap();
+        assert!(!written.contains("Coyote: B"), "{written}");
+        assert!(dir.path.join("config.bak").exists());
+    }
+
+    #[test]
+    #[serial]
+    fn a_peer_notice_prints_the_same_bytes_as_the_path_sink() {
+        use crate::config::{CommandPrefix, LivePrefix, live_prefix_override};
+        let live = LivePrefix::default();
+        live.store(CommandPrefix::Slash);
+        let _prefix = live_prefix_override::install(live);
+        let home = dirs::home_dir().expect("a home directory");
+        let path = home.join(".vault").join("config");
+        let backup = home.join(".vault").join("config.bak");
+        let other = TempDir::new("network-other");
+        let lines = [
+            other_config_refusal(&agent(&other.path), &path),
+            written_text(&path, &backup),
+            manual_remove_text(
+                &path,
+                "permission denied",
+                &[ManualStep::RemoveBlock {
+                    name: "Coyote: A".to_string(),
+                }],
+                &[],
+            ),
+            manual_text(
+                &path,
+                "permission denied",
+                &[ManualStep::AddBlock {
+                    text: "[[Coyote: A]]\n  type = TCPClientInterface".to_string(),
+                }],
+                &[],
+            ),
+        ];
+
+        for line in lines {
+            let _capture = capture::install();
+            out_path_text(&line);
+            MeshOutput.say(NoticeText::default().peer(line.clone()));
+            assert_eq!(capture::stdout_lines(), [line.clone(), line]);
+        }
     }
 
     #[tokio::test]
