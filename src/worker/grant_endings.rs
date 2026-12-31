@@ -394,7 +394,7 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
     async fn clean_up(&mut self, identity: &str, runs: &RunsSnapshot) -> bool {
         let Some(hash) = parse_hash(identity) else {
             warn!(
-                "Work requester {} is not an identity hash, so nothing of it is removed",
+                "Work requester {} is not a user ID, so nothing of it is removed",
                 short(identity)
             );
             return true;

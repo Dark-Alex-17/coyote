@@ -72,7 +72,7 @@ pub async fn run_worker(ctx: RequestContext) -> Result<()> {
         move || check_startup(&worker, &cache_dir, bail_if_nested, ensure_sbx_ready)
     };
     let Some((_lock, profiles)) = checks_unless_stopped(checks, signals.recv()).await? else {
-        eprintln!("Worker stopped before its node started.");
+        eprintln!("Worker stopped before it joined the mesh.");
         return Ok(());
     };
     enter_work_root(&work_root)?;
@@ -139,7 +139,7 @@ pub async fn run_worker(ctx: RequestContext) -> Result<()> {
         }
     };
     eprintln!(
-        "Worker node up as {} (identity {}); {STOP_HINT}.",
+        "Worker up at session address {} (user ID {}); {STOP_HINT}.",
         runtime.current_destination_hash(),
         runtime.fingerprint()
     );
@@ -154,7 +154,7 @@ pub async fn run_worker(ctx: RequestContext) -> Result<()> {
         )
     };
     serve_until(slot, scheduling, signals.recv()).await?;
-    eprintln!("Worker node stopped.");
+    eprintln!("Worker stopped.");
     Ok(())
 }
 
@@ -267,7 +267,7 @@ async fn start(
     before_install: impl FnOnce(&Arc<MeshRuntime>),
 ) -> Result<Arc<MeshRuntime>> {
     if worker_run_exec() {
-        bail!("A worker run's exec stage never starts a mesh node");
+        bail!("A worker run's exec stage never joins the mesh");
     }
     create_work_root(work_root)?;
     let mut session = Session::default();
@@ -813,7 +813,7 @@ mod tests {
         };
 
         assert!(
-            error.to_string().contains("never starts a mesh node"),
+            error.to_string().contains("never joins the mesh"),
             "{error:#}"
         );
         assert!(slot.get().is_none());

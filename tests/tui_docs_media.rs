@@ -1072,7 +1072,7 @@ fn leak_check_lets_through_only_the_ids_the_tape_mesh_minted() {
     fs::create_dir_all(mesh.join("inbox").join(&instance).join(&worker)).unwrap();
     fs::write(
         tape.join(".demo").join("peer.log"),
-        format!("seen {other}\nWorker node up as {worker} (identity {user}); SIGTERM or Ctrl-C stops it.\n"),
+        format!("seen {other}\nWorker up at session address {worker} (user ID {user}); SIGTERM or Ctrl-C stops it.\n"),
     )
     .unwrap();
     fs::write(
@@ -1135,7 +1135,7 @@ fn mesh_peer_runs_a_worker_until_sigterm_and_types_nothing() {
     fs::write(
         path("worker.sh"),
         format!(
-            "trap 'echo stopped > {}; exit 0' TERM\necho 'Worker node up as 1234 (identity 5678)'\nwhile read -r -t 1 line || true; do\n  [[ -z \"$line\" ]] || echo \"typed $line\" >> {}\ndone\n",
+            "trap 'echo stopped > {}; exit 0' TERM\necho 'Worker up at session address 1234 (user ID 5678)'\nwhile read -r -t 1 line || true; do\n  [[ -z \"$line\" ]] || echo \"typed $line\" >> {}\ndone\n",
             path("stopped").display(),
             path("typed").display()
         ),
@@ -1151,7 +1151,12 @@ fn mesh_peer_runs_a_worker_until_sigterm_and_types_nothing() {
             .arg(path("peer.status"))
             .arg("--watch")
             .arg(path("screen.log"))
-            .args(["--start-after", "Granted", "--joined", "Worker node up as "])
+            .args([
+                "--start-after",
+                "Granted",
+                "--joined",
+                "Worker up at session address ",
+            ])
             .args(extra)
             .args(["--", "/bin/bash"])
             .arg(path("worker.sh"));

@@ -36,8 +36,8 @@ use support::rnsd::RnsdRelay;
 use support::sbx::{SbxEnv, stub_stock_kits};
 
 const SESSION_PROMPT: &str = r"dry-model\)(\x1b\[[0-9;]*m)*probe(\x1b\[[0-9;]*m)*\)";
-const UP_LINE: &str = "Worker node up as ";
-const STOPPED_LINE: &str = "Worker node stopped.";
+const UP_LINE: &str = "Worker up at session address ";
+const STOPPED_LINE: &str = "Worker stopped.";
 const TASK_TEXT: &str = "tally the zebra ledger by quarter";
 const STAMP: &str = "2025-01-01T00:00:00Z";
 const WAIT: Duration = Duration::from_secs(90);
@@ -283,7 +283,7 @@ impl Worker {
         let rest = &line[UP_LINE.len()..];
         let destination = rest[..32].to_string();
         let identity = rest
-            .split("(identity ")
+            .split("(user ID ")
             .nth(1)
             .map(|tail| tail[..32].to_string())
             .unwrap_or_else(|| panic!("no identity in {line:?}"));

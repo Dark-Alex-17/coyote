@@ -2487,7 +2487,7 @@ fn short_reply(reply: &Value) -> String {
     shown.to_string()
 }
 
-const WORKER_UP_LINE: &str = "Worker node up as ";
+const WORKER_UP_LINE: &str = "Worker up at session address ";
 /// The profile the worker offers: boxed, collecting what its run leaves under `out/`.
 const WORKER_PROFILE: &str = "open";
 /// A worker start, which grinds the announce stamp of the node it starts.
@@ -2709,7 +2709,7 @@ impl WorkerProcess {
         let line = self.line_starting(WORKER_UP_LINE);
         let rest = &line[WORKER_UP_LINE.len()..];
         let identity = rest
-            .split("(identity ")
+            .split("(user ID ")
             .nth(1)
             .and_then(|tail| tail.get(..32))
             .unwrap_or_else(|| panic!("no identity in {line:?}"));

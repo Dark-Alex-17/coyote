@@ -64,7 +64,7 @@ async fn set_live_group_limit(runs: &RunsPaths, identity: &str, concurrency: u32
 }
 
 fn address(identity: &str) -> Result<AddressHash> {
-    parse_hash(identity).ok_or_else(|| anyhow!("'{identity}' is not a user hash"))
+    parse_hash(identity).ok_or_else(|| anyhow!("'{identity}' is not a user ID"))
 }
 
 pub(crate) fn revoke(store: &TrustStore, identity: &str) -> Result<()> {

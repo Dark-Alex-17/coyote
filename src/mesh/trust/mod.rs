@@ -6661,6 +6661,59 @@ mod tests {
         assert!(err.contains(&identity), "{err}");
     }
 
+    /// Leaves `identity` holding a work grant and nothing else: no identity record, no
+    /// bound destination and no steering record, as a hand edit can leave it.
+    fn work_grant_only(fx: &Fixture, identity: &str) {
+        fx.trust_identity(identity, t_epoch(2_000));
+        fx.store
+            .set_work_grant(identity, work_grant(ProfileScope::All, t_epoch(3_000)))
+            .unwrap();
+        let mut yaml: serde_yaml::Value = serde_yaml::from_str(&saved_yaml(fx)).unwrap();
+        yaml["identities"]
+            .as_mapping_mut()
+            .unwrap()
+            .remove(identity);
+        let edited = format!(
+            "{TRUST_FILE_HEADER}{}",
+            serde_yaml::to_string(&yaml).unwrap()
+        );
+        fs::write(fx.store.path(), edited).unwrap();
+        age_file(fx.store.path());
+        assert_eq!(
+            fx.store.identity_standing(identity),
+            IdentityStanding::Unknown
+        );
+        assert!(fx.store.work_grant(identity).is_some());
+    }
+
+    /// A work grant reports nothing in `DroppedDelegations`, so it is the held grant itself
+    /// that keeps the revoke from refusing and makes it write.
+    #[test]
+    fn revoking_an_identity_whose_only_record_is_a_work_grant_takes_the_grant() {
+        let fx = Fixture::new("trust-work-orphaned-untrust");
+        let identity = fake_hash(0x11);
+        work_grant_only(&fx, &identity);
+
+        fx.store
+            .untrust_identity(&fx.mesh, &identity, false)
+            .unwrap();
+
+        assert_eq!(fx.reopen().work_grant(&identity), None);
+    }
+
+    #[test]
+    fn forgetting_an_identity_whose_only_record_is_a_work_grant_takes_the_grant() {
+        let fx = Fixture::new("trust-work-orphaned-forget");
+        let identity = fake_hash(0x11);
+        work_grant_only(&fx, &identity);
+
+        fx.store
+            .forget_identity(&fx.mesh, &identity, false)
+            .unwrap();
+
+        assert_eq!(fx.reopen().work_grant(&identity), None);
+    }
+
     #[test]
     fn setting_a_work_grant_refuses_what_the_list_would_not_load_and_who_it_cannot_hold() {
         let fx = Fixture::new("trust-work-refused");

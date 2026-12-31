@@ -750,7 +750,7 @@ start_peer() {
     coyote+=(COYOTE_SANDBOX_KIT="$meta/kit/${COYOTE_SANDBOX_KIT##*/}" COYOTE_CONFIG_DIR="$meta/worker-config")
     peer_args="$binary --worker"
     (cd "$demo/work" && exec "${helper[@]}" --mode worker \
-      --start-after "$trigger" --joined "Worker node up as " -- \
+      --start-after "$trigger" --joined "Worker up at session address " -- \
       "${coyote[@]}" "$binary" --worker) 2> "$meta/peer.err" &
   else
     session="$(peer_setting "$scenario" session)"
@@ -1534,7 +1534,7 @@ optimise() {
 demo_mesh_ids() {
   local mesh="$1/.cache/coyote/mesh"
   {
-    [[ ! -f "$1/.demo/peer.log" ]] || grep -a 'Worker node up as ' "$1/.demo/peer.log" || true
+    [[ ! -f "$1/.demo/peer.log" ]] || grep -a 'Worker up at session address ' "$1/.demo/peer.log" || true
     [[ ! -f "$mesh/work/queue.json" ]] || cat "$mesh/work/queue.json"
     [[ ! -d "$mesh/inbox" ]] || find "$mesh/inbox"
   } | { LC_ALL=C grep -aoE '[0-9a-f]{32}' || true; } | sort -u

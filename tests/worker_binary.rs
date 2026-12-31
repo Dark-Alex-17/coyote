@@ -125,7 +125,10 @@ fn refused(command: &mut Command) -> (Output, String) {
 
 fn assert_refused_before_the_node(sandbox: &Sandbox, output: &Output, stderr: &str) {
     assert_eq!(output.status.code(), Some(1), "{stderr}");
-    assert!(!stderr.contains("Worker node up as "), "{stderr}");
+    assert!(
+        !stderr.contains("Worker up at session address "),
+        "{stderr}"
+    );
     assert!(output.stdout.is_empty(), "{stderr}");
     assert!(
         !sandbox.identity_minted(),
@@ -454,10 +457,13 @@ mod sbx {
         let stderr = fs::read_to_string(&stderr_path).unwrap();
         assert_eq!(status.code(), Some(0), "{stderr}");
         assert!(
-            stderr.contains("Worker stopped before its node started."),
+            stderr.contains("Worker stopped before it joined the mesh."),
             "{stderr}"
         );
-        assert!(!stderr.contains("Worker node up as "), "{stderr}");
+        assert!(
+            !stderr.contains("Worker up at session address "),
+            "{stderr}"
+        );
         assert!(!sandbox.identity_minted());
     }
 }
@@ -476,8 +482,8 @@ mod signals {
 
     const UP_TIMEOUT: Duration = Duration::from_secs(60);
     const EXIT_TIMEOUT: Duration = Duration::from_secs(30);
-    const UP_LINE: &str = "Worker node up as ";
-    const STOPPED_LINE: &str = "Worker node stopped.";
+    const UP_LINE: &str = "Worker up at session address ";
+    const STOPPED_LINE: &str = "Worker stopped.";
 
     /// A loopback listener that accepts every connection and holds it open, silently, so
     /// the worker's rnsd join has something to connect to.
