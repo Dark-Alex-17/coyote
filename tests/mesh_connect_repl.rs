@@ -462,7 +462,7 @@ fn malformed_codes_are_refused_without_a_reply_code() {
 const LOST_CODE: &str =
     "Lost the reply code? Run `.mesh connect` with the same invite code again to see it.";
 const WAITING_TAG: &str = "waiting for them to accept your reply code";
-const DOCTOR_CLEARS: &str = "it clears once you message or check on them";
+const DOCTOR_CLEARS: &str = "it clears once they answer a request from you";
 const DOCTOR_FIX: &str = "Send them the reply code again";
 
 /// Runs a command that prints a report and returns the escape-stripped text from the
