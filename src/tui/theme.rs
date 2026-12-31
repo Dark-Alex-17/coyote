@@ -343,6 +343,8 @@ pub(super) struct Theme {
     pub(super) your_turn: Style,
     /// The composer's rules while the user drafts during a turn.
     pub(super) your_turn_soft: Style,
+    /// Drawn like `hint_label` in colour; bold instead of dim under
+    /// `NO_COLOR`, so a key still stands apart from its label.
     pub(super) hint_key: Style,
     pub(super) hint_label: Style,
     /// What a turn is doing, on the status row.
@@ -461,7 +463,11 @@ impl Theme {
             rule: paint(BOLD, if light { RULE_LIGHT } else { RULE_DARK }),
             your_turn: paint(BOLD, rgb(your_turn.accent)),
             your_turn_soft: paint(BOLD, rgb(your_turn.soft)),
-            hint_key: ITALIC.patch(faded),
+            hint_key: if no_color {
+                ITALIC.add_modifier(Modifier::BOLD)
+            } else {
+                ITALIC.patch(faded)
+            },
             hint_label: ITALIC.patch(faded),
             status_runtime: paint(DIM, tool_fn),
             throbber: paint(Style::new(), tool_fn),
@@ -836,6 +842,7 @@ mod tests {
             (coloured.title, plain.title),
             (coloured.question, plain.question),
             (coloured.option_highlight, plain.option_highlight),
+            (coloured.cursor, plain.cursor),
             (coloured.known_command, plain.known_command),
             (coloured.unknown_command, plain.unknown_command),
             (coloured.user_prompt_tint, plain.user_prompt_tint),
@@ -862,7 +869,7 @@ mod tests {
         assert_eq!(coloured.footer_separator.add_modifier, Modifier::empty());
         assert_eq!(plain.faded, DIM);
         assert_eq!(plain.hint_label, ITALIC.add_modifier(Modifier::DIM));
-        assert_eq!(plain.hint_key, plain.hint_label);
+        assert_eq!(plain.hint_key, ITALIC.add_modifier(Modifier::BOLD));
         assert_eq!(plain.queued_text, DIM);
         assert_eq!(plain.footer_field, DIM);
         assert_eq!(plain.footer_separator, DIM);

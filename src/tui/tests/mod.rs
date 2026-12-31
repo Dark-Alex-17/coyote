@@ -3208,12 +3208,12 @@ fn no_color_strips_the_chrome_colours_and_keeps_the_attributes() {
         assert_eq!(*fg, Color::Reset, "{name}");
         let faded = matches!(
             *name,
-            "hint key" | "hint label" | "queued text" | "footer field" | "footer separator"
+            "hint label" | "queued text" | "footer field" | "footer separator"
         );
-        let expected = if faded {
-            *modifier | Modifier::DIM
-        } else {
-            *modifier
+        let expected = match *name {
+            "hint key" => *modifier | Modifier::BOLD,
+            _ if faded => *modifier | Modifier::DIM,
+            _ => *modifier,
         };
         assert_eq!(*plain_modifier, expected, "{name}");
     }

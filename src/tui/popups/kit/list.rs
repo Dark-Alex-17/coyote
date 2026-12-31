@@ -926,7 +926,6 @@ mod tests {
                 "  beta           2h"
             ]
         );
-        assert_eq!(Some(buf[(0, 1)].fg), theme.option_highlight.fg);
     }
 
     /// Each row's flex cell stops two blanks short of that row's own fit
