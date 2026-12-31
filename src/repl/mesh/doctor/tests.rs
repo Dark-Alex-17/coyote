@@ -337,3 +337,76 @@ async fn doctor_person_refuses_this_sessions_own_destination() {
     assert!(app.mesh.stop().await.unwrap());
     started.relay_handle.abort();
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn doctor_local_with_a_running_mesh_reads_past_the_mesh_on_check() {
+    let _guard = TestConfigDirGuard::new("core-doctor-local-running");
+    let started = crate::mesh::test_support::started_runtime("core-doctor-local-running").await;
+    let app = AppState::test_default();
+    app.mesh.install(started.runtime.clone()).unwrap();
+    let abort = create_abort_signal();
+    let prompter = ScriptedPrompter::refusing();
+
+    let (captured, report) =
+        capture_core(doctor_local(&core_cx(&app, &abort, &prompter), true)).await;
+
+    assert_eq!(captured, "");
+    assert!(report.checks.len() > 1, "{:?}", report.checks);
+    let off = diagnose(&LocalFacts {
+        enabled_in_config: true,
+        node: None,
+    });
+    assert_eq!(report.checks[0].what, off.checks[0].what);
+    assert_ne!(report.checks[0].status, CheckStatus::Fail);
+    assert!(app.mesh.stop().await.unwrap());
+    started.relay_handle.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn doctor_person_for_another_session_is_its_diagnosis() {
+    let _guard = TestConfigDirGuard::new("core-doctor-other-session");
+    let started = crate::mesh::test_support::started_runtime("core-doctor-other-session").await;
+    let app = AppState::test_default();
+    app.mesh.install(started.runtime.clone()).unwrap();
+    let abort = create_abort_signal();
+    let prompter = ScriptedPrompter::refusing();
+    assert_ne!(started.runtime.current_destination_hash(), SESSION);
+
+    let (captured, result) =
+        capture_core(doctor_person(&core_cx(&app, &abort, &prompter), SESSION)).await;
+
+    assert_eq!(captured, "");
+    let report = result.unwrap();
+    let expected = diagnose_person(&person_facts(&started.runtime, SESSION).await.unwrap());
+    assert_eq!(report.checks, expected.checks);
+    assert!(app.mesh.stop().await.unwrap());
+    started.relay_handle.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn doctor_with_this_sessions_own_hash_is_refused_and_prints_nothing() {
+    let _guard = TestConfigDirGuard::new("repl-doctor-own-session");
+    let started = crate::mesh::test_support::started_runtime("repl-doctor-own-session").await;
+    let app = AppState::test_default();
+    app.mesh.install(started.runtime.clone()).unwrap();
+    let mut ctx = RequestContext::new(app.into(), WorkingMode::Repl);
+    let own = started.runtime.current_destination_hash();
+
+    let (text, result) = run_captured(
+        &mut ctx,
+        create_abort_signal(),
+        Some(&format!("doctor {own}")),
+    )
+    .await;
+
+    assert_eq!(text, "");
+    assert_eq!(result.unwrap_err().to_string(), own_session_refusal(&own));
+    assert!(ctx.app.mesh.stop().await.unwrap());
+    started.relay_handle.abort();
+}
