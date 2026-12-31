@@ -8398,11 +8398,11 @@ mod tests {
         const PINNED_HELP: &[(&str, &str)] = &[
             (
                 "--help",
-                "e5d9f6341a51b2ae18bbc367295b02d869c72520c526f1223493c36ae45b0b46",
+                "d6928a09f79376b9b92ae59529c2ebcf2d4e16b414c9e12c5782f88a9635d547",
             ),
             (
                 "help",
-                "e5d9f6341a51b2ae18bbc367295b02d869c72520c526f1223493c36ae45b0b46",
+                "d6928a09f79376b9b92ae59529c2ebcf2d4e16b414c9e12c5782f88a9635d547",
             ),
             (
                 "people",

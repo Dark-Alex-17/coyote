@@ -177,6 +177,7 @@ const MESH_PAGE_ORDER: &[&str] = &[
     "Mesh-Commands",
     "Mesh-Trust-Model",
     "Mesh-File-Sharing",
+    "Mesh-Workers",
     "Mesh-Configuration",
     "Mesh-Relays-and-Mailboxes",
     "Mesh-Troubleshooting",
