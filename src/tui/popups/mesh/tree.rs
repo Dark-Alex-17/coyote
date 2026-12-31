@@ -45,6 +45,8 @@ pub(crate) enum RowKey {
     Downloaded(DownloadId),
     /// A share rule by its place in the view's rules; `None` is the built-in deny list.
     Share(Option<usize>),
+    /// A settled steer by its place in the view's settled steers.
+    Steer(usize),
     Me(MeRow),
 }
 
@@ -118,7 +120,11 @@ impl Row {
         };
         let item = matches!(
             self.key,
-            RowKey::Received(_) | RowKey::Request(_) | RowKey::Sent(_) | RowKey::Downloaded(_)
+            RowKey::Received(_)
+                | RowKey::Request(_)
+                | RowKey::Sent(_)
+                | RowKey::Downloaded(_)
+                | RowKey::Steer(_)
         );
         let mut parts = Vec::new();
         if !item {
@@ -460,13 +466,21 @@ fn session_row(session: &Session, standing: Standing, depth: usize, items: &[&It
         _ => session.id.short().to_string(),
     };
     let new = items.iter().filter(|item| item.new).count();
+    let new_tone = if items
+        .iter()
+        .any(|item| item.new && item.tone == Tone::Attention)
+    {
+        Tone::Attention
+    } else {
+        Tone::Faded
+    };
     Row {
         lead: vec![(
             glyphs::presence(session.presence).to_string(),
             Tone::Presence(session.presence),
         )],
         tag: (new > 0)
-            .then(|| (format!("{new} new"), Tone::Attention))
+            .then(|| (format!("{new} new"), new_tone))
             .into_iter()
             .collect(),
         ..plain_row(
@@ -487,16 +501,23 @@ fn item_row(item: &Item, depth: usize, now: SystemTime) -> Row {
         tag.push((glyphs::MODEL_UNREAD.to_string(), Tone::Faded));
     }
     tag.push((age(item.at, now), Tone::Faded));
+    let index;
     let id = match &item.key {
         RowKey::Received(id) | RowKey::Sent(id) | RowKey::Request(RequestKey::Inbound(id)) => {
             id.as_str()
         }
         RowKey::Request(RequestKey::Knock(session)) => session.as_str(),
         RowKey::Downloaded(id) => id.as_str(),
+        RowKey::Steer(at) => {
+            index = at.to_string();
+            index.as_str()
+        }
         RowKey::Group(_) | RowKey::User { .. } | RowKey::Session(_) | RowKey::Me(_) => "",
         RowKey::Share(_) => "",
     };
-    let kind_tone = if item.tone == Tone::Attention {
+    // Every request's kind mark is in the attention colour, an open steer's
+    // too, though the model holds it and its text is plain.
+    let kind_tone = if item.tone == Tone::Attention || matches!(item.key, RowKey::Request(_)) {
         Tone::Attention
     } else {
         Tone::Kind
@@ -712,6 +733,53 @@ mod tests {
 
     fn tag_text(row: &Row) -> String {
         row.tag.iter().map(|(text, _)| text.as_str()).collect()
+    }
+
+    fn new_tag(tones: &[(bool, Tone)]) -> Vec<Segment> {
+        let view = fixtures::view();
+        let session = view
+            .people
+            .iter()
+            .flat_map(|person| &person.sessions)
+            .find(|session| session.id == session_id("ephemeris"))
+            .unwrap();
+        let items: Vec<Item> = tones
+            .iter()
+            .enumerate()
+            .map(|(at, &(new, tone))| Item {
+                key: RowKey::Received(MessageId::new(&format!("m{at}"))),
+                session: session.id.clone(),
+                at: now(),
+                new,
+                glyph: "",
+                text: String::new(),
+                tone,
+                tag: None,
+                model_unread: false,
+            })
+            .collect();
+        let items: Vec<&Item> = items.iter().collect();
+        session_row(session, Standing::Trusted, 2, &items).tag
+    }
+
+    #[test]
+    fn new_items_are_tagged_orange_when_a_question_among_them_needs_the_user() {
+        assert_eq!(
+            new_tag(&[
+                (true, Tone::Text),
+                (true, Tone::Attention),
+                (false, Tone::Text)
+            ]),
+            [("2 new".to_string(), Tone::Attention)]
+        );
+    }
+
+    #[test]
+    fn new_items_that_need_nothing_from_the_user_are_tagged_faded() {
+        assert_eq!(
+            new_tag(&[(true, Tone::Text), (false, Tone::Attention)]),
+            [("1 new".to_string(), Tone::Faded)]
+        );
     }
 
     const TAGGED: PeopleOptions = PeopleOptions {

@@ -1,11 +1,11 @@
 //! Made-up mesh states for the area's screen tests.
 
 use super::view::{
-    Activity, AnsweredBy, Card, DownloadId, Downloaded, Envoy, EnvoyMemory, GrantFacts, KeptOut,
-    Me, MeshView, MessageId, MessageKind, Person, Presence, Received, Repo, Request, RequestKey,
-    RequestKind, Sent, SentBy, SentKind, SentState, Session, SessionId, ShareKind, ShareLayer,
-    ShareRule, ShareWith, Shares, Standing, SteerProgress, SteerReview, Steering, SteeringView,
-    ThisSession, Todo, UserId, builtin_denies, settings_of,
+    Activity, AnsweredBy, Card, Disposition, DownloadId, Downloaded, Envoy, EnvoyMemory,
+    GrantFacts, KeptOut, Me, MeshView, MessageId, MessageKind, Person, Presence, Received, Repo,
+    Request, RequestKey, RequestKind, Sent, SentBy, SentKind, SentState, Session, SessionId,
+    ShareKind, ShareLayer, ShareRule, ShareWith, Shares, Standing, SteerProgress, SteerReview,
+    Steering, SteeringView, ThisSession, Todo, UserId, builtin_denies, settings_of,
 };
 use crate::config::SteeringSource;
 use crate::config::mesh_config::{MeshBrief, MeshConfig};
@@ -123,6 +123,7 @@ pub(crate) fn steer_view() -> MeshView {
                 answer: answer.to_string(),
                 settled_at: ago(minutes),
                 answered_by: by,
+                disposition: Disposition::Answered,
                 settled: settled.to_string(),
             };
         view.steering = Steering {

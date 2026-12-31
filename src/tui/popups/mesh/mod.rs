@@ -1418,6 +1418,8 @@ mod tests {
                 .any(|key| matches!(key, RowKey::Sent(_)))
         );
         state.on_key(PopupKey::Act('v'), &CX);
+        assert_eq!(state.tab, Tab::Steers);
+        state.on_key(PopupKey::Act('v'), &CX);
         assert_eq!(state.tab, Tab::Inbox);
     }
 
@@ -1794,7 +1796,7 @@ mod tests {
         ));
     }
 
-    const TABS: [Tab; 8] = [
+    const TABS: [Tab; 9] = [
         Tab::Inbox,
         Tab::Sent,
         Tab::Requests,
@@ -1803,6 +1805,7 @@ mod tests {
         Tab::Downloaded,
         Tab::Shares,
         Tab::Me,
+        Tab::Steers,
     ];
 
     const PROBE_TITLE: &str = "drawn by the probe";
@@ -1931,7 +1934,7 @@ mod tests {
     #[test]
     fn a_tab_that_builds_its_whole_tree_shows_that_tree() {
         for tab in TABS {
-            let mut state = loaded(fixtures::view());
+            let mut state = loaded(fixtures::steer_view());
             state.tab = tab;
             state.rebuild();
             assert!(!shown_keys(&state).is_empty(), "{tab:?}");
@@ -2169,13 +2172,15 @@ mod tests {
                     assert!(matches!(command, Some(crate::tui::Command::RunPopup(_))));
                     assert_eq!(state_of(&mut harness).pane(), PopupPane::Detail);
                 }
-                "v/1-2" => {
+                "v/1-3" => {
                     press(&mut harness, KeyCode::Char('v'));
                     assert_eq!(state_of(&mut harness).tab, Tab::Sent);
                     press(&mut harness, KeyCode::Char('1'));
                     assert_eq!(state_of(&mut harness).tab, Tab::Inbox);
                     press(&mut harness, KeyCode::Char('2'));
                     assert_eq!(state_of(&mut harness).tab, Tab::Sent);
+                    press(&mut harness, KeyCode::Char('3'));
+                    assert_eq!(state_of(&mut harness).tab, Tab::Steers);
                 }
                 "s" => runs(&mut harness, 's'),
                 "x" => runs(&mut harness, 'x'),
@@ -2284,6 +2289,7 @@ mod tests {
                         | Tab::Shares
                         | Tab::Me
                         | Tab::Requests
+                        | Tab::Steers
                 ),
                 "{tab:?}"
             );
@@ -2364,11 +2370,10 @@ mod tests {
             state.rebuild();
             let screen = harness.draw();
             let count = match tab {
-                Tab::Inbox | Tab::Sent => 2,
+                Tab::Inbox | Tab::Sent | Tab::Steers => 3,
                 Tab::Files | Tab::Downloaded | Tab::Shares => 3,
                 Tab::Requests => 4,
                 Tab::Contacts | Tab::Me => 0,
-                Tab::Steers => 0,
             };
             // The hint row on the frame's foot names the same keys.
             let above_foot = screen.lines().filter(|row| !row.contains('└')); // debris-exempt: the drawn corner

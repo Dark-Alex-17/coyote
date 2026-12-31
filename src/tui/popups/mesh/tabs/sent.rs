@@ -37,7 +37,7 @@ const HINTS: HintLadder = &[
         "Tab next tab",
         MOVE,
         "Enter read",
-        "v/1-2 received/sent",
+        "v/1-3 views",
         "f follow up",
         "s sync",
         "Space actions",
@@ -302,7 +302,7 @@ fn status(fate: Fate<'_>, now: SystemTime, tone: &dyn Fn(Tone) -> Style) -> Line
 
 /// The weekday and time of day in UTC, as the mesh's other clock times are
 /// shown; `None` for a time no calendar date holds.
-fn clock(at: SystemTime) -> Option<String> {
+pub(super) fn clock(at: SystemTime) -> Option<String> {
     let secs = i64::try_from(at.duration_since(UNIX_EPOCH).ok()?.as_secs()).ok()?;
     let at = chrono::DateTime::from_timestamp(secs, 0)?;
     Some(at.format("%a %H:%M UTC").to_string())
@@ -819,13 +819,15 @@ mod tests {
                     assert_eq!(send(&mut harness, KeyCode::Enter), None);
                     assert_eq!(state_of(&mut harness).pane(), PopupPane::Detail);
                 }
-                "v/1-2" => {
+                "v/1-3" => {
                     send(&mut harness, KeyCode::Char('v'));
-                    assert_eq!(state_of(&mut harness).tab, Tab::Inbox);
+                    assert_eq!(state_of(&mut harness).tab, Tab::Steers);
                     send(&mut harness, KeyCode::Char('2'));
                     assert_eq!(state_of(&mut harness).tab, Tab::Sent);
                     send(&mut harness, KeyCode::Char('1'));
                     assert_eq!(state_of(&mut harness).tab, Tab::Inbox);
+                    send(&mut harness, KeyCode::Char('3'));
+                    assert_eq!(state_of(&mut harness).tab, Tab::Steers);
                 }
                 "f" => {
                     assert!(matches!(
@@ -998,7 +1000,8 @@ mod tests {
                     assert_eq!(highlighted.as_ref(), Some(&leaf), "{chord}");
                 }
                 "f" | "s" => assert!(runs, "{chord}"),
-                "v" | "1-9" => assert_eq!(state.tab, Tab::Inbox, "{chord}"),
+                "v" => assert_eq!(state.tab, Tab::Steers, "{chord}"),
+                "1-9" => assert_eq!(state.tab, Tab::Inbox, "{chord}"),
                 key => panic!("nothing checks what {key} does"),
             }
         }

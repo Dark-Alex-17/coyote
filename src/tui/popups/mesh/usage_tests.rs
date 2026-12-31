@@ -241,3 +241,169 @@ fn peer_text_never_puts_a_control_character_on_any_tab() {
         }
     }
 }
+
+/// The open steer in the steering fixture: Maki's "Rebase parser-fix" question.
+fn open_steer() -> super::RowKey {
+    super::RowKey::Request(super::view::RequestKey::Inbound(
+        super::view::MessageId::new("q3"),
+    ))
+}
+
+fn steered(progress: super::view::SteerProgress) -> MeshView {
+    let mut view = fixtures::steer_view();
+    for request in &mut view.requests {
+        if request.key == super::view::RequestKey::Inbound(super::view::MessageId::new("q3")) {
+            request.steer = Some(progress);
+        }
+    }
+    view
+}
+
+/// The tree pane of a 120-column screen: the columns left of the divider.
+fn tree_rows(screen: &str) -> Vec<String> {
+    screen
+        .lines()
+        .map(|row| row.chars().take(58).collect::<String>())
+        .collect()
+}
+
+/// Every progress the pending list gives an open steer reads the same on
+/// its Received row (accent, never orange, never "needs you") and heads
+/// the reading pane, at the mockup size and at 80x24.
+#[test]
+fn an_open_steer_says_how_far_it_got_whatever_the_progress() {
+    use super::test_support::{press, select};
+    use super::view::SteerProgress;
+    use crate::tui::tests::grid::{dark_truecolor_theme, token_grid};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    for (progress, words, title) in [
+        (SteerProgress::NoTurnYet, "no turn yet", "? No turn yet"),
+        (
+            SteerProgress::Handed,
+            "handed to your model",
+            "? Handed to your model",
+        ),
+        (SteerProgress::TurnBegun, "turn begun", "? Turn begun"),
+    ] {
+        let mut harness = open_on(120, 36, steered(progress));
+        select(state_of(&mut harness), &open_steer());
+        let screen = harness.draw();
+        let tree = tree_rows(&screen);
+        let y = tree
+            .iter()
+            .position(|row| row.contains("Rebase parser-fix"))
+            .unwrap_or_else(|| panic!("{words}: no steer row\n{screen}"));
+        assert!(tree[y].contains(words), "{words}\n{screen}");
+        assert!(!tree[y].contains("needs you"), "{words}\n{screen}");
+        assert!(screen.contains(title), "{title}\n{screen}");
+        assert!(screen.contains("Steering"), "{words}\n{screen}");
+        assert!(!screen.contains("Envoy needs you"), "{words}\n{screen}");
+
+        let theme = dark_truecolor_theme();
+        harness.app.set_no_color(false);
+        harness.app.set_theme(dark_truecolor_theme());
+        let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
+        terminal.draw(|frame| harness.app.render(frame)).unwrap();
+        let grid = token_grid(terminal.backend().buffer(), &theme);
+        let tokens: Vec<char> = grid.lines().nth(y).unwrap().chars().collect();
+        let chars: Vec<char> = screen.lines().nth(y).unwrap().chars().collect();
+        let at = (0..chars.len())
+            .find(|&x| chars[x..].iter().collect::<String>().starts_with(words))
+            .unwrap();
+        let tag: String = tokens[at..at + words.chars().count()]
+            .iter()
+            .filter(|c| **c != ' ')
+            .collect();
+        assert!(
+            tag.chars().all(|c| c == 'a'),
+            "{words}: tag tokens {tag:?}\n{grid}"
+        );
+
+        let mut narrow = open_on(80, 24, steered(progress));
+        select(state_of(&mut narrow), &open_steer());
+        let list = narrow.draw();
+        let row = list
+            .lines()
+            .find(|row| row.contains("Rebase parser-fix"))
+            .unwrap_or_else(|| panic!("{words}: no steer row at 80x24\n{list}"));
+        assert!(row.contains(words), "{words}\n{list}");
+        press(&mut narrow, KeyCode::Enter);
+        let pane = narrow.draw();
+        assert!(pane.contains(title), "{title} at 80x24\n{pane}");
+        assert!(pane.contains("a answer"), "{pane}");
+        assert!(pane.contains("x dismiss"), "{pane}");
+    }
+}
+
+/// Received lists only open steers; v and 3 reach Steers, which lists
+/// every settled one, newest first, tagged in the log's words.
+#[test]
+fn settled_steers_live_only_under_steers_newest_first() {
+    use super::Tab;
+    use super::test_support::press;
+    let view = fixtures::steer_view();
+    let settled: Vec<String> = view
+        .steering
+        .settled
+        .iter()
+        .map(|review| review.text.clone())
+        .collect();
+    assert!(settled.len() >= 2);
+    let mut harness = open_on(120, 36, view.clone());
+    let received = tree_rows(&harness.draw()).join("\n");
+    for text in &settled {
+        let head: String = text.chars().take(12).collect();
+        assert!(!received.contains(&head), "{head} on Received\n{received}");
+    }
+    for chord in ['v', 'v'] {
+        press(&mut harness, KeyCode::Char(chord));
+    }
+    assert_eq!(state_of(&mut harness).tab, Tab::Steers);
+    let by_v = harness.draw();
+    press(&mut harness, KeyCode::Char('1'));
+    assert_eq!(state_of(&mut harness).tab, Tab::Inbox);
+    press(&mut harness, KeyCode::Char('3'));
+    assert_eq!(state_of(&mut harness).tab, Tab::Steers);
+    let screen = harness.draw();
+    assert_eq!(by_v, screen);
+    let tree = tree_rows(&screen).join("\n");
+    let mut newest: Vec<_> = view.steering.settled.clone();
+    newest.sort_by_key(|review| std::cmp::Reverse(review.settled_at));
+    let places: Vec<usize> = newest
+        .iter()
+        .map(|review| {
+            let head: String = review.text.chars().take(12).collect();
+            tree.find(&head)
+                .unwrap_or_else(|| panic!("{head} not under Steers\n{tree}"))
+        })
+        .collect();
+    assert!(places.windows(2).all(|w| w[0] < w[1]), "{tree}");
+    assert!(tree.contains("answered by your model"), "{tree}");
+    assert!(tree.contains("answered by you"), "{tree}");
+    assert!(
+        !tree.contains("Rebase parser-fix"),
+        "open steer under Steers\n{tree}"
+    );
+}
+
+/// A settled steer cannot be answered or cleared: a and x on Steers open
+/// nothing and the log keeps every row.
+#[test]
+fn a_and_x_on_a_settled_steer_change_nothing() {
+    use super::Tab;
+    use super::test_support::press;
+    let mut harness = open_on(120, 36, fixtures::steer_view());
+    press(&mut harness, KeyCode::Char('3'));
+    press(&mut harness, KeyCode::Down);
+    let before = harness.draw();
+    for chord in ['a', 'x'] {
+        press(&mut harness, KeyCode::Char(chord));
+        let screen = harness.draw();
+        let state = state_of(&mut harness);
+        assert_eq!(state.tab, Tab::Steers, "{chord}");
+        assert!(state.modal.is_none(), "{chord} opened a dialog\n{screen}");
+        assert_eq!(harness.app.top_popup(), Some(PopupId::Mesh), "{chord}");
+        assert_eq!(tree_rows(&screen), tree_rows(&before), "{chord}\n{screen}");
+    }
+}

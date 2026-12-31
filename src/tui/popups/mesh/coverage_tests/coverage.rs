@@ -160,8 +160,8 @@ fn exclusion(verb: Verb) -> Option<Excluded> {
         Verb::FilesRequest => Some(Excluded::NotOnScreen),
         Verb::FilesFetch => Some(Excluded::NotOnScreen),
         Verb::ConfigShow => Some(Excluded::EnterOn(Tab::Me)),
+        Verb::SteeringLog => Some(Excluded::ShownAs(Tab::Steers)),
         Verb::SteeringList => Some(Excluded::ShownAs(Tab::Me)),
-        Verb::SteeringLog => Some(Excluded::NotOnScreen),
     }
 }
 

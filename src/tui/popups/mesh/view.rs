@@ -20,6 +20,8 @@ pub(crate) use crate::mesh::snapshot::SteeringView;
 pub(crate) use crate::mesh::steering::SteerProgress;
 use crate::mesh::steering::grant_bound_text;
 pub(crate) use crate::mesh::steering::review::AnsweredBy;
+pub(crate) use crate::mesh::steering::review::Disposition;
+pub(crate) use crate::mesh::steering::review::{REVIEW_KEPT_FOR, settled_words};
 use crate::mesh::steering::review::{ReviewRecord, ReviewStore};
 pub(crate) use crate::mesh::trust::TrustStore;
 use crate::mesh::trust::{IdentityStanding, TRUST_LABELS, Tier, trust_label};
@@ -191,7 +193,7 @@ pub(crate) struct Steering {
     pub(crate) open: usize,
     /// The users holding a steering grant.
     pub(crate) grants: HashMap<UserId, GrantFacts>,
-    /// The steers settled inside the review window, oldest first.
+    /// The steers settled inside the review window, newest first.
     pub(crate) settled: Vec<SteerReview>,
     /// Why the review store could not be read, when it could not: nothing is
     /// listed as settled.
@@ -226,6 +228,7 @@ pub(crate) struct SteerReview {
     pub(crate) answer: String,
     pub(crate) settled_at: SystemTime,
     pub(crate) answered_by: AnsweredBy,
+    pub(crate) disposition: Disposition,
     /// `answered by your model` and the like.
     pub(crate) settled: String,
 }
@@ -779,7 +782,7 @@ fn settled_from(reviewed: anyhow::Result<Vec<ReviewRecord>>) -> (Vec<SteerReview
         Ok(records) => records,
         Err(err) => return (Vec::new(), Some(format!("{err:#}"))),
     };
-    let rows = records
+    let mut rows: Vec<SteerReview> = records
         .into_iter()
         .filter_map(|record| {
             Some(SteerReview {
@@ -788,6 +791,7 @@ fn settled_from(reviewed: anyhow::Result<Vec<ReviewRecord>>) -> (Vec<SteerReview
                 settled: record.settled_text(),
                 settled_at: parse_rfc3339(&record.answered_at)?,
                 answered_by: record.answered_by,
+                disposition: record.disposition,
                 text: if record.title.is_empty() {
                     record.question
                 } else {
@@ -797,6 +801,7 @@ fn settled_from(reviewed: anyhow::Result<Vec<ReviewRecord>>) -> (Vec<SteerReview
             })
         })
         .collect();
+    rows.sort_by_key(|row| std::cmp::Reverse(row.settled_at));
     (rows, None)
 }
 
@@ -1603,6 +1608,34 @@ mod tests {
         };
         assert_eq!(row.text, "Question s-good?");
         assert_eq!(row.settled_at, at(1_700_000_000));
+    }
+
+    #[test]
+    fn settled_steers_are_listed_newest_first() {
+        use crate::mesh::rfc3339_utc;
+        use crate::mesh::steering::SteerHandle;
+        use crate::mesh::steering::review::{Disposition, STEER_REVIEW_RECORD_VERSION};
+
+        let record = |correlation_id: &str, secs: u64| ReviewRecord {
+            version: STEER_REVIEW_RECORD_VERSION,
+            handle: SteerHandle::mint(&hash("ee"), &hash("07"), correlation_id).unwrap(),
+            title: String::new(),
+            question: format!("Question {correlation_id}?"),
+            answered_by: AnsweredBy::Model,
+            disposition: Disposition::Answered,
+            answer: "Yes.".to_string(),
+            answered_at: rfc3339_utc(at(secs)),
+            delivered_to: None,
+        };
+        let reviewed = vec![
+            record("s-old", 1_700_000_000),
+            record("s-new", 1_700_000_600),
+        ];
+
+        let (rows, _) = settled_from(Ok(reviewed));
+
+        let texts: Vec<&str> = rows.iter().map(|row| row.text.as_str()).collect();
+        assert_eq!(texts, ["Question s-new?", "Question s-old?"]);
     }
 
     #[test]

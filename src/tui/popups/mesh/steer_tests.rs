@@ -133,16 +133,17 @@ fn the_steers_tag_replaces_the_trust_scope_tag_on_the_grantee_only() {
 }
 
 #[test]
-fn no_key_reaches_the_steers_placeholder() {
+fn v_steps_the_inbox_through_steers_and_the_strip_never_lands_there() {
     let mut harness = open_on(WIDTH, HEIGHT, fixtures::steer_view());
+    assert_eq!(state_of(&mut harness).tab, Tab::Inbox);
+    for tab in [Tab::Sent, Tab::Steers, Tab::Inbox] {
+        press(&mut harness, KeyCode::Char('v'));
+        assert_eq!(state_of(&mut harness).tab, tab);
+    }
     for code in [KeyCode::Tab, KeyCode::BackTab] {
         for _ in 0..12 {
             press(&mut harness, code);
-            assert!(!matches!(state_of(&mut harness).tab, Tab::Steers));
-            for _ in 0..4 {
-                press(&mut harness, KeyCode::Char('v'));
-                assert!(!matches!(state_of(&mut harness).tab, Tab::Steers));
-            }
+            assert_ne!(state_of(&mut harness).tab, Tab::Steers);
         }
     }
     harness.draw();
