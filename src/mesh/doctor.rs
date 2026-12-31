@@ -765,17 +765,24 @@ pub(crate) fn reply_code_refused_tail() -> String {
     )
 }
 
-/// Doctor's reply code detail. Only `.mesh connect` starts the wait; any request of yours
-/// they answer ends it, as does untrusting or blocking them. Refusals and timeouts do not.
-pub(crate) const AWAITING_REPLY_DETAIL: &str =
-    "waiting for them to accept your reply code; it clears once they answer a request from you";
+/// How doctor and `.mesh people` name a session whose invite you replied to with `.mesh
+/// connect` and that has not answered this node since.
+pub(crate) const AWAITING_REPLY: &str = "waiting for them to accept your reply code";
+
+/// When that wait ends. Only `.mesh connect` starts it; any request of yours they answer
+/// ends it, as does untrusting or blocking them. Refusals and timeouts do not.
+pub(crate) const AWAITING_REPLY_CLEARS: &str = "it clears once they answer a request from you";
+
+pub(crate) fn awaiting_reply_detail() -> String {
+    format!("{AWAITING_REPLY}; {AWAITING_REPLY_CLEARS}")
+}
 
 /// `with_step` is false when the last connection check already gives the reply code step.
 fn awaiting_reply(with_step: bool) -> Check {
     Check {
         status: CheckStatus::Warn,
         what: "reply code",
-        detail: AWAITING_REPLY_DETAIL.to_string(),
+        detail: awaiting_reply_detail(),
         next_step: with_step.then_some(REPLY_CODE_AGAIN),
     }
 }
@@ -1690,9 +1697,15 @@ mod tests {
             "reply code",
         );
         assert_eq!(check.status, CheckStatus::Warn);
-        assert_eq!(check.detail, AWAITING_REPLY_DETAIL);
+        assert_eq!(check.detail, awaiting_reply_detail());
+        assert!(check.detail.starts_with(AWAITING_REPLY), "{}", check.detail);
+        assert!(
+            check.detail.ends_with(AWAITING_REPLY_CLEARS),
+            "{}",
+            check.detail
+        );
         assert_eq!(
-            AWAITING_REPLY_DETAIL,
+            awaiting_reply_detail(),
             "waiting for them to accept your reply code; it clears once they answer a request from you"
         );
         assert_eq!(
