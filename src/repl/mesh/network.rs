@@ -4,14 +4,14 @@ use super::service_restart::{
 };
 use super::*;
 use crate::config::mesh_config::MeshRnsd;
-use crate::config::rns_block::{self, Applied, ManualStep, Setting};
+use crate::config::rns_block::{self, Applied, ManualStep, RnsConfig, Setting};
 use crate::mesh::RnsdLocator;
 use crate::mesh::platform::Platform;
 use crate::mesh::public_nodes::{
     AddedEntry, Candidate, CandidateList, DIRECTORY_URL, EntryState, Hidden, HostResolver,
-    ListSource, PreviewRow, SystemResolver, WiderNetwork, added_entries, added_entry, bundled,
-    candidates, directory_client, entry_states, first_private, is_last_with_discovery, offerable,
-    pick_for_me, plan_add, plan_remove, read_wider,
+    ListSource, PreviewRow, RemovePlan, SystemResolver, WiderNetwork, added_entries, added_entry,
+    bundled, candidates, directory_client, entry_states, first_private, is_last_with_discovery,
+    offerable, pick_for_me, plan_add, plan_remove, read_wider,
 };
 use crate::mesh::rnsd_writes::RnsdWrites;
 use crate::mesh::service_restart::{
@@ -40,11 +40,12 @@ pub(crate) const PRIVACY_NOTICE: &str = "Before you add a public entry:\n  \
 
 pub(crate) const WRITE_QUESTION: &str = "Write this change?";
 const STALE_FIND: &str = "The mesh service config changed while the question was open; nothing was changed. Run `.mesh network find` again.";
+const STALE_REMOVE: &str = "The mesh service config changed while the question was open; nothing was changed. Run `.mesh network remove` again.";
 const NOT_SET: &str = "not set";
 
-const WAITS_FOR_RESTART: &str =
+pub(crate) const WAITS_FOR_RESTART: &str =
     "An entry that waits for a restart is loaded when the mesh service restarts.";
-const NO_ANSWER: &str =
+pub(crate) const NO_ANSWER: &str =
     "The mesh service did not answer, so Coyote cannot tell which entries are connected.";
 
 /// `.mesh network find`: adds public entries to the mesh service config, then offers to
@@ -347,15 +348,25 @@ async fn find_core_with(
 /// `.mesh network list`: the public entries Coyote added and whether each is connected.
 pub(super) async fn network_list(ctx: &mut RequestContext, rest: Option<&str>) -> Result<()> {
     parse_args(rest, &[], "network", "list")?;
-    let locator = RnsdLocator::default();
     let rnsd = &ctx.app.config.mesh.rnsd;
-    let probe = ConfigProbe::new(locator.clone(), rnsd);
-    list_with(ListDeps {
-        locator,
+    let probe = ConfigProbe::new(RnsdLocator::default(), rnsd);
+    list_with(system_list_deps(rnsd, &probe)).await
+}
+
+/// The public entries Coyote added with what the running mesh service shows of each.
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1952: a screen runs it"))]
+pub(crate) async fn network_list_core(cx: &CoreCx<'_>) -> Result<NetworkList> {
+    let rnsd = &cx.app.config.mesh.rnsd;
+    let probe = ConfigProbe::new(RnsdLocator::default(), rnsd);
+    list_rows_with(&system_list_deps(rnsd, &probe)).await
+}
+
+fn system_list_deps<'a>(rnsd: &'a MeshRnsd, probe: &'a ConfigProbe) -> ListDeps<'a> {
+    ListDeps {
+        locator: RnsdLocator::default(),
         rnsd,
-        probe: &probe,
-    })
-    .await
+        probe,
+    }
 }
 
 /// What `list_with` reads, so a test can stand in for the config and the mesh service.
@@ -365,26 +376,83 @@ pub(super) struct ListDeps<'a> {
     probe: &'a dyn InterfaceProbe,
 }
 
-/// Lists the entries Coyote added with what the running mesh service shows of each,
-/// asking it only when there is an entry to show.
+/// The public entries Coyote added to the mesh service config at `path`, in file order.
+/// Names and hosts are as the config holds them, unsanitised.
+pub(crate) struct NetworkList {
+    pub(crate) path: PathBuf,
+    pub(crate) rows: Vec<NetworkRow>,
+    /// Whether the config has the mesh service discover other entries.
+    pub(crate) discovery: bool,
+}
+
+/// One added entry and how the running mesh service holds it.
+pub(crate) struct NetworkRow {
+    pub(crate) entry: AddedEntry,
+    pub(crate) state: EntryState,
+}
+
+/// Prints what `list_rows_with` finds.
 pub(super) async fn list_with(deps: ListDeps<'_>) -> Result<()> {
-    let rns = rns_block::locate(&deps.locator, deps.rnsd)?;
-    let entries = added_entries(&rns);
-    if entries.is_empty() {
-        MeshOutput.say(empty_list_text(rns.path()));
-        return Ok(());
-    }
-    let list = deps.probe.interface_states().await;
-    let states = entry_states(&entries, list.as_deref());
-    let discovery = rns.has_setting(Setting::DiscoverInterfaces(true));
-    MeshOutput.say(list_text(rns.path(), &entries, &states, discovery));
+    MeshOutput.say(network_list_text(&list_rows_with(&deps).await?));
     Ok(())
 }
 
-fn empty_list_text(path: &Path) -> NoticeText {
+/// Reads the entries Coyote added, asking the running mesh service only when there is
+/// an entry to show.
+async fn list_rows_with(deps: &ListDeps<'_>) -> Result<NetworkList> {
+    let rns = rns_block::locate(&deps.locator, deps.rnsd)?;
+    let entries = added_entries(&rns);
+    let states = if entries.is_empty() {
+        Vec::new()
+    } else {
+        let list = deps.probe.interface_states().await;
+        entry_states(&entries, list.as_deref())
+    };
+    Ok(NetworkList {
+        path: rns.path().to_path_buf(),
+        rows: entries
+            .into_iter()
+            .zip(states)
+            .map(|(entry, state)| NetworkRow { entry, state })
+            .collect(),
+        discovery: rns.has_setting(Setting::DiscoverInterfaces(true)),
+    })
+}
+
+/// What `.mesh network list` prints for `list`: the table with the discovery line and
+/// its notes, or the empty-list line.
+pub(crate) fn network_list_text(list: &NetworkList) -> NoticeText {
+    if list.rows.is_empty() {
+        return empty_list_text(&list.path);
+    }
+    let entries: Vec<AddedEntry> = list.rows.iter().map(|row| row.entry.clone()).collect();
+    let states: Vec<EntryState> = list.rows.iter().map(|row| row.state).collect();
+    list_text(&list.path, &entries, &states, list.discovery)
+}
+
+pub(crate) fn empty_list_text(path: &Path) -> NoticeText {
     NoticeText::from("Coyote has not added a public entry to the mesh service config at ")
         .peer(path.display().to_string())
         .frame(". `.mesh network find` adds one.")
+}
+
+/// How long the mesh service keeps an entry, as the list's "kept" column says it.
+pub(crate) fn kept_text(keep: bool) -> &'static str {
+    if keep {
+        "for good"
+    } else {
+        "until others are found"
+    }
+}
+
+/// An entry's state as the list's "state" column says it.
+pub(crate) fn state_text(state: EntryState) -> &'static str {
+    match state {
+        EntryState::Connected => "connected",
+        EntryState::NotConnected => "not connected",
+        EntryState::WaitsForRestart => "waits for a restart",
+        EntryState::NotKnown => "not known",
+    }
 }
 
 fn list_text(
@@ -395,22 +463,11 @@ fn list_text(
 ) -> NoticeText {
     let mut table = mesh_table(&["name", "address", "kept", "state"]);
     for (entry, state) in entries.iter().zip(states) {
-        let kept = if entry.keep {
-            "for good"
-        } else {
-            "until others are found"
-        };
-        let state = match state {
-            EntryState::Connected => "connected",
-            EntryState::NotConnected => "not connected",
-            EntryState::WaitsForRestart => "waits for a restart",
-            EntryState::NotKnown => "not known",
-        };
         table.add_row([
             entry.name.clone(),
             address(&entry.host, entry.port),
-            kept.to_string(),
-            state.to_string(),
+            kept_text(entry.keep).to_string(),
+            state_text(*state).to_string(),
         ]);
     }
     let mut footer = format!("\ndiscovery: {}", if discovery { "on" } else { "off" });
@@ -441,19 +498,78 @@ pub(super) async fn network_remove(ctx: &mut RequestContext, rest: Option<&str>)
         }
     }
     let name = (!words.is_empty()).then(|| words.join(" "));
-    let locator = RnsdLocator::default();
     let rnsd = &ctx.app.config.mesh.rnsd;
-    let probe = ConfigProbe::new(locator.clone(), rnsd);
+    let probe = ConfigProbe::new(RnsdLocator::default(), rnsd);
     let writes = RnsdWrites::new(&paths::config_dir());
-    let deps = RemoveDeps {
+    let deps = system_remove_deps(rnsd, &probe, &writes);
+    remove_with(ctx.prompter.as_ref(), deps, name.as_deref(), yes).await
+}
+
+/// What removing `choice` asks first: the discovery question when it is the last entry
+/// Coyote added and discovery is on, else the preview of the change and its question, or
+/// the refusal that ends the command.
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1952: a screen runs it"))]
+pub(crate) async fn network_remove_confirm(
+    cx: &CoreCx<'_>,
+    choice: &RemoveChoice,
+) -> Result<Confirmation<RemoveAsk>> {
+    let rnsd = &cx.app.config.mesh.rnsd;
+    let probe = ConfigProbe::new(RnsdLocator::default(), rnsd);
+    let writes = RnsdWrites::new(&paths::config_dir());
+    remove_confirm_with(&system_remove_deps(rnsd, &probe, &writes), choice).await
+}
+
+/// Removes `choice` from the mesh service config and finds what follows: a restart to
+/// offer or the line said instead. `consent` must be the token of the preview as it is
+/// now, which `network_remove_confirm` asks with after checking the service.
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1952: a screen runs it"))]
+pub(crate) async fn network_remove_core(
+    cx: &CoreCx<'_>,
+    choice: RemoveChoice,
+    consent: Consent,
+) -> Result<RemoveDone> {
+    let rnsd = &cx.app.config.mesh.rnsd;
+    let probe = ConfigProbe::new(RnsdLocator::default(), rnsd);
+    let writes = RnsdWrites::new(&paths::config_dir());
+    remove_core_with(&system_remove_deps(rnsd, &probe, &writes), choice, consent).await
+}
+
+fn system_remove_deps<'a>(
+    rnsd: &'a MeshRnsd,
+    probe: &'a ConfigProbe,
+    writes: &'a RnsdWrites,
+) -> RemoveDeps<'a> {
+    RemoveDeps {
         platform: Platform::current(),
-        locator,
+        locator: RnsdLocator::default(),
         rnsd,
         tools: &SystemTools,
-        probe: &probe,
-        writes: &writes,
-    };
-    remove_with(ctx.prompter.as_ref(), deps, name.as_deref(), yes).await
+        probe,
+        writes,
+    }
+}
+
+/// The entry to remove and, once asked, whether discovery goes off with it. The answer
+/// counts only when it is the last entry Coyote added and discovery is on.
+pub(crate) struct RemoveChoice {
+    pub(crate) name: String,
+    pub(crate) discovery_off: Option<bool>,
+}
+
+/// What a remove asks before it writes.
+pub(crate) enum RemoveAsk {
+    /// Whether to turn discovery off too, asked before the preview when the entry is the
+    /// last one Coyote added, discovery is on and `RemoveChoice::discovery_off` is unset.
+    Discovery(Confirm),
+    /// The preview of the change and `WRITE_QUESTION`.
+    Write(Ask),
+}
+
+/// What a remove came to: its outcome line, then what follows it about the restart.
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1952: a screen runs it"))]
+pub(crate) struct RemoveDone {
+    pub(crate) outcome: CoreOutcome,
+    pub(crate) restart: RestartCheck,
 }
 
 /// What `remove_with` reads from and acts on, so a test can stand in for the service
@@ -480,37 +596,129 @@ pub(super) async fn remove_with(
         MeshOutput.usage("network", "remove");
         return Ok(());
     };
-    let rns = rns_block::locate(&deps.locator, deps.rnsd)?;
-    let Some(entry) = added_entry(&rns, name) else {
-        MeshOutput.say(not_added_text(name));
-        return Ok(());
+    let mut choice = RemoveChoice {
+        name: name.to_string(),
+        discovery_off: None,
     };
-    let discovery_off = is_last_with_discovery(&rns, &entry)
-        && confirm_yes_or_flag(prompter, &discovery_question(&entry.name), "--yes", yes)?;
-    let written = deps.writes.written(rns.target()).unwrap_or_else(|err| {
-        warn!(
-            "Failed to read what Coyote wrote into the mesh service config: {}",
-            redact_hashes(&format!("{err:#}"))
-        );
-        BTreeMap::new()
-    });
-    let plan = plan_remove(&rns, &entry, discovery_off, &written);
-    if let Detection::NotFound(Unidentified::OtherConfig(service)) =
-        detect(deps.tools, deps.platform, rns.path()).await
-    {
-        out_path_text(&other_config_refusal(&service, rns.path()));
-        return Ok(());
-    }
-    let preview = preview_text(rns.path(), &plan.rows);
+    // A second pass carries the discovery answer, so it never asks the question again.
+    let ask = loop {
+        match remove_confirm_with(&deps, &choice).await? {
+            Confirmation::Settled(lines) => {
+                for line in lines {
+                    MeshOutput.say(line);
+                }
+                return Ok(());
+            }
+            Confirmation::Needed(RemoveAsk::Discovery(confirm)) => {
+                let question = confirm.text().plain();
+                choice.discovery_off =
+                    Some(confirm_yes_or_flag(prompter, &question, "--yes", yes)?);
+            }
+            Confirmation::Needed(RemoveAsk::Write(ask)) => break ask,
+        }
+    };
+    let preview = ask.confirm.text().plain();
     out_path_text(&preview);
-    if !confirm_preview_or_flag(prompter, &preview, WRITE_QUESTION, "--yes", yes)? {
+    if !confirm_preview_or_flag(prompter, &preview, &ask.question, "--yes", yes)? {
         out_text(NOTHING_CHANGED);
         return Ok(());
     }
+    let (outcome, removed) = apply_removal(&deps, &choice, ask.confirm.consent_for(None))?;
+    say_outcome_skipping_default(outcome);
+    offer_restart(
+        prompter,
+        deps.tools,
+        deps.probe,
+        deps.platform,
+        removed.restart_request(),
+        yes,
+    )
+    .await
+}
+
+async fn remove_confirm_with(
+    deps: &RemoveDeps<'_>,
+    choice: &RemoveChoice,
+) -> Result<Confirmation<RemoveAsk>> {
+    let rns = rns_block::locate(&deps.locator, deps.rnsd)?;
+    let Some(entry) = added_entry(&rns, &choice.name) else {
+        return Ok(Confirmation::Settled(vec![not_added_text(&choice.name)]));
+    };
+    if choice.discovery_off.is_none() && is_last_with_discovery(&rns, &entry) {
+        return Ok(Confirmation::Needed(RemoveAsk::Discovery(Confirm::YesNo(
+            NoticeText::default().peer(discovery_question(&entry.name)),
+        ))));
+    }
+    let plan = removal_plan(deps, &rns, &entry, choice);
+    if let Detection::NotFound(Unidentified::OtherConfig(service)) =
+        detect(deps.tools, deps.platform, rns.path()).await
+    {
+        return Ok(Confirmation::Settled(vec![
+            NoticeText::default().peer(other_config_refusal(&service, rns.path())),
+        ]));
+    }
+    let preview = preview_text(rns.path(), &plan.rows);
+    Ok(Confirmation::Needed(RemoveAsk::Write(Ask {
+        confirm: Confirm::Preview {
+            token: preview_token(&preview),
+            text: NoticeText::default().peer(preview),
+        },
+        question: WRITE_QUESTION.to_string(),
+    })))
+}
+
+async fn remove_core_with(
+    deps: &RemoveDeps<'_>,
+    choice: RemoveChoice,
+    consent: Consent,
+) -> Result<RemoveDone> {
+    let (outcome, removed) = apply_removal(deps, &choice, consent)?;
+    let restart = restart_check(
+        deps.tools,
+        deps.probe,
+        deps.platform,
+        removed.restart_request(),
+    )
+    .await?;
+    Ok(RemoveDone { outcome, restart })
+}
+
+/// A removal written, or handed over as manual steps: what the restart check needs.
+struct RemoveApplied {
+    rns: RnsConfig,
+    plan: RemovePlan,
+    applied: Applied,
+}
+
+impl RemoveApplied {
+    fn restart_request(&self) -> RestartRequest<'_> {
+        RestartRequest {
+            config_path: self.rns.path(),
+            changes: &self.plan.apply,
+            applied: &self.applied,
+        }
+    }
+}
+
+/// The service manager is not asked here: the confirmation checked the service before
+/// the preview, and the restart check asks once more after the write.
+fn apply_removal(
+    deps: &RemoveDeps<'_>,
+    choice: &RemoveChoice,
+    consent: Consent,
+) -> Result<(CoreOutcome, RemoveApplied)> {
+    let rns = rns_block::locate(&deps.locator, deps.rnsd)?;
+    let Some(entry) = added_entry(&rns, &choice.name) else {
+        bail!(STALE_REMOVE);
+    };
+    let plan = removal_plan(deps, &rns, &entry, choice);
+    let token = preview_token(&preview_text(rns.path(), &plan.rows));
+    if !matches!(&consent, Consent::Token(given) if *given == token) {
+        bail!(STALE_REMOVE);
+    }
     let applied = rns.apply(&plan.apply)?;
-    match &applied {
+    let line = match &applied {
         Applied::Written { backup } => {
-            out_path_text(&written_text(rns.path(), backup));
             if !plan.forget.is_empty()
                 && let Err(err) = deps.writes.forget(rns.target(), &plan.forget)
             {
@@ -519,27 +727,41 @@ pub(super) async fn remove_with(
                     redact_hashes(&format!("{err:#}"))
                 );
             }
+            NoticeText::default().peer(written_text(rns.path(), backup))
         }
         Applied::Manual {
             path,
             reason,
             steps,
-        } => out_path_text(&manual_remove_text(path, reason, steps, &plan.rows)),
-        Applied::Unchanged => {}
-    }
-    offer_restart(
-        prompter,
-        deps.tools,
-        deps.probe,
-        deps.platform,
-        RestartRequest {
-            config_path: rns.path(),
-            changes: &plan.apply,
-            applied: &applied,
+        } => NoticeText::default().peer(manual_remove_text(path, reason, steps, &plan.rows)),
+        Applied::Unchanged => NoticeText::default(),
+    };
+    Ok((
+        CoreOutcome {
+            text: line,
+            warnings: Vec::new(),
         },
-        yes,
-    )
-    .await
+        RemoveApplied { rns, plan, applied },
+    ))
+}
+
+/// The change removing `entry` makes, turning discovery off only when `choice` says so
+/// and it is the last entry Coyote added with discovery on.
+fn removal_plan(
+    deps: &RemoveDeps<'_>,
+    rns: &RnsConfig,
+    entry: &AddedEntry,
+    choice: &RemoveChoice,
+) -> RemovePlan {
+    let discovery_off = choice.discovery_off == Some(true) && is_last_with_discovery(rns, entry);
+    let written = deps.writes.written(rns.target()).unwrap_or_else(|err| {
+        warn!(
+            "Failed to read what Coyote wrote into the mesh service config: {}",
+            redact_hashes(&format!("{err:#}"))
+        );
+        BTreeMap::new()
+    });
+    plan_remove(rns, entry, discovery_off, &written)
 }
 
 /// Records the discovery keys a written find inserted. A failed record costs only the
@@ -1804,6 +2026,110 @@ mod tests {
         );
     }
 
+    async fn list_of(dir: &TempDir, probe: &Probe) -> NetworkList {
+        let rnsd = MeshRnsd::default();
+        list_rows_with(&ListDeps {
+            locator: locator(dir),
+            rnsd: &rnsd,
+            probe,
+        })
+        .await
+        .unwrap()
+    }
+
+    fn typed_rows(list: &NetworkList) -> Vec<(AddedEntry, EntryState)> {
+        list.rows
+            .iter()
+            .map(|row| (row.entry.clone(), row.state))
+            .collect()
+    }
+
+    fn added(name: &str, host: &str, keep: bool) -> AddedEntry {
+        AddedEntry {
+            name: name.to_string(),
+            host: host.to_string(),
+            port: Some(4242),
+            keep,
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn an_empty_list_has_no_rows_and_does_not_ask_the_mesh_service() {
+        let dir = config_dir();
+        let probe = Probe::new(online(&["A"]));
+
+        let list = list_of(&dir, &probe).await;
+
+        assert!(list.rows.is_empty());
+        assert_eq!(list.path, config_path(&dir));
+        assert_eq!(probe.polls(), 0);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn the_list_rows_carry_each_entry_and_its_state() {
+        let dir = config_with(&[
+            ("A", "a.alpha.org", false),
+            ("B", "b.beta.net", true),
+            ("C", "c.gamma.io", false),
+        ]);
+        let mut answer = online(&["A"]).unwrap();
+        answer.extend(
+            online(&["B"])
+                .unwrap()
+                .into_iter()
+                .map(|state| InterfaceHosts {
+                    online: false,
+                    ..state
+                }),
+        );
+        let probe = Probe::new(Some(answer));
+
+        let list = list_of(&dir, &probe).await;
+
+        assert_eq!(
+            typed_rows(&list),
+            [
+                (added("A", "a.alpha.org", false), EntryState::Connected),
+                (added("B", "b.beta.net", true), EntryState::NotConnected),
+                (added("C", "c.gamma.io", false), EntryState::WaitsForRestart),
+            ]
+        );
+        assert!(list.discovery);
+        assert_eq!(probe.polls(), 1);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_mesh_service_that_does_not_answer_leaves_every_row_not_known() {
+        let dir = config_with(&[("A", "a.alpha.org", false), ("B", "b.beta.net", true)]);
+
+        let list = list_of(&dir, &Probe::new(None)).await;
+
+        let states: Vec<EntryState> = list.rows.iter().map(|row| row.state).collect();
+        assert_eq!(states, [EntryState::NotKnown, EntryState::NotKnown]);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn the_list_text_of_the_rows_is_what_the_list_prints() {
+        let _capture = capture::install();
+        let empty = config_dir();
+        let dir = config_with(&[("A", "a.alpha.org", false), ("B", "b.beta.net", true)]);
+        let probe = Probe::new(online(&["A"]));
+
+        for dir in [&empty, &dir] {
+            list(dir, &probe).await.unwrap();
+            MeshOutput.say(network_list_text(&list_of(dir, &probe).await));
+        }
+
+        let [empty_printed, empty_text, printed, text] =
+            capture::stdout_lines().try_into().unwrap();
+        assert_eq!(empty_text, empty_printed);
+        assert_eq!(text, printed);
+    }
+
     struct Removal<'a> {
         dir: &'a TempDir,
         platform: Platform,
@@ -2902,6 +3228,362 @@ mod tests {
             network_find_candidates(&cx).await.err(),
             network_find_confirm(&cx, &both(false)).await.err(),
             network_find_core(&cx, both(false), Consent::Yes)
+                .await
+                .err(),
+        ];
+
+        for err in errors {
+            assert_eq!(format!("{:#}", err.unwrap()), format!("{expected:#}"));
+        }
+        assert!(capture::stdout_lines().is_empty());
+    }
+
+    fn mac_removal<'a>(dir: &'a TempDir, tools: &'a Tools, probe: &'a Probe) -> Removal<'a> {
+        Removal {
+            dir,
+            platform: Platform::MacOs,
+            tools,
+            probe,
+        }
+    }
+
+    fn remove_deps<'a>(
+        run: &Removal<'a>,
+        rnsd: &'a MeshRnsd,
+        writes: &'a RnsdWrites,
+    ) -> RemoveDeps<'a> {
+        RemoveDeps {
+            platform: run.platform,
+            locator: locator(run.dir),
+            rnsd,
+            tools: run.tools,
+            probe: run.probe,
+            writes,
+        }
+    }
+
+    async fn remove_confirm_of(
+        run: &Removal<'_>,
+        choice: &RemoveChoice,
+    ) -> Confirmation<RemoveAsk> {
+        let rnsd = MeshRnsd::default();
+        let writes = writes(run.dir);
+        remove_confirm_with(&remove_deps(run, &rnsd, &writes), choice)
+            .await
+            .unwrap()
+    }
+
+    async fn remove_core_of(
+        run: &Removal<'_>,
+        choice: RemoveChoice,
+        consent: Consent,
+    ) -> Result<RemoveDone> {
+        let rnsd = MeshRnsd::default();
+        let writes = writes(run.dir);
+        remove_core_with(&remove_deps(run, &rnsd, &writes), choice, consent).await
+    }
+
+    fn removing(name: &str, discovery_off: Option<bool>) -> RemoveChoice {
+        RemoveChoice {
+            name: name.to_string(),
+            discovery_off,
+        }
+    }
+
+    fn write_asked(confirmation: Confirmation<RemoveAsk>) -> Ask {
+        match confirmation {
+            Confirmation::Needed(RemoveAsk::Write(ask)) => ask,
+            _ => panic!("the write was not asked"),
+        }
+    }
+
+    fn remove_settled(confirmation: Confirmation<RemoveAsk>) -> Vec<String> {
+        match confirmation {
+            Confirmation::Settled(lines) => lines.iter().map(NoticeText::plain).collect(),
+            Confirmation::Needed(_) => panic!("the remove was not settled"),
+        }
+    }
+
+    async fn remove_consent(run: &Removal<'_>, choice: &RemoveChoice) -> Consent {
+        write_asked(remove_confirm_of(run, choice).await)
+            .confirm
+            .consent_for(None)
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_name_coyote_did_not_add_settles_the_remove_without_a_tool() {
+        let dir = config_with(&[("A", "a.alpha.org", false)]);
+        let tools = Tools::new(|_| panic!("nothing is detected for a name not added"));
+        let probe = Probe::new(None);
+
+        let lines = remove_settled(
+            remove_confirm_of(
+                &mac_removal(&dir, &tools, &probe),
+                &removing("Coyote Sessions", None),
+            )
+            .await,
+        );
+
+        assert_eq!(lines, [not_added_text("Coyote Sessions").plain()]);
+        assert_eq!(probe.polls(), 0);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn the_last_entry_with_discovery_on_asks_about_discovery_before_the_preview() {
+        let dir = config_with(&[("A", "a.alpha.org", false)]);
+        let tools = Tools::new(|_| panic!("nothing is detected before the discovery answer"));
+        let probe = Probe::new(None);
+
+        let confirmation =
+            remove_confirm_of(&mac_removal(&dir, &tools, &probe), &removing("a", None)).await;
+
+        let Confirmation::Needed(RemoveAsk::Discovery(Confirm::YesNo(text))) = confirmation else {
+            panic!("the discovery question was not asked");
+        };
+        assert_eq!(text.plain(), discovery_question("A"));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn the_discovery_answer_picks_the_preview_and_its_token_is_stable() {
+        let dir = config_with(&[("A", "a.alpha.org", false)]);
+        let path = config_path(&dir);
+        let before = fs::read_to_string(&path).unwrap();
+        let tools = agent_in(&dir.path);
+        let probe = Probe::new(None);
+        let run = mac_removal(&dir, &tools, &probe);
+
+        let off = write_asked(remove_confirm_of(&run, &removing("A", Some(true))).await);
+        let again = write_asked(remove_confirm_of(&run, &removing("A", Some(true))).await);
+        let on = write_asked(remove_confirm_of(&run, &removing("A", Some(false))).await);
+
+        assert_eq!(off.confirm.text().plain(), preview_of_last(&path));
+        assert_eq!(off.question, WRITE_QUESTION);
+        assert_eq!(
+            on.confirm.text().plain(),
+            format!(
+                "Coyote will change the mesh service (rnsd) config at {}:\n  \
+                 remove  A  a.alpha.org:4242\n\
+                 The old file is kept as config.bak.",
+                path.display()
+            )
+        );
+        assert_eq!(token_of(off.confirm), token_of(again.confirm));
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn an_entry_that_is_not_the_last_asks_the_write_and_ignores_a_discovery_answer() {
+        let dir = config_with(&[("A", "a.alpha.org", false), ("B", "b.beta.net", false)]);
+        let tools = agent_in(&dir.path);
+        let probe = Probe::new(None);
+        let run = mac_removal(&dir, &tools, &probe);
+
+        let unasked = write_asked(remove_confirm_of(&run, &removing("b", None)).await);
+        let answered = write_asked(remove_confirm_of(&run, &removing("b", Some(true))).await);
+
+        assert_eq!(
+            unasked.confirm.text().plain(),
+            format!(
+                "Coyote will change the mesh service (rnsd) config at {}:\n  \
+                 remove  B  b.beta.net:4242\n\
+                 The old file is kept as config.bak.",
+                config_path(&dir).display()
+            )
+        );
+        assert_eq!(token_of(unasked.confirm), token_of(answered.confirm));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_service_reading_another_config_settles_the_remove_unwritten() {
+        let dir = config_with(&[("A", "a.alpha.org", false), ("B", "b.beta.net", false)]);
+        let path = config_path(&dir);
+        let before = fs::read_to_string(&path).unwrap();
+        let other = TempDir::new("network-remove-other");
+        let tools = agent_in(&other.path);
+        let probe = Probe::new(None);
+
+        let lines = remove_settled(
+            remove_confirm_of(&mac_removal(&dir, &tools, &probe), &removing("A", None)).await,
+        );
+
+        assert_eq!(lines, [other_config_refusal(&agent(&other.path), &path)]);
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn the_preview_token_removes_the_entry_and_finds_the_restart_to_offer() {
+        let dir = config_with(&[("A", "a.alpha.org", false)]);
+        let path = config_path(&dir);
+        let tools = agent_in(&dir.path);
+        let probe = Probe::new(None);
+        let run = mac_removal(&dir, &tools, &probe);
+        let choice = removing("A", Some(true));
+        let consent = remove_consent(&run, &choice).await;
+
+        let done = remove_core_of(&run, choice, consent).await.unwrap();
+
+        assert_eq!(
+            done.outcome.text.plain(),
+            format!(
+                "Wrote the change to {}; the old file is config.bak.",
+                path.display()
+            )
+        );
+        assert!(done.outcome.warnings.is_empty());
+        let offer = done.restart.offer().expect("a restart is offered");
+        assert_eq!(offer.preview, restart_preview(&agent(&dir.path), &path));
+        let written = fs::read_to_string(&path).unwrap();
+        assert!(!written.contains("Coyote: A"), "{written}");
+        assert!(written.contains("discover_interfaces = No"), "{written}");
+        assert_eq!(
+            tools.calls(),
+            ["id -u", LAUNCHCTL_PRINT, "id -u", LAUNCHCTL_PRINT]
+        );
+        assert_eq!(probe.polls(), 0);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_config_edited_while_the_remove_question_stood_is_not_written() {
+        let dir = config_with(&[("A", "a.alpha.org", false)]);
+        let path = config_path(&dir);
+        fs::remove_file(dir.path.join("config.bak")).unwrap();
+        let tools = agent_in(&dir.path);
+        let probe = Probe::new(None);
+        let run = mac_removal(&dir, &tools, &probe);
+        let choice = removing("A", Some(true));
+        let consent = remove_consent(&run, &choice).await;
+        let edited = fs::read_to_string(&path)
+            .unwrap()
+            .replace("discover_interfaces = Yes", "discover_interfaces = No");
+        fs::write(&path, &edited).unwrap();
+
+        let err = remove_core_of(&run, choice, consent).await.err().unwrap();
+
+        assert_eq!(format!("{err:#}"), STALE_REMOVE);
+        assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+        assert!(!dir.path.join("config.bak").exists());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn an_entry_already_removed_is_not_removed_again() {
+        let dir = config_with(&[("A", "a.alpha.org", false), ("B", "b.beta.net", false)]);
+        let tools = agent_in(&dir.path);
+        let probe = Probe::new(None);
+        let run = mac_removal(&dir, &tools, &probe);
+        let token =
+            token_of(write_asked(remove_confirm_of(&run, &removing("A", None)).await).confirm);
+        remove_core_of(&run, removing("A", None), Consent::Token(token.clone()))
+            .await
+            .unwrap();
+        let after = fs::read_to_string(config_path(&dir)).unwrap();
+
+        let err = remove_core_of(&run, removing("A", None), Consent::Token(token))
+            .await
+            .err()
+            .unwrap();
+
+        assert_eq!(format!("{err:#}"), STALE_REMOVE);
+        assert_eq!(fs::read_to_string(config_path(&dir)).unwrap(), after);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_plain_yes_does_not_remove_a_previewed_entry() {
+        let dir = config_with(&[("A", "a.alpha.org", false)]);
+        let before = fs::read_to_string(config_path(&dir)).unwrap();
+        let tools = Tools::new(|_| panic!("nothing is detected for a refused write"));
+        let probe = Probe::new(None);
+
+        let err = remove_core_of(
+            &mac_removal(&dir, &tools, &probe),
+            removing("A", Some(true)),
+            Consent::Yes,
+        )
+        .await
+        .err()
+        .unwrap();
+
+        assert_eq!(format!("{err:#}"), STALE_REMOVE);
+        assert_eq!(fs::read_to_string(config_path(&dir)).unwrap(), before);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn the_remove_core_forgets_the_discovery_keys_it_deletes() {
+        let dir = found_a();
+        let tools = agent_in(&dir.path);
+        let probe = Probe::new(None);
+        let run = mac_removal(&dir, &tools, &probe);
+        let choice = removing("A", Some(true));
+        let consent = remove_consent(&run, &choice).await;
+
+        remove_core_of(&run, choice, consent).await.unwrap();
+
+        assert_eq!(fs::read_to_string(config_path(&dir)).unwrap(), TEMPLATE);
+        assert!(recorded(&dir).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial]
+    async fn a_remove_made_by_hand_returns_the_steps_and_the_restart_line() {
+        let dir = found_a();
+        let path = config_path(&dir);
+        let before = fs::read_to_string(&path).unwrap();
+        let _restore = crate::testing::RestoreMode::read_only(&path);
+        let tools = agent_in(&dir.path);
+        let probe = Probe::new(None);
+        let run = mac_removal(&dir, &tools, &probe);
+        let choice = removing("A", Some(true));
+        let consent = remove_consent(&run, &choice).await;
+
+        let done = remove_core_of(&run, choice, consent).await.unwrap();
+
+        let text = done.outcome.text.plain();
+        assert!(
+            text.starts_with(&format!("Coyote cannot write {}", path.display())),
+            "{text}"
+        );
+        assert!(text.contains("[[Coyote: A]]"), "{text}");
+        assert!(matches!(
+            done.restart,
+            RestartCheck::Said(line)
+                if line == super::super::service_restart::manual_restart_text(Some(&agent(&dir.path)))
+        ));
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+        assert_eq!(recorded(&dir).len(), 2);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn the_list_and_remove_screen_entry_points_need_the_mesh_service_config_first() {
+        let _capture = capture::install();
+        let app = AppState::test_default();
+        let abort = crate::utils::create_abort_signal();
+        let prompter = crate::prompt::ScriptedPrompter::refusing();
+        let cx = CoreCx {
+            app: &app,
+            abort: &abort,
+            prompter: &prompter,
+        };
+        let expected = rns_block::locate(&RnsdLocator::default(), &MeshRnsd::default())
+            .err()
+            .unwrap();
+
+        let errors = [
+            network_list_core(&cx).await.err(),
+            network_remove_confirm(&cx, &removing("A", None))
+                .await
+                .err(),
+            network_remove_core(&cx, removing("A", None), Consent::Yes)
                 .await
                 .err(),
         ];
