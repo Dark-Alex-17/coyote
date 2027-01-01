@@ -3,6 +3,7 @@
 pub(super) mod answer;
 pub(super) mod compose;
 pub(super) mod confirm;
+pub(super) mod connect;
 pub(super) mod grant;
 #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1953/1983/1982 open it"))]
 pub(super) mod health;
@@ -48,6 +49,9 @@ pub(super) enum Modal {
     InviteCreate,
     /// The reply code that trusts who answered an invite.
     InviteAccept,
+    /// An invite code that trusts who sent it, then the reply code to send
+    /// back.
+    Connect,
 }
 
 impl Modal {
@@ -65,6 +69,7 @@ impl Modal {
             Modal::NetworkRemove => "Remove a public entry",
             Modal::InviteCreate => "Invite someone",
             Modal::InviteAccept => "Accept a reply code",
+            Modal::Connect => "Connect with a code",
         }
     }
 
@@ -80,6 +85,7 @@ impl Modal {
             Modal::Health => &health::SPEC,
             Modal::NetworkFind | Modal::NetworkRemove => &network::SPEC,
             Modal::InviteCreate | Modal::InviteAccept => &invite::FLOW,
+            Modal::Connect => &connect::FLOW,
         }
     }
 
@@ -98,7 +104,8 @@ impl Modal {
             | Modal::NetworkFind
             | Modal::NetworkRemove
             | Modal::InviteCreate
-            | Modal::InviteAccept => None,
+            | Modal::InviteAccept
+            | Modal::Connect => None,
         }
     }
 }
