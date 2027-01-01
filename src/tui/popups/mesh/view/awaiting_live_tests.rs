@@ -141,7 +141,10 @@ async fn a_heard_session_awaiting_your_reply_code_is_awaited_and_filed_once() {
 
     let id = SessionId::new(&heard);
     let waited = view.awaiting.get(&id).unwrap();
-    let off_by = sent_at.duration_since(*waited).unwrap_or_default();
+    let off_by = sent_at
+        .duration_since(*waited)
+        .or_else(|_| waited.duration_since(sent_at))
+        .unwrap();
     assert!(off_by < Duration::from_secs(1), "{waited:?} {sent_at:?}");
     let filed = view.sessions().filter(|(_, session)| session.id == id);
     assert_eq!(filed.count(), 1);
