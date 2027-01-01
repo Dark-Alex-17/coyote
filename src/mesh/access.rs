@@ -17,7 +17,7 @@ use crate::mesh::events::{AccessDecision, MeshEvent};
 use crate::mesh::file_share::{
     FetchServing, ShareSource, UNREADABLE_GRANT_EXPIRY_DEBUG, grant_expires_at, versioned_reader,
 };
-use crate::mesh::grants::DEFAULT_GRANT_TTL;
+use crate::mesh::grants::{DEFAULT_GRANT_TTL, DEFAULT_GRANT_USES};
 use crate::mesh::idle::IdleNotify;
 #[cfg(test)]
 use crate::mesh::idle::NoticeOrigin;
@@ -721,6 +721,7 @@ impl MeshSlot {
                 state: PendingState::Open,
                 reply: None,
                 kind: CorrelationKind::Ask,
+                profile: None,
                 sent_by,
             })
             .map_err(|err| AccessError::NotFiled(format!("{err:#}")))?;
@@ -1415,6 +1416,7 @@ impl AccessStore<'_> {
                 &record.peer_destination,
                 &record.paths,
                 ttl,
+                DEFAULT_GRANT_USES,
                 SystemTime::now(),
             )?;
             let expires = parse_rfc3339(&granted.expires)
@@ -2287,6 +2289,7 @@ mod tests {
                 text: note.text,
                 origin: NoticeOrigin::Peer("1a2b3c4d".into()),
                 model_note: None,
+                progress: false,
             }));
 
             let payload = attached.get_line().expect("payload queued");
@@ -2378,6 +2381,7 @@ mod tests {
             destination: hex_lower(&[0x11; 16]),
             title: body.title,
             content: body.content,
+            content_lossy: body.content_lossy,
             fields: body.fields,
             timestamp: body.timestamp.unwrap_or(0.0),
             message_id: body.id,
@@ -3490,6 +3494,7 @@ mod tests {
                 state: PendingState::Open,
                 reply: None,
                 kind: CorrelationKind::Ask,
+                profile: None,
                 sent_by: SentBy::Human,
             })
             .unwrap();
@@ -3541,6 +3546,7 @@ mod tests {
                 state: PendingState::Open,
                 reply: None,
                 kind: CorrelationKind::Ask,
+                profile: None,
                 sent_by: SentBy::Human,
             })
             .unwrap();

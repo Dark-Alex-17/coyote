@@ -23,6 +23,7 @@ use crate::function::jobs::reap_jobs;
 use crate::function::mesh::MESH_FUNCTION_PREFIX;
 use crate::function::skill::skill_function_declarations;
 use crate::function::todo::TODO_FUNCTION_PREFIX;
+use crate::function::user_interaction::stop_if_worker_question_denied;
 use crate::utils::AbortSignal;
 use anyhow::{Context, Error, Result, anyhow, bail};
 use log::{debug, warn};
@@ -615,6 +616,7 @@ async fn run_chat_turns(
         if abort.aborted() {
             bail!("llm node aborted");
         }
+        stop_if_worker_question_denied()?;
         let reply = runner(&input, ctx, abort.clone()).await;
         let (output, tool_results) = match reply {
             Ok(reply) => {
@@ -1373,6 +1375,41 @@ mod tests {
         assert_eq!(out.text, "done");
         assert_eq!(calls, 3);
         assert_eq!(opening_calls, 1, "the tool round is not replayed");
+    }
+
+    /// A question a worker run denied during a tool round (a child agent the node
+    /// spawned asked it) stops the node before its next model call, and the stop is
+    /// not retried.
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
+    async fn a_worker_run_denial_stops_the_node_after_its_tool_round() {
+        let _worker = crate::function::user_interaction::WorkerRunGuard::set(true);
+        let mut node = node_with(None);
+        node.max_attempts = 3;
+        let mut ctx = plain_ctx();
+        let abort = create_abort_signal();
+        let mut calls = 0u32;
+
+        let err = run_with_retries(
+            "node",
+            &node,
+            "user".into(),
+            &mut ctx,
+            &abort,
+            &mut completion_runner(|_input, _ctx, _abort| {
+                calls += 1;
+                crate::function::user_interaction::record_worker_denied_question("node asks n8k");
+                boxed_completion(async { Ok((String::new(), one_tool_round())) })
+            }),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(calls, 1);
+        assert!(
+            err.to_string().starts_with("The worker run stopped"),
+            "{err:#}"
+        );
     }
 
     #[tokio::test(start_paused = true)]

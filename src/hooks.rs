@@ -156,6 +156,12 @@ pub enum HookEvent {
     MeshFetchServed,
     MeshAccessRequested,
     MeshAccessDecided,
+    MeshTaskReceived,
+    MeshTaskAccepted,
+    MeshTaskRefused,
+    MeshTaskStarted,
+    MeshTaskFinished,
+    MeshTaskCancelled,
     MeshSteerHanded,
     MeshSteerAnswered,
     MeshSteerOverBound,
@@ -220,6 +226,12 @@ impl HookEvent {
             HookEvent::MeshFetchServed => "mesh.fetch.served",
             HookEvent::MeshAccessRequested => "mesh.access.requested",
             HookEvent::MeshAccessDecided => "mesh.access.decided",
+            HookEvent::MeshTaskReceived => "mesh.task.received",
+            HookEvent::MeshTaskAccepted => "mesh.task.accepted",
+            HookEvent::MeshTaskRefused => "mesh.task.refused",
+            HookEvent::MeshTaskStarted => "mesh.task.started",
+            HookEvent::MeshTaskFinished => "mesh.task.finished",
+            HookEvent::MeshTaskCancelled => "mesh.task.cancelled",
             HookEvent::MeshSteerHanded => "mesh.steer.handed",
             HookEvent::MeshSteerAnswered => "mesh.steer.answered",
             HookEvent::MeshSteerOverBound => "mesh.steer.over_bound",
@@ -235,7 +247,7 @@ impl HookEvent {
         }
     }
 
-    pub(crate) const ALL: [HookEvent; 59] = [
+    pub(crate) const ALL: [HookEvent; 65] = [
         HookEvent::TurnStarted,
         HookEvent::TurnCompleted,
         HookEvent::TurnInterrupted,
@@ -283,6 +295,12 @@ impl HookEvent {
         HookEvent::MeshFetchServed,
         HookEvent::MeshAccessRequested,
         HookEvent::MeshAccessDecided,
+        HookEvent::MeshTaskReceived,
+        HookEvent::MeshTaskAccepted,
+        HookEvent::MeshTaskRefused,
+        HookEvent::MeshTaskStarted,
+        HookEvent::MeshTaskFinished,
+        HookEvent::MeshTaskCancelled,
         HookEvent::MeshSteerHanded,
         HookEvent::MeshSteerAnswered,
         HookEvent::MeshSteerOverBound,
@@ -2200,6 +2218,12 @@ mod tests {
             (HookEvent::MeshFetchServed, "mesh.fetch.served"),
             (HookEvent::MeshAccessRequested, "mesh.access.requested"),
             (HookEvent::MeshAccessDecided, "mesh.access.decided"),
+            (HookEvent::MeshTaskReceived, "mesh.task.received"),
+            (HookEvent::MeshTaskAccepted, "mesh.task.accepted"),
+            (HookEvent::MeshTaskRefused, "mesh.task.refused"),
+            (HookEvent::MeshTaskStarted, "mesh.task.started"),
+            (HookEvent::MeshTaskFinished, "mesh.task.finished"),
+            (HookEvent::MeshTaskCancelled, "mesh.task.cancelled"),
             (HookEvent::MeshSteerHanded, "mesh.steer.handed"),
             (HookEvent::MeshSteerAnswered, "mesh.steer.answered"),
             (HookEvent::MeshSteerOverBound, "mesh.steer.over_bound"),
@@ -2289,7 +2313,7 @@ mod tests {
             .map(|event| event.as_str())
             .filter(|name| name.starts_with("mesh."))
             .collect();
-        assert_eq!(mesh_events.len(), 18);
+        assert_eq!(mesh_events.len(), 24);
         for event in mesh_events {
             assert!(
                 entry_is_valid_wildcard(&format!("{event}.*")),
@@ -2319,7 +2343,7 @@ mod tests {
             .copied()
             .filter(|event| event.as_str().starts_with("mesh."))
             .collect();
-        assert_eq!(mesh_events.len(), 18);
+        assert_eq!(mesh_events.len(), 24);
         let mut global = HooksMap::default();
         for event in &mesh_events {
             global.extend(hooks_map(event.as_str(), &[("watch", "cmd-mesh")]));
@@ -3773,6 +3797,40 @@ mod tests {
             assert_eq!(route(&ctx).as_deref(), Some(fallback));
             let _envoy = crate::function::user_interaction::EnvoyRunRoute::register("envoy-q3j");
             assert_eq!(route(&ctx).as_deref(), Some("parent"));
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn user_tool_hooks_in_a_worker_run_carry_the_worker_deny_route() {
+        let _sink = test_sink::install();
+        let mut ctx = ctx_with_global_hooks(hooks_map("tool.started", &[("route-w2d", "true")]));
+        let _worker = crate::function::user_interaction::WorkerRunGuard::set(true);
+        let _acp_on = testing::AtomicFlagGuard::set(&utils::ACP_SERVER, true);
+        let _headless_on = testing::AtomicFlagGuard::set(&utils::HEADLESS, true);
+
+        for depth in [0, 1] {
+            ctx.current_depth = depth;
+            test_sink::drain();
+            emit(
+                &ctx,
+                Event::ToolStarted {
+                    origin: Origin::from(&ctx),
+                    name: "user__input".to_string(),
+                    call_id: "route-call-w2d".to_string(),
+                    args: "{}".to_string(),
+                },
+            );
+            let routes: Vec<_> = test_sink::drain()
+                .into_iter()
+                .filter(|capture| capture.hook_name == "route-w2d")
+                .map(|capture| capture.envs.get(UserInteractionRoute::ENV).cloned())
+                .collect();
+            assert_eq!(
+                routes,
+                vec![Some("worker-deny".to_string())],
+                "depth {depth}"
+            );
         }
     }
 

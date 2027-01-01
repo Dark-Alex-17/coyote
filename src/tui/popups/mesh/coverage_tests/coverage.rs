@@ -39,7 +39,7 @@ enum Place {
     Dialog(Modal),
 }
 
-const VERBS: [Verb; 57] = [
+const VERBS: [Verb; 66] = [
     Verb::Setup,
     Verb::On,
     Verb::Off,
@@ -86,6 +86,15 @@ const VERBS: [Verb; 57] = [
     Verb::FilesRefuse,
     Verb::FilesRequest,
     Verb::FilesFetch,
+    Verb::WorkGrant,
+    Verb::WorkRevoke,
+    Verb::WorkGrants,
+    Verb::WorkProfiles,
+    Verb::WorkQueue,
+    Verb::WorkCancel,
+    Verb::TaskSend,
+    Verb::TaskCancel,
+    Verb::TaskList,
     Verb::ConfigShow,
     Verb::ConfigRotateIdentity,
     Verb::SteeringGrant,
@@ -153,6 +162,15 @@ fn exclusion(verb: Verb) -> Option<Excluded> {
         Verb::FilesRequest => Some(Excluded::NotOnScreen),
         Verb::FilesFetch => Some(Excluded::NotOnScreen),
         Verb::ConfigShow => Some(Excluded::EnterOn(Tab::Me)),
+        Verb::WorkGrant
+        | Verb::WorkRevoke
+        | Verb::WorkGrants
+        | Verb::WorkProfiles
+        | Verb::WorkQueue
+        | Verb::WorkCancel
+        | Verb::TaskSend
+        | Verb::TaskCancel
+        | Verb::TaskList => Some(Excluded::NotOnScreen),
         Verb::SteeringGrant
         | Verb::SteeringRevoke
         | Verb::SteeringExclude

@@ -131,6 +131,7 @@ impl LiveSlot {
             reply: None,
             kind: CorrelationKind::Ask,
             sent_by: SentBy::Human,
+            profile: None,
         };
         app.mesh.correlations().open(asked).unwrap();
         Self { app, node, relay }

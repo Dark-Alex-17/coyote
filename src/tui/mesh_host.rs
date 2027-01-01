@@ -14,6 +14,7 @@ use crate::mesh::MeshSlot;
 use crate::mesh::notify::{MeshVerbError, command_error_text};
 use crate::mesh::snapshot::TurnState;
 use crate::repl::mesh::{self, MESH_NEEDS_SESSION};
+use crate::worker::notices::WorkWatch;
 use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,6 +38,8 @@ pub(super) struct MeshHost {
     slot: Arc<MeshSlot>,
     notes: SessionQueue,
     session_note: AtomicBool,
+    /// Shows the worker's task notices when this config runs one in another process.
+    _work_watch: Option<WorkWatch>,
 }
 
 impl Deref for MeshHost {
@@ -48,17 +51,20 @@ impl Deref for MeshHost {
 }
 
 impl MeshHost {
-    /// The shared host's hooks, then its idle driver delivering into the session's queue,
-    /// then its envoy, attached last.
+    /// The shared host's hooks, then the worker's notices when the config enables a
+    /// worker, then its idle driver delivering into the session's queue, then its envoy,
+    /// attached last.
     pub(super) fn start(ctx: &RequestContext) -> Arc<Self> {
         let notes = SessionQueue::new(ctx);
-        let host =
-            crate::config::mesh_host::MeshHost::install(&ctx.app).start_workers(notes.clone());
+        let installed = crate::config::mesh_host::MeshHost::install(&ctx.app);
+        let work_watch = WorkWatch::for_session(&ctx.app.config.mesh, Arc::clone(&ctx.app.mesh));
+        let host = installed.start_workers(notes.clone());
         Arc::new(Self {
             host,
             slot: Arc::clone(&ctx.app.mesh),
             notes,
             session_note: AtomicBool::new(false),
+            _work_watch: work_watch,
         })
     }
 
@@ -194,5 +200,10 @@ impl MeshHost {
     #[cfg(test)]
     pub(super) fn digest_driver(&self) -> &parking_lot::Mutex<MeshDigestDriver> {
         &self.digest
+    }
+
+    #[cfg(test)]
+    pub(super) fn watches_work(&self) -> bool {
+        self._work_watch.is_some()
     }
 }

@@ -1,0 +1,16 @@
+{
+  "note": "The filmed session grants its own user work under two of the worker's three profiles, with limits and a label, while hidden, then lists the grant. No model call is made.",
+  "config": "save_session: false\n",
+  "mesh": {
+    "worker": {
+      "enabled": true,
+      "default_profile": "review",
+      "profiles": [
+        {"name": "review", "macro": ["Review the code in this folder and write your findings to review.md."], "outputs": ["review.md"]},
+        {"name": "summarize", "macro": ["Summarize the notes in this folder in summary.md."], "outputs": ["summary.md"]},
+        {"name": "release", "macro": ["Draft the release notes for the next version."]}
+      ]
+    }
+  },
+  "replies": []
+}

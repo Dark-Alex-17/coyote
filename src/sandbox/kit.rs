@@ -336,11 +336,7 @@ impl KitDir {
     }
 
     pub(crate) fn capabilities(&self) -> impl Iterator<Item = &Value> {
-        self.doc
-            .get("capabilities")
-            .and_then(Value::as_sequence)
-            .into_iter()
-            .flatten()
+        capabilities_of(&self.doc)
     }
 
     /// A credential with no `phase` is injected at runtime only.
@@ -406,6 +402,13 @@ fn describe_first_line(line: &str) -> String {
 
 pub(crate) fn cap_type(entry: &Value) -> Option<&str> {
     entry.get("type").and_then(Value::as_str)
+}
+
+pub(crate) fn capabilities_of(doc: &Value) -> impl Iterator<Item = &Value> {
+    doc.get("capabilities")
+        .and_then(Value::as_sequence)
+        .into_iter()
+        .flatten()
 }
 
 fn allow_list<'a>(config: Option<&'a Value>, phase: &str) -> Option<&'a Value> {

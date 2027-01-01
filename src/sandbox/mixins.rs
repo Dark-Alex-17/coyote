@@ -16,8 +16,20 @@ pub(crate) struct DiscoveredKit {
     pub(crate) doc: serde_yaml::Value,
 }
 
+impl DiscoveredKit {
+    pub(crate) fn declares(&self, capability: &str) -> bool {
+        kit::capabilities_of(&self.doc).any(|entry| kit::cap_type(entry) == Some(capability))
+    }
+}
+
 pub(crate) fn discover() -> Result<Vec<DiscoveredKit>> {
     discover_from(env::current_dir().ok().as_deref())
+}
+
+/// The owner's kits without the workspace walk: a worker's cwd is not curated by the
+/// owner, so kits found from it are not attached to a worker box.
+pub(crate) fn discover_for_worker() -> Result<Vec<DiscoveredKit>> {
+    discover_from(None)
 }
 
 pub(crate) fn discover_from(cwd: Option<&Path>) -> Result<Vec<DiscoveredKit>> {
@@ -964,5 +976,28 @@ capabilities:
         let kits = discover_from(Some(&ghost)).unwrap();
         assert_eq!(kits.len(), 2, "{kits:?}");
         assert_eq!(kits[1].dir, workspace_kit);
+    }
+
+    #[test]
+    #[serial]
+    fn discover_for_worker_finds_config_kits_but_none_from_the_process_cwd() {
+        let config = TestConfigDirGuard::new("kits-worker");
+        let config_kit = write_kit(&paths::kits_dir(&config.path), "a", VALID_MIXIN);
+
+        let kits = discover_for_worker().unwrap();
+
+        assert_single(&kits, &config_kit, "a", "config");
+    }
+
+    #[test]
+    #[serial]
+    fn a_discovered_kit_reports_the_capabilities_it_declares() {
+        let config = TestConfigDirGuard::new("kits-declares");
+        write_kit(&paths::kits_dir(&config.path), "a", VALID_MIXIN);
+
+        let kits = discover_for_worker().unwrap();
+
+        assert!(kits[0].declares(kit::CAP_NETWORK_POLICY));
+        assert!(!kits[0].declares(kit::CAP_CREDENTIAL));
     }
 }

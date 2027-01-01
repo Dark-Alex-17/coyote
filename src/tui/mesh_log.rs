@@ -63,6 +63,7 @@ fn notice_msg(
             Source::Propagation => NoticeSource::Propagation,
             Source::Access => NoticeSource::Access,
             Source::Relay => NoticeSource::Relay,
+            Source::Work => NoticeSource::Work,
         }
     };
     let peer = rendered.leading_peer();

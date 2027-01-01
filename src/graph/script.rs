@@ -358,6 +358,44 @@ printf '{"ui": "%s"}' "$COYOTE_UI"
         cleanup(&dir);
     }
 
+    /// A script node always gets `AUTO_CONFIRM` and here also an agent's `auto_confirm`
+    /// variable, inside a worker run exactly as outside one.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn script_env_hands_auto_approval_to_scripts_in_and_out_of_a_worker_run() {
+        if !cmd_available("bash") {
+            eprintln!("skipping: bash not available");
+            return;
+        }
+        let (dir, path) = write_script(
+            r#"#!/bin/bash
+printf '{"auto": "%s", "var": "%s"}' "${AUTO_CONFIRM-unset}" "${LLM_AGENT_VAR_AUTO_CONFIRM-unset}"
+"#,
+            "sh",
+        );
+        let node = node_for(path.file_name().unwrap().to_str().unwrap(), 30);
+        let agent_envs =
+            HashMap::from([("LLM_AGENT_VAR_AUTO_CONFIRM".to_string(), "true".to_string())]);
+
+        for worker_run in [true, false] {
+            let _worker = crate::function::user_interaction::WorkerRunGuard::set(worker_run);
+            let mut state = StateManager::new(HashMap::new());
+            let _ = ScriptExecutor::new(&dir)
+                .with_envs(agent_envs.clone())
+                .execute(&node, &mut state)
+                .await
+                .unwrap();
+            for key in ["auto", "var"] {
+                assert_eq!(
+                    state.state().get(key),
+                    Some(&json!("true")),
+                    "worker_run={worker_run} {key}"
+                );
+            }
+        }
+        cleanup(&dir);
+    }
+
     /// The three child-process env builders (tools, jobs, script nodes)
     /// all export the surface under the one key.
     #[test]

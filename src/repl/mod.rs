@@ -66,6 +66,7 @@ use crate::utils::{
     read_for_paste, resolve_home_dir, resync_cursor_queries, run_command, run_shell_captured,
     set_text, sniff_supported_image, strip_image_slots, temp_file,
 };
+use crate::worker::notices::WorkWatch;
 
 use crate::sandbox::SANDBOX_ENV_FLAG;
 use crate::{config, graph, mcp, resolve_oauth_client};
@@ -223,7 +224,7 @@ impl TurnBracket {
     }
 }
 
-static REPL_COMMANDS: LazyLock<[ReplCommand; 90]> = LazyLock::new(|| {
+static REPL_COMMANDS: LazyLock<[ReplCommand; 92]> = LazyLock::new(|| {
     [
         ReplCommand::new(".help", "Show this help guide", AssertState::pass()),
         ReplCommand::new(".info", "Show system info", AssertState::pass()),
@@ -346,6 +347,16 @@ static REPL_COMMANDS: LazyLock<[ReplCommand; 90]> = LazyLock::new(|| {
         ReplCommand::new(
             ".mesh files",
             "Share files, decide requests for them and fetch other sessions' files",
+            AssertState::pass(),
+        ),
+        ReplCommand::new(
+            ".mesh work",
+            "Let other users' sessions run tasks on this machine, and see and cancel what is queued",
+            AssertState::pass(),
+        ),
+        ReplCommand::new(
+            ".mesh task",
+            "Send tasks to other users' workers, follow them and cancel them",
             AssertState::pass(),
         ),
         ReplCommand::new(
@@ -659,6 +670,8 @@ pub struct Repl {
     /// The epoch gate the idle driver's steer watch polls through.
     steers: Arc<parking_lot::Mutex<steer::SteerWatch>>,
     mesh_host: MeshHost,
+    /// Shows the worker's task notices when this config runs one in another process.
+    _work_watch: Option<WorkWatch>,
     macro_names: MacroNames,
 }
 
@@ -702,6 +715,7 @@ impl Repl {
         );
         let steers = steer_watch.steers();
         // Last, so a failed editor set-up leaves no loop task behind.
+        let work_watch = WorkWatch::for_session(&app.mesh, Arc::clone(&ctx.read().app.mesh));
         let mesh_host = mesh_host.start_workers_with_steering(Arc::clone(&ctx), steer_watch);
 
         Ok(Self {
@@ -712,6 +726,7 @@ impl Repl {
             deferred_steers,
             steers,
             mesh_host,
+            _work_watch: work_watch,
             macro_names,
         })
     }
@@ -10415,8 +10430,8 @@ local_hello() {\n\
     }
 
     #[test]
-    fn repl_commands_has_90_entries() {
-        assert_eq!(REPL_COMMANDS.len(), 90);
+    fn repl_commands_has_92_entries() {
+        assert_eq!(REPL_COMMANDS.len(), 92);
     }
 
     #[test]
@@ -10443,7 +10458,7 @@ local_hello() {\n\
             .filter(|cmd| cmd.name == ".mesh" || cmd.name.starts_with(".mesh "))
             .map(|cmd| (cmd.name.to_string(), cmd.description))
             .collect();
-        assert_eq!(rows.len(), 18);
+        assert_eq!(rows.len(), 20);
         assert_eq!(rows, expected);
     }
 

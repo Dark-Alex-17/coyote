@@ -4,6 +4,8 @@ use crate::mesh::MeshSlot;
 
 pub(crate) const MESH_NEEDS_SESSION: &str = "Mesh needs a session: your address on the mesh comes from an id kept in the session file. Run `.session <name>` first.";
 pub(super) const ROTATE_NEEDS_OFF: &str = "Mesh is on. Run `.mesh off` first; your user ID is replaced only while no session on this config dir is on the mesh, then `.mesh on` goes online under the new one.";
+const MESH_OFF_IN_WORKER_RUN: &str =
+    "The mesh stays off inside a worker run, whatever the config says.";
 
 pub(super) async fn turn_on(ctx: &mut RequestContext, rest: Option<&str>) -> Result<()> {
     let args = parse_args(rest, &["--yes", "--fresh"], "", "on")?;
@@ -22,13 +24,14 @@ pub(super) async fn turn_on(ctx: &mut RequestContext, rest: Option<&str>) -> Res
 /// nothing in this run said otherwise (`.mesh off` rewrites the in-memory `mesh.enabled`,
 /// and `.mesh on` restores it), no node is running, and this is a top-level session of
 /// any mode rather than an envoy run, a child, or a macro. The join itself refuses
-/// without a session.
+/// without a session. A worker run never joins.
 pub(crate) fn autostart_wanted(ctx: &RequestContext) -> bool {
     ctx.owns_mesh_session()
         && !ctx.macro_flag
         && ctx.mesh_enabled_in_config
         && ctx.app.config.mesh.enabled
         && ctx.app.mesh.get().is_none()
+        && !crate::utils::worker_run_exec()
 }
 
 /// Joins the mesh for this session because config.yaml asked for it: `.mesh on --yes`
@@ -138,12 +141,15 @@ pub(crate) struct JoinedNode {
 }
 
 impl JoinPlan {
-    /// Everything a join needs from the context, without asking anyone: refuses while a
-    /// node runs, when the config would be invalid with the mesh on, and without a
-    /// session; then takes the session's name, a trial copy of the session, the running
-    /// agent and the slot's hooks. The working directory warning is kept for `start` to
-    /// report rather than printed.
+    /// Everything a join needs from the context, without asking anyone: refuses inside a
+    /// worker run, while a node runs, when the config would be invalid with the mesh on,
+    /// and without a session; then takes the session's name, a trial copy of the
+    /// session, the running agent and the slot's hooks. The working directory warning is
+    /// kept for `start` to report rather than printed.
     pub(crate) fn prepare(ctx: &RequestContext, fresh: bool) -> Result<Self> {
+        if crate::utils::worker_run_exec() {
+            bail!(MESH_OFF_IN_WORKER_RUN);
+        }
         if ctx.app.mesh.get().is_some() {
             bail!(MESH_ALREADY_ON);
         }

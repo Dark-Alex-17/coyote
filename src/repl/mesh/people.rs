@@ -38,7 +38,11 @@ async fn people_list_core(cx: &CoreCx<'_>) -> Result<CoreOutcome> {
         // Nobody heard, no peer on disk and no relay: the empty list says why it may be.
         return Ok(outcome_of(note));
     }
-    Ok(outcome_of(render_people(&rows, &namer, now, prefix)))
+    let mut text = render_people(&rows, &namer, now, prefix);
+    if let Some(line) = work_footer(&runtime.trust(), cx.app.config.mesh.worker.enabled) {
+        text = text.frame("\n").frame(line);
+    }
+    Ok(outcome_of(text))
 }
 
 fn outcome_of(text: impl Into<NoticeText>) -> CoreOutcome {
@@ -341,8 +345,13 @@ fn write_name(
 
 /// `.mesh people info <user>`: the user's name and where it comes from, their hash in full,
 /// and every session of theirs you know, each as `<user> / <session>` with its hash, trust
-/// and when it was last heard.
-fn render_user_detail(runtime: &MeshRuntime, identity: &str, now: SystemTime) -> NoticeText {
+/// and when it was last heard, then `work`, the `work:` line.
+fn render_user_detail(
+    runtime: &MeshRuntime,
+    identity: &str,
+    work: String,
+    now: SystemTime,
+) -> NoticeText {
     let namer = runtime.namer();
     let user = namer.user(Some(identity));
     let source = match namer.people().person(identity) {
@@ -389,6 +398,7 @@ fn render_user_detail(runtime: &MeshRuntime, identity: &str, now: SystemTime) ->
             runtime.pending_connect(destination).is_some(),
         ));
     }
+    lines.push(work.into());
     lines.push(
         "A name a user advertised is their own text; `.mesh people info <user>/<session>` shows one session in full."
             .into(),
@@ -460,9 +470,11 @@ pub(crate) async fn people_info_core(
     let runtime = live_runtime(cx.app)?;
     let destination = match subject {
         InfoSubject::User(identity) => {
+            let work = work_status_line(&runtime, cx.app.config.mesh.worker.enabled, identity);
             return Ok(outcome_of(render_user_detail(
                 &runtime,
                 identity,
+                work,
                 SystemTime::now(),
             )));
         }

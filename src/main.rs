@@ -30,6 +30,8 @@ mod testing;
 mod tui;
 mod turn;
 mod vault;
+mod worker;
+mod worker_run;
 
 #[macro_use]
 extern crate log;
@@ -121,24 +123,41 @@ fn main() -> Result<()> {
         // its log file.
         unsafe { env::set_var("NO_COLOR", "1") };
     }
+    load_env_file()?;
+    let raw_args: Vec<OsString> = env::args_os().skip(1).collect();
+    let worker_run = if first_arg_is(RUNS_DAEMON_FLAG) || first_arg_is(RUNS_EXEC_FLAG) {
+        None
+    } else {
+        // Ahead of the completer and the envoy source: a probe must leave the config and
+        // cache dirs untouched.
+        worker_run::split_worker_run_args(&raw_args).unwrap_or_else(|err| exit_usage_error(&err))
+    };
+    if worker_run
+        .as_ref()
+        .is_some_and(|run| run.invocation.stage() == worker_run::protocol::WorkerRunStage::Exec)
+    {
+        function::clear_inherited_auto_approval();
+    }
     std::thread::Builder::new()
         .name(MAIN_THREAD_NAME.into())
         .stack_size(MAIN_STACK_SIZE)
-        .spawn(|| {
+        .spawn(move || {
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .thread_stack_size(MAIN_STACK_SIZE)
                 .build()
                 .expect("failed to build the tokio runtime")
-                .block_on(async_main())
+                .block_on(async_main(raw_args, worker_run))
         })
         .expect("failed to spawn the main bootstrap thread")
         .join()
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
-async fn async_main() -> Result<()> {
-    load_env_file()?;
+async fn async_main(
+    raw_args: Vec<OsString>,
+    worker_run: Option<worker_run::WorkerRunArgs>,
+) -> Result<()> {
     if first_arg_is(RUNS_DAEMON_FLAG) {
         return runs::engine::daemon::run_daemon().await;
     }
@@ -146,10 +165,26 @@ async fn async_main() -> Result<()> {
         let code = runs::exec::run_exec().await?;
         process::exit(code);
     }
+    if let Some(worker_run) = worker_run {
+        if let Some(id) = worker_run.run_child_of {
+            runs::exec::mark_run_child(id);
+        }
+        mark_worker_run_stage(worker_run.invocation.stage());
+        if matches!(
+            worker_run.invocation,
+            worker_run::protocol::WorkerRunInvocation::Launch(_)
+        ) {
+            setup_logger(true)?;
+        }
+        let line = worker_run::run(&worker_run.invocation).await?;
+        if !line.is_empty() {
+            println!("{line}");
+        }
+        return Ok(());
+    }
     CompleteEnv::with_factory(Cli::command).complete();
     let _envoy_dir = register_envoy_source();
 
-    let raw_args: Vec<OsString> = env::args_os().skip(1).collect();
     if let Some(invocation) = sandbox::split_sandbox_args(&raw_args)? {
         setup_logger(true)?;
         let code = sandbox::launch(invocation)?;
@@ -176,6 +211,9 @@ async fn async_main() -> Result<()> {
     }
     if cli.runs_exec {
         bail!("{RUNS_EXEC_FLAG} must be the first argument");
+    }
+    if let Err(err) = reject_misplaced_worker_run(&cli) {
+        exit_usage_error(&err);
     }
     if let Some(id) = cli.runs_child_of {
         runs::exec::mark_run_child(id);
@@ -211,12 +249,12 @@ async fn async_main() -> Result<()> {
         return Ok(());
     }
 
-    let text = if cli.acp_server || cli.memory_migrate.is_some() || cli.add_client {
+    let text = if cli.acp_server || cli.worker || cli.memory_migrate.is_some() || cli.add_client {
         None
     } else {
         cli.text()?
     };
-    let working_mode = if !cli.acp_server && text.is_none() && cli.file.is_empty() {
+    let working_mode = if !cli.acp_server && !cli.worker && text.is_none() && cli.file.is_empty() {
         WorkingMode::Repl
     } else {
         WorkingMode::Cmd
@@ -240,6 +278,12 @@ async fn async_main() -> Result<()> {
         if cli.acp_server {
             ACP_SERVER.store(true, Ordering::SeqCst);
         }
+    }
+    // Headless without setting AUTO_CONFIRM: unless the operator opted in with
+    // AUTO_CONFIRM, a question the worker meets is refused rather than answered yes on
+    // the operator's behalf.
+    if cli.worker {
+        HEADLESS.store(true, Ordering::SeqCst);
     }
 
     if cli.json {
@@ -278,14 +322,14 @@ async fn async_main() -> Result<()> {
     let inspection_only =
         (readout_flag || vault_inspect || mcp_inspect) && cli.agent.is_none() && cli.role.is_none();
 
-    let log_path = setup_logger(cli.acp_server)?;
+    let log_path = setup_logger(cli.acp_server || cli.worker)?;
 
     if run_cli_flag(&cli, inspection_only, mcp_inspect, vault_inspect).await? {
         return Ok(());
     }
 
     let abort_signal = create_abort_signal();
-    let start_mcp_servers = cli.agent.is_none() && cli.role.is_none();
+    let start_mcp_servers = cli.agent.is_none() && cli.role.is_none() && !cli.worker;
     let mut cfg = Config::load_with_interpolation(info_flag, readout_flag).await?;
     // Before `from_config*`, which refuses `mesh.enabled` without function calling.
     if cli.no_mesh {
@@ -323,6 +367,16 @@ async fn async_main() -> Result<()> {
         .await?,
     );
     let mut ctx = RequestContext::bootstrap(app_state, working_mode, info_flag)?;
+    if cli.worker {
+        let code = match worker::run_worker(ctx).await {
+            Ok(()) => 0,
+            Err(err) => {
+                render_error(err);
+                1
+            }
+        };
+        config::envoy::exit_process(code);
+    }
     let app_config = Arc::clone(&ctx.app.config);
     if !inspection_only {
         ctx.bootstrap_tools(&app_config, start_mcp_servers, abort_signal.clone())
@@ -1151,6 +1205,33 @@ fn reject_unsplit_sandbox(cli: &Cli) -> Result<()> {
     Ok(())
 }
 
+fn reject_misplaced_worker_run(cli: &Cli) -> Result<()> {
+    if let Some(arg) = cli
+        .prompt_args()
+        .iter()
+        .find(|arg| worker_run::is_worker_flag(OsStr::new(arg)))
+    {
+        bail!("{arg} is a worker-run argument; --worker-run=<stage> must be the first argument");
+    }
+
+    Ok(())
+}
+
+fn mark_worker_run_stage(stage: worker_run::protocol::WorkerRunStage) {
+    WORKER_RUN_EXEC.store(
+        stage == worker_run::protocol::WorkerRunStage::Exec,
+        Ordering::SeqCst,
+    );
+}
+
+/// Exits 2, the status clap gives a usage error, for argv refused outside clap.
+fn exit_usage_error(err: &anyhow::Error) -> ! {
+    eprintln!("error: {err:#}");
+    let _ = io::stdout().flush();
+    let _ = io::stderr().flush();
+    config::envoy::exit_process(2);
+}
+
 /// sbx's credential command captures stdout as the bearer token, so nothing
 /// else may be written there.
 async fn print_mcp_oauth_token(server: &str) -> Result<()> {
@@ -1461,6 +1542,31 @@ mod tests {
         let cli = Cli::try_parse_from(["coyote", "hi"]).unwrap();
 
         reject_unsplit_sandbox(&cli).unwrap();
+    }
+
+    #[test]
+    fn a_worker_run_flag_after_the_first_argument_is_refused() {
+        for args in [
+            &["coyote", "hi", "--worker-run=probe"][..],
+            &["coyote", "-a", "r", "--worker-task", "t1"],
+            &["coyote", "--headless", "hi", "--worker-run=launch"],
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+
+            let err = reject_misplaced_worker_run(&cli).unwrap_err().to_string();
+
+            assert!(
+                err.contains("must be the first argument"),
+                "{args:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn worker_run_words_inside_a_prompt_are_not_refused() {
+        let cli = Cli::try_parse_from(["coyote", "mention --worker-run here"]).unwrap();
+
+        reject_misplaced_worker_run(&cli).unwrap();
     }
 
     /// `mesh.stopped` fires as a spawned hook task, so an exit path that
@@ -1816,5 +1922,19 @@ mod tests {
                 assert!(!err.contains("tok-dots..name"), "{err}");
             }
         });
+    }
+
+    #[test]
+    #[serial]
+    fn only_the_exec_stage_marks_the_process_as_a_worker_run() {
+        use crate::worker_run::protocol::WorkerRunStage;
+        let _marker = crate::testing::AtomicFlagGuard::set(&WORKER_RUN_EXEC, false);
+
+        mark_worker_run_stage(WorkerRunStage::Exec);
+        assert!(worker_run_exec());
+        for stage in [WorkerRunStage::Launch, WorkerRunStage::Probe] {
+            mark_worker_run_stage(stage);
+            assert!(!worker_run_exec(), "{}", stage.as_str());
+        }
     }
 }

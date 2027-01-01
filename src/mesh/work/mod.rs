@@ -1,0 +1,23 @@
+pub(crate) mod area;
+pub(crate) mod artifacts;
+pub(crate) mod budget;
+pub(crate) mod card;
+pub(crate) mod constants;
+pub(crate) mod fields;
+pub(crate) mod grant;
+pub(crate) mod input;
+pub(crate) mod isolation;
+pub(crate) mod profile;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "no caller until a command edits the worker profiles"
+    )
+)]
+pub(crate) mod profile_edit;
+pub(crate) mod queue;
+pub(crate) mod requester;
+pub(crate) mod sessions;
+pub(crate) mod store;
+pub(crate) mod task;

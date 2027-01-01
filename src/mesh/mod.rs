@@ -48,7 +48,7 @@ mod peer_facts;
 mod peers;
 pub(crate) mod pending;
 pub(crate) mod people;
-mod periodic;
+pub(crate) mod periodic;
 #[cfg(test)]
 mod pins;
 pub(crate) mod platform;
@@ -85,14 +85,18 @@ mod wire_extent;
 #[cfg(test)]
 mod wire_golden;
 pub(crate) mod wire_path;
+pub(crate) mod work;
 
-pub(crate) use announce::{HEARTBEAT_PERIOD_SECS, HEARTBEAT_SECS, PATH_REQUEST_TIMEOUT};
+pub(crate) use announce::{
+    HEARTBEAT_PERIOD_SECS, HEARTBEAT_SECS, PATH_REQUEST_TIMEOUT, is_control_or_invisible,
+};
 pub(crate) use format::{
     age_text, decode_hex, hex_lower, human_size, parse_rfc3339, quoted_names, rfc3339_utc,
     span_text, span_text_nearest,
 };
 pub(crate) use fsio::{
-    canonicalize, mesh_cache_dir, mesh_config_dir, refuse_symlink, write_atomically,
+    CappedReadError, canonicalize, mesh_cache_dir, mesh_config_dir, read_capped_nofollow,
+    refuse_symlink, write_atomically,
 };
 pub(crate) use instances::InstanceSession;
 pub(crate) use lan_count::ReadEffort;
@@ -139,7 +143,8 @@ pub(crate) use routes::with_progress;
 #[cfg(test)]
 pub(crate) use text::CUT_MARKER;
 pub(crate) use text::{
-    CappedText, canonical_hash, capped_peer_text, display_chars, display_text, session_tail,
+    CappedText, canonical_hash, capped_peer_text, display_chars, display_text, display_text_cut,
+    session_tail,
 };
 
 use rns_transport::hash::{AddressHash, Hash};

@@ -61,13 +61,16 @@ pub(crate) enum NoticeOrigin {
 
 /// One event for the driver. `text` is the human line; `model_note`, when present, is the
 /// same event for the model's transcript. The model note is boxed so a note handed back
-/// on overflow stays small.
+/// on overflow stays small. `progress` marks a worker's progress notice on a task of
+/// ours: unlike the other work lines it can repeat without bound, so the driver folds
+/// and rate-limits it like a message.
 #[derive(Debug)]
 pub(crate) struct IdleNotify {
     pub(crate) source: Source,
     pub(crate) text: NoticeText,
     pub(crate) origin: NoticeOrigin,
     pub(crate) model_note: Option<Box<SystemNotification>>,
+    pub(crate) progress: bool,
 }
 
 impl IdleNotify {
@@ -78,6 +81,7 @@ impl IdleNotify {
             text,
             origin: NoticeOrigin::Local,
             model_note: None,
+            progress: false,
         }
     }
 
@@ -88,6 +92,7 @@ impl IdleNotify {
             text,
             origin: NoticeOrigin::Peer(peer),
             model_note: None,
+            progress: false,
         }
     }
 }
@@ -810,6 +815,17 @@ mod tests {
         }
         assert!(!limiter.admit(Source::Message, now));
         assert!(limiter.admit(Source::Propagation, now));
+    }
+
+    #[test]
+    fn the_work_source_has_its_own_bucket_that_bursts_then_refuses() {
+        let mut limiter = RateLimiter::new();
+        let now = Instant::now();
+        for _ in 0..IDLE_NOTIFY_BURST {
+            assert!(limiter.admit(Source::Work, now));
+        }
+        assert!(!limiter.admit(Source::Work, now));
+        assert!(limiter.admit(Source::Message, now));
     }
 
     #[test]

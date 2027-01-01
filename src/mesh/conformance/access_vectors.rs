@@ -691,6 +691,7 @@ fn delivered(reply: &OutboundPeer) -> PeerMessage {
         destination: hex_lower(&[0x11; 16]),
         title: body.title,
         content: body.content,
+        content_lossy: body.content_lossy,
         fields: body.fields,
         timestamp: body.timestamp.unwrap_or(0.0),
         message_id: body.id,
@@ -1426,6 +1427,7 @@ fn the_requester_collects_the_decision_under_the_access_id() -> Result<(), Strin
             state: PendingState::Open,
             reply: None,
             kind: CorrelationKind::Ask,
+            profile: None,
             sent_by: SentBy::Human,
         })
         .map_err(|err| err.to_string())?;

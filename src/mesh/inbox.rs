@@ -335,7 +335,7 @@ fn with_hash_suffix(target: &Path, sha256: &[u8; 32]) -> PathBuf {
 
 /// The temp file is synced and hard-linked into place: a hard link fails with
 /// `AlreadyExists` rather than replacing a file already at `target`.
-fn write_staged(target: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_staged(target: &Path, bytes: &[u8]) -> io::Result<()> {
     let Some(parent) = target.parent() else {
         return Err(io::Error::other("the staging target has no parent"));
     };

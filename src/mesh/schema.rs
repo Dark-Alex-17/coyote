@@ -271,6 +271,18 @@ pub(crate) const ON_DISK_STRUCTS: &[(&str, &[&str])] = &[
             "EnvoySessionEntry",
         ],
     ),
+    ("work/grant.rs", &["WorkGrant", "BudgetOverrides"]),
+    (
+        "work/sessions.rs",
+        &["WorkSessionsFile", "WorkSessionRecord"],
+    ),
+    (
+        "work/task.rs",
+        &["TaskRecord", "TaskState", "TerminalOutcome", "TaskUsage"],
+    ),
+    ("work/queue.rs", &["QueueDoc"]),
+    ("work/input.rs", &["TaskInput"]),
+    ("work/artifacts.rs", &["ArtifactIndexFile", "ArtifactRow"]),
 ];
 
 #[cfg(test)]
@@ -293,6 +305,11 @@ mod tests {
         ("message/wire.rs", "PeerVia"),
         ("message/wire.rs", "Disposition"),
         ("envoy_sessions.rs", "EnvoyRole"),
+        // Card profile descriptors: the spec has unknown keys ignored.
+        ("work/fields.rs", "ProfileDescriptor"),
+        ("work/fields.rs", "ParamDescriptor"),
+        // A fieldless enum, serialized as a bare string.
+        ("work/fields.rs", "ParamType"),
         ("invites.rs", "InviteScope"),
         // The public node directory and its bundled copy take fields from other writers.
         ("public_nodes.rs", "Directory"),
@@ -512,6 +529,11 @@ mod tests {
             (
                 "ENVOY_SESSION_INDEX_VERSION",
                 crate::mesh::envoy_sessions::ENVOY_SESSION_INDEX_VERSION,
+                1,
+            ),
+            (
+                "WORK_STORE_VERSION",
+                crate::mesh::work::store::WORK_STORE_VERSION,
                 1,
             ),
             (

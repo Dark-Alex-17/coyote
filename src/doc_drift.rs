@@ -19,6 +19,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use clap::CommandFactory;
 
 use crate::cli::Cli;
+use crate::config::macro_secret_tests::VaultedConfigDir;
 use crate::config::memory::{
     DEFAULT_MEMORY_DRILL_CAP, DEFAULT_MEMORY_FACTS_CAP, DEFAULT_MEMORY_RUN_STATE_TTL_DAYS,
 };
@@ -27,6 +28,9 @@ use crate::config::mesh_config::{
     DEFAULT_ENVOY_MEMORY_MAX_SESSIONS, DEFAULT_ENVOY_MEMORY_MAX_TURNS,
     DEFAULT_ENVOY_MEMORY_TTL_HOURS, DEFAULT_STEERING_MAX_PER_HOUR, EnvoyMemoryConfig,
     LOCAL_EMPTY_INSTANCE, MAX_TIMEOUT_SECS, MeshBrief, MeshConfig, RNSD_PORT_ZERO, SteeringConfig,
+    WORKER_PARAM_NAME_MAX_CHARS, WORKER_PARAM_VALUE_MAX_CHARS, WORKER_PARAM_VALUES_MAX,
+    WORKER_PROFILE_NAME_MAX_CHARS, WORKER_PROFILE_PARAMS_MAX, WORKER_PROFILES_MAX,
+    WORKER_RESERVED_PARAM_NAMES, WorkerConfig,
 };
 use crate::config::mesh_digest::{MESH_DIGEST_MIN_INTERVAL, MESH_DIGEST_MIN_NEW_MESSAGES};
 use crate::config::mesh_envoy::{
@@ -74,11 +78,16 @@ use crate::mesh::request::{
     request_remedy, short,
 };
 use crate::mesh::steering::answer;
-use crate::mesh::test_support::Compatibility;
+use crate::mesh::test_support::{Compatibility, TempDir};
 use crate::mesh::trust::{
     PRESENCE_BLOCK_HINT, PRESENCE_HEARD_UNDER, PRESENCE_NOTHING_MARKED, PRESENCE_NOW_PRESENTED,
-    PRESENCE_REFUSED, PRESENCE_SERVED, PRESENCE_TRUST_HINT, TRUST_LABELS,
+    PRESENCE_REFUSED, PRESENCE_SERVED, PRESENCE_TRUST_HINT, TRUST_LABELS, parse_hash,
 };
+use crate::mesh::work::area::WorkArea;
+use crate::mesh::work::fields::FailureReason;
+use crate::mesh::work::grant::WORK_GRANT_WARNING;
+use crate::mesh::work::isolation::WorkSessionKey;
+use crate::mesh::work::profile::{Builtins, PROFILE_VERBS, ProfileSet};
 use crate::mesh::{
     CUT_MARKER, DECLINE_NOT_TOLD_LEAD, DECLINE_NOT_TOLD_TAIL, DialAdvice, DialFailure,
     EXPIRED_ACCESS_LEAD, EXPIRED_ACCESS_TAIL, EXPIRED_FROM, EXPIRED_QUESTION_LEAD,
@@ -154,6 +163,7 @@ use crate::utils::get_env_name;
 use crate::utils::untrusted_content::{
     begin_line, end_line, short_begin_line, short_end_line, wrap, wrap_own,
 };
+use crate::worker_run::protocol;
 
 const WIKI_DIR: &str = "COYOTE_WIKI_DIR";
 const RECIPE: &str = "`COYOTE_WIKI_DIR=../coyote.wiki cargo test doc_drift`";
@@ -171,6 +181,7 @@ const MESH_PAGE_ORDER: &[&str] = &[
     "Mesh-Commands",
     "Mesh-Trust-Model",
     "Mesh-File-Sharing",
+    "Mesh-Workers",
     "Mesh-Configuration",
     "Mesh-Relays-and-Mailboxes",
     "Mesh-Troubleshooting",
@@ -2051,6 +2062,7 @@ fn advertised_card() -> StatusCard {
         todo: None,
         about: None,
         caps: Vec::new(),
+        work: None,
         snapshot_age_secs: None,
         served_at_secs: 0,
     }
@@ -2290,15 +2302,21 @@ fn yaml_memory_default_hits(label: &str, text: &str, expected: &[(&str, String)]
     hits
 }
 
-/// The `envoy_memory:` block of a config yaml as key to (line, value as a code span,
-/// comment with the comment-only lines wrapped under it).
-fn envoy_memory_yaml(label: &str, text: &str) -> BTreeMap<String, (usize, String, String)> {
+/// The `<block>:` sub-block of a config yaml's `mesh:` as key to (line, value as a code
+/// span, comment with the comment-only lines wrapped under it). Commented-out lines in
+/// the block are skipped.
+fn mesh_sub_block_yaml(
+    label: &str,
+    text: &str,
+    block: &str,
+) -> BTreeMap<String, (usize, String, String)> {
     let lines: Vec<&str> = text.lines().collect();
     let indent = |line: &str| line.len() - line.trim_start().len();
+    let opener = format!("{block}:");
     let start = lines
         .iter()
-        .position(|line| line.trim_start().starts_with("envoy_memory:"))
-        .unwrap_or_else(|| panic!("{label} has no `envoy_memory:` block"));
+        .position(|line| line.trim_start().starts_with(&opener))
+        .unwrap_or_else(|| panic!("{label} has no `{opener}` block"));
     let head = indent(lines[start]);
     let mut entries: BTreeMap<String, (usize, String, String)> = BTreeMap::new();
     for at in (start + 1..lines.len()).take_while(|&at| indent(lines[at]) > head) {
@@ -2787,19 +2805,23 @@ fn list_request_lines() -> [String; 2] {
 
 /// Every disposition a reply can carry; the match stops the build when one is added and
 /// not listed here.
-fn dispositions() -> [Disposition; 4] {
+fn dispositions() -> [Disposition; 6] {
     let all = [
         Disposition::Answered,
         Disposition::Escalated,
         Disposition::Refused,
         Disposition::BudgetExhausted,
+        Disposition::Accepted,
+        Disposition::Failed,
     ];
     for disposition in all {
         match disposition {
             Disposition::Answered
             | Disposition::Escalated
             | Disposition::Refused
-            | Disposition::BudgetExhausted => {}
+            | Disposition::BudgetExhausted
+            | Disposition::Accepted
+            | Disposition::Failed => {}
         }
     }
     all
@@ -3176,7 +3198,7 @@ fn every_envoy_memory_key_carries_the_code_default_on_every_surface() {
     let mut hits = Vec::new();
 
     for label in ["config.example.yaml", "assets/config-template.yaml"] {
-        let entries = envoy_memory_yaml(label, &read(repo_root().join(label)));
+        let entries = mesh_sub_block_yaml(label, &read(repo_root().join(label)), "envoy_memory");
         let documented: BTreeMap<String, (usize, String)> = entries
             .iter()
             .map(|(key, (line, value, _))| (key.clone(), (*line, value.clone())))
@@ -3504,6 +3526,182 @@ fn the_runs_and_relays_pages_link_to_the_headless_sessions_section() {
     let label = "Runs.md";
     hits.extend(phrase_hits(label, &wiki_page(&wiki, label), &needles));
     report("links to Mesh#headless-sessions missing", &hits);
+}
+
+#[test]
+fn every_worker_key_carries_the_code_default_on_every_repo_surface() {
+    let serde_json::Value::Object(fields) =
+        serde_json::to_value(WorkerConfig::default()).expect("WorkerConfig serializes")
+    else {
+        panic!("WorkerConfig does not serialize to a map");
+    };
+    let expected: Vec<(String, String)> = fields
+        .iter()
+        .map(|(key, value)| (key.clone(), format!("`{value}`")))
+        .collect();
+    let mut hits = Vec::new();
+
+    for label in ["config.example.yaml", "assets/config-template.yaml"] {
+        let entries = mesh_sub_block_yaml(label, &read(repo_root().join(label)), "worker");
+        let documented: BTreeMap<String, (usize, String)> = entries
+            .iter()
+            .map(|(key, (line, value, _))| (key.clone(), (*line, value.clone())))
+            .collect();
+        default_hits(&mut hits, label, &documented, &expected);
+        for (key, value) in &fields {
+            let stated = format!("(default: {value}");
+            if let Some((line, _, comment)) = entries.get(key)
+                && !comment.contains(&stated)
+            {
+                hits.push(format!(
+                    "{label}:{line}: the `{key}` comment does not say {stated:?}"
+                ));
+            }
+        }
+    }
+    let readme = read(repo_root().join("README.md"));
+    default_hits(
+        &mut hits,
+        "README.md",
+        &keyed_defaults(&readme, "mesh.worker."),
+        &expected,
+    );
+    report("repo worker entries that differ from the code", &hits);
+
+    let Some(wiki) = wiki_dir() else { return };
+    let label = "Mesh-Configuration.md";
+    default_hits(
+        &mut hits,
+        label,
+        &keyed_defaults(&wiki_page(&wiki, label), "worker."),
+        &expected,
+    );
+    report("wiki worker rows that differ from the code", &hits);
+}
+
+/// The profile limits the README, the yaml twins and the worker wiki pages state are the
+/// `WORKER_*` limits the config check enforces.
+#[test]
+fn the_docs_state_the_worker_profile_limits_the_config_enforces() {
+    let profiles = WORKER_PROFILES_MAX;
+    let name = WORKER_PROFILE_NAME_MAX_CHARS;
+    let params = WORKER_PROFILE_PARAMS_MAX;
+    let param_name = WORKER_PARAM_NAME_MAX_CHARS;
+    let values = WORKER_PARAM_VALUES_MAX;
+    let value = WORKER_PARAM_VALUE_MAX_CHARS;
+    let [prompt, work_dir] = WORKER_RESERVED_PARAM_NAMES;
+    let yaml = [
+        format!("at most {profiles}, each name 1 to {name} characters"),
+        format!("at most {params}; names 1 to {param_name} characters, not {prompt} or {work_dir}"),
+        format!("1 to {values} entries, each 1 to {value} characters"),
+    ];
+    let readme = [
+        format!("at most {profiles}, each with a `name` of 1 to {name} characters"),
+        format!(
+            "(at most {params}, names of 1 to {param_name} characters other than `{prompt}` and `{work_dir}`"
+        ),
+        format!("`values` of 1 to {values} entries of 1 to {value} characters"),
+    ];
+    assert_phrase_fixture(&yaml);
+    assert_phrase_fixture(&readme);
+    let mut hits = phrase_hits("README.md", &read(repo_root().join("README.md")), &readme);
+    for label in ["config.example.yaml", "assets/config-template.yaml"] {
+        hits.extend(phrase_hits(label, &read(repo_root().join(label)), &yaml));
+    }
+    report("repo docs that misstate the worker profile limits", &hits);
+
+    let Some(wiki) = wiki_dir() else { return };
+    let name_row = format!("| `name` | string, 1 to {name} characters |");
+    let configuration = [
+        name_row.clone(),
+        format!("at most {profiles}, names used once"),
+        format!(
+            "at most {params}, names of 1 to {param_name} characters other than `{prompt}` and `{work_dir}`"
+        ),
+        format!("list of 1 to {values} strings, each 1 to {value} characters"),
+    ];
+    let label = "Mesh-Configuration.md";
+    let page = wiki_page(&wiki, label);
+    hits.extend(phrase_hits(label, &page, &configuration));
+    hits.extend(phrase_hits(label, &page, &yaml));
+    let label = "Mesh-Workers.md";
+    let workers = [
+        name_row,
+        format!("At most {profiles}, each name used once"),
+        format!("The values a requester may pass; at most {params}"),
+        format!("1 to {values} strings of 1 to {value} characters"),
+        format!("A param name is 1 to {param_name} characters"),
+        format!("`{prompt}` and `{work_dir}` cannot be param names"),
+    ];
+    hits.extend(phrase_hits(label, &wiki_page(&wiki, label), &workers));
+    report("wiki pages that misstate the worker profile limits", &hits);
+}
+
+/// The worker wiki pages quote the grant warning as the code prints it.
+#[test]
+fn the_worker_pages_quote_the_grant_warnings_the_code_prints() {
+    let needles = vec![WORK_GRANT_WARNING.to_string()];
+    assert_phrase_fixture(&needles);
+
+    let Some(wiki) = wiki_dir() else { return };
+    let mut hits = Vec::new();
+    for label in ["Mesh-Trust-Model.md", "Mesh-Workers.md", "Mesh-Commands.md"] {
+        hits.extend(phrase_hits(label, &wiki_page(&wiki, label), &needles));
+    }
+    report("wiki pages that misquote the grant warnings", &hits);
+}
+
+/// The first word of each row's first cell in the first `Flag` table under `heading`;
+/// `None` when the section or the table is missing.
+fn flag_column(page: &str, heading: &str) -> Option<Vec<String>> {
+    let section = section(page, heading)?;
+    let table = tables(&section)
+        .into_iter()
+        .find(|table| table.header.first().is_some_and(|cell| cell == "Flag"))?;
+    Some(
+        table
+            .rows
+            .iter()
+            .map(|(_, cells)| {
+                let cell = cells.first().and_then(|cell| unbacktick(cell));
+                let flag = cell.and_then(|cell| cell.split_whitespace().next());
+                flag.unwrap_or_default().to_string()
+            })
+            .collect(),
+    )
+}
+
+/// The `.mesh work grant` flag tables on the wiki list exactly the `flags` of the
+/// `work grant` row of `COMMANDS`, in its order.
+#[test]
+fn the_work_grant_flag_tables_list_the_flags_the_verb_reads() {
+    let fixture = "## Other\n\n### `x`\n\n| Flag | Meaning |\n| --- | --- |\n| `--a N` | a |\n| `--b \"text\"` | b |\n\n### `y`\n";
+    assert_eq!(
+        flag_column(fixture, "### `x`"),
+        Some(vec!["--a".to_string(), "--b".to_string()])
+    );
+    assert_eq!(flag_column(fixture, "### `y`"), None);
+
+    let grant = COMMANDS
+        .iter()
+        .find(|row| (row.group, row.verb) == ("work", "grant"))
+        .expect("COMMANDS has a `work grant` row");
+    let Some(wiki) = wiki_dir() else { return };
+    let mut hits = Vec::new();
+    for (label, heading) in [
+        ("Mesh-Commands.md", "### `.mesh work grant`"),
+        ("Mesh-Trust-Model.md", "### Scope and limits"),
+    ] {
+        match flag_column(&wiki_page(&wiki, label), heading) {
+            Some(flags) if flags == grant.flags => {}
+            Some(flags) => hits.push(format!(
+                "{label}: the flag table under `{heading}` lists {flags:?}, COMMANDS has {:?}",
+                grant.flags
+            )),
+            None => hits.push(format!("{label}: no `Flag` table under `{heading}`")),
+        }
+    }
+    report("wiki grant flag tables that differ from COMMANDS", &hits);
 }
 
 #[test]
@@ -5557,7 +5755,7 @@ fn the_mesh_page_sets_the_card_beside_the_brief_and_explains_the_digest() {
         "served to trusted peers".to_string(),
         "**Brief**".to_string(),
         "it is never the transcript and it is never sent as such".to_string(),
-        "a peer only ever reads what the envoy writes from it".to_string(),
+        "another session only ever reads what the envoy writes from it".to_string(),
         "every message so far is folded into it (never the transcript itself)".to_string(),
         format!("at least {MESH_DIGEST_MIN_NEW_MESSAGES} new messages"),
         format!(
@@ -7775,7 +7973,14 @@ fn the_messages_the_pages_quote_keep_their_wording() {
     );
     assert_eq!(
         dispositions().map(Disposition::wire_name),
-        ["answered", "escalated", "refused", "budget_exhausted"]
+        [
+            "answered",
+            "escalated",
+            "refused",
+            "budget_exhausted",
+            "accepted",
+            "failed"
+        ]
     );
     assert_eq!(
         [
@@ -14566,4 +14771,189 @@ mod mesh_docs {
             );
         }
     }
+}
+
+/// The verbs the bullets under a `Macro commands` heading name: the first word after the
+/// leading `.` of each bullet's first code span, up to the next heading. `None` when the
+/// page has no such heading.
+fn macro_command_verbs(page: &str) -> Option<BTreeSet<String>> {
+    let lines: Vec<(usize, &str, bool)> = markdown_lines(page)
+        .into_iter()
+        .filter(|(_, _, fenced)| !fenced)
+        .collect();
+    let start = lines.iter().position(|(_, line, _)| {
+        heading_level(line).is_some_and(|level| {
+            (2..=4).contains(&level) && line[level..].trim() == "Macro commands"
+        })
+    })?;
+    let mut verbs = BTreeSet::new();
+    for (_, line, _) in &lines[start + 1..] {
+        if heading_level(line).is_some() {
+            break;
+        }
+        let Some(item) = line.trim_start().strip_prefix("- ") else {
+            continue;
+        };
+        let verb = code_spans(item)
+            .first()
+            .and_then(|(_, code)| code.strip_prefix('.'))
+            .and_then(|rest| rest.split_whitespace().next());
+        if let Some(verb) = verb {
+            verbs.insert(verb.to_string());
+        }
+    }
+    Some(verbs)
+}
+
+#[test]
+fn the_workers_page_lists_the_profile_verb_allowlist() {
+    let fixture = "# Mesh workers\n\n### Macro commands\n\n- `.agent <name> [key=value...]` -- picks the agent\n- `.skill load <name>`\n```\n- `.mesh` in a fence\n```\n- `.model <name>`\n- `.role <name>`\n\n## Next\n\n- `.session` is not listed\n";
+    let verbs =
+        |names: &[&str]| -> BTreeSet<String> { names.iter().map(ToString::to_string).collect() };
+    assert_eq!(
+        macro_command_verbs(fixture),
+        Some(verbs(&["agent", "model", "role", "skill"]))
+    );
+    assert_eq!(macro_command_verbs("## Other\n\n- `.agent <name>`\n"), None);
+
+    let Some(wiki) = wiki_dir() else { return };
+    let label = "Mesh-Workers.md";
+    if !wiki.join(label).is_file() {
+        eprintln!("skipping: {} has no {label} yet", wiki.display());
+        return;
+    }
+    let expected = verbs(&PROFILE_VERBS);
+    let hits = match macro_command_verbs(&wiki_page(&wiki, label)) {
+        None => vec![format!("{label}: no `Macro commands` heading")],
+        Some(found) if found != expected => vec![format!(
+            "{label}: Macro commands lists {found:?}, PROFILE_VERBS is {expected:?}"
+        )],
+        Some(_) => Vec::new(),
+    };
+    report("profile verb lists that differ from PROFILE_VERBS", &hits);
+}
+
+const FAILURE_REASON_LEAD: &str = "A `failed` reply names one reason:";
+
+/// The `Reason` column, in page order, of the first table after `FAILURE_REASON_LEAD`.
+/// `None` when the page has no such lead or the table after it has no `Reason` column.
+fn failure_reason_column(label: &str, page: &str) -> Option<Vec<String>> {
+    let at = page.find(FAILURE_REASON_LEAD)?;
+    let table = markdown_tables(label, &page[at + FAILURE_REASON_LEAD.len()..])
+        .into_iter()
+        .next()?;
+    let (header, rows) = table.split_first()?;
+    let column = header.iter().position(|cell| cell == "Reason")?;
+    Some(rows.iter().map(|row| row[column].clone()).collect())
+}
+
+#[test]
+fn the_workers_page_lists_every_failure_reason() {
+    let fixture = "| Reason | Meaning |\n|---|---|\n| `x` | before the lead |\n\nA `failed` reply names one reason:\n\n| Reason | Meaning |\n|--------|---------|\n| `run_timeout` | Too slow |\n| `error` | Anything else |\n\n| Reason | Meaning |\n|---|---|\n| `later` | a later table |\n";
+    assert_eq!(
+        failure_reason_column("fixture", fixture),
+        Some(vec!["run_timeout".to_string(), "error".to_string()])
+    );
+    assert_eq!(
+        failure_reason_column("fixture", "| Reason |\n|---|\n| `error` |\n"),
+        None
+    );
+    assert_eq!(
+        failure_reason_column(
+            "fixture",
+            "A `failed` reply names one reason:\n\n| Why | Meaning |\n|---|---|\n| `error` | x |\n"
+        ),
+        None
+    );
+
+    let Some(wiki) = wiki_dir() else { return };
+    let label = "Mesh-Workers.md";
+    let expected: Vec<String> = FailureReason::ALL
+        .map(|reason| reason.as_str().to_string())
+        .to_vec();
+    let hits = match failure_reason_column(label, &wiki_page(&wiki, label)) {
+        None => vec![format!(
+            "{label}: no table with a `Reason` column after {FAILURE_REASON_LEAD:?}"
+        )],
+        Some(found) if found != expected => vec![format!(
+            "{label}: the failure reasons are {found:?}, FailureReason::ALL is {expected:?}"
+        )],
+        Some(_) => Vec::new(),
+    };
+    report(
+        "failure reason lists that differ from FailureReason::ALL",
+        &hits,
+    );
+}
+
+/// The first `yaml` fence of the `## Quick start` section, dedented by the fence's own
+/// indent; `None` when the section or the fence is missing.
+fn quick_start_yaml(page: &str) -> Option<String> {
+    let (_, section) = page.split_once("\n## Quick start\n")?;
+    let section = section.split("\n## ").next()?;
+    let mut lines = section.lines().skip_while(|line| line.trim() != "```yaml");
+    let indent = lines.next()?.find('`')?;
+    let mut yaml = String::new();
+    for line in lines {
+        if line.trim() == "```" {
+            return Some(yaml);
+        }
+        yaml.push_str(line.get(indent..).unwrap_or_default());
+        yaml.push('\n');
+    }
+    None
+}
+
+/// The Mesh-Workers Quick start profile, as written, loads through the config loader with
+/// a vault present and renders a task's prompt as its one step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[serial_test::serial]
+async fn the_workers_quick_start_profile_loads_and_renders_a_task() {
+    let fixture = "# Mesh workers\n\n## Quick start\n\n1. Write a profile:\n\n   ```yaml\n   mesh:\n     worker: {}\n   ```\n\n## Next\n\n```yaml\nlater: 1\n```\n";
+    assert_eq!(
+        quick_start_yaml(fixture).as_deref(),
+        Some("mesh:\n  worker: {}\n")
+    );
+    assert_eq!(quick_start_yaml("## Other\n\n```yaml\nx: 1\n```\n"), None);
+
+    let Some(wiki) = wiki_dir() else { return };
+    let label = "Mesh-Workers.md";
+    let yaml = quick_start_yaml(&wiki_page(&wiki, label))
+        .unwrap_or_else(|| panic!("{label}: no yaml fence under `## Quick start`"));
+    let dir = VaultedConfigDir::new("doc-drift-quick-start");
+    let config = dir
+        .load(&yaml)
+        .await
+        .unwrap_or_else(|err| panic!("{label}: the Quick start config does not load: {err:#}"));
+    let profiles = ProfileSet::compile(&config.mesh.worker)
+        .unwrap_or_else(|errors| panic!("{label}: the Quick start profile is refused: {errors:?}"));
+    let profile = profiles
+        .default_profile()
+        .unwrap_or_else(|| panic!("{label}: the Quick start config names no default profile"));
+
+    let tmp = TempDir::new("doc-drift-quick-start-area");
+    let identity = parse_hash("0123456789abcdef0123456789abcdef").unwrap();
+    let destination = parse_hash("00112233445566778899aabbccddeeff").unwrap();
+    let session = WorkSessionKey::new(&identity, &destination, "thread");
+    let area = WorkArea::new(&tmp.path.join("work"), &identity, &session);
+    std::fs::create_dir_all(area.session_dir()).unwrap();
+    let params = profile.validate(&serde_json::Map::new()).unwrap();
+    let plan = profile
+        .render(
+            &params,
+            &Builtins {
+                prompt: "Say hello",
+                work_dir: "/work/session",
+                area: &area,
+                session: "session-one".to_string(),
+                expires_at_secs: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        plan.steps,
+        [protocol::Step::Prompt {
+            text: "Say hello".to_string()
+        }]
+    );
 }

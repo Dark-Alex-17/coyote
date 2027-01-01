@@ -35,13 +35,14 @@ use crate::mesh::knock::{
     intro_from_request_body, knock_message,
 };
 use crate::mesh::knocks::{KNOCK_INTRO_MAX_CHARS, KNOCK_RECORD_VERSION, KnockRecord};
-use crate::mesh::limits::{PEER_RETRY_AFTER_CAPACITY, PeerRefusal, RefusalReason};
+use crate::mesh::limits::{PEER_RETRY_AFTER_CAPACITY, PeerRefusal, RefusalReason, RefusalWindow};
 use crate::mesh::message::{
-    Disposition, LxmfPeer, MAX_PARTS, MAX_PARTS_BYTES, OutboundPeer, PEER_CONTENT_MAX_CHARS,
-    PEER_FIELDS_MAX_BYTES, PEER_FIELDS_MAX_DEPTH, PEER_ID_MAX_CHARS, PEER_MESSAGE_TYPE,
-    PEER_TITLE_MAX_CHARS, PEER_WIRE_VERSION, Part, PartLimits, PeerBody, PeerKind, PeerLxmf,
-    PeerMessage, PeerVia, RawPart, RawPeerMessage, ReceivedBody, SendError, WireSizes, admit_parts,
-    decode_peer_lxmf, decode_received_peer_lxmf, encode_parts, from_received_body,
+    DecodeOptions, Disposition, LxmfPeer, MAX_PARTS, MAX_PARTS_BYTES, OutboundPeer,
+    PEER_CONTENT_MAX_CHARS, PEER_FIELDS_MAX_BYTES, PEER_FIELDS_MAX_DEPTH, PEER_ID_MAX_CHARS,
+    PEER_MESSAGE_TYPE, PEER_TITLE_MAX_CHARS, PEER_WIRE_VERSION, Part, PartLimits, PeerBody,
+    PeerKind, PeerLxmf, PeerMessage, PeerVia, RawPart, RawPeerMessage, ReceivedBody, SendError,
+    WireSizes, admit_parts, decode_peer_lxmf, decode_received_peer_lxmf,
+    decode_received_peer_lxmf_with, encode_parts, from_received_body, from_received_body_with,
     from_request_body, is_received_reply, is_wire_id, kept_fields, packed_len, peer_lxmf_message,
     received_reply, to_request_body,
 };
@@ -81,6 +82,9 @@ use crate::mesh::trust::{
     Decision, LiveMesh, Rule, TRUST_FILE_VERSION, TrustOptions, TrustStore, Verdict,
 };
 use crate::mesh::wire_path::{RULES, WIRE_PATH_MAX_BYTES};
+use crate::mesh::work::card::WorkOffer;
+use crate::mesh::work::constants::WORK_CARD_MAX_BYTES;
+use crate::mesh::work::fields::{ParamDescriptor, ParamType, ProfileDescriptor};
 use crate::mesh::{
     MeshSlot, canonical_hash, destination_address, display_text, hex_lower, refusal_reply,
     session_destination_name,
@@ -805,6 +809,7 @@ fn minimal_card() -> StatusCard {
         todo: None,
         about: None,
         caps: Vec::new(),
+        work: None,
         snapshot_age_secs: None,
         served_at_secs: SERVED_AT,
     }
@@ -831,6 +836,7 @@ fn maximal_card() -> StatusCard {
         }),
         about: Some(text(ABOUT_MAX_CHARS)),
         caps: vec!["fetch".to_string()],
+        work: None,
         snapshot_age_secs: Some(5),
         served_at_secs: SERVED_AT,
     }
@@ -845,6 +851,69 @@ fn repo(name: &str, branch: Option<&str>) -> CardRepo {
 
 fn accepted(card: StatusCard) -> CardAction {
     CardAction::Accepted(Box::new(card))
+}
+
+/// The `work` sub-map of the spec's worked example.
+fn appendix_d_work() -> Value {
+    map(vec![(
+        "profiles",
+        Value::Array(vec![map(vec![
+            ("name", Value::from("coding")),
+            ("default", Value::from(true)),
+            (
+                "params",
+                Value::Array(vec![
+                    map(vec![
+                        ("name", Value::from("repo")),
+                        ("type", Value::from("str")),
+                        ("required", Value::from(true)),
+                        ("max_chars", Value::from(200)),
+                        ("pattern", Value::from(true)),
+                    ]),
+                    map(vec![
+                        ("name", Value::from("ref")),
+                        ("type", Value::from("str")),
+                        ("max_chars", Value::from(64)),
+                    ]),
+                ]),
+            ),
+        ])]),
+    )])
+}
+
+fn appendix_d_offer() -> WorkOffer {
+    let repo = ParamDescriptor {
+        name: "repo".to_string(),
+        kind: ParamType::Str,
+        required: true,
+        max_chars: Some(200),
+        values: None,
+        pattern: true,
+    };
+    let reference = ParamDescriptor {
+        name: "ref".to_string(),
+        required: false,
+        max_chars: Some(64),
+        pattern: false,
+        ..repo.clone()
+    };
+    WorkOffer {
+        profiles: vec![ProfileDescriptor {
+            name: "coding".to_string(),
+            default: true,
+            params: Some(vec![repo, reference]),
+        }],
+    }
+}
+
+/// The worked example's `work` padded with an unknown key to exactly `bytes` packed.
+fn appendix_d_work_of(bytes: usize) -> Value {
+    let padded = |chars: usize| with(appendix_d_work(), "pad", Value::from(text(chars)));
+    let probe = 1_000;
+    let chars = probe + bytes - packed_len(&padded(probe));
+    let work = padded(chars);
+    assert_eq!(packed_len(&work), bytes);
+    work
 }
 
 fn body_value() -> Value {
@@ -864,6 +933,7 @@ fn body() -> PeerBody {
         in_reply_to: None,
         title: None,
         content: "hi".to_string(),
+        content_lossy: false,
         fields: None,
         timestamp: Some(1.5),
         thread: None,
@@ -982,6 +1052,7 @@ fn peer_text(
         in_reply_to: in_reply_to.map(str::to_string),
         title: title.map(str::to_string),
         content: content.to_string(),
+        content_lossy: false,
         fields,
         thread: None,
         disposition: (kind == PeerKind::Reply).then_some(Disposition::Answered),
@@ -989,6 +1060,13 @@ fn peer_text(
         parts: Vec::new(),
         dropped_parts: 0,
     }))
+}
+
+fn content_lossy(mut expect: PeerLxmf) -> PeerLxmf {
+    if let PeerLxmf::Peer(peer) = &mut expect {
+        peer.content_lossy = true;
+    }
+    expect
 }
 
 fn verdict(decision: Decision, rule: Rule) -> Verdict {
@@ -3943,6 +4021,9 @@ fn code_vectors() -> Vec<Vector> {
                         "token_ceiling",
                         "cost_ceiling",
                         "loop_guard",
+                        "work_queue_full",
+                        "no_profile",
+                        "invalid_params",
                     ],
                 )?;
                 same("KNOCK_TYPE", KNOCK_TYPE, "scope.knock/1")?;
@@ -4172,6 +4253,7 @@ fn code_vectors() -> Vec<Vector> {
                         state: PendingState::Open,
                         reply: None,
                         kind: CorrelationKind::Ask,
+                        profile: None,
                         sent_by: SentBy::Human,
                     },
                 )?;
@@ -5465,6 +5547,102 @@ fn status_vectors() -> Vec<Vector> {
             "card-unknown-key-resembling-state-is-ignored",
             Kind::Valid,
             with(card_value(), "state2", Value::from("working")),
+            accepted(minimal_card()),
+        ),
+        card(
+            "card-with-the-appendix-d-work-reads-its-profiles",
+            Kind::Valid,
+            set(card_value(), "work", appendix_d_work()),
+            accepted(StatusCard {
+                work: Some(appendix_d_offer()),
+                ..minimal_card()
+            }),
+        ),
+        card(
+            "card-string-work-is-treated-as-absent",
+            Kind::Invalid,
+            set(card_value(), "work", Value::from("coding")),
+            accepted(minimal_card()),
+        ),
+        card(
+            "card-array-work-is-treated-as-absent",
+            Kind::Invalid,
+            set(card_value(), "work", Value::Array(vec![appendix_d_work()])),
+            accepted(minimal_card()),
+        ),
+        card(
+            "card-nil-work-is-treated-as-absent",
+            Kind::Valid,
+            set(card_value(), "work", Value::Nil),
+            accepted(minimal_card()),
+        ),
+        card(
+            "card-work-at-4096-packed-bytes-is-kept",
+            Kind::Boundary,
+            set(
+                card_value(),
+                "work",
+                appendix_d_work_of(WORK_CARD_MAX_BYTES),
+            ),
+            accepted(StatusCard {
+                work: Some(appendix_d_offer()),
+                ..minimal_card()
+            }),
+        ),
+        card(
+            "card-work-of-4097-packed-bytes-is-treated-as-absent",
+            Kind::Boundary,
+            set(
+                card_value(),
+                "work",
+                appendix_d_work_of(WORK_CARD_MAX_BYTES + 1),
+            ),
+            accepted(minimal_card()),
+        ),
+        card(
+            "card-work-whose-profiles-is-not-an-array-is-treated-as-absent",
+            Kind::Invalid,
+            card_sub("work", vec![("profiles", Value::from("coding"))]),
+            accepted(minimal_card()),
+        ),
+        card(
+            "card-work-with-no-valid-profile-is-treated-as-absent",
+            Kind::Invalid,
+            card_sub(
+                "work",
+                vec![(
+                    "profiles",
+                    Value::Array(vec![
+                        Value::from(1),
+                        Value::from("coding"),
+                        map(vec![("default", Value::from(true))]),
+                        map(vec![("name", Value::from(" "))]),
+                    ]),
+                )],
+            ),
+            accepted(minimal_card()),
+        ),
+        card(
+            "card-with-a-valid-then-malformed-work-keeps-the-first",
+            Kind::Valid,
+            with(
+                set(card_value(), "work", appendix_d_work()),
+                "work",
+                Value::from("coding"),
+            ),
+            accepted(StatusCard {
+                work: Some(appendix_d_offer()),
+                ..minimal_card()
+            }),
+        ),
+        card(
+            "card-with-a-malformed-then-valid-work-reads-as-absent",
+            Kind::Invalid,
+            with(
+                set(card_value(), "work", Value::from("coding")),
+                "work",
+                appendix_d_work(),
+            ),
             accepted(minimal_card()),
         ),
         row(
@@ -7634,6 +7812,7 @@ fn message_vectors() -> Vec<Vector> {
                     PeerRefusal {
                         reason,
                         retry_after,
+                        window: RefusalWindow::Hour,
                     }
                     .fields()
                 };
@@ -8268,14 +8447,14 @@ fn message_vectors() -> Vec<Vector> {
                 Some(&[0xff, b't']),
                 Some(&[0xfe, b'h', b'i']),
             ),
-            peer_text(
+            content_lossy(peer_text(
                 PeerKind::Message,
                 "m-1",
                 None,
                 Some("\u{FFFD}t"),
                 "\u{FFFD}hi",
                 None,
-            ),
+            )),
         ),
         lxmf_peer(
             "lxmf-peer-without-title-or-content-is-empty-text",
@@ -8291,14 +8470,14 @@ fn message_vectors() -> Vec<Vector> {
                 Some(b"ping"),
                 Some(&[b'h', b'i', 0xff]),
             ),
-            peer_text(
+            content_lossy(peer_text(
                 PeerKind::Message,
                 "m-1",
                 None,
                 Some("ping"),
                 "hi\u{FFFD}",
                 None,
-            ),
+            )),
         ),
         row(
             "admitted-peer-title-and-content-are-truncated-and-cleaned",
@@ -10623,6 +10802,99 @@ fn refused_reply_body() -> PeerBody {
     }
 }
 
+/// A `task` decodes on both routes only under `accept_tasks`, with its `in_reply_to`
+/// dropped; without it the body is refused as an unknown kind, as in v1.
+fn task_round_trips() -> Result<(), String> {
+    let accepting = DecodeOptions { accept_tasks: true };
+    let value = set(
+        set(body_value(), "kind", Value::from("task")),
+        "in_reply_to",
+        Value::from("q-1"),
+    );
+    let bytes = packed(&value);
+    let (decoded, _) = from_received_body_with(&ReceivedBody::received(&value, &bytes), accepting)?;
+    same(
+        "task where accepted",
+        decoded,
+        PeerBody {
+            kind: PeerKind::Task,
+            ..body()
+        },
+    )?;
+    same(
+        "task elsewhere",
+        from_request_body(&value).map(|_| ()),
+        Err("kind is missing or unknown"),
+    )?;
+    let out = outbound(PeerKind::Task, "build it");
+    let emitted = to_request_body(&out, 1.5);
+    same(
+        "emitted kind",
+        emitted.as_map().and_then(|entries| entries[1].1.as_str()),
+        Some("task"),
+    )?;
+    let (read_back, _) = from_received_body_with(&ReceivedBody::from_value(&emitted), accepting)?;
+    same(
+        "emitted task read back",
+        (read_back.kind, read_back.id, read_back.content),
+        (PeerKind::Task, out.id, out.content),
+    )?;
+    let stored = peer_inbound(peer_fields(set(
+        set(peer_data(), "kind", Value::from("task")),
+        "in_reply_to",
+        Value::from("q-1"),
+    )));
+    same(
+        "stored task where accepted",
+        decode_received_peer_lxmf_with(&stored, accepting).0,
+        peer(PeerKind::Task, "m-1", None),
+    )?;
+    same(
+        "stored task elsewhere",
+        decode_peer_lxmf(&stored),
+        peer_malformed("kind is missing or unknown"),
+    )
+}
+
+/// A reply's worker-lifecycle disposition reads back as itself on both routes, and
+/// carries no `retry_after`.
+fn disposition_round_trips(name: &str, disposition: Disposition) -> Result<(), String> {
+    same("wire name", disposition.wire_name(), name)?;
+    same(
+        "decoded",
+        from_request_body(&set(
+            set(reply_value(), "disposition", Value::from(name)),
+            "retry_after",
+            Value::from(60u32),
+        )),
+        Ok(PeerBody {
+            disposition: Some(disposition),
+            ..reply_body()
+        }),
+    )?;
+    let mut out = OutboundPeer::new(PeerKind::Reply, "done", None, Some("q-1"), None)
+        .map_err(|err| err.to_string())?;
+    out.disposition = Some(disposition);
+    same(
+        "emitted and read back",
+        from_request_body(&to_request_body(&out, 1.5)).map(|body| body.disposition),
+        Ok(Some(disposition)),
+    )?;
+    let stored = peer_inbound(peer_fields(set(
+        set(
+            set(peer_data(), "kind", Value::from("reply")),
+            "in_reply_to",
+            Value::from("q-1"),
+        ),
+        "disposition",
+        Value::from(name),
+    )));
+    let PeerLxmf::Peer(peer) = decode_peer_lxmf(&stored) else {
+        return Err(format!("stored {name} reply is not a peer message"));
+    };
+    same("stored", peer.disposition, Some(disposition))
+}
+
 /// What `peer(PeerKind::Message, "m-1", None)` wraps, for struct-update rows.
 fn lxmf_body() -> LxmfPeer {
     LxmfPeer {
@@ -10632,6 +10904,7 @@ fn lxmf_body() -> LxmfPeer {
         in_reply_to: None,
         title: Some("ping".to_string()),
         content: "hi".to_string(),
+        content_lossy: false,
         fields: None,
         thread: None,
         disposition: None,
@@ -10736,6 +11009,7 @@ fn question(id: &str, thread: &str) -> PendingRecord {
         state: PendingState::Open,
         reply: None,
         kind: CorrelationKind::Ask,
+        profile: None,
         sent_by: SentBy::Human,
     }
 }
@@ -10909,6 +11183,21 @@ fn disp_vectors() -> Vec<Vector> {
                 disposition: Some(Disposition::BudgetExhausted),
                 ..reply_body()
             }),
+        ),
+        row(
+            "kind-task-round-trips-where-tasks-are-accepted-and-is-unknown-elsewhere",
+            Kind::Valid,
+            Case::Custom(task_round_trips),
+        ),
+        row(
+            "disposition-accepted-round-trips",
+            Kind::Valid,
+            Case::Custom(|| disposition_round_trips("accepted", Disposition::Accepted)),
+        ),
+        row(
+            "disposition-failed-round-trips",
+            Kind::Valid,
+            Case::Custom(|| disposition_round_trips("failed", Disposition::Failed)),
         ),
         message(
             "disposition-as-binary-is-read-as-answered",
@@ -11522,7 +11811,12 @@ fn disp_vectors() -> Vec<Vector> {
             "capacity-refusal-reply-carries-disposition-retry-after-and-fields",
             Kind::Valid,
             Case::Custom(|| {
-                for reason in RefusalReason::ALL {
+                for reason in RefusalReason::ALL.into_iter().filter(|reason| {
+                    !matches!(
+                        reason,
+                        RefusalReason::NoProfile | RefusalReason::InvalidParams
+                    )
+                }) {
                     let refusal = PeerRefusal::capacity(reason);
                     let out = refusal_reply("q-1", Some("t-1"), &refusal)
                         .map_err(|err| err.to_string())?;
@@ -11563,6 +11857,34 @@ fn disp_vectors() -> Vec<Vector> {
                     rooted.thread.as_deref(),
                     Some("q-1"),
                 )
+            }),
+        ),
+        row(
+            "profile-and-parameter-refusal-reply-carries-no-retry-after",
+            Kind::Valid,
+            Case::Custom(|| {
+                for reason in [RefusalReason::NoProfile, RefusalReason::InvalidParams] {
+                    let out = refusal_reply("q-1", Some("t-1"), &PeerRefusal::capacity(reason))
+                        .map_err(|err| err.to_string())?;
+                    let name = reason.as_str();
+                    same(
+                        &format!("{name}: disposition"),
+                        out.disposition,
+                        Some(Disposition::Refused),
+                    )?;
+                    same(&format!("{name}: no retry_after"), out.retry_after, None)?;
+                    same(
+                        &format!("{name}: fields name the refusal and no wait"),
+                        out.fields,
+                        Some(serde_json::json!({ "refusal": name })),
+                    )?;
+                    same(
+                        &format!("{name}: a reply in the question's thread"),
+                        (out.kind, out.in_reply_to.as_deref(), out.thread.as_deref()),
+                        (PeerKind::Reply, Some("q-1"), Some("t-1")),
+                    )?;
+                }
+                Ok(())
             }),
         ),
         row(

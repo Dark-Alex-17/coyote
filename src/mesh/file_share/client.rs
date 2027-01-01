@@ -12,6 +12,7 @@ use crate::mesh::short;
 use crate::mesh::wire::{Dupes, MapReader};
 use crate::mesh::wire_path::{WIRE_PATH_MAX_BYTES, WirePath, is_rule_id};
 
+use async_trait::async_trait;
 use rmpv::Value;
 use rns_transport::destination::DestinationDesc;
 use sha2::{Digest, Sha256};
@@ -171,6 +172,16 @@ pub(crate) enum FetchReply {
     TooLarge {
         limit: u64,
     },
+}
+
+/// Fetches a file a peer shares, by node code, for the work inputs a task names by
+/// reference. `MeshSlot` is the production fetcher.
+#[async_trait]
+pub(crate) trait InputFetcher: Send + Sync {
+    /// The live answer of the instance `destination`, lowercase hex, to a fetch of `path`,
+    /// asked without `if_sha256` so an `ok` carries the bytes. Nothing is staged. The
+    /// mesh being off, or no route to `destination`, is an error.
+    async fn fetch(&self, destination: &str, path: &str) -> anyhow::Result<FetchReply>;
 }
 
 /// Reads a `/list` reply body; a dispatch error there means the peer serves no files.
@@ -409,27 +420,21 @@ impl MeshRuntime {
         Ok(page)
     }
 
-    /// Fetches `path` from `destination` and stages the bytes under this instance's inbox,
-    /// or returns the peer's typed answer. `if_sha256` is the hash this node already
-    /// holds, so an unchanged file comes back as `NotModified` without its bytes.
-    pub(crate) async fn fetch_file(
+    /// Asks the peer `route` leads to for `path` and returns its typed answer, bytes
+    /// included, staging nothing. `if_sha256` is the hash this node already holds, so an
+    /// unchanged file comes back as `NotModified` without its bytes. The peer counts both
+    /// `ok` and a hash match as the fetch, so either spends this node's grant use on
+    /// `path` whatever the caller does with the bytes.
+    pub(crate) async fn fetch_reply(
         &self,
         route: Route,
-        path: &str,
+        path: &WirePath,
         if_sha256: Option<[u8; 32]>,
-    ) -> Result<Fetched, FileShareError> {
+    ) -> Result<FetchReply, FileShareError> {
         let destination = &route.desc;
-        let wire_path = match WirePath::parse(path) {
-            Ok(wire_path) => wire_path,
-            Err(invalid) => {
-                return Ok(Fetched::InvalidPath {
-                    rule: invalid.rule.to_string(),
-                });
-            }
-        };
         let body = Value::Map(vec![
             (Value::from("v"), Value::from(PEER_WIRE_VERSION)),
-            (Value::from("path"), Value::from(path)),
+            (Value::from("path"), Value::from(path.as_str())),
             (
                 Value::from("if_sha256"),
                 if_sha256.map_or(Value::Nil, |hash| Value::Binary(hash.to_vec())),
@@ -446,16 +451,42 @@ impl MeshRuntime {
             .request(destination, FETCH_PATH, body, options)
             .await
             .map_err(|err| self.fetch_failure(destination, err))?;
-        match read_fetch_reply(&reply)? {
+        let reply = read_fetch_reply(&reply)?;
+        if matches!(
+            reply,
+            FetchReply::Ok { .. } | FetchReply::NotModified { .. }
+        ) {
+            self.memory()
+                .spend_grant(&destination.address_hash.to_hex_string(), path.as_str());
+        }
+        Ok(reply)
+    }
+
+    /// Fetches `path` from `destination` and stages the bytes under this instance's inbox,
+    /// or returns the peer's typed answer, as `fetch_reply` asks for it.
+    pub(crate) async fn fetch_file(
+        &self,
+        route: Route,
+        path: &str,
+        if_sha256: Option<[u8; 32]>,
+    ) -> Result<Fetched, FileShareError> {
+        let peer_destination = route.desc.address_hash.to_hex_string();
+        let wire_path = match WirePath::parse(path) {
+            Ok(wire_path) => wire_path,
+            Err(invalid) => {
+                return Ok(Fetched::InvalidPath {
+                    rule: invalid.rule.to_string(),
+                });
+            }
+        };
+        match self.fetch_reply(route, &wire_path, if_sha256).await? {
             FetchReply::Ok {
                 bytes,
                 size,
                 sha256: digest,
             } => {
-                let peer_destination = destination.address_hash.to_hex_string();
-                // The peer counted the serve, so the use is gone whether or not staging
-                // succeeds; the reference stays unfetched until something lands.
-                self.memory().spend_grant(&peer_destination, path);
+                // The grant use is already spent whether or not staging succeeds; the
+                // reference stays unfetched until something lands.
                 let staging = self.inbox_staging();
                 let staged_under = peer_destination.clone();
                 let staged = tokio::task::spawn_blocking(move || {
@@ -471,13 +502,8 @@ impl MeshRuntime {
                     sha256: digest,
                 })
             }
-            FetchReply::NotModified { sha256 } => {
-                // The peer counts a hash match as the fetch, so the grant use is gone
-                // here too; nothing was staged, so the reference stays as it was.
-                self.memory()
-                    .spend_grant(&destination.address_hash.to_hex_string(), path);
-                Ok(Fetched::NotModified { sha256 })
-            }
+            // Nothing was staged, so the reference stays as it was.
+            FetchReply::NotModified { sha256 } => Ok(Fetched::NotModified { sha256 }),
             FetchReply::NotShared => Ok(Fetched::NotShared),
             FetchReply::InvalidPath { rule } => Ok(Fetched::InvalidPath { rule }),
             FetchReply::TooLarge { limit } => Ok(Fetched::TooLarge { limit }),

@@ -3,8 +3,9 @@
 //! into the run's log.
 
 use super::model::{RunId, RunUsage};
-use super::paths::RunsPaths;
+use super::paths::{RunsPaths, locator_names};
 use super::records::{self, RunMeta};
+use super::submit::EnvBase;
 use crate::config::RunStatsSnapshot;
 use crate::utils::SHELL;
 use crate::vault::Vault;
@@ -23,7 +24,7 @@ const RUN_CHILD_FLAG: &str = "--runs-child-of";
 /// Replaces the run child's executable in debug builds, so a test can run
 /// a script in its place.
 #[cfg(debug_assertions)]
-const CHILD_EXE_ENV: &str = "COYOTE_RUNS_CHILD_EXE";
+pub(crate) const CHILD_EXE_ENV: &str = "COYOTE_RUNS_CHILD_EXE";
 /// How long the output of an exited child may still arrive, for a process
 /// it left behind holding the pipes.
 const OUTPUT_SETTLE: Duration = Duration::from_secs(1);
@@ -47,9 +48,6 @@ pub(crate) fn is_run_child() -> bool {
 /// Writes `usage.json` for the run this process is the child of; any other
 /// process has no run to write it for.
 pub(crate) fn write_run_usage(stats: &RunStatsSnapshot) {
-    let Some(&id) = RUN_CHILD_OF.get() else {
-        return;
-    };
     let usage = RunUsage {
         turns: stats.model_calls,
         tool_calls: stats.tool_calls,
@@ -59,9 +57,23 @@ pub(crate) fn write_run_usage(stats: &RunStatsSnapshot) {
         cache_creation_input_tokens: stats.cache_creation_input_tokens,
         cost_usd: stats.total_cost_usd,
     };
-    if let Err(err) = records::write_usage(&RunsPaths::resolve(), id, &usage) {
-        error!("Failed to write the usage of run {id}: {err:#}");
+    if let Err(err) = write_child_usage(&usage) {
+        error!("{err:#}");
     }
+}
+
+/// Writes `usage` as the `usage.json` of the run this process is the child of, and does
+/// nothing in any other process.
+pub(crate) fn write_child_usage(usage: &RunUsage) -> Result<()> {
+    let Some(&id) = RUN_CHILD_OF.get() else {
+        return Ok(());
+    };
+    write_usage_for(&RunsPaths::resolve(), id, usage)
+}
+
+pub(crate) fn write_usage_for(paths: &RunsPaths, id: RunId, usage: &RunUsage) -> Result<()> {
+    records::write_usage(paths, id, usage)
+        .with_context(|| format!("Failed to write the usage of run {id}"))
 }
 
 /// The `--runs-exec` process: runs the run named by `COYOTE_RUN_ID` and
@@ -71,20 +83,23 @@ pub(crate) async fn run_exec() -> Result<i32> {
     let paths = RunsPaths::resolve();
     let meta = records::read_meta(&paths, id)?
         .with_context(|| format!("Run {id} has no record in '{}'", paths.dir().display()))?;
-    let envs = match resolve_deferred(&meta.env.deferred, &meta.cwd).await {
-        Ok(envs) => envs,
+    let deferred = match resolve_deferred(&meta.env.deferred, &meta.cwd).await {
+        Ok(deferred) => deferred,
         Err(Unresolved { name, reason }) => {
             eprintln!("error: could not resolve {name}: {reason}");
             return Ok(1);
         }
     };
+    let wrapper_env = env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)));
+    let child_env = child_env(&meta, wrapper_env, deferred);
     let input = records::read_stdin(&paths, id)?;
 
     // Installed before the spawn, so no stop request can end the wrapper
     // with the default action and leave the child running.
     #[cfg(unix)]
     let mut stop = StopSignals::install()?;
-    let mut child = spawn_child(id, &meta, envs, input.is_some())?;
+    let mut child = spawn_child(id, &meta, child_env, input.is_some())?;
     #[cfg(unix)]
     let pgid = child.id().context("The run child has no pid")?;
     #[cfg(unix)]
@@ -192,20 +207,61 @@ async fn run_spec_command(command: &str, cwd: &Path) -> Result<String> {
     Ok(value.trim_end_matches(['\n', '\r']).to_string())
 }
 
-fn spawn_child(
-    id: RunId,
+/// The run child's environment: the wrapper's own unless `clear`, with
+/// `vars` laid over it.
+#[derive(Debug, PartialEq, Eq)]
+struct ChildEnv {
+    clear: bool,
+    vars: Vec<(String, String)>,
+}
+
+/// A run that inherits the submitter's environment inherits the wrapper's,
+/// with the resolved deferred entries over it. Any other run starts from a
+/// cleared environment, so the `PUEUE_*` variables the engine gives the
+/// wrapper never reach it. From the wrapper's environment it keeps only its
+/// literal values, `COYOTE_RUN_ID`, by which the child and anything it
+/// starts know their run, and the cache and config dir locators, without
+/// which a nested `coyote` with no HOME finds neither its config nor the
+/// runs queue.
+fn child_env(
     meta: &RunMeta,
-    envs: Vec<(String, String)>,
-    with_input: bool,
-) -> Result<Child> {
+    wrapper_env: impl IntoIterator<Item = (String, String)>,
+    deferred: Vec<(String, String)>,
+) -> ChildEnv {
+    match meta.env_base {
+        EnvBase::Submitter => ChildEnv {
+            clear: false,
+            vars: deferred,
+        },
+        EnvBase::Empty => {
+            let locators = locator_names();
+            let kept = |name: &str| {
+                name == RUN_ID_ENV
+                    || locators.iter().any(|locator| locator == name)
+                    || meta.env.literal_names.iter().any(|literal| literal == name)
+            };
+            let vars = wrapper_env
+                .into_iter()
+                .filter(|(name, _)| kept(name))
+                .chain(deferred)
+                .collect();
+            ChildEnv { clear: true, vars }
+        }
+    }
+}
+
+fn spawn_child(id: RunId, meta: &RunMeta, env: ChildEnv, with_input: bool) -> Result<Child> {
     let mut command = Command::new(child_exe()?);
+    if env.clear {
+        command.env_clear();
+    }
     command
         .arg("--headless")
         .arg(RUN_CHILD_FLAG)
         .arg(id.to_string())
         .args(&meta.argv)
         .current_dir(&meta.cwd)
-        .envs(envs)
+        .envs(env.vars)
         .stdin(if with_input {
             Stdio::piped()
         } else {
@@ -312,6 +368,7 @@ async fn stop_child(child: &mut Child, pgid: u32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runs::model::RunEnv;
 
     async fn stamped(input: &[u8]) -> String {
         let mut out = Vec::new();
@@ -390,6 +447,93 @@ mod tests {
             unresolved.reason.contains("neither"),
             "{}",
             unresolved.reason
+        );
+    }
+
+    fn wrapper_env() -> Vec<(String, String)> {
+        [
+            ("MODE", "fast"),
+            ("COYOTE_RUN_ID", "7"),
+            ("COYOTE_CACHE_DIR", "/cache"),
+            ("COYOTE_CONFIG_DIR", "/config"),
+            ("PUEUE_GROUP", "default"),
+            ("PUEUE_WORKER_ID", "0"),
+            ("SENTINEL", "leaked"),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect()
+    }
+
+    fn meta_with(env_base: EnvBase) -> RunMeta {
+        RunMeta {
+            env: RunEnv {
+                deferred: vec!["TOKEN=cmd:echo hi".to_string()],
+                literal_names: vec!["MODE".to_string()],
+                ..RunEnv::default()
+            },
+            env_base,
+            ..RunMeta::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_base_child_gets_only_its_literals_run_id_locators_and_deferred_entries() {
+        let meta = meta_with(EnvBase::Empty);
+        let deferred = resolve_deferred(&meta.env.deferred, &env::temp_dir())
+            .await
+            .ok()
+            .unwrap();
+
+        let child = child_env(&meta, wrapper_env(), deferred);
+
+        let pair = |name: &str, value: &str| (name.to_string(), value.to_string());
+        assert_eq!(
+            child,
+            ChildEnv {
+                clear: true,
+                vars: vec![
+                    pair("MODE", "fast"),
+                    pair("COYOTE_RUN_ID", "7"),
+                    pair("COYOTE_CACHE_DIR", "/cache"),
+                    pair("COYOTE_CONFIG_DIR", "/config"),
+                    pair("TOKEN", "hi"),
+                ],
+            }
+        );
+    }
+
+    #[test]
+    fn a_submitter_base_child_inherits_the_wrapper_env_with_the_deferred_entries_over_it() {
+        let deferred = vec![("TOKEN".to_string(), "hi".to_string())];
+
+        let child = child_env(
+            &meta_with(EnvBase::Submitter),
+            wrapper_env(),
+            deferred.clone(),
+        );
+
+        assert_eq!(
+            child,
+            ChildEnv {
+                clear: false,
+                vars: deferred,
+            }
+        );
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn an_empty_base_child_does_not_get_the_wrappers_child_stand_in() {
+        let mut wrapper = wrapper_env();
+        wrapper.push((CHILD_EXE_ENV.to_string(), "/stand/in".to_string()));
+
+        let child = child_env(&meta_with(EnvBase::Empty), wrapper, Vec::new());
+
+        assert!(child.clear);
+        assert!(
+            !child.vars.iter().any(|(name, _)| name == CHILD_EXE_ENV),
+            "{child:?}"
         );
     }
 }
