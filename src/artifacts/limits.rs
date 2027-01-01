@@ -14,6 +14,8 @@ pub(crate) const BUNDLE_MAX: u64 = 16 * 1024 * 1024;
 pub(crate) const TITLE_MAX: usize = 120;
 /// Most characters in a file name.
 pub(crate) const NAME_MAX: usize = 64;
+/// Most characters in a code artifact's language name.
+pub(crate) const LANGUAGE_MAX: usize = 32;
 /// Largest A2UI document, in bytes.
 pub(crate) const A2UI_MAX_BYTES: usize = 1024 * 1024;
 /// Deepest nesting an A2UI document may reach.

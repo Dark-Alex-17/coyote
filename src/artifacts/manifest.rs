@@ -3,7 +3,7 @@
 //! or a peer sent it, and the same rules apply to both; where it came from only changes
 //! how a refusal reads.
 
-use super::limits::{BUNDLE_MAX, FILE_MAX, MAX_FILES, NAME_MAX, TITLE_MAX};
+use super::limits::{BUNDLE_MAX, FILE_MAX, LANGUAGE_MAX, MAX_FILES, NAME_MAX, TITLE_MAX};
 use super::{ArtifactId, Kind, clean_title, hex_lower};
 use crate::utils::is_windows_reserved_name;
 use anyhow::{Result, bail};
@@ -64,6 +64,7 @@ pub(crate) enum ManifestRule {
     EmptyTitle,
     Title,
     Language,
+    LanguageName,
     Timestamp,
     TooManyFiles,
     FileName,
@@ -94,6 +95,10 @@ impl fmt::Display for ManifestRule {
                 "the title must be at most {TITLE_MAX} characters with no control, escape or invisible characters and no surrounding spaces"
             ),
             Self::Language => write!(f, "only a code artifact may name a language"),
+            Self::LanguageName => write!(
+                f,
+                "the language must be 1 to {LANGUAGE_MAX} characters from a-z 0-9 + # . _ -"
+            ),
             Self::Timestamp => write!(f, "the created and updated times must be RFC 3339"),
             Self::TooManyFiles => write!(f, "an artifact may list at most {MAX_FILES} files"),
             Self::FileName => write!(
@@ -172,6 +177,15 @@ fn is_name(name: &str) -> bool {
         && !is_windows_reserved_name(name)
 }
 
+fn is_language_name(text: &str) -> bool {
+    (1..=LANGUAGE_MAX).contains(&text.len())
+        && text.bytes().all(|b| {
+            b.is_ascii_lowercase()
+                || b.is_ascii_digit()
+                || matches!(b, b'+' | b'#' | b'.' | b'_' | b'-')
+        })
+}
+
 fn is_sha256(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
@@ -207,6 +221,13 @@ impl CheckedManifest {
         let title = clean_title(&raw.title)?;
         if raw.language.is_some() && kind != Kind::Code {
             return Err(ManifestRule::Language);
+        }
+        if raw
+            .language
+            .as_deref()
+            .is_some_and(|name| !is_language_name(name))
+        {
+            return Err(ManifestRule::LanguageName);
         }
         if !is_rfc3339(&raw.created) || !is_rfc3339(&raw.updated) {
             return Err(ManifestRule::Timestamp);
@@ -419,6 +440,12 @@ mod tests {
         }
     }
 
+    fn code(language: &str) -> RawManifest {
+        with(raw("code", &["main.rs"]), |m| {
+            m.language = Some(language.to_string())
+        })
+    }
+
     #[test]
     fn a_valid_manifest_of_every_kind_is_accepted() {
         let mut code = raw("code", &["main.rs"]);
@@ -537,6 +564,22 @@ mod tests {
                 ManifestRule::Language,
             ),
             (
+                "esc language",
+                code("ru\u{1b}st"),
+                ManifestRule::LanguageName,
+            ),
+            (
+                "upper-case language",
+                code("Rust"),
+                ManifestRule::LanguageName,
+            ),
+            (
+                "long language",
+                code(&"a".repeat(33)),
+                ManifestRule::LanguageName,
+            ),
+            ("empty language", code(""), ManifestRule::LanguageName),
+            (
                 "timestamp",
                 with(markdown(), |m| m.updated = "yesterday".into()),
                 ManifestRule::Timestamp,
@@ -643,6 +686,17 @@ mod tests {
             let remote = CheckedManifest::check(manifest, &peer()).unwrap_err();
             assert_eq!(local, rule, "{case} from the local store");
             assert_eq!(remote, rule, "{case} from a peer");
+        }
+    }
+
+    #[test]
+    fn common_language_names_are_accepted_from_either_origin() {
+        let longest = "a".repeat(32);
+        for language in ["rust", "c++", "c#", "objective-c", longest.as_str()] {
+            for origin in [Origin::Local, peer()] {
+                let checked = CheckedManifest::check(code(language), &origin).unwrap();
+                assert_eq!(checked.language(), Some(language), "{origin:?}");
+            }
         }
     }
 
