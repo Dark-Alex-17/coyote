@@ -21,7 +21,7 @@ use crate::tui::popups::kit::actions::command_line;
 use crate::tui::popups::kit::detail::{Banner, BannerKind};
 use crate::tui::popups::kit::dialog::{Dialog, DialogOption, DialogView};
 use crate::tui::popups::kit::frame::{HintLadder, hint_line, share_width};
-use crate::tui::popups::run::{CoreJob, PopupJob};
+use crate::tui::popups::run::{CoreJob, PopupJob, result_banner};
 use crate::tui::popups::{PopupKey, PopupOutcome, RunResult};
 use crate::tui::theme::Theme;
 use parking_lot::Mutex;
@@ -608,6 +608,18 @@ fn nothing_changed() -> FlowStep {
     banner(BannerKind::Ok, [NOTHING_CHANGED.to_string()])
 }
 
+/// The restart's result on the status line under the outcome lines of the
+/// write it follows. The write stands whatever the restart did, so a
+/// restart that failed or was cancelled is a warning, never an error.
+fn restarted(outcome: Vec<String>, result: &RunResult) -> FlowStep {
+    let (kind, later) = match result_banner(result) {
+        Some(later) if later.kind != BannerKind::Ok => (BannerKind::Warn, later.paragraphs),
+        Some(later) => (BannerKind::Ok, later.paragraphs),
+        None => (BannerKind::Ok, Vec::new()),
+    };
+    banner(kind, outcome.into_iter().chain(later))
+}
+
 impl FlowBody for NetworkFlow {
     fn on_key(&mut self, key: PopupKey) -> FlowStep {
         if self.busy {
@@ -714,12 +726,16 @@ impl FlowBody for NetworkFlow {
         }
     }
 
-    /// A job that fails, or that hands back nothing such as the restart,
-    /// closes the dialog and leaves its result to the status line.
-    fn on_result(&mut self, _result: &RunResult) -> FlowStep {
+    /// A job that fails closes the dialog and leaves its error to the status
+    /// line. The restart hands back nothing through the slot: its result goes
+    /// to the status line under the outcome lines the dialog showed.
+    fn on_result(&mut self, result: &RunResult) -> FlowStep {
         self.busy = false;
         let Some(reply) = self.reply.lock().take() else {
-            return FlowStep::Close(PopupOutcome::None);
+            return match &mut self.stage {
+                Stage::Restart { outcome, .. } => restarted(std::mem::take(outcome), result),
+                _ => FlowStep::Close(PopupOutcome::None),
+            };
         };
         self.stage = match reply {
             Reply::List(list) if list.options.is_empty() => Stage::Empty {
@@ -1197,6 +1213,12 @@ mod tests {
         remove  Arborisis Belgium  rns.arborisis.com:4242\n\
         The old file is kept as config.bak.";
     const WROTE: &str = "Wrote the change to ~/.reticulum/config; the old file is config.bak.";
+    const REMOVED: &str =
+        "Removed 'Arborisis Belgium' from ~/.reticulum/config; the old file is config.bak.";
+    const REMOVE_DISCOVERY_PREVIEW: &str = "Coyote will change the mesh service (rnsd) config at ~/.reticulum/config:\n  \
+        remove  Arborisis Belgium  rns.arborisis.com:4242\n  \
+        set     discover_interfaces = no  (now: Yes)\n\
+        The old file is kept as config.bak.";
     const RESTART_PREVIEW: &str = "Your mesh service config at ~/.reticulum/config has changed. The change applies when the mesh service restarts.\n\
         Coyote can restart it now through the coyote-rnsd user service:\n  \
         systemctl --user restart coyote-rnsd\n\
@@ -1210,6 +1232,26 @@ mod tests {
         find_check: fake_find_check,
         find_write: fake_find_write,
         remove_check: fake_remove_check,
+        remove_write: fake_remove_write,
+    };
+
+    /// Writes that land but whose restart check fails, their outcome
+    /// through the same `Written::of` the real cores use.
+    static UNSURE: Cores = Cores {
+        list: fake_list,
+        find_check: fake_find_check,
+        find_write: fake_find_write_unsure,
+        remove_check: fake_remove_check,
+        remove_write: fake_remove_write_unsure,
+    };
+
+    /// The last entry Coyote added, discovery on: the remove asks first and
+    /// previews the discovery row only after a yes.
+    static LAST: Cores = Cores {
+        list: fake_list,
+        find_check: fake_find_check,
+        find_write: fake_find_write,
+        remove_check: fake_remove_check_last,
         remove_write: fake_remove_write,
     };
 
@@ -1254,6 +1296,37 @@ mod tests {
     fn fake_remove_write(choice: RemoveChoice, consent: Consent, reply: Slot) -> CoreJob {
         let outcome = format!("removed {} with {}", choice.name, consent_text(&consent));
         answering(reply, Reply::Written(offered(&outcome)))
+    }
+
+    fn written_unsure(reply: Slot, outcome: &'static str) -> CoreJob {
+        Box::new(move |_| {
+            Box::pin(async move {
+                let outcome = CoreOutcome {
+                    text: NoticeText::default().peer(outcome),
+                    warnings: Vec::new(),
+                };
+                let restart = Err(anyhow::anyhow!("no service manager").context("restart check"));
+                put(&reply, Reply::Written(Written::of(outcome, restart)));
+                Ok(CoreOutcome::empty())
+            })
+        })
+    }
+
+    fn fake_find_write_unsure(_choice: FindChoice, _consent: Consent, reply: Slot) -> CoreJob {
+        written_unsure(reply, WROTE)
+    }
+
+    fn fake_remove_write_unsure(_choice: RemoveChoice, _consent: Consent, reply: Slot) -> CoreJob {
+        written_unsure(reply, REMOVED)
+    }
+
+    fn fake_remove_check_last(choice: RemoveChoice, reply: Slot) -> CoreJob {
+        let answer = match choice.discovery_off {
+            None => Reply::Discovery(DISCOVERY.to_string()),
+            Some(true) => Reply::Preview(preview(REMOVE_DISCOVERY_PREVIEW, "off")),
+            Some(false) => Reply::Preview(preview(REMOVE_PREVIEW, "kept")),
+        };
+        answering(reply, answer)
     }
 
     fn consent_text(consent: &Consent) -> String {
@@ -1440,6 +1513,28 @@ mod tests {
         ));
         answer(&mut harness, &reply, Reply::Written(offered(WROTE)));
         (harness, reply)
+    }
+
+    fn restarting_remove_at(width: u16, height: u16) -> (Harness, Slot) {
+        let (mut harness, reply) = removing_at(width, height, "Arborisis Belgium");
+        answer(
+            &mut harness,
+            &reply,
+            Reply::Preview(preview(REMOVE_PREVIEW, "t")),
+        );
+        assert!(matches!(
+            key(&mut harness, PopupKey::Act('y')),
+            PopupOutcome::Run(_)
+        ));
+        answer(&mut harness, &reply, Reply::Written(offered(REMOVED)));
+        (harness, reply)
+    }
+
+    /// Says yes to the open write question, runs the write the dialog asks
+    /// for and hands its result back.
+    async fn agreed(harness: &mut Harness) {
+        let result = run(key(harness, PopupKey::Act('y'))).await;
+        state_of(harness).on_result(result);
     }
 
     fn modal_kind(harness: &mut Harness) -> Option<Modal> {
@@ -1985,7 +2080,10 @@ mod tests {
         assert!(harness.draw().contains(RESTART_QUESTION));
         state_of(&mut harness).on_result(result);
         assert_eq!(modal_kind(&mut harness), None);
-        assert_eq!(banner_of(&mut harness).unwrap().paragraphs, [RESTARTED]);
+        assert_eq!(
+            banner_of(&mut harness).unwrap().paragraphs,
+            [WROTE, RESTARTED]
+        );
 
         let (mut harness, _) = restarting_at(120, 36);
         key(&mut harness, PopupKey::Act('n'));
@@ -2009,6 +2107,125 @@ mod tests {
         let banner = banner_of(&mut harness).unwrap();
         assert_eq!(banner.kind, BannerKind::Warn);
         assert_eq!(banner.paragraphs, [WROTE, "systemctl did not answer"]);
+    }
+
+    #[tokio::test]
+    async fn a_find_write_whose_restart_check_failed_keeps_its_outcome_with_the_error() {
+        let mut harness = on_me(120, 36);
+        let reply = Slot::default();
+        let (open, _) = find_with(&UNSURE, Arc::clone(&reply));
+        state_of(&mut harness).show_modal(open, &CX);
+        answer(&mut harness, &reply, Reply::List(list()));
+        let check = run(key(&mut harness, PopupKey::Enter)).await;
+        state_of(&mut harness).on_result(check);
+        agreed(&mut harness).await;
+        assert_eq!(modal_kind(&mut harness), None);
+        let banner = banner_of(&mut harness).unwrap();
+        assert_eq!(banner.kind, BannerKind::Warn);
+        assert_eq!(
+            banner.paragraphs,
+            [WROTE, "restart check: no service manager"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_remove_write_whose_restart_check_failed_keeps_its_outcome_with_the_error() {
+        let mut harness = on_me(120, 36);
+        let reply = Slot::default();
+        let (open, _) = remove_with(&UNSURE, "Arborisis Belgium".to_string(), Arc::clone(&reply));
+        state_of(&mut harness).show_modal(open, &CX);
+        answer(
+            &mut harness,
+            &reply,
+            Reply::Preview(preview(REMOVE_PREVIEW, "t")),
+        );
+        agreed(&mut harness).await;
+        assert_eq!(modal_kind(&mut harness), None);
+        let banner = banner_of(&mut harness).unwrap();
+        assert_eq!(banner.kind, BannerKind::Warn);
+        assert_eq!(
+            banner.paragraphs,
+            [REMOVED, "restart check: no service manager"]
+        );
+    }
+
+    #[test]
+    fn the_restart_result_follows_the_outcome_lines_in_both_flows() {
+        let cases = [
+            (RESTARTED, None, false, BannerKind::Ok, vec![RESTARTED]),
+            (
+                "",
+                Some("systemctl exited 1"),
+                false,
+                BannerKind::Warn,
+                vec!["systemctl exited 1"],
+            ),
+            ("", None, true, BannerKind::Warn, vec!["Cancelled"]),
+            ("", None, false, BannerKind::Ok, vec![]),
+        ];
+        let flows = [
+            (restarting_at as fn(_, _) -> _, WROTE),
+            (restarting_remove_at, REMOVED),
+        ];
+        for (output, error, cancelled, kind, result_lines) in cases {
+            for (restarting, outcome) in flows {
+                let (mut harness, _) = restarting(120, 36);
+                key(&mut harness, PopupKey::Act('y'));
+                state_of(&mut harness).on_result(RunResult {
+                    output: output.to_string(),
+                    error: error.map(str::to_string),
+                    cancelled,
+                });
+                assert_eq!(modal_kind(&mut harness), None);
+                let banner = banner_of(&mut harness).unwrap();
+                let mut expected = vec![outcome];
+                expected.extend(&result_lines);
+                assert_eq!(banner.kind, kind, "{outcome}: {error:?} {cancelled}");
+                assert_eq!(banner.paragraphs, expected, "{outcome}: {error:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_remove_restart_offer_snapshots_at_every_size() {
+        for (width, height) in SIZES {
+            let (mut harness, _) = restarting_remove_at(width, height);
+            let screen = harness.draw();
+            for essential in [RESTART_QUESTION, "y yes, restart", "n no, later"] {
+                assert!(screen.contains(essential), "{width}x{height}: {screen}");
+            }
+            let text = box_text(&screen, RESTART_QUESTION);
+            assert!(text.starts_with(&spaced(REMOVED)), "{text}");
+            insta::assert_snapshot!(format!("network_remove_restart_{width}x{height}"), screen);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_remove_preview_shows_the_discovery_row_only_after_a_yes() {
+        let row = spaced("set discover_interfaces = no (now: Yes)");
+        for (steps, turned_off) in [
+            (vec![PopupKey::Enter], true),
+            (vec![PopupKey::Act('n')], false),
+        ] {
+            let mut harness = on_me(120, 36);
+            let (open, job) = remove_with(&LAST, "Arborisis Belgium".to_string(), Slot::default());
+            state_of(&mut harness).show_modal(open, &CX);
+            let asked = run(job).await;
+            state_of(&mut harness).on_result(asked);
+            let mut outcome = PopupOutcome::None;
+            for step in steps {
+                outcome = key(&mut harness, step);
+            }
+            let previewed = run(outcome).await;
+            state_of(&mut harness).on_result(previewed);
+            let screen = harness.draw();
+            let text = box_text(&screen, WRITE_QUESTION);
+            assert_eq!(text.contains(&row), turned_off, "{text}");
+            assert!(text.contains("remove Arborisis Belgium"), "{text}");
+            if turned_off {
+                insta::assert_snapshot!("network_remove_write_discovery_off_120x36", screen);
+            }
+        }
     }
 
     #[test]
