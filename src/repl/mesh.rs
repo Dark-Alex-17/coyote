@@ -45,6 +45,19 @@ pub(crate) use doctor::doctor_person;
 pub(crate) use doctor::step_for;
 pub(crate) use doctor::summary_line;
 use invite::*;
+pub(crate) use network::{
+    CHOOSE_QUESTION, Candidates, EMPTY_LIST, FindChoice, LOOKING_UP, MAX_PICKS, PICK_FOR_ME,
+    PICK_FROM_ALL, PICK_UP_TO_THREE, PRIVACY_NOTICE, RemoveAsk, RemoveChoice, WRITE_QUESTION,
+    network_find_candidates, network_find_confirm, network_find_core, network_remove_confirm,
+    network_remove_core, option_text, pick_question,
+};
+pub(crate) use service_restart::{
+    RESTART_QUESTION, RestartCheck, RestartOffer, declined_text, restart_core,
+};
+
+pub(crate) use crate::mesh::public_nodes::{Candidate, offerable};
+#[cfg(test)]
+pub(crate) use crate::mesh::public_nodes::{Hidden, Kind, Network};
 
 use crate::config::mesh_config::{MeshBrief, mesh_settings_rows};
 use crate::config::{AppState, CommandPrefix, MeshConfig, RequestContext, live_prefix, paths};
@@ -975,7 +988,7 @@ fn verb_spec(group: &str, verb: &str) -> Option<&'static VerbSpec> {
 }
 
 pub(crate) const MESH_OFF: &str = "Mesh is off. Run `.mesh on` first.";
-const NOTHING_CHANGED: &str = "Nothing was changed.";
+pub(crate) const NOTHING_CHANGED: &str = "Nothing was changed.";
 const DRY_RUN_NOTHING_CHANGED: &str = "This was a dry run; nothing changed.";
 const SHARE_ROOT_UNKNOWN: &str =
     "The share root is unknown until a turn completes in this session; run one, then try again.";

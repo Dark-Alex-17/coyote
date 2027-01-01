@@ -1,0 +1,28 @@
+---
+source: src/tui/popups/mesh/dialogs/network.rs
+expression: screen
+---
+"> make the parser tests deterministic                                           "
+"  ┌ Restart the mesh service now? ───────────────────────────────────────────┐  "
+"I │ Removed 'Arborisis Belgium' from ~/.reticulum/config; the old file is    │  "
+"  │ config.bak.                                                              │  "
+"P │ ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄ │  "
+"• │ Your mesh service config at ~/.reticulum/config has changed. The change  │  "
+"• │ applies when the mesh service restarts.                                  │  "
+"  │ Coyote can restart it now through the coyote-rnsd user service:          │  "
+"  │   systemctl --user restart coyote-rnsd                                   │  "
+"  │ While it restarts, every program using the mesh service, Coyote's mesh   │  "
+"R │ included, loses it for a few seconds.                                    │  "
+"  └ y yes, restart  n no, later  ↑↓ scroll ──────────────────────────────────┘  "
+" │                                                                            │ "
+" │                                                                            │ "
+" └ Tab next tab  ↑↓ move  Enter open  Space actions  ? keys  Esc close ───────┘ "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"Alt+M = close mesh  ? = keys  Alt+A = notifications                             "
+"───────────────────────────────────────────────────────────────────── your turn "
+" Type a prompt or a .command; Enter sends                                       "
+"                                                                                "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"openai:test-model . no session . agents 0 . jobs 0                              "

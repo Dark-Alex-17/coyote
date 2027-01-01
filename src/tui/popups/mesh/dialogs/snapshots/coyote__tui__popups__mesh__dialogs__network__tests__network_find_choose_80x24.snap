@@ -1,0 +1,28 @@
+---
+source: src/tui/popups/mesh/dialogs/network.rs
+expression: screen
+---
+"> make the parser tests deterministic                                           "
+"  ┌ Find public nodes ─────────────────────── Pick public entry 3 of up to 3 ┐  "
+"I │   Public entries from directory.rns.recipes, fetched just now.           │  "
+"  │                                                                          │  "
+"P │ How do you want to choose?                                               │  "
+"• │  ○  Pick for me: 2 entries run by different operators                    │  "
+"• │  ●  Let me pick 1 to 3                                                   │  "
+"  │  ○  Let me pick from all, I2P and Yggdrasil entries included             │  "
+"  │ ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄ │  "
+"  │  ■  Air Barcelona Node -- airbarcelona.strangled.net:4242                │  "
+"R │▸ ■  Arborisis Belgium -- rns.arborisis.com:4242                          │  "
+"  │  □  rmap.world -- rmap.world:4242                                        │  "
+"  │  □  rns.kin.earth -- rns.kin.earth:4242                                  │  "
+"  │  □  R-Net TCP -- istanbul.reserve.network:9034                           │  "
+"  └ ↑↓ move  Space pick  Enter continue  c command to composer  Esc cancel ──┘  "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"Alt+M = close mesh  ? = keys  Alt+A = notifications                             "
+"───────────────────────────────────────────────────────────────────── your turn "
+" Type a prompt or a .command; Enter sends                                       "
+"                                                                                "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"openai:test-model . no session . agents 0 . jobs 0                              "
