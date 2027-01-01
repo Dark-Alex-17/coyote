@@ -257,6 +257,7 @@ pub(crate) const ON_DISK_STRUCTS: &[(&str, &[&str])] = &[
         &["SharesFile", "AllowEntry", "DenyEntry", "OverrideEntry"],
     ),
     ("grants.rs", &["GrantRecord", "GrantedPath"]),
+    ("artifact_grants.rs", &["ArtifactGrantRecord"]),
     ("invites.rs", &["InviteRecord"]),
     ("connects.rs", &["ConnectRecord"]),
     ("rnsd_writes.rs", &["RnsdWriteRecord"]),
@@ -499,6 +500,11 @@ mod tests {
                 1,
             ),
             (
+                "ARTIFACT_GRANT_RECORD_VERSION",
+                crate::mesh::artifact_grants::ARTIFACT_GRANT_RECORD_VERSION,
+                1,
+            ),
+            (
                 "ENVOY_SESSION_VERSION",
                 crate::mesh::envoy_sessions::ENVOY_SESSION_VERSION,
                 1,
@@ -591,6 +597,11 @@ mod tests {
     /// Every `Store` constant in the mesh, by file, name and the version constant it
     /// reads at.
     const STORES: &[(&str, &str, &str)] = &[
+        (
+            "artifact_grants.rs",
+            "ARTIFACT_GRANT_STORE",
+            "ARTIFACT_GRANT_RECORD_VERSION",
+        ),
         (
             "card_refusals.rs",
             "CARD_REFUSALS_STORE",

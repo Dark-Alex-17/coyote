@@ -27,6 +27,9 @@ pub const MAX_INLINE_FILE_TOTAL: u64 = 96 * 1024;
 pub const DEFAULT_FETCH_MAX_BYTES: u64 = 4 * 1024 * 1024;
 /// Largest file a fetch may serve; `max_bytes` cannot exceed it.
 pub const MAX_FETCH_FILE_BYTES: u64 = 4 * 1024 * 1024;
+pub const DEFAULT_ARTIFACT_LEND_DAYS: u32 = 30;
+/// One year: the longest a lent artifact may stay readable.
+pub const MAX_ARTIFACT_LEND_DAYS: u32 = 365;
 pub const DEFAULT_ENVOY_MEMORY_MAX_SESSIONS: u64 = 256;
 pub const DEFAULT_ENVOY_MEMORY_MAX_PER_IDENTITY: u64 = 16;
 pub const DEFAULT_ENVOY_MEMORY_MAX_TURNS: u64 = 40;
@@ -164,6 +167,7 @@ pub struct MeshConfig {
     /// Read in lower case.
     pub propagation_nodes: Vec<String>,
     pub fetch: MeshFetch,
+    pub artifacts: MeshArtifacts,
     pub envoy_memory: EnvoyMemoryConfig,
     /// Whether and how often trusted peers may steer this node's sessions.
     pub steering: SteeringConfig,
@@ -187,6 +191,24 @@ impl Default for MeshFetch {
             inline_max_bytes: DEFAULT_INLINE_MAX_BYTES,
             max_bytes: DEFAULT_FETCH_MAX_BYTES,
             inbox_dir: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MeshArtifacts {
+    /// Lets every trusted peer list and fetch the artifacts marked published.
+    pub share: bool,
+    /// How long an artifact lent to one peer stays readable by it.
+    pub lend_days: u32,
+}
+
+impl Default for MeshArtifacts {
+    fn default() -> Self {
+        Self {
+            share: false,
+            lend_days: DEFAULT_ARTIFACT_LEND_DAYS,
         }
     }
 }
@@ -354,6 +376,7 @@ impl Default for MeshConfig {
             propagation_sync_interval_secs: DEFAULT_PROPAGATION_SYNC_INTERVAL_SECS,
             propagation_nodes: Vec::new(),
             fetch: MeshFetch::default(),
+            artifacts: MeshArtifacts::default(),
             envoy_memory: EnvoyMemoryConfig::default(),
             steering: SteeringConfig::default(),
         }
@@ -498,6 +521,12 @@ impl MeshConfig {
             bail!(
                 "mesh.fetch.inbox_dir is '{}', which is not absolute; use an absolute path",
                 dir.display()
+            );
+        }
+        let lend_days = self.artifacts.lend_days;
+        if !(1..=MAX_ARTIFACT_LEND_DAYS).contains(&lend_days) {
+            bail!(
+                "mesh.artifacts.lend_days is {lend_days}, which is out of range; use 1 to {MAX_ARTIFACT_LEND_DAYS}"
             );
         }
         let memory = &self.envoy_memory;
@@ -720,6 +749,8 @@ mod tests {
         assert_eq!(mesh.fetch.inline_max_bytes, 65_536);
         assert_eq!(mesh.fetch.max_bytes, 4_194_304);
         assert_eq!(mesh.fetch.inbox_dir, None);
+        assert!(!mesh.artifacts.share);
+        assert_eq!(mesh.artifacts.lend_days, 30);
         assert!(mesh.envoy_memory.enabled);
         assert_eq!(mesh.envoy_memory.max_sessions, 256);
         assert_eq!(mesh.envoy_memory.max_per_identity, 16);
@@ -734,6 +765,8 @@ mod tests {
         assert_eq!(MAX_INLINE_FILE_TOTAL, 98_304);
         assert_eq!(DEFAULT_FETCH_MAX_BYTES, 4_194_304);
         assert_eq!(MAX_FETCH_FILE_BYTES, 4_194_304);
+        assert_eq!(DEFAULT_ARTIFACT_LEND_DAYS, 30);
+        assert_eq!(MAX_ARTIFACT_LEND_DAYS, 365);
         assert_eq!(DEFAULT_ENVOY_MEMORY_MAX_SESSIONS, 256);
         assert_eq!(DEFAULT_ENVOY_MEMORY_MAX_PER_IDENTITY, 16);
         assert_eq!(DEFAULT_ENVOY_MEMORY_MAX_TURNS, 40);
@@ -1489,6 +1522,50 @@ mod tests {
                 )
             );
         }
+    }
+
+    #[test]
+    fn validate_keeps_artifact_lend_days_between_one_day_and_one_year() {
+        let enabled = MeshConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        for accepted in [1, DEFAULT_ARTIFACT_LEND_DAYS, 365] {
+            let mesh = MeshConfig {
+                artifacts: MeshArtifacts {
+                    lend_days: accepted,
+                    ..Default::default()
+                },
+                ..enabled.clone()
+            };
+            mesh.validate(true).unwrap();
+        }
+        for refused in [0, 366, u32::MAX] {
+            let mesh = MeshConfig {
+                artifacts: MeshArtifacts {
+                    lend_days: refused,
+                    ..Default::default()
+                },
+                ..enabled.clone()
+            };
+            let err = mesh.validate(true).unwrap_err().to_string();
+            assert_eq!(
+                err,
+                format!(
+                    "mesh.artifacts.lend_days is {refused}, which is out of range; use 1 to 365"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn artifacts_keys_parse_and_an_unset_key_keeps_its_default() {
+        let cfg: Config = serde_yaml::from_str("mesh:\n  artifacts:\n    share: true\n").unwrap();
+        assert!(cfg.mesh.artifacts.share);
+        assert_eq!(cfg.mesh.artifacts.lend_days, 30);
+        let cfg: Config = serde_yaml::from_str("mesh:\n  artifacts:\n    lend_days: 7\n").unwrap();
+        assert!(!cfg.mesh.artifacts.share);
+        assert_eq!(cfg.mesh.artifacts.lend_days, 7);
     }
 
     #[test]
