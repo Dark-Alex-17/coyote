@@ -7,9 +7,9 @@ use super::super::view::{InviteCode, SessionId, hex_lower};
 use super::{Body, DialogSpec, FlowBody, FlowStep, Modal, OpenModal, no_answer};
 use crate::config::AppState;
 use crate::repl::mesh::{
-    ANNOUNCE_WAIT_LEAD, CONNECT_LOST_CODE, CONNECT_SCOPE_QUESTION, CONNECT_SCOPES, CONNECT_WAITING,
-    CodeKind, Connected, Consent, CoreCx, InviteScope, capture_core, code_check, connect_confirm,
-    connect_core, connect_scope_of,
+    ANNOUNCE_WAIT_LEAD, CONNECT_LOST_CODE, CONNECT_REPLY_LEAD, CONNECT_SCOPE_QUESTION,
+    CONNECT_SCOPES, CONNECT_WAITING, CodeKind, Connected, Consent, CoreCx, InviteScope,
+    capture_core, code_check, connect_confirm, connect_core, connect_scope_of,
 };
 use crate::tui::keys::PopupPane;
 use crate::tui::lend::request_copy;
@@ -338,20 +338,14 @@ fn waiting_form(destination: &str) -> FormDialog {
 /// was not noted as waiting, and the lost-code line set in under a rule.
 fn connected_form(connected: &Connected, copy_failed: &CopyFailed) -> FormDialog {
     let reply = connected.reply.to_string();
-    let text = connected.text();
-    let reply_lead = text
-        .lines()
-        .find_map(|line| line.strip_suffix(reply.as_str()))
-        .map(str::trim_end);
     let mut fields: Vec<Field> = connected
         .trust_lines
         .iter()
         .map(|line| Field::inked_note(&[(Ink::Ok, &format!("{CHECKED}{}", printable(line)))]))
         .collect();
-    if let Some(lead) = reply_lead {
-        fields.extend([Field::gap(), Field::inked_note(&[(Ink::Text, lead)])]);
-    }
     fields.extend([
+        Field::gap(),
+        Field::inked_note(&[(Ink::Text, CONNECT_REPLY_LEAD)]),
         Field::gap(),
         Field::inked_note(&[(Ink::Accent, reply.as_str())]),
         Field::gap(),
