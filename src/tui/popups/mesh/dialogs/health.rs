@@ -6,8 +6,8 @@ use super::super::tree::printable;
 use super::super::view::SessionId;
 use super::{Body, DialogSpec, FlowBody, FlowStep, Modal, OpenModal, no_answer};
 use crate::repl::mesh::{
-    CheckStatus, CoreOutcome, DoctorReport, LOCAL_HEADING, NEXT_STEP, PERSON_HEADING, doctor_local,
-    doctor_person, step_for, summary_line,
+    COMMANDS, CheckStatus, CoreOutcome, DoctorReport, LOCAL_HEADING, NEXT_STEP, PERSON_HEADING,
+    doctor_local, doctor_person, step_for, summary_line,
 };
 use crate::tui::help::MARGIN;
 use crate::tui::popups::kit::actions::command_line;
@@ -32,7 +32,7 @@ pub(super) static SPEC: DialogSpec = DialogSpec {
     on_answer: no_answer,
 };
 
-const LOCAL_TITLE: &str = "Health check";
+pub(super) const LOCAL_TITLE: &str = "Health check";
 const PERSON_HINT: &str = "h on a contact checks that one person.";
 /// Lines the hint up with the text after the check marks.
 const HINT_INDENT: &str = "  ";
@@ -41,7 +41,6 @@ const CHECKING: &str = "Checking...";
 const STEP_MARK: &str = "!";
 const READ_ONLY: &str = "read-only";
 const SAME_AS: &str = "Same as";
-const DOCTOR_LINE: &str = ".mesh doctor";
 const RULE: &str = "┄"; // debris-exempt: the rule is drawn
 const PERSON_HINTS: HintLadder = &[
     &["r run again", "c command to composer", "Esc close"],
@@ -88,6 +87,13 @@ fn finished(slot: &Slot, report: Result<DoctorReport, String>) {
             report,
         }),
     };
+}
+
+/// A check that ended without storing a report, cancelled or failed, stops
+/// showing as running. The pane that ran `local_job` calls it with the
+/// job's result, as the person check does.
+pub(in crate::tui::popups::mesh) fn settled(slot: &Slot) {
+    lock(slot).running = false;
 }
 
 /// This session's checks, into `slot`.
@@ -147,7 +153,7 @@ fn report_parts(
         Ok(report) => report,
         Err(reason) => {
             let mark = format!("{} ", BannerKind::Error.glyph());
-            let refusal = Line::from(vec![Span::raw(mark), Span::raw(reason.clone())]);
+            let refusal = Line::from(vec![Span::raw(mark), Span::raw(printable(reason))]);
             return (vec![refusal], None);
         }
     };
@@ -165,7 +171,7 @@ fn report_parts(
         lines.push(Line::from(vec![
             Span::raw(format!("{} ", kind.glyph())),
             Span::styled(format!("{}:", check.what), label),
-            Span::raw(format!(" {}", check.detail)),
+            Span::raw(format!(" {}", printable(&check.detail))),
         ]));
         if let Some(next) = step_for(check, session) {
             let mut spans = vec![Span::styled(format!("{STEP_MARK} "), step_mark)];
@@ -225,6 +231,20 @@ fn checked_ago(at: SystemTime, now: SystemTime) -> String {
         _ => format!("{}d", secs / 86_400),
     };
     format!("checked {ago} ago")
+}
+
+/// The words that name `.mesh doctor`, as its usage line in the command
+/// table spells them before its arguments.
+fn doctor_words() -> String {
+    let usage = COMMANDS
+        .iter()
+        .find(|spec| spec.group.is_empty() && spec.verb == "doctor")
+        .map_or("", |spec| spec.usage);
+    usage
+        .split_whitespace()
+        .take_while(|word| !word.starts_with(['[', '<']))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// The read-only box over the tab that checks the session at `destination`,
@@ -311,7 +331,7 @@ impl PersonCheck {
     /// short hash, which the REPL takes whatever the session is called.
     fn command(&self) -> String {
         let session = SessionId::new(&self.destination);
-        command_line(&format!("{DOCTOR_LINE} {}", session.short()))
+        command_line(&format!("{} {}", doctor_words(), session.short()))
     }
 
     fn rows(&self, width: usize, theme: &Theme) -> PersonRows {
@@ -415,7 +435,7 @@ impl FlowBody for PersonCheck {
     /// A check that ended without storing a report, cancelled or failed,
     /// stops showing as running.
     fn on_result(&mut self, _result: &RunResult) -> FlowStep {
-        lock(&self.slot).running = false;
+        settled(&self.slot);
         FlowStep::Stay
     }
 
@@ -672,7 +692,7 @@ mod tests {
     }
 
     fn doctor_line() -> String {
-        command_line(".mesh doctor c41d77a0")
+        command_line(&format!("{} c41d77a0", doctor_words()))
     }
 
     async fn run(job: PopupJob, app: &AppState) {
@@ -1209,6 +1229,79 @@ mod tests {
         let words = spaced(&local_screen(&slot, now, 120, 36));
         assert!(words.contains(CHECKING), "{words}");
         assert!(!words.contains(LOCAL_HEADING), "{words}");
+    }
+
+    #[test]
+    fn a_cancelled_local_check_stops_showing_as_running() {
+        let slot = Slot::default();
+        let now = SystemTime::now();
+        started(&slot);
+        settled(&slot);
+        let words = spaced(&local_screen(&slot, now, 120, 36));
+        assert!(!words.contains(CHECKING), "{words}");
+        assert!(words.contains(NOT_YET), "{words}");
+    }
+
+    /// An escape sequence, a bell, a bidi override and a zero-width space.
+    const HOSTILE: &str = "\u{1b}[31m\u{7}\u{202e}\u{200b}";
+
+    fn hostile_report() -> DoctorReport {
+        DoctorReport {
+            checks: vec![check(
+                CheckStatus::Ok,
+                "route",
+                &format!("connected through {HOSTILE}relay"),
+                None,
+            )],
+        }
+    }
+
+    fn assert_no_hostile_text(screen: &str, at: &str) {
+        for ch in HOSTILE.chars().filter(|ch| !ch.is_ascii_graphic()) {
+            assert!(
+                !screen.contains(ch),
+                "{at}: {ch:?} reached the screen:\n{screen:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn peer_text_in_a_check_or_a_refusal_never_reaches_the_screen_raw() {
+        let theme = Theme::fallback(false);
+        let refusal = format!("{HOSTILE}bea refused");
+        for (report, shown) in [
+            (Ok(hostile_report()), "relay"),
+            (Err(refusal), "bea refused"),
+        ] {
+            let check = checked_bea(report.clone());
+            let boxed = screen(&drawn(&check, 120, 36, &theme));
+            assert!(boxed.contains(shown), "{boxed}");
+            assert_no_hostile_text(&boxed, "box");
+            let slot = Slot::default();
+            finished(&slot, report);
+            let section = local_screen(&slot, SystemTime::now(), 120, 36);
+            assert!(section.contains(shown), "{section}");
+            assert_no_hostile_text(&section, "section");
+        }
+    }
+
+    #[test]
+    fn the_command_the_check_names_is_the_doctor_command_in_the_table() {
+        let doctor = COMMANDS
+            .iter()
+            .find(|spec| spec.verb == "doctor")
+            .expect("the table has the doctor command");
+        let head = [".mesh", doctor.group, doctor.verb]
+            .into_iter()
+            .filter(|word| !word.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(doctor_words(), head);
+        assert!(
+            doctor.usage.starts_with(&format!("{head} ")),
+            "{}",
+            doctor.usage
+        );
     }
 
     #[tokio::test]

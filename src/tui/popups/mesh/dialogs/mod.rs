@@ -49,7 +49,7 @@ impl Modal {
             Modal::Grant => "Grant files",
             Modal::SteerGrant => "Grant steering",
             Modal::KeepOut => "Keep out of steering",
-            Modal::Health => "Health check",
+            Modal::Health => health::LOCAL_TITLE,
         }
     }
 
