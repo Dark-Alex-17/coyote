@@ -1938,6 +1938,10 @@ impl FormState {
                     rows.extend((first..first + count).map(|row| WellRow::Line { field, row }));
                 }
                 Kind::Radio { options, .. } => {
+                    // A radio with no options still holds a focus stop, so it
+                    // draws one empty option, as a select draws an empty well.
+                    let blank = [String::new()];
+                    let options = if options.is_empty() { &blank[..] } else { options };
                     for (option, text) in options.iter().enumerate() {
                         let aside = entry
                             .option_asides
@@ -3544,6 +3548,30 @@ mod tests {
         assert_eq!(focused(&state), ("Name", 0));
         assert_eq!(state.text("rnsd"), DEFAULT_RNSD);
         assert_eq!(state.checked(JOIN), Some(true));
+    }
+
+    #[test]
+    fn a_radio_with_no_options_draws_one_empty_row_to_hold_its_focus() {
+        let state = FormState::new(vec![
+            Field::select("Network", &[], 0).radio(),
+            Field::check(JOIN, true),
+        ]);
+        assert_eq!(focused(&state), ("Network", 0));
+        assert_eq!(state.text("Network"), "");
+        let dialog = FormDialog::new("Mesh settings", "", state, &[&["Esc cancel"]]);
+
+        let terminal = draw_box(&dialog, 80, 24);
+
+        insta::assert_snapshot!("radio_without_options_80x24", text(&terminal));
+        let rows = rows_of(&terminal);
+        let empty = boxed_row(&rows, "▸");
+        assert_eq!(empty[1..6].iter().collect::<String>(), "▸ ●  ");
+        assert!(
+            empty[6..].iter().all(|&c| c == ' ' || c == '│'), // debris-exempt: the box's drawn border
+            "{rows:#?}"
+        );
+        let check = boxed_row(&rows, JOIN).iter().collect::<String>();
+        assert!(check.starts_with(&format!("│  [x] {JOIN}")), "{rows:#?}"); // debris-exempt: the box's drawn border
     }
 
     #[test]
