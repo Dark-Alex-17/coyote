@@ -1,6 +1,6 @@
 //! The mesh state the area shows, read from the running mesh into plain data.
 
-use crate::config::mesh_config::{MeshBrief, MeshConfig, mesh_settings_rows};
+use crate::config::mesh_config::{MeshBrief, MeshConfig, WorkerConfig, mesh_settings_rows};
 use crate::config::mesh_pins::MeshPinStore;
 use crate::config::{AppConfig, AppState};
 use crate::mesh::card::{CardSource, STATE_IDLE, STATE_WORKING, StatusCard, StatusHandler};
@@ -24,10 +24,19 @@ pub(crate) use crate::mesh::steering::review::Disposition;
 pub(crate) use crate::mesh::steering::review::{REVIEW_KEPT_FOR, settled_words};
 use crate::mesh::steering::review::{ReviewRecord, ReviewStore};
 pub(crate) use crate::mesh::trust::TrustStore;
+pub(crate) use crate::mesh::trust::parse_hash;
 use crate::mesh::trust::{IdentityStanding, TRUST_LABELS, Tier, trust_label};
+pub(crate) use crate::mesh::work::card::WorkOffer;
+use crate::mesh::work::requester::WORK_CAP;
 use crate::mesh::{MeshRuntime, MeshSlot, PeerRecord, listed_destination, parse_rfc3339, short};
 use crate::repl::mesh::ShareMatches;
+use crate::repl::mesh::{WorkFacts, work_facts};
+use crate::runs::paths::RunsPaths;
 use crate::supervisor::mailbox::EnvelopePayload;
+use crate::worker::owner::{
+    GrantRow, LiveLimit, ProfileRow, grant_rows, person_live_limit, profile_rows,
+};
+use crate::worker::runs_bridge::requester_group;
 
 #[cfg(test)]
 pub(crate) use crate::mesh::notify::MeshVerbError;
@@ -39,6 +48,10 @@ pub(crate) use crate::mesh::say_progress;
 pub(crate) use crate::mesh::test_support::{
     Announced, PeerSighting, TempDir, announced, snapshot_fixture, started_runtime,
 };
+#[cfg(test)]
+pub(crate) use crate::mesh::work::fields::{ParamDescriptor, ParamType, ProfileDescriptor};
+#[cfg(test)]
+pub(crate) use crate::mesh::work::grant::{BudgetOverrides, ProfileScope, Why, WorkGrant};
 use rns_transport::hash::AddressHash;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
@@ -146,6 +159,8 @@ pub(crate) struct MeshView {
     pub(crate) share_matches: HashMap<String, Result<ShareMatches, String>>,
     /// Who may steer this session and what came of their steers.
     pub(crate) steering: Steering,
+    /// What this node takes as a worker and who may send it work.
+    pub(crate) work: WorkView,
 }
 
 impl MeshView {
@@ -167,6 +182,14 @@ impl MeshView {
 
     pub(crate) fn grant(&self, person: &Person) -> Option<&GrantFacts> {
         self.steering.grants.get(&person.id)
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "TASK-2008: the Contacts pane reads it")
+    )]
+    pub(crate) fn work(&self, person: &Person) -> Option<&PersonWork> {
+        self.work.people.get(&person.id)
     }
 
     #[cfg(test)]
@@ -207,6 +230,47 @@ pub(crate) struct GrantFacts {
     pub(crate) bound_text: String,
     /// When the grant was written; the view works out its age as it draws.
     pub(crate) granted_at: SystemTime,
+}
+
+/// What this node takes as a worker, as `.mesh work profiles` and `.mesh work grants`
+/// list it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WorkView {
+    pub(crate) worker: Worker,
+    /// The profiles the config declares, or why they do not compile.
+    pub(crate) profiles: Result<Vec<ProfileRow>, String>,
+    /// Every work grant; empty while the mesh is off.
+    pub(crate) grants: Vec<GrantRow>,
+    /// Everyone listed but you whose user ID reads as a hash; empty while the mesh is off.
+    pub(crate) people: HashMap<UserId, PersonWork>,
+}
+
+impl Default for WorkView {
+    fn default() -> Self {
+        Self {
+            worker: Worker::default(),
+            profiles: Ok(Vec::new()),
+            grants: Vec::new(),
+            people: HashMap::new(),
+        }
+    }
+}
+
+/// The `mesh.worker` settings the work area names.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Worker {
+    pub(crate) enabled: bool,
+    pub(crate) default_profile: Option<String>,
+}
+
+/// One person's work grant here and the run group its tasks run in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PersonWork {
+    pub(crate) facts: WorkFacts,
+    /// Read only for a grant holder; Unknown for anyone else.
+    pub(crate) live: LiveLimit,
+    /// The run group's name, whether or not the group exists yet.
+    pub(crate) group: String,
 }
 
 /// Where a session is kept out of steering this one.
@@ -347,6 +411,8 @@ pub(crate) struct Card {
     pub(crate) about: Option<String>,
     /// By the serving session's clock; `None` past what a time can hold.
     pub(crate) served_at: Option<SystemTime>,
+    /// The profiles the card offers; `None` unless it lists the work capability.
+    pub(crate) work: Option<WorkOffer>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -499,7 +565,8 @@ pub(crate) struct Downloaded {
 }
 
 /// Reads the mesh as it stands without changing it: no read mark moves and no
-/// store is pruned. The file reads run off the async runtime.
+/// store is pruned. The file reads run off the async runtime; the grant holders'
+/// run group limits are read after them.
 pub(crate) async fn load(app: &AppState) -> anyhow::Result<MeshView> {
     let config = Arc::clone(&app.config);
     let Some(runtime) = app.mesh.get() else {
@@ -509,10 +576,20 @@ pub(crate) async fn load(app: &AppState) -> anyhow::Result<MeshView> {
     let wanted: Vec<_> = peers.iter().filter_map(listed_destination).collect();
     let routed = runtime.routed(&wanted).await;
     let slot = Arc::clone(&app.mesh);
-    tokio::task::spawn_blocking(move || {
+    let mut view = tokio::task::spawn_blocking(move || {
         on_view(&slot, &runtime, &config, &peers, &routed, SystemTime::now())
     })
-    .await?
+    .await??;
+    fill_live_limits(&mut view, &RunsPaths::resolve()).await;
+    Ok(view)
+}
+
+async fn fill_live_limits(view: &mut MeshView, runs: &RunsPaths) {
+    for (id, work) in &mut view.work.people {
+        if work.facts.grant.is_some() {
+            work.live = person_live_limit(runs, id.as_str()).await;
+        }
+    }
 }
 
 /// The sessions online now, by the same rule as `MeshView::online`, read without
@@ -552,7 +629,20 @@ fn off_view(config: &AppConfig) -> MeshView {
     view.me.envoy.brief_mode = config.mesh.brief;
     view.me.settings = settings_of(&config.mesh);
     view.steering.enabled = config.mesh.steering.enabled;
+    view.work = configured_work(&config.mesh.worker);
     view
+}
+
+/// The part of the work area the config alone gives.
+fn configured_work(worker: &WorkerConfig) -> WorkView {
+    WorkView {
+        worker: Worker {
+            enabled: worker.enabled,
+            default_profile: worker.default_profile.clone(),
+        },
+        profiles: profile_rows(worker).map_err(|err| format!("{err:#}")),
+        ..WorkView::default()
+    }
 }
 
 /// The config rows `.mesh config show` lists, then a `propagation_nodes` row
@@ -723,6 +813,7 @@ fn on_view(
     let (pinned, pins_refusal) = pins_of(MeshPinStore::load(), &people);
     let (downloaded, downloads) = downloaded_from(runtime.inbox_staging().staged_files(), now);
     let steering = read_steering(slot, runtime, config, &lookup, published, now);
+    let work = read_work(runtime, config, &lookup, &people);
     Ok(MeshView {
         on: true,
         me,
@@ -737,7 +828,37 @@ fn on_view(
         downloads,
         share_matches: HashMap::new(),
         steering,
+        work,
     })
+}
+
+/// Every run limit reads as Unknown here; `load` reads the grant holders' limits
+/// once this returns.
+fn read_work(
+    runtime: &MeshRuntime,
+    config: &AppConfig,
+    lookup: &Lookup<'_>,
+    people: &[Person],
+) -> WorkView {
+    let enabled = config.mesh.worker.enabled;
+    let people = people
+        .iter()
+        .filter(|person| !person.id.as_str().eq_ignore_ascii_case(lookup.own_identity))
+        .filter_map(|person| {
+            let identity = person.id.as_str();
+            let work = PersonWork {
+                group: requester_group(&parse_hash(identity)?),
+                facts: work_facts(runtime, enabled, identity),
+                live: LiveLimit::Unknown,
+            };
+            Some((person.id.clone(), work))
+        })
+        .collect();
+    WorkView {
+        grants: grant_rows(&lookup.trust, enabled, &runtime.known_sessions(), None),
+        people,
+        ..configured_work(&config.mesh.worker)
+    }
 }
 
 fn read_steering(
@@ -1052,6 +1173,11 @@ fn card_of(card: &StatusCard) -> Card {
         }),
         about: card.about.clone(),
         served_at: unix_time(card.served_at_secs),
+        work: if card.caps.iter().any(|cap| cap == WORK_CAP) {
+            card.work.clone()
+        } else {
+            None
+        },
     }
 }
 
@@ -1199,8 +1325,12 @@ mod two_session_live_tests;
 mod steering_live_tests;
 
 #[cfg(test)]
+mod work_live_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Config;
     use crate::mesh::PEER_STALE_AFTER;
     use crate::mesh::Rfc3339;
     use crate::mesh::card::{CardRepo, CardState, CardTodo, STATE_UNKNOWN};
@@ -1208,8 +1338,27 @@ mod tests {
     use crate::mesh::message::PeerInbox;
     use crate::mesh::pending::PendingRecord;
     use crate::mesh::test_support::{TempDir, TrustList};
+    use crate::mesh::work::fields::ProfileDescriptor;
+    use crate::worker::owner::CardListing;
     use std::collections::BTreeSet;
     use std::fs;
+
+    const WORKER_YAML: &str = "mesh:
+  worker:
+    enabled: true
+    default_profile: review-pr
+    profiles:
+    - name: review-pr
+      macro: [\"Review PR {{pr}}\"]
+      params:
+        pr: {type: uint, required: true}
+    - name: docs-build
+      macro: [\"Build the docs\"]
+";
+
+    fn worker_config() -> WorkerConfig {
+        Config::load_from_str(WORKER_YAML).unwrap().mesh.worker
+    }
 
     fn at(secs: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(secs)
@@ -1488,6 +1637,65 @@ mod tests {
         let mut far = status_card(STATE_IDLE);
         far.served_at_secs = u64::MAX;
         assert_eq!(card_of(&far).served_at, None);
+    }
+
+    #[test]
+    fn a_card_offers_work_only_when_it_lists_the_work_capability() {
+        let offer = WorkOffer {
+            profiles: vec![ProfileDescriptor {
+                name: "review-pr".to_string(),
+                default: true,
+                params: None,
+            }],
+        };
+        let mut card = status_card(STATE_IDLE);
+        card.work = Some(offer.clone());
+        card.caps = vec!["message".to_string()];
+        assert_eq!(card_of(&card).work, None);
+        card.caps.push(WORK_CAP.to_string());
+        assert_eq!(card_of(&card).work, Some(offer));
+    }
+
+    #[test]
+    fn the_off_view_reads_the_worker_and_its_profiles_from_the_config() {
+        let mut config = AppConfig::default();
+        config.mesh.worker = worker_config();
+
+        let work = off_view(&config).work;
+
+        assert_eq!(
+            work.worker,
+            Worker {
+                enabled: true,
+                default_profile: Some("review-pr".to_string()),
+            }
+        );
+        let names: Vec<_> = (work.profiles.unwrap().into_iter())
+            .map(|row| (row.name, row.default, row.card))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("review-pr".to_string(), true, CardListing::WithParams),
+                ("docs-build".to_string(), false, CardListing::WithParams),
+            ]
+        );
+        assert!(work.grants.is_empty() && work.people.is_empty());
+    }
+
+    #[test]
+    fn the_off_view_says_why_the_profiles_do_not_compile() {
+        let mut config = AppConfig::default();
+        config.mesh.worker = worker_config();
+        config.mesh.worker.profiles[0].macro_lines = vec!["Review {{missing}}".to_string()];
+
+        let profiles = off_view(&config).work.profiles;
+
+        let err = profiles.unwrap_err();
+        assert!(
+            err.starts_with("The profiles in mesh.worker.profiles do not compile"),
+            "{err}"
+        );
     }
 
     #[test]

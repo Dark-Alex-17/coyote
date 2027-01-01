@@ -10,7 +10,7 @@ pub(crate) mod notices;
 pub(crate) mod owner;
 mod publish;
 mod replies;
-mod runs_bridge;
+pub(crate) mod runs_bridge;
 mod scheduler;
 
 use self::artifact_sweep::sweeping;

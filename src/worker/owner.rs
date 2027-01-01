@@ -349,10 +349,6 @@ impl LiveLimit {
 
 /// The limit `identity`'s run group holds now; Unknown when it has no group or the limit
 /// cannot be read.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "TASK-1997: the mesh screen view reads it")
-)]
 pub(crate) async fn person_live_limit(runs: &RunsPaths, identity: &str) -> LiveLimit {
     let Ok(hash) = address(identity) else {
         return LiveLimit::Unknown;

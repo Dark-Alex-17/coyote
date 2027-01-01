@@ -37,6 +37,8 @@ pub(crate) use args::parse_duration_text;
 use args::*;
 use invite::*;
 use task::*;
+pub(crate) use work::WorkFacts;
+pub(crate) use work::work_facts;
 use work::*;
 
 use crate::config::mesh_config::{MeshBrief, mesh_settings_rows};
