@@ -9,7 +9,7 @@ use crate::runs::format::SEPARATOR;
 use crate::runs::model::{RunId, RunRecord, RunStatus, RunsSnapshot};
 use crate::runs::paths::RunsPaths;
 use crate::runs::records::{self, RunMeta};
-use crate::runs::submit::SubmitRequest;
+use crate::runs::submit::{EnvBase, SubmitRequest};
 use anyhow::Result;
 use std::collections::HashSet;
 use std::time::Duration;
@@ -353,6 +353,9 @@ async fn requeue(paths: &RunsPaths, run: &RunRecord) -> Result<Vec<Outcome>> {
     if let Some(refusal) = worker_run_refusal(id, &meta) {
         return Ok(vec![refusal]);
     }
+    if let Some(refusal) = unstored_env_refusal(id, &meta) {
+        return Ok(vec![refusal]);
+    }
     let request = SubmitRequest {
         group: run.group.clone(),
         ..SubmitRequest::from_meta(&meta, records::read_stdin(paths, id)?)
@@ -376,6 +379,21 @@ fn worker_run_refusal(id: RunId, meta: &RunMeta) -> Option<Outcome> {
         format!(
             "run {id} is a worker run (task {}); the worker owns its runs, so it cannot be rerun here",
             tag.task
+        ),
+    ))
+}
+
+/// A run that inherits nothing gets its `--run-env` values only from the submit;
+/// the record keeps just their names, so a rerun would start without them.
+fn unstored_env_refusal(id: RunId, meta: &RunMeta) -> Option<Outcome> {
+    if meta.env_base != EnvBase::Empty || meta.env.literal_names.is_empty() {
+        return None;
+    }
+    Some(refused(
+        id,
+        format!(
+            "run {id} was queued with --run-env values that are not stored ({}); submit it again with them instead of rerunning",
+            meta.env.literal_names.join(", ")
         ),
     ))
 }
@@ -788,7 +806,7 @@ mod tests {
     use crate::runs::actions::tests::record_test_daemon_version;
     use crate::runs::engine::test_daemon::TestDaemon;
     use crate::runs::model::test_support::record;
-    use crate::runs::model::{GroupStatus, RunGroup};
+    use crate::runs::model::{GroupStatus, RunEnv, RunGroup};
     use crate::runs::records::WorkerRunTag;
     use crate::testing::TestConfigDirGuard;
     use serial_test::serial;
@@ -921,6 +939,37 @@ mod tests {
         );
         assert!(!refusal.message.contains("alice"), "{}", refusal.message);
         assert_eq!(worker_run_refusal(RunId(7), &RunMeta::default()), None);
+    }
+
+    #[test]
+    fn an_empty_env_run_with_unstored_values_is_refused_a_rerun_and_names_them() {
+        let meta = RunMeta {
+            env_base: EnvBase::Empty,
+            env: RunEnv {
+                literal_names: vec!["API_KEY".to_string(), "REGION".to_string()],
+                ..RunEnv::default()
+            },
+            ..RunMeta::default()
+        };
+
+        assert_eq!(
+            unstored_env_refusal(RunId(7), &meta),
+            Some(refused(
+                RunId(7),
+                "run 7 was queued with --run-env values that are not stored (API_KEY, REGION); submit it again with them instead of rerunning"
+                    .to_string()
+            ))
+        );
+        let no_names = RunMeta {
+            env_base: EnvBase::Empty,
+            ..RunMeta::default()
+        };
+        assert_eq!(unstored_env_refusal(RunId(7), &no_names), None);
+        let inherits = RunMeta {
+            env_base: EnvBase::Submitter,
+            ..meta
+        };
+        assert_eq!(unstored_env_refusal(RunId(7), &inherits), None);
     }
 
     /// The default group is paused so the rerun stays queued rather than

@@ -4013,9 +4013,12 @@ const AUTO_APPROVE_ENVS: [&str; 2] = ["AUTO_CONFIRM", "LLM_AGENT_VAR_AUTO_CONFIR
 /// A worker exec run starts without approval: the variables its launcher passed in
 /// go before any child can inherit them, so only an agent the run loads (a graph
 /// agent, or one with `auto_confirm`) brings approval back.
+/// `main` calls it for the exec stage before it spawns the bootstrap thread and the
+/// runtime, after the `.env` file is loaded, so approval set there is cleared too.
 pub(crate) fn clear_inherited_auto_approval() {
     for key in AUTO_APPROVE_ENVS {
-        // SAFETY: runs before the exec stage loads its context, while nothing else reads the env.
+        // SAFETY: no other thread exists yet; main runs this before spawning the
+        // bootstrap thread and building the runtime.
         unsafe {
             std::env::remove_var(key);
         }
