@@ -11,7 +11,6 @@ use crate::config::{
     AppConfig, AppState, Config, Input, MacroModeGuard, RenderMode, RequestContext,
     RunStatsSnapshot, WorkingMode, paths, refresh_mesh_snapshot,
 };
-use crate::function::clear_inherited_auto_approval;
 use crate::function::user_interaction::{take_worker_denied_question, worker_denied_question};
 use crate::graph::llm::{CompletionFuture, CompletionRunner};
 use crate::hooks;
@@ -146,10 +145,10 @@ async fn run_plan(plan: &RunPlan, session_dir: &Path, abort: AbortSignal) -> Run
         Ok(log_path) => log_path,
         Err(err) => return failed(err, RunUsage::default(), None),
     };
-    // Headless, and the run starts without approval: a guarded tool is approved only when
-    // the agent the plan loads brings approval, and is refused otherwise.
+    // Headless, and the run starts without approval (main cleared the inherited approval
+    // variables): a guarded tool is approved only when the agent the plan loads brings
+    // approval, and is refused otherwise.
     HEADLESS.store(true, Ordering::SeqCst);
-    clear_inherited_auto_approval();
     let mut ctx = match load_context(log_path, starts_with_agent(plan), abort.clone()).await {
         Ok(ctx) => ctx,
         Err(err) => return failed(err, RunUsage::default(), None),

@@ -13466,7 +13466,7 @@ impl RelayNode {
 /// How long the shared-instance client waits, past its reconnect wait, before it
 /// re-announces every destination over a restored connection. Private to
 /// `src/transport/links_parts/transport_sections/shared_instance_reconnect.rs` in
-/// coyote-rns-transport 0.19.1.
+/// coyote-rns-transport 0.19.3.
 #[cfg(unix)]
 const REAPPEARED_ANNOUNCE_GRACE: Duration = Duration::from_secs(2);
 
@@ -18970,19 +18970,21 @@ async fn the_slot_with_a_running_node_never_resolves_the_inbox_dir_itself() {
     started.relay_handle.abort();
 }
 
-/// A worker hands the node the work root it already resolved, since it has moved its cwd
-/// into that root and a relative `mesh.worker.work_root` would resolve elsewhere now. That
-/// work root is what marks the node as a worker that serves its artifacts.
+/// A worker hands the node the work root it already resolved, and that root wins over
+/// the configured `mesh.worker.work_root`. That work root is what marks the node as a
+/// worker that serves its artifacts.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_node_given_a_work_root_closes_that_one_and_not_the_configured_one() {
     let given = TempDir::new("node-work-root-given");
+    let configured = TempDir::new("node-work-root-configured");
+    let configured_path = configured.path.clone();
     let options = NodeOptions {
         work_root: Some(given.path.clone()),
         ..NodeOptions::default()
     };
-    let started = started_runtime_with_options("node-work-root", options, |config| {
-        config.worker.work_root = Some(PathBuf::from("relative-work"));
+    let started = started_runtime_with_options("node-work-root", options, move |config| {
+        config.worker.work_root = Some(configured_path.clone());
     })
     .await;
     let root = started.tmp.path.clone();

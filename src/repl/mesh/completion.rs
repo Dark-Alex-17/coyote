@@ -279,6 +279,37 @@ fn mesh_completion_work_grant(rest: &[&str]) -> Vec<(String, Option<String>)> {
         .collect()
 }
 
+/// The flags of `.mesh task send` once the session is named, `rest` being everything
+/// after the verb: nothing after a flag that takes a value, `--param` and `--file` every
+/// time since they repeat, and each other flag until it is given.
+fn mesh_completion_task_send(rest: &[&str]) -> Vec<(String, Option<String>)> {
+    let Some((_, prior)) = rest.split_last() else {
+        return Vec::new();
+    };
+    let valued = [
+        "--profile ",
+        "--param ",
+        "--file ",
+        "--expires-in ",
+        "--thread ",
+    ];
+    if prior
+        .last()
+        .is_some_and(|last| valued.iter().any(|flag| flag.trim_end() == *last))
+    {
+        return Vec::new();
+    }
+    valued
+        .into_iter()
+        .chain(["--yes"])
+        .filter(|flag| match *flag {
+            "--param " | "--file " => true,
+            flag => !prior.contains(&flag.trim_end()),
+        })
+        .map(|flag| (flag.to_string(), None))
+        .collect()
+}
+
 /// Words for `.mesh messaging inbox`, `rest` being everything after the verb: `clear` and
 /// `--purge-files` until one is given; after `clear`, `--yes`; after `--purge-files`,
 /// `--yes` and `--dry-run`, each dropping once its partner is present.
@@ -1188,6 +1219,7 @@ impl RequestContext {
                 [_],
             ) => self.mesh_completion_trusted_identities(),
             (mesh_path::WORK_GRANT, [_, _, ..]) => mesh_completion_work_grant(rest),
+            (mesh_path::TASK_SEND, [_, _, ..]) => mesh_completion_task_send(rest),
             (mesh_path::WORK_REVOKE | mesh_path::WORK_CANCEL | mesh_path::TASK_CANCEL, [_, _]) => {
                 map_completion_values(vec!["--yes"])
             }
@@ -2813,6 +2845,7 @@ mod tests {
             ("files", "request" | "fetch") => &[&["ann"]],
             ("work", "grant" | "revoke") => &[&["ann"]],
             ("work" | "task", "cancel") => &[&["t1"]],
+            ("task", "send") => &[&["ann", "hi"]],
             _ => &[&[]],
         }
     }
@@ -2879,6 +2912,49 @@ mod tests {
             values(&["people", "--yes", ""]).is_empty(),
             "a group without a default command reads no flag first"
         );
+    }
+
+    #[test]
+    fn repl_complete_mesh_task_send_offers_its_flags_after_the_session_and_text() {
+        let ctx = create_test_ctx();
+        let values = |args: &[&str]| -> Vec<String> {
+            crate::testing::completion_pairs(ctx.repl_complete(".mesh", args, ""))
+                .into_iter()
+                .map(|(value, _)| value)
+                .collect()
+        };
+        let flags = [
+            "--profile ",
+            "--param ",
+            "--file ",
+            "--expires-in ",
+            "--thread ",
+            "--yes",
+        ];
+
+        assert_eq!(values(&["task", "send", "ann", "hi", ""]), flags);
+        assert_eq!(
+            values(&[
+                "task",
+                "send",
+                "ann",
+                "hi",
+                "--param",
+                "repo=coyote",
+                "--profile",
+                "review",
+                "--yes",
+                ""
+            ]),
+            ["--param ", "--file ", "--expires-in ", "--thread "],
+            "--param repeats; --profile and --yes are taken once"
+        );
+        for valued in ["--profile", "--param", "--file", "--expires-in", "--thread"] {
+            assert!(
+                values(&["task", "send", "ann", "hi", valued, ""]).is_empty(),
+                "{valued} takes a value nothing suggests"
+            );
+        }
     }
 
     #[test]

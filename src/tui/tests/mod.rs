@@ -7388,7 +7388,16 @@ fn every_other_stdin_reader_checks_the_tui_flag() {
     let spinner = include_str!("../../utils/spinner.rs");
     assert!(fn_body(spinner, "\nasync fn run_with_spinner_rx<").contains("crate::tui::active()"));
     let utils = include_str!("../../utils/mod.rs");
-    assert!(fn_body(utils, "pub fn drain_stale_tty_input").contains("crate::tui::active()"));
+    assert!(fn_body(utils, "pub fn drain_stale_tty_input").contains("stale_drain_stands_down("));
+    let stands_down = fn_body(utils, "fn stale_drain_stands_down");
+    assert!(
+        stands_down.contains("crate::tui::active()"),
+        "{stands_down}"
+    );
+    assert!(
+        stands_down.contains("line_editor_reading()"),
+        "{stands_down}"
+    );
     let cursor_sync = include_str!("../../utils/cursor_sync.rs");
     assert!(fn_body(cursor_sync, "fn resync_stdout").contains("crate::tui::active()"));
     let prompt = include_str!("../../prompt/mod.rs");

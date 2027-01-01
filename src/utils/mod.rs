@@ -10,6 +10,7 @@ mod glob;
 mod html_to_md;
 mod image_prep;
 mod input;
+mod line_editor;
 mod loader;
 mod logs;
 pub mod native;
@@ -37,6 +38,7 @@ pub(crate) use self::glob::glob_matches;
 pub use self::html_to_md::*;
 pub use self::image_prep::*;
 pub use self::input::*;
+pub use self::line_editor::{LineEditorGuard, line_editor_reading};
 pub use self::loader::*;
 pub use self::logs::*;
 pub use self::path::*;
@@ -238,7 +240,8 @@ pub fn drain_stale_tty_input() {
     // answers in its place, so this branch guards the next caller.
     // A piped stdin does not stop the drain: crossterm then reads keys from
     // /dev/tty, which is where the inquire widget reads its answer too.
-    if crate::tui::active() || !*IS_STDOUT_TERMINAL {
+    // The REPL's line editor owns both the queue and raw mode while it reads.
+    if stale_drain_stands_down(*IS_STDOUT_TERMINAL) {
         return;
     }
 
@@ -259,6 +262,10 @@ pub fn drain_stale_tty_input() {
     }
 
     let _ = crossterm::terminal::disable_raw_mode();
+}
+
+fn stale_drain_stands_down(stdout_is_terminal: bool) -> bool {
+    crate::tui::active() || line_editor_reading() || !stdout_is_terminal
 }
 
 pub fn estimate_token_length(text: &str) -> usize {
@@ -487,6 +494,37 @@ pub fn decode_bin<T: serde::de::DeserializeOwned>(data: &[u8]) -> Result<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serial_test::serial;
+
+    #[test]
+    #[serial]
+    fn the_stale_drain_stands_down_while_the_line_editor_reads() {
+        let _keyboard = LineEditorGuard::hold();
+        assert!(stale_drain_stands_down(true));
+    }
+
+    #[test]
+    #[serial]
+    fn the_stale_drain_runs_on_a_terminal_nothing_else_owns() {
+        let _shell = crate::tui::OwnerGuard::shell_for_test();
+        assert!(!line_editor_reading());
+        assert!(!stale_drain_stands_down(true));
+    }
+
+    #[test]
+    #[serial]
+    fn the_stale_drain_stands_down_under_the_tui() {
+        let _tui = crate::tui::OwnerGuard::tui_for_test();
+        assert!(stale_drain_stands_down(true));
+    }
+
+    #[test]
+    #[serial]
+    fn the_stale_drain_stands_down_off_a_terminal() {
+        let _shell = crate::tui::OwnerGuard::shell_for_test();
+        assert!(!line_editor_reading());
+        assert!(stale_drain_stands_down(false));
+    }
 
     #[test]
     fn stderr_colour_needs_a_terminal_and_no_opt_out() {

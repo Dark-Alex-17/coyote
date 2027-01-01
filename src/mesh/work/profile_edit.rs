@@ -760,9 +760,11 @@ clients:
     #[test]
     fn set_worker_key_sets_and_resets_every_scalar() {
         let current = WorkerConfig::default();
+        let work_root = std::env::temp_dir().join("work");
+        let work_root = work_root.to_str().expect("the temp dir is UTF-8");
         for (key, text) in [
             (WorkerKey::Enabled, "true"),
-            (WorkerKey::WorkRoot, "/srv/work"),
+            (WorkerKey::WorkRoot, work_root),
             (WorkerKey::MaxQueuedPerIdentity, "7"),
             (WorkerKey::QueueMax, "9"),
             (WorkerKey::MaxTokensPerDay, "1000"),

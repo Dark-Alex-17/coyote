@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::Wake;
 use crate::mesh::doctor::reply_code_waiting_tail;
 use crate::mesh::message::PeerVia;
 use crate::mesh::pending::SentBy;
@@ -817,7 +818,7 @@ pub(super) async fn handle_ask(
     // out; the question stays open and is collected as any other.
     let left = matches!(outcome.departed, Some(Departure::Left(_)));
     if wait && !left {
-        let mut result = collect_reply(ctx, &outcome.id, timeout).await;
+        let mut result = collect_reply(ctx, "mesh__ask", &outcome.id, timeout).await;
         if let Some(departed) = outcome.departed
             && result.is_object()
         {
@@ -869,7 +870,7 @@ pub(super) async fn handle_ask(
 
 pub(super) async fn handle_collect(ctx: &RequestContext, args: &Value) -> Result<Value> {
     let id = required_str(args, "id")?;
-    Ok(collect_reply(ctx, id, collect_timeout(args)?).await)
+    Ok(collect_reply(ctx, "mesh__collect", id, collect_timeout(args)?).await)
 }
 
 /// Nothing here cancels: a timeout or a Ctrl-C leaves the question open for the reply
@@ -877,8 +878,8 @@ pub(super) async fn handle_collect(ctx: &RequestContext, args: &Value) -> Result
 /// not starved while this call blocks; the pending escalations come back instead. A
 /// question the peer's human has been asked comes back at once as escalated: the
 /// question stays open, and the reply's arrival is notified like any other.
-async fn collect_reply(ctx: &RequestContext, id: &str, timeout: Duration) -> Value {
-    let mut result = wait_for_reply(ctx, id, timeout).await;
+async fn collect_reply(ctx: &RequestContext, tool: &str, id: &str, timeout: Duration) -> Value {
+    let mut result = wait_for_reply(ctx, tool, id, timeout).await;
     name_open_question(&ctx.app.mesh, id, &mut result);
     result
 }
@@ -909,13 +910,16 @@ enum SlicedWait<T> {
     /// The last outcome: settled, or the one in hand when the deadline passed.
     Done(T),
     Interrupted,
+    /// A user message or a steer arrived: the outcome in hand, and why.
+    Woken(T, Wake),
     /// Child escalations are pending: the outcome in hand, and their summary.
     Escalations(T, Vec<Value>),
 }
 
 /// Runs `wait` in slices of at most `COLLECT_WAIT_SLICE` until `settled` holds or
-/// `timeout` passes. Between slices a user interrupt ends the wait, and so do pending
-/// child escalations, which are handed back so the caller can return them.
+/// `timeout` passes. Between slices a user interrupt ends the wait, and so do a user
+/// message, a steer and pending child escalations, which are handed back so the caller
+/// can return them. A settled outcome wins over a wake and over escalations.
 async fn sliced_wait<T, F, Fut>(
     ctx: &RequestContext,
     timeout: Duration,
@@ -937,6 +941,10 @@ where
         if settled(&outcome) {
             return SlicedWait::Done(outcome);
         }
+        crate::function::wait_race_point();
+        if let Some(wake) = ctx.wake_reason() {
+            return SlicedWait::Woken(outcome, wake);
+        }
         if let Some(queue) = ctx.root_escalation_queue()
             && queue.has_pending()
         {
@@ -948,7 +956,7 @@ where
     }
 }
 
-async fn wait_for_reply(ctx: &RequestContext, id: &str, timeout: Duration) -> Value {
+async fn wait_for_reply(ctx: &RequestContext, tool: &str, id: &str, timeout: Duration) -> Value {
     let correlations = ctx.app.mesh.correlations();
     if let Some(correlation) = correlations.get(id)
         && correlation.record.kind == CorrelationKind::Message
@@ -962,6 +970,18 @@ async fn wait_for_reply(ctx: &RequestContext, id: &str, timeout: Duration) -> Va
         |outcome| !matches!(outcome, WaitOutcome::Pending | WaitOutcome::Accepted),
     )
     .await;
+    let still_open = |outcome: &WaitOutcome| {
+        if *outcome == WaitOutcome::Accepted {
+            "The task was accepted and is still running"
+        } else if correlations
+            .get(id)
+            .is_some_and(|correlation| correlation.record.kind == CorrelationKind::Task)
+        {
+            "The task is still open"
+        } else {
+            "The question is still open"
+        }
+    };
     let outcome = match waited {
         SlicedWait::Done(outcome) => outcome,
         SlicedWait::Interrupted => {
@@ -971,17 +991,24 @@ async fn wait_for_reply(ctx: &RequestContext, id: &str, timeout: Duration) -> Va
                 "message": "mesh__collect was interrupted; the question stays open. Collect it again later.",
             });
         }
+        SlicedWait::Woken(outcome, wake) => {
+            let mut woken = json!({
+                "status": wake.status(),
+                "id": id,
+                "next_action": collect_next_action(id),
+                "message": wake.early_return_message(
+                    tool,
+                    still_open(&outcome),
+                    "call mesh__collect on it again",
+                ),
+            });
+            if outcome == WaitOutcome::Accepted {
+                woken["disposition"] = json!("accepted");
+            }
+            return woken;
+        }
         SlicedWait::Escalations(outcome, pending_escalations) => {
-            let still = if outcome == WaitOutcome::Accepted {
-                "The task was accepted and is still running"
-            } else if correlations
-                .get(id)
-                .is_some_and(|correlation| correlation.record.kind == CorrelationKind::Task)
-            {
-                "The task is still open"
-            } else {
-                "The question is still open"
-            };
+            let still = still_open(&outcome);
             let mut pending = json!({
                 "status": "pending",
                 "id": id,
@@ -1182,6 +1209,18 @@ pub(super) async fn handle_wait(ctx: &RequestContext, args: &Value) -> Result<Va
                 "ready": [],
                 "waiting": watched,
                 "message": "mesh__wait was interrupted; the questions stay open. Wait again later or collect them with mesh__collect.",
+            }));
+        }
+        SlicedWait::Woken(_, wake) => {
+            return Ok(json!({
+                "status": wake.status(),
+                "ready": [],
+                "waiting": watched,
+                "message": wake.early_return_message(
+                    "mesh__wait",
+                    "The watched questions are still open",
+                    "wait again",
+                ),
             }));
         }
         SlicedWait::Escalations(_, pending) => {

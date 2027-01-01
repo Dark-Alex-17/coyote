@@ -1106,6 +1106,9 @@ mod tests {
             E::Config(C::ArtifactGrantUsesZero) => {
                 vec!["mesh.worker.artifact_grant_uses is 0".to_string()]
             }
+            E::Config(C::WorkRootNotAbsolute { path }) => {
+                vec![format!("mesh.worker.work_root is '{}'", path.display())]
+            }
             E::UnknownDefaultProfile { name } => {
                 vec![format!("mesh.worker.default_profile is '{name}'")]
             }
