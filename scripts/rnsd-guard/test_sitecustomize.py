@@ -38,12 +38,16 @@ import json, socket, time
 server = socket.create_server(("127.0.0.1", 0))
 client = socket.create_connection(server.getsockname())
 conn, _ = server.accept()
-start = time.monotonic()
-try:
-    conn.sendall(b"x" * (32 << 20))
-    error = None
-except OSError as exc:
-    error = type(exc).__name__
+chunk = b"x" * (4 << 20)
+error = None
+# Windows loopback can absorb tens of MB, so send until the buffer is full.
+for _ in range(256):
+    start = time.monotonic()
+    try:
+        conn.sendall(chunk)
+    except OSError as exc:
+        error = type(exc).__name__
+        break
 print(json.dumps({
     "port": client.getsockname()[1],
     "elapsed": time.monotonic() - start,
