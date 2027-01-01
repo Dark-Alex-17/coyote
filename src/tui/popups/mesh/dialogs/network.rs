@@ -20,6 +20,7 @@ use crate::tui::keys::PopupPane;
 use crate::tui::popups::kit::actions::command_line;
 use crate::tui::popups::kit::detail::{Banner, BannerKind};
 use crate::tui::popups::kit::dialog::{Dialog, DialogOption, DialogView};
+use crate::tui::popups::kit::form::{Field, FormDialog, FormDialogView, FormState, Ink};
 use crate::tui::popups::kit::frame::{HintLadder, hint_line, share_width};
 use crate::tui::popups::run::{CoreJob, PopupJob, result_banner};
 use crate::tui::popups::{PopupKey, PopupOutcome, RunResult};
@@ -45,10 +46,7 @@ const SHARE: u16 = 100;
 const WRITE_SHARE: u16 = 104;
 /// The borders and a blank inside each of them.
 const CHROME: u16 = 4;
-/// Where a list row's mark and label start, in from the border.
-const MARK_X: u16 = 2;
-const LABEL_X: u16 = 5;
-const SOURCE_INDENT: &str = "  ";
+const SOURCE_INDENT: u16 = 2;
 const BULLET_INDENT: &str = "  ";
 const FIND_LINE: &str = ".mesh network find";
 const REMOVE_LINE: &str = ".mesh network remove";
@@ -57,11 +55,6 @@ const SAME_AS: &str = "Same as ";
 const NOTICE_POINT: &str = "- ";
 const YES: &str = "Yes";
 const NO: &str = "No";
-const CURSOR: &str = "▸"; // debris-exempt: the glyph is drawn
-const RADIO_ON: &str = "●"; // debris-exempt: the glyph is drawn
-const RADIO_OFF: &str = "○"; // debris-exempt: the glyph is drawn
-const CHECKED: &str = "■"; // debris-exempt: the glyph is drawn
-const UNCHECKED: &str = "□"; // debris-exempt: the glyph is drawn
 const BULLET: &str = "•"; // debris-exempt: the glyph is drawn
 const RULE: &str = "┄"; // debris-exempt: the glyph is drawn
 const MOVE: &str = "↑↓ move"; // debris-exempt: the arrows are the keys
@@ -132,6 +125,53 @@ impl FindList {
             entries: candidates.list.entries.clone(),
             for_me: candidates.picked_for_me(),
         }
+    }
+
+    /// `None` when the entries are picked for the human, else whether every
+    /// entry is offered, the hidden ones included.
+    fn by_hand(&self, way: usize) -> Option<bool> {
+        let chosen = &self.options[way];
+        WAYS.iter()
+            .find(|(option, _)| option == chosen)
+            .and_then(|&(_, by_hand)| by_hand)
+    }
+
+    /// The entries the way at `way` shows, as indices into `entries`.
+    fn shown(&self, way: usize) -> Vec<usize> {
+        let entries = &self.entries;
+        match self.by_hand(way) {
+            None => (0..entries.len())
+                .filter(|&at| self.for_me.contains(&entries[at]))
+                .collect(),
+            Some(show_all) => (0..entries.len())
+                .filter(|&at| offerable(&entries[at], show_all))
+                .collect(),
+        }
+    }
+
+    fn label(&self, at: usize) -> String {
+        printable(&option_text(&self.entries[at]))
+    }
+
+    /// The choice as a form: the source, the question and its ways, then a
+    /// checkbox per entry the way shows, checked and locked when the
+    /// entries are picked for the human. The focus is on the ways.
+    fn form(&self, way: usize, picked: &[usize]) -> FormState {
+        let options: Vec<&str> = self.options.iter().map(String::as_str).collect();
+        let source = printable(&self.source);
+        let mut fields = vec![
+            Field::inked_note(&[(Ink::Faded, &source)]).indent(SOURCE_INDENT),
+            Field::note(""),
+            Field::inked_note(&[(Ink::Faded, CHOOSE_QUESTION)]),
+            Field::select(CHOOSE_QUESTION, &options, way).radio(),
+            Field::rule(),
+        ];
+        let by_hand = self.by_hand(way).is_some();
+        fields.extend(self.shown(way).into_iter().map(|at| {
+            let check = Field::check(&self.label(at), !by_hand || picked.contains(&at)).square();
+            if by_hand { check } else { check.locked() }
+        }));
+        FormState::new(fields).compact().focused(CHOOSE_QUESTION)
     }
 }
 
@@ -432,7 +472,7 @@ enum Stage {
     Empty {
         source: String,
     },
-    Choose(Choose),
+    Choose(Box<Choose>),
     Discovery {
         question: String,
         yes: bool,
@@ -452,85 +492,75 @@ enum Stage {
 }
 
 /// The choice of entries: the ways to choose, then the entries the chosen
-/// way offers, one cursor moving over both.
+/// way offers, asked as a form whose answers are read back after each key.
 struct Choose {
     list: FindList,
     /// The way chosen, an index into `list.options`.
     way: usize,
-    cursor: usize,
     /// Indices into `list.entries`, in the order picked.
     picked: Vec<usize>,
+    dialog: FormDialog,
 }
 
 impl Choose {
     fn new(list: FindList) -> Self {
+        let dialog = choose_dialog(list.form(0, &[]), None, CHOOSE_HINTS);
         Self {
             list,
             way: 0,
-            cursor: 0,
             picked: Vec::new(),
+            dialog,
         }
     }
 
-    /// `None` when the entries are picked for the human, else whether every
-    /// entry is offered, the hidden ones included.
     fn by_hand(&self) -> Option<bool> {
-        let chosen = &self.list.options[self.way];
-        WAYS.iter()
-            .find(|(way, _)| way == chosen)
-            .and_then(|&(_, by_hand)| by_hand)
+        self.list.by_hand(self.way)
     }
 
-    /// The entries the way chosen shows, as indices into `list.entries`.
-    fn shown(&self) -> Vec<usize> {
-        let entries = &self.list.entries;
-        match self.by_hand() {
-            None => (0..entries.len())
-                .filter(|&at| self.list.for_me.contains(&entries[at]))
-                .collect(),
-            Some(show_all) => (0..entries.len())
-                .filter(|&at| offerable(&entries[at], show_all))
-                .collect(),
-        }
-    }
-
-    fn checked(&self, at: usize) -> bool {
-        self.by_hand().is_none() || self.picked.contains(&at)
-    }
-
-    fn rows(&self) -> usize {
-        self.list.options.len() + self.shown().len()
-    }
-
-    fn step(&mut self, down: bool) {
-        self.cursor = if down {
-            (self.cursor + 1).min(self.rows().saturating_sub(1))
-        } else {
-            self.cursor.saturating_sub(1)
-        };
-    }
-
-    /// Space on a way chooses it, keeping the picks it still shows; on an
-    /// entry picked by hand it picks it, up to `MAX_PICKS`, or drops it.
-    fn space(&mut self) {
-        let ways = self.list.options.len();
-        if self.cursor < ways {
-            self.way = self.cursor;
-            let shown = self.shown();
+    /// Hands `key` to the form, then reads the way and the checkboxes back.
+    /// A new way lays the entries out again, keeping the picks it still
+    /// shows; a pick past `MAX_PICKS` is unchecked again by a second Space.
+    fn handle(&mut self, key: PopupKey) {
+        let state = &mut self.dialog.state;
+        state.handle(key);
+        let chosen = state.text(CHOOSE_QUESTION);
+        let way = self
+            .list
+            .options
+            .iter()
+            .position(|option| *option == chosen)
+            .unwrap_or(self.way);
+        if way != self.way {
+            self.way = way;
+            let shown = self.list.shown(way);
             self.picked.retain(|at| shown.contains(at));
-            return;
+            *state = self.list.form(way, &self.picked);
+        } else if self.list.by_hand(way).is_some() {
+            // Peer labels may repeat, so each checkbox is read by its place
+            // among the shown entries rather than by its label.
+            for (at, checked) in self.list.shown(way).into_iter().zip(state.checks()) {
+                let held = self.picked.iter().position(|&picked| picked == at);
+                match held {
+                    None if checked && self.picked.len() < MAX_PICKS => self.picked.push(at),
+                    None if checked => {
+                        state.handle(PopupKey::Space);
+                    }
+                    Some(index) if !checked => {
+                        self.picked.remove(index);
+                    }
+                    _ => {}
+                }
+            }
         }
-        if self.by_hand().is_none() {
-            return;
-        }
-        let Some(&at) = self.shown().get(self.cursor - ways) else {
-            return;
-        };
-        if let Some(index) = self.picked.iter().position(|&picked| picked == at) {
-            self.picked.remove(index);
-        } else if self.picked.len() < MAX_PICKS {
-            self.picked.push(at);
-        }
+        self.reframe(false);
+    }
+
+    /// Builds the dialog again around its form, so the title's count and
+    /// the keys named follow the picks and a running job.
+    fn reframe(&mut self, busy: bool) {
+        let state = std::mem::replace(&mut self.dialog.state, FormState::new(Vec::new()));
+        let hints = if busy { BUSY_HINTS } else { CHOOSE_HINTS };
+        self.dialog = choose_dialog(state, self.counting(), hints);
     }
 
     fn picks(&self) -> Vec<Candidate> {
@@ -550,6 +580,19 @@ impl Choose {
         self.by_hand()
             .map(|_| pick_question((self.picked.len() + 1).min(MAX_PICKS)))
     }
+}
+
+fn choose_dialog(
+    state: FormState,
+    count: Option<String>,
+    hints: HintLadder<'static>,
+) -> FormDialog {
+    let title = Modal::NetworkFind.title();
+    let mut dialog = FormDialog::new(title, count.unwrap_or_default(), state, hints)
+        .width_share(SHARE)
+        .above_centre();
+    dialog.set_accent_note(SAME_AS, command_line(FIND_LINE));
+    dialog
 }
 
 /// Where a scrolled box's rows start. The rows are laid out as the box is
@@ -633,12 +676,12 @@ impl FlowBody for NetworkFlow {
                 _ => FlowStep::Stay,
             },
             Stage::Choose(choose) => match key {
-                PopupKey::Up | PopupKey::Down => {
-                    choose.step(key == PopupKey::Down);
-                    FlowStep::Stay
-                }
-                PopupKey::Space => {
-                    choose.space();
+                PopupKey::Up
+                | PopupKey::Down
+                | PopupKey::Left
+                | PopupKey::Right
+                | PopupKey::Space => {
+                    choose.handle(key);
                     FlowStep::Stay
                 }
                 PopupKey::Enter => {
@@ -647,7 +690,9 @@ impl FlowBody for NetworkFlow {
                         Flow::Find { picks, keep } if !chosen.is_empty() => {
                             *picks = chosen;
                             *keep = false;
-                            run(&mut self.busy, flow.check(cores, reply))
+                            let step = run(&mut self.busy, flow.check(cores, reply));
+                            choose.reframe(true);
+                            step
                         }
                         _ => FlowStep::Stay,
                     }
@@ -741,7 +786,7 @@ impl FlowBody for NetworkFlow {
             Reply::List(list) if list.options.is_empty() => Stage::Empty {
                 source: list.source,
             },
-            Reply::List(list) => Stage::Choose(Choose::new(list)),
+            Reply::List(list) => Stage::Choose(Box::new(Choose::new(list))),
             Reply::Settled(lines) => return banner(BannerKind::Warn, lines),
             Reply::Discovery(question) => Stage::Discovery {
                 question,
@@ -798,7 +843,11 @@ impl FlowBody for NetworkFlow {
                 }
                 .render(area, buf);
             }
-            Stage::Choose(choose) => draw_choose(area, buf, theme, choose, hints(CHOOSE_HINTS)),
+            Stage::Choose(choose) => FormDialogView {
+                dialog: &choose.dialog,
+                theme,
+            }
+            .render(area, buf),
             Stage::Discovery { question, yes } => {
                 let option = |label: &str| DialogOption {
                     label: label.to_string(),
@@ -828,7 +877,6 @@ impl FlowBody for NetworkFlow {
                 };
                 let frame = Frame {
                     title: WRITE_QUESTION,
-                    note: None,
                     warn: true,
                     share: WRITE_SHARE,
                     hints: hints(ladder),
@@ -844,7 +892,6 @@ impl FlowBody for NetworkFlow {
             } => {
                 let frame = Frame {
                     title: RESTART_QUESTION,
-                    note: None,
                     warn: false,
                     share: SHARE,
                     hints: hints(RESTART_HINTS),
@@ -869,22 +916,13 @@ impl FlowBody for NetworkFlow {
 enum Row {
     Line(Line<'static>),
     Rule,
-    /// A row of a list: the cursor's mark by the border when the cursor is
-    /// on it, then its mark and its label; a label's later rows carry no
-    /// mark.
-    Pick {
-        cursor: bool,
-        mark: Option<&'static str>,
-        label: String,
-    },
 }
 
-/// How a drawn box looks: its title, a faded note at the right of its top
-/// border, its border in the warning colour or the accent, its width as
-/// the columns it takes on a 120-column screen and its key hints.
+/// How a drawn box looks: its title, its border in the warning colour or
+/// the accent, its width as the columns it takes on a 120-column screen and
+/// its key hints.
 struct Frame<'a> {
     title: &'a str,
-    note: Option<String>,
     warn: bool,
     share: u16,
     hints: HintLadder<'static>,
@@ -932,13 +970,10 @@ fn draw_frame(
             .fg
             .map_or(Style::new(), |accent| Style::new().fg(accent))
     };
-    let mut block = Block::bordered()
+    let block = Block::bordered()
         .border_style(border)
         .title(Span::styled(format!(" {} ", frame.title), theme.title))
         .title_bottom(hint_line(frame.hints, width, theme));
-    if let Some(note) = &frame.note {
-        block = block.title(Line::styled(format!(" {note} "), theme.faded).right_aligned());
-    }
     buf.set_style(area, theme.surface_raised);
     block.render(area, buf);
     let x = area.x + 2;
@@ -951,37 +986,8 @@ fn draw_frame(
             Row::Rule => {
                 buf.set_stringn(x, y, RULE.repeat(room), room, theme.separator);
             }
-            Row::Pick {
-                cursor,
-                mark,
-                label,
-            } => {
-                let inner = Rect::new(area.x + 1, y, area.width - 2, 1);
-                draw_pick(buf, inner, cursor, mark, &label, theme);
-            }
         }
     }
-}
-
-fn draw_pick(
-    buf: &mut Buffer,
-    inner: Rect,
-    cursor: bool,
-    mark: Option<&str>,
-    label: &str,
-    theme: &Theme,
-) {
-    let mut style = Style::new();
-    if cursor {
-        buf.set_style(inner, theme.selection);
-        buf.set_stringn(inner.x, inner.y, CURSOR, 1, theme.your_turn);
-        style = style.add_modifier(Modifier::BOLD);
-    }
-    if let Some(mark) = mark {
-        buf.set_stringn(inner.x + MARK_X, inner.y, mark, 1, theme.your_turn);
-    }
-    let room = usize::from(inner.width.saturating_sub(LABEL_X + 1));
-    buf.set_stringn(inner.x + LABEL_X, inner.y, label, room, style);
 }
 
 /// `text` wrapped `width` columns wide, its first row led by `first` and
@@ -993,19 +999,6 @@ fn wrap(text: &str, width: usize, first: &str, rest: &str) -> Vec<String> {
     textwrap::wrap(text, options)
         .into_iter()
         .map(|piece| piece.into_owned())
-        .collect()
-}
-
-/// `label` as list rows `width` columns wide, the mark on the first.
-fn pick_rows(cursor: bool, mark: &'static str, label: &str, width: usize) -> Vec<Row> {
-    wrap(label, width, "", "")
-        .into_iter()
-        .enumerate()
-        .map(|(at, label)| Row::Pick {
-            cursor,
-            mark: (at == 0).then_some(mark),
-            label,
-        })
         .collect()
 }
 
@@ -1023,105 +1016,6 @@ fn text_rows(text: &str, width: usize, style: impl Fn(usize, &str) -> Style) -> 
                 .map(move |piece| Row::Line(Line::styled(piece, style)))
         })
         .collect()
-}
-
-/// Draws the choice of entries: the list's source, the question and its
-/// ways, then the entries the chosen way offers and the command line it
-/// stands for. The entries are windowed to keep the cursor shown, and the
-/// blank under the source and then the command line make way for them
-/// first.
-fn draw_choose(
-    area: Rect,
-    buf: &mut Buffer,
-    theme: &Theme,
-    choose: &Choose,
-    hints: HintLadder<'static>,
-) {
-    let frame = Frame {
-        title: Modal::NetworkFind.title(),
-        note: choose.counting(),
-        warn: false,
-        share: SHARE,
-        hints,
-    };
-    draw_frame(area, buf, theme, &frame, |width, fits| {
-        choose_rows(choose, usize::from(width), fits, theme)
-    });
-}
-
-fn choose_rows(choose: &Choose, width: usize, fits: usize, theme: &Theme) -> Vec<Row> {
-    let label_width = width.saturating_sub(usize::from(LABEL_X) - 1);
-    let source: Vec<Row> = wrap(
-        &printable(&choose.list.source),
-        width,
-        SOURCE_INDENT,
-        SOURCE_INDENT,
-    )
-    .into_iter()
-    .map(|line| Row::Line(Line::styled(line, theme.faded)))
-    .collect();
-    let mut head = vec![Row::Line(Line::styled(
-        CHOOSE_QUESTION,
-        theme.faded.add_modifier(Modifier::BOLD),
-    ))];
-    for (at, way) in choose.list.options.iter().enumerate() {
-        let mark = if at == choose.way {
-            RADIO_ON
-        } else {
-            RADIO_OFF
-        };
-        head.extend(pick_rows(choose.cursor == at, mark, way, label_width));
-    }
-    head.push(Row::Rule);
-    let ways = choose.list.options.len();
-    let entries: Vec<Vec<Row>> = choose
-        .shown()
-        .into_iter()
-        .enumerate()
-        .map(|(row, at)| {
-            let mark = if choose.checked(at) {
-                CHECKED
-            } else {
-                UNCHECKED
-            };
-            let label = printable(&option_text(&choose.list.entries[at]));
-            pick_rows(choose.cursor == ways + row, mark, &label, label_width)
-        })
-        .collect();
-    let tail = vec![
-        Row::Rule,
-        Row::Line(Line::from(vec![
-            Span::styled(SAME_AS, theme.faded),
-            Span::styled(command_line(FIND_LINE), theme.your_turn),
-        ])),
-    ];
-    let entry_rows: usize = entries.iter().map(Vec::len).sum();
-    let wanted = entry_rows.min(MAX_PICKS);
-    let left = |blank: bool, tail: bool| {
-        fits.saturating_sub(source.len() + usize::from(blank) + head.len() + 2 * usize::from(tail))
-    };
-    let blank = left(true, true) >= wanted;
-    let tailed = left(blank, true) >= wanted;
-    let room = left(blank, tailed);
-    let focus = choose.cursor.checked_sub(ways);
-    let mut rows = source;
-    if blank {
-        rows.push(Row::Line(Line::default()));
-    }
-    rows.extend(head);
-    rows.extend(window(entries, focus, room));
-    if tailed {
-        rows.extend(tail);
-    }
-    rows
-}
-
-/// The rows of `groups` that fit in `room`, scrolled only as far as keeps
-/// the group `focus` shown.
-fn window(groups: Vec<Vec<Row>>, focus: Option<usize>, room: usize) -> Vec<Row> {
-    let end: usize = focus.map_or(0, |focus| groups.iter().take(focus + 1).map(Vec::len).sum());
-    let top = end.saturating_sub(room);
-    groups.into_iter().flatten().skip(top).take(room).collect()
 }
 
 /// The write question's rows: for a find, the notice about the public
@@ -1474,13 +1368,11 @@ mod tests {
     }
 
     /// The choice picking by hand, the first two entries picked and the
-    /// cursor on the second.
+    /// focus on the second.
     fn picked_two_at(width: u16, height: u16) -> (Harness, Slot) {
         let (mut harness, reply) = choosing_at(width, height);
         for step in [
-            PopupKey::Down,
             PopupKey::Space,
-            PopupKey::Down,
             PopupKey::Down,
             PopupKey::Space,
             PopupKey::Down,
@@ -1661,7 +1553,7 @@ mod tests {
                 "  ○  Pick for me: 2 entries run by different operators", // debris-exempt: the drawn radio mark
                 "  ●  Let me pick 1 to 3", // debris-exempt: the drawn radio mark
                 "  ■  Air Barcelona Node -- airbarcelona.strangled.net:4242", // debris-exempt: the drawn check mark
-                "▸ ■  Arborisis Belgium -- rns.arborisis.com:4242", // debris-exempt: the drawn marks
+                "▸ ■  Arborisis Belgium -- rns.arborisis.com:4242", // debris-exempt: the drawn cursor and check mark
             ] {
                 assert!(
                     shown(&rows, marked),
@@ -1836,10 +1728,8 @@ mod tests {
     #[test]
     fn the_hidden_entries_are_offered_only_by_the_way_that_offers_every_entry() {
         let (mut harness, _) = choosing_at(120, 36);
-        key(&mut harness, PopupKey::Down);
         key(&mut harness, PopupKey::Space);
         assert!(!harness.draw().contains("I2P Node"));
-        key(&mut harness, PopupKey::Down);
         key(&mut harness, PopupKey::Space);
         let screen = harness.draw();
         let rows = box_rows(&screen, Modal::NetworkFind.title());
@@ -1862,13 +1752,13 @@ mod tests {
         let screen = harness.draw();
         let rows = box_rows(&screen, Modal::NetworkFind.title());
         assert!(
-            shown(&rows, "  ■  rmap.world -- rmap.world:4242"),
+            shown(&rows, "  ■  rmap.world -- rmap.world:4242"), // debris-exempt: the drawn check mark
             "{rows:#?}"
-        ); // debris-exempt: the drawn check mark
+        );
         assert!(
-            shown(&rows, "▸ □  rns.kin.earth -- rns.kin.earth:4242"),
+            shown(&rows, "▸ □  rns.kin.earth -- rns.kin.earth:4242"), // debris-exempt: the drawn cursor and check mark
             "{rows:#?}"
-        ); // debris-exempt: the drawn marks
+        );
         assert!(
             screen.contains("Pick public entry 3 of up to 3"),
             "{screen}"
@@ -1883,10 +1773,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn entries_drawn_alike_are_picked_by_their_own_checkbox() {
+        let twin = entry("Twin", "twin.example", 4242);
+        let entries = vec![
+            twin.clone(),
+            Candidate {
+                network_name: Some("second".to_string()),
+                ..twin
+            },
+        ];
+        let mut choose = Choose::new(FindList {
+            for_me: entries[..1].to_vec(),
+            entries,
+            ..list()
+        });
+        for step in [
+            PopupKey::Space,
+            PopupKey::Down,
+            PopupKey::Down,
+            PopupKey::Space,
+        ] {
+            choose.handle(step);
+        }
+        assert_eq!(choose.dialog.state.checks(), vec![false, true]);
+        let picks = choose.picks();
+        assert_eq!(picks.len(), 1);
+        assert_eq!(picks[0].network_name.as_deref(), Some("second"));
+    }
+
     #[tokio::test]
     async fn enter_goes_on_only_with_picks_or_when_the_entries_are_picked_for_the_human() {
         let (mut harness, _) = choosing_at(120, 36);
-        key(&mut harness, PopupKey::Down);
         key(&mut harness, PopupKey::Space);
         assert!(matches!(
             key(&mut harness, PopupKey::Enter),
@@ -1910,10 +1828,8 @@ mod tests {
     fn the_title_counts_the_next_pick_as_the_prompt_does() {
         let (mut harness, _) = choosing_at(120, 36);
         assert!(!harness.draw().contains(&pick_question(1)));
-        key(&mut harness, PopupKey::Down);
         key(&mut harness, PopupKey::Space);
         assert!(harness.draw().contains(&pick_question(1)));
-        key(&mut harness, PopupKey::Down);
         key(&mut harness, PopupKey::Down);
         key(&mut harness, PopupKey::Space);
         assert!(harness.draw().contains(&pick_question(2)));
@@ -2272,7 +2188,6 @@ mod tests {
         let mut named = list();
         named.entries[0].name = "Air\u{1b}[2J\tNode".to_string();
         answer(&mut harness, &reply, Reply::List(named));
-        key(&mut harness, PopupKey::Down);
         key(&mut harness, PopupKey::Space);
         let screen = harness.draw();
         assert!(screen.contains("Air[2J Node -- airbarcelona"), "{screen}");
