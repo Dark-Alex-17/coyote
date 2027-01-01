@@ -118,24 +118,41 @@ fn main() -> Result<()> {
         // its log file.
         unsafe { env::set_var("NO_COLOR", "1") };
     }
+    load_env_file()?;
+    let raw_args: Vec<OsString> = env::args_os().skip(1).collect();
+    let worker_run = if first_arg_is(RUNS_DAEMON_FLAG) || first_arg_is(RUNS_EXEC_FLAG) {
+        None
+    } else {
+        // Ahead of the completer and the envoy source: a probe must leave the config and
+        // cache dirs untouched.
+        worker_run::split_worker_run_args(&raw_args).unwrap_or_else(|err| exit_usage_error(&err))
+    };
+    if worker_run
+        .as_ref()
+        .is_some_and(|run| run.invocation.stage() == worker_run::protocol::WorkerRunStage::Exec)
+    {
+        function::clear_inherited_auto_approval();
+    }
     std::thread::Builder::new()
         .name(MAIN_THREAD_NAME.into())
         .stack_size(MAIN_STACK_SIZE)
-        .spawn(|| {
+        .spawn(move || {
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .thread_stack_size(MAIN_STACK_SIZE)
                 .build()
                 .expect("failed to build the tokio runtime")
-                .block_on(async_main())
+                .block_on(async_main(raw_args, worker_run))
         })
         .expect("failed to spawn the main bootstrap thread")
         .join()
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
-async fn async_main() -> Result<()> {
-    load_env_file()?;
+async fn async_main(
+    raw_args: Vec<OsString>,
+    worker_run: Option<worker_run::WorkerRunArgs>,
+) -> Result<()> {
     if first_arg_is(RUNS_DAEMON_FLAG) {
         return runs::engine::daemon::run_daemon().await;
     }
@@ -143,11 +160,6 @@ async fn async_main() -> Result<()> {
         let code = runs::exec::run_exec().await?;
         process::exit(code);
     }
-    let raw_args: Vec<OsString> = env::args_os().skip(1).collect();
-    // Ahead of the completer and the envoy source: a probe must leave the config and
-    // cache dirs untouched.
-    let worker_run =
-        worker_run::split_worker_run_args(&raw_args).unwrap_or_else(|err| exit_usage_error(&err));
     if let Some(worker_run) = worker_run {
         if let Some(id) = worker_run.run_child_of {
             runs::exec::mark_run_child(id);
