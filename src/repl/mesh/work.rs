@@ -551,24 +551,10 @@ pub(super) fn work_cancel(ctx: &RequestContext, rest: Option<&str>) -> Result<()
         "Name the task to cancel by its id; `.mesh work queue` lists them.",
         "cancel",
     )?;
-    if task.chars().any(is_control_or_invisible) {
-        bail!(
-            "'{}' is not a task id: it holds a control or invisible character; `.mesh work queue` lists the ids. {}",
-            task.escape_debug(),
-            render_verb_help("work", "cancel")
-        );
-    }
+    refuse_unsafe_task_id(task)?;
     live(ctx)?;
-    let cache_dir = MeshPaths::from_env().cache_dir;
-    if !owner::open_task(&cache_dir, task)? {
-        bail!(
-            "No task {task} is queued or running, so there is nothing to cancel; `.mesh work queue` lists the tasks."
-        );
-    }
-    let disclosure = out_text_shown(&format!(
-        "This cancels task {task}: the worker stops it and the session that sent it hears it was cancelled."
-    ));
-    let question = format!("Cancel task {task}?");
+    let Ask { confirm, question } = work_cancel_confirm(&MeshPaths::from_env().cache_dir, task)?;
+    let disclosure = out_text_shown(&confirm.text().plain());
     if !confirm_preview_or_flag(
         ctx.prompter.as_ref(),
         &disclosure,
@@ -579,15 +565,66 @@ pub(super) fn work_cancel(ctx: &RequestContext, rest: Option<&str>) -> Result<()
         out_text(NOTHING_CHANGED);
         return Ok(());
     }
+    let abort = create_abort_signal();
+    let cx = CoreCx {
+        app: &ctx.app,
+        abort: &abort,
+        prompter: ctx.prompter.as_ref(),
+    };
+    say_outcome_always(work_cancel_core(&cx, task, Consent::Yes)?);
+    Ok(())
+}
+
+fn refuse_unsafe_task_id(task: &str) -> Result<()> {
+    if task.chars().any(is_control_or_invisible) {
+        bail!(
+            "'{}' is not a task id: it holds a control or invisible character; `.mesh work queue` lists the ids. {}",
+            task.escape_debug(),
+            render_verb_help("work", "cancel")
+        );
+    }
+    Ok(())
+}
+
+/// The preview and question put before a task is cancelled; refused when `task` is not a
+/// safe id or is not queued or running in the queue under `cache_dir`.
+pub(crate) fn work_cancel_confirm(cache_dir: &Path, task: &str) -> Result<Ask> {
+    refuse_unsafe_task_id(task)?;
+    if !owner::open_task(cache_dir, task)? {
+        bail!(
+            "No task {task} is queued or running, so there is nothing to cancel; `.mesh work queue` lists the tasks."
+        );
+    }
+    Ok(Ask {
+        confirm: Confirm::YesNo(
+            format!(
+                "This cancels task {task}: the worker stops it and the session that sent it hears it was cancelled."
+            )
+            .into(),
+        ),
+        question: format!("Cancel task {task}?"),
+    })
+}
+
+/// Cancels `task` in this user's queue; the worker stops it and tells its session.
+pub(crate) fn work_cancel_core(
+    cx: &CoreCx<'_>,
+    task: &str,
+    _consent: Consent,
+) -> Result<CoreOutcome> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    owner::cancel(&cache_dir, task, now, ctx.app.mesh.hooks())?;
-    out_text(&format!(
+    owner::cancel(
+        &MeshPaths::from_env().cache_dir,
+        task,
+        now,
+        cx.app.mesh.hooks(),
+    )?;
+    Ok(said(format!(
         "Cancelled task {task}; the worker stops it and tells the session that sent it."
-    ));
-    Ok(())
+    )))
 }
 
 /// What one person's work grant amounts to here, read once.
@@ -672,7 +709,11 @@ mod tests {
     use crate::mesh::test_support::{TempDir, fake_hash};
     use crate::mesh::trust::TRUST_FILE_VERSION;
     use crate::mesh::work::grant::{UsdAmount, Why};
+    use crate::mesh::work::queue::WorkQueue;
+    use crate::mesh::work::task::TaskRecord;
+    use crate::testing::TestConfigDirGuard;
     use crate::worker::owner::{QueueRow, RequesterLoad, UNLIMITED_GROUP_LIMIT};
+    use serial_test::serial;
     use std::fs;
     use std::time::Duration;
 
@@ -940,6 +981,7 @@ mod tests {
                     profile: "cod\u{202e}ing".to_string(),
                     state: "admitted",
                     run_id: None,
+                    box_name: None,
                 },
                 QueueRow {
                     id: "t0002abc".to_string(),
@@ -947,6 +989,7 @@ mod tests {
                     profile: "review".to_string(),
                     state: "running",
                     run_id: Some(42),
+                    box_name: None,
                 },
             ],
             requesters: vec![
@@ -981,6 +1024,80 @@ mod tests {
         for shown in ["abc", "ing", "admitted", "unlimited", "unknown", "2 tasks."] {
             assert!(text.contains(shown), "{shown}: {text}");
         }
+    }
+
+    fn queue_one_task(cache_dir: &Path, id: &str) {
+        let now = 1_700_000_000;
+        let task = TaskRecord::admit(
+            id.to_string(),
+            "ab".repeat(16),
+            "cd".repeat(16),
+            "thread-1".to_string(),
+            "coding".to_string(),
+            now,
+            None,
+        );
+        WorkQueue::open(cache_dir)
+            .unwrap()
+            .admit(task, now)
+            .unwrap();
+    }
+
+    #[test]
+    fn cancel_confirm_previews_the_cancel_and_refuses_a_bad_or_unknown_id() {
+        let tmp = TempDir::new("work-cancel-confirm");
+        queue_one_task(&tmp.path, "t0001abc");
+
+        let Ask { confirm, question } = work_cancel_confirm(&tmp.path, "t0001abc").unwrap();
+        assert_eq!(
+            confirm.text().plain(),
+            "This cancels task t0001abc: the worker stops it and the session that sent it hears it was cancelled."
+        );
+        assert_eq!(question, "Cancel task t0001abc?");
+
+        let unknown = work_cancel_confirm(&tmp.path, "t0009abc")
+            .err()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            unknown,
+            "No task t0009abc is queued or running, so there is nothing to cancel; `.mesh work queue` lists the tasks."
+        );
+        let unsafe_id = work_cancel_confirm(&tmp.path, "t\u{7}x")
+            .err()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            unsafe_id,
+            format!(
+                "'t\\u{{7}}x' is not a task id: it holds a control or invisible character; `.mesh work queue` lists the ids. {}",
+                render_verb_help("work", "cancel")
+            )
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn cancel_core_cancels_an_open_task() {
+        let _guard = TestConfigDirGuard::new("work-cancel-core");
+        let cache_dir = MeshPaths::from_env().cache_dir;
+        fs::create_dir_all(&cache_dir).unwrap();
+        queue_one_task(&cache_dir, "t0001abc");
+        let app = AppState::test_with(|_| {});
+        let abort = create_abort_signal();
+        let cx = CoreCx {
+            app: &app,
+            abort: &abort,
+            prompter: &crate::prompt::ScriptedPrompter::refusing(),
+        };
+
+        let outcome = work_cancel_core(&cx, "t0001abc", Consent::Yes).unwrap();
+
+        assert_eq!(
+            outcome.text.plain(),
+            "Cancelled task t0001abc; the worker stops it and tells the session that sent it."
+        );
+        assert!(!owner::open_task(&cache_dir, "t0001abc").unwrap());
     }
 
     fn store_knowing(tmp: &TempDir, identity: &str) -> TrustStore {
