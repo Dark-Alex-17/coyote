@@ -6,6 +6,7 @@ pub(super) mod confirm;
 pub(super) mod grant;
 #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1953/1983/1982 open it"))]
 pub(super) mod health;
+pub(super) mod invite;
 pub(super) mod network;
 pub(super) mod steer;
 
@@ -42,6 +43,11 @@ pub(super) enum Modal {
     NetworkFind,
     /// Removing a public entry Coyote added.
     NetworkRemove,
+    /// What `.mesh invite` takes, then the code it makes and the reply code
+    /// that trusts who answered it.
+    InviteCreate,
+    /// The reply code that trusts who answered an invite.
+    InviteAccept,
 }
 
 impl Modal {
@@ -57,6 +63,8 @@ impl Modal {
             Modal::Health => health::LOCAL_TITLE,
             Modal::NetworkFind => "Find public nodes",
             Modal::NetworkRemove => "Remove a public entry",
+            Modal::InviteCreate => "Invite someone",
+            Modal::InviteAccept => "Accept a reply code",
         }
     }
 
@@ -71,6 +79,7 @@ impl Modal {
             Modal::KeepOut => &steer::KEEP_OUT,
             Modal::Health => &health::SPEC,
             Modal::NetworkFind | Modal::NetworkRemove => &network::SPEC,
+            Modal::InviteCreate | Modal::InviteAccept => &invite::FLOW,
         }
     }
 
@@ -87,7 +96,9 @@ impl Modal {
             | Modal::KeepOut
             | Modal::Health
             | Modal::NetworkFind
-            | Modal::NetworkRemove => None,
+            | Modal::NetworkRemove
+            | Modal::InviteCreate
+            | Modal::InviteAccept => None,
         }
     }
 }

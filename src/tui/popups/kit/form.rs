@@ -125,11 +125,12 @@ enum NoteLook {
     Warning,
     /// A dashed rule across the box.
     Rule,
+    /// A blank row the box gives up when its rows would not fit.
+    Gap,
 }
 
 /// What a run of an inked note, or a box's frame, is drawn in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1947: the invite dialogs"))]
 pub(crate) enum Ink {
     Text,
     Bold,
@@ -337,7 +338,6 @@ impl Field {
 
     /// A paragraph drawn in a box in the warning colour where it stands
     /// among the fields, each row it wraps to after the warning mark.
-    #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1947: the invite dialogs"))]
     pub(crate) fn warning_note(text: &str) -> Self {
         Self::new(text, Kind::Note(NoteLook::Warning))
     }
@@ -345,6 +345,12 @@ impl Field {
     /// A dashed rule across a box, between the fields it stands among.
     pub(crate) fn rule() -> Self {
         Self::new("", Kind::Note(NoteLook::Rule))
+    }
+
+    /// A blank row between the fields it stands among, which a box too
+    /// short for its rows drops, the first of them first.
+    pub(crate) fn gap() -> Self {
+        Self::new("", Kind::Note(NoteLook::Gap))
     }
 
     /// A value read back with `FormState::value` that takes no row and no
@@ -574,6 +580,7 @@ impl Field {
                 .map(WellRow::Warning)
                 .collect(),
             NoteLook::Rule => vec![WellRow::Rule],
+            NoteLook::Gap => vec![WellRow::Gap],
         }
     }
 }
@@ -618,7 +625,9 @@ fn wrap_runs(runs: &[(Ink, String)], width: usize) -> Vec<Vec<(Ink, String)>> {
     wrapped(&text, width)
         .into_iter()
         .map(|piece| {
-            let start = cursor + text[cursor..].find(&piece).unwrap_or(0);
+            let found = text[cursor..].find(&piece);
+            debug_assert!(found.is_some(), "wrapped row {piece:?} is not in {text:?}");
+            let start = cursor + found.unwrap_or(0);
             let stop = start + piece.len();
             cursor = stop;
             let mut from = start;
@@ -777,6 +786,25 @@ impl FormState {
         state
     }
 
+    /// The form with no input focused until `focus_input` gives one the
+    /// focus, so it opens at its top.
+    pub(crate) fn unfocused(mut self) -> Self {
+        self.focus = None;
+        self
+    }
+
+    /// Whether an input has the focus.
+    pub(crate) fn has_focus(&self) -> bool {
+        self.focus.is_some()
+    }
+
+    /// Gives the input labelled `label` the focus.
+    pub(crate) fn focus_input(&mut self, label: &str) {
+        if let Some(field) = self.input_at(label) {
+            self.focus_field(field);
+        }
+    }
+
     pub(crate) fn label_width(mut self, width: u16) -> Self {
         self.label_width = width;
         self
@@ -792,7 +820,6 @@ impl FormState {
 
     /// In a box, the wells start `gap` columns past the longest label
     /// whatever the box's width.
-    #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1947: the invite dialogs"))]
     pub(crate) fn well_label_gap(mut self, gap: u16) -> Self {
         self.fit_well_labels = true;
         self.well_label_gap = Some(gap);
@@ -1571,7 +1598,7 @@ impl FormView<'_> {
     fn draw_well_row(&self, row: &WellRow, line: Rect, buf: &mut Buffer) {
         let room = usize::from(line.width);
         match row {
-            WellRow::Blank => {}
+            WellRow::Blank | WellRow::Gap => {}
             WellRow::Section(field) => {
                 let title = &self.state.fields[*field].label;
                 buf.set_stringn(line.x, line.y, title, room, self.theme.heading);
@@ -1908,7 +1935,6 @@ impl FormDialog {
     /// Notes the box draws after its fields, as `notes` makes them from
     /// what the form holds each time the box is drawn, so a note can take
     /// an ink from what it says.
-    #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1947: the invite dialogs"))]
     pub(crate) fn live_notes(
         mut self,
         notes: impl Fn(&FormState) -> Vec<Field> + Send + 'static,
@@ -1918,7 +1944,6 @@ impl FormDialog {
     }
 
     /// Draws the frame in `ink` while the box has no warning.
-    #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1947: the invite dialogs"))]
     pub(crate) fn frame_ink(mut self, ink: Ink) -> Self {
         self.frame_ink = Some(ink);
         self
@@ -1954,7 +1979,8 @@ impl FormDialog {
     /// `rows` after the warning and a blank, with the live note after them,
     /// the rule over the notes they end with and the accent note last.
     /// The blank after the warning goes when the rows would not fit in
-    /// `height`, so a short box gives up that gap before its last rows.
+    /// `height`, so a short box gives up that gap before its last rows,
+    /// and then each gap field in turn while they still would not.
     fn with_notes(&self, mut rows: Vec<WellRow>, width: u16, height: usize) -> Vec<WellRow> {
         let mut warning_gap = None;
         if !self.warning.is_empty() {
@@ -2006,6 +2032,12 @@ impl FormDialog {
         if let Some(gap) = warning_gap.filter(|_| rows.len() > height) {
             rows.remove(gap);
         }
+        while rows.len() > height {
+            let Some(gap) = rows.iter().position(|row| matches!(row, WellRow::Gap)) else {
+                break;
+            };
+            rows.remove(gap);
+        }
         rows
     }
 }
@@ -2013,6 +2045,8 @@ impl FormDialog {
 /// A row of a form asked in a box.
 enum WellRow {
     Blank,
+    /// A blank row of a gap field.
+    Gap,
     Section(usize),
     Note(String),
     /// A row of an inked note, each run in its ink.
@@ -3973,14 +4007,14 @@ mod tests {
     #[test]
     fn an_inked_note_keeps_each_runs_ink_across_the_rows_it_wraps_to() {
         let runs = [
-            (Ink::Faded, "one two ".to_string()),
+            (Ink::Text, "one two ".to_string()),
             (Ink::Error, "three four".to_string()),
         ];
         assert_eq!(
             wrap_runs(&runs, 13),
             vec![
                 vec![
-                    (Ink::Faded, "one two ".to_string()),
+                    (Ink::Text, "one two ".to_string()),
                     (Ink::Error, "three".to_string())
                 ],
                 vec![(Ink::Error, "four".to_string())],
@@ -4018,5 +4052,48 @@ mod tests {
         let ok = Theme::fallback(false).thread_completed.fg.unwrap();
         assert_eq!(buf[note].fg, ok);
         assert_eq!(found(&rows, "After."), (label, top + 3));
+    }
+
+    #[test]
+    fn a_box_gives_up_its_gaps_first_first_only_while_its_rows_do_not_fit() {
+        let state = FormState::new(vec![
+            Field::note("Head"),
+            Field::gap(),
+            Field::note("Code"),
+            Field::gap(),
+            Field::text("Reply", ""),
+        ])
+        .compact();
+        let dialog = FormDialog::new("Ready", "", state, &[&["Esc done"]]);
+        let gaps = |height: usize| -> Vec<bool> {
+            dialog
+                .with_notes(dialog.state.well_rows(40, height), 40, height)
+                .iter()
+                .map(|row| matches!(row, WellRow::Gap))
+                .collect()
+        };
+        assert_eq!(gaps(5), [false, true, false, true, false]);
+        assert_eq!(gaps(4), [false, false, true, false]);
+        assert_eq!(gaps(2), [false, false, false]);
+    }
+
+    #[test]
+    fn an_unfocused_form_opens_at_its_top_until_an_input_takes_the_focus() {
+        let mut fields: Vec<Field> = (0..8)
+            .map(|at| Field::note(&format!("Line {at}")))
+            .collect();
+        fields.push(Field::text("Reply", ""));
+        let state = FormState::new(fields).compact().unfocused();
+        assert!(!state.has_focus());
+        let mut dialog = FormDialog::new("Ready", "", state, &[&["Esc done"]]);
+        let rows = rows_of(&draw_box(&dialog, 60, 8));
+        assert!(rows.iter().any(|row| row.contains("Line 0")), "{rows:#?}");
+        assert!(!rows.iter().any(|row| row.contains("Reply")), "{rows:#?}");
+
+        dialog.state.focus_input("Reply");
+        assert_eq!(focused(&dialog.state), ("Reply", 0));
+        let rows = rows_of(&draw_box(&dialog, 60, 8));
+        assert!(!rows.iter().any(|row| row.contains("Line 0")), "{rows:#?}");
+        assert!(rows.iter().any(|row| row.contains("Reply")), "{rows:#?}");
     }
 }

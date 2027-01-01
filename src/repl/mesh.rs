@@ -39,6 +39,7 @@ pub(crate) use steering::*;
 pub(crate) use args::ForgetScope;
 pub(crate) use args::parse_duration_text;
 use args::*;
+pub(crate) use args::{parse_invite_lifetime, parse_invite_uses};
 #[cfg(test)]
 pub(crate) use doctor::Check;
 pub(crate) use doctor::CheckStatus;
@@ -50,7 +51,14 @@ pub(crate) use doctor::doctor_local;
 pub(crate) use doctor::doctor_person;
 pub(crate) use doctor::step_for;
 pub(crate) use doctor::summary_line;
+#[cfg(test)]
+pub(crate) use invite::ADDRESS_UNREADABLE;
+pub(crate) use invite::INVITE_EXCHANGE;
+pub(crate) use invite::lifetime_text;
 use invite::*;
+pub(crate) use invite::{INVITE_DEFAULT_LIFETIME, INVITE_MAX_LIFETIME, INVITE_MAX_USES};
+pub(crate) use invite::{SESSION_INVITE_TRUSTS, USER_INVITE_TRUSTS};
+pub(crate) use invite::{invite_accept_confirm, invite_accept_core, invite_create_core};
 pub(crate) use network::{
     CHOOSE_QUESTION, Candidates, EMPTY_LIST, FindChoice, LOOKING_UP, MAX_PICKS, PICK_FOR_ME,
     PICK_FROM_ALL, PICK_UP_TO_THREE, PRIVACY_NOTICE, RemoveAsk, RemoveChoice, WRITE_QUESTION,
@@ -61,9 +69,17 @@ pub(crate) use service_restart::{
     RESTART_QUESTION, RestartCheck, RestartOffer, declined_text, restart_core,
 };
 
+#[cfg(test)]
+pub(crate) use crate::mesh::invite::{AcceptRefusal, InviteCode, ReplyCode};
+pub(crate) use crate::mesh::invite::{CodeKind, code_check};
+#[cfg(test)]
+pub(crate) use crate::mesh::invites::InviteStore;
+pub(crate) use crate::mesh::invites::{INVITE_LABEL_MAX_CHARS, InviteScope, NewInvite};
 pub(crate) use crate::mesh::public_nodes::{Candidate, offerable};
 #[cfg(test)]
 pub(crate) use crate::mesh::public_nodes::{Hidden, Kind, Network};
+#[cfg(all(test, unix))]
+pub(crate) use crate::mesh::test_support::{StartedRuntime, derived_sighting};
 
 use crate::config::mesh_config::{MeshBrief, mesh_settings_rows};
 use crate::config::{AppState, CommandPrefix, MeshConfig, RequestContext, live_prefix, paths};
