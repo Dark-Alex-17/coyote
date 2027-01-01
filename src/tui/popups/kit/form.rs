@@ -1,4 +1,5 @@
-//! A form of text, secret, select, list, several-line and pick fields.
+//! A form of text, secret, select, radio, checkbox, list, several-line and
+//! pick fields.
 
 use super::frame::{HintLadder, hint_line, share_width};
 use crate::tui::help::MARGIN;
@@ -34,6 +35,15 @@ const WARN: &str = "⚠ ";
 const WARNING_MARK: &str = "! ";
 const THUMB: &str = "┃";
 const RULE: &str = "┄"; // debris-exempt: the glyph draws the rule over a box's notes
+/// A radio option's mark when chosen and when not, as a radio menu marks
+/// its options.
+const RADIO_ON: &str = "●"; // debris-exempt: the glyph is drawn
+const RADIO_OFF: &str = "○"; // debris-exempt: the glyph is drawn
+const CHECKED: &str = "[x]";
+const UNCHECKED: &str = "[ ]";
+/// What a checkbox's value reads as, checked and not.
+const YES: &str = "yes";
+const NO: &str = "no";
 /// The widest a form asked in a box grows, as wide as the rags and client-add forms.
 const FORM_WIDTH: u16 = 76;
 /// The columns a label takes in a form asked in a box, before its well.
@@ -66,6 +76,8 @@ pub(crate) struct Field {
     label_tag: Option<String>,
     /// Faded words at the right end of a text field's well in a box.
     aside: Option<String>,
+    /// Faded words at the right of each of a radio select's options in a box.
+    option_asides: Vec<String>,
     /// Columns a note is set in from the left of a box.
     indent: u16,
 }
@@ -81,6 +93,13 @@ enum Kind {
         options: Vec<String>,
         chosen: usize,
     },
+    /// A select drawn in a box as one row per option.
+    Radio {
+        options: Vec<String>,
+        chosen: usize,
+    },
+    /// A checkbox, and whether it is checked.
+    Check(bool),
     List(Vec<Item>),
     /// Several lines of text; Enter starts a new one.
     Lines(Box<TextArea<'static>>),
@@ -202,8 +221,8 @@ pub(crate) enum Tag {
 }
 
 /// What an input holds; a select gives its chosen option as text, a
-/// secret field its text as a `Secret` and a list leaves out its empty
-/// items.
+/// checkbox `yes` or `no`, a secret field its text as a `Secret` and a
+/// list leaves out its empty items.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Value {
     Text(String),
@@ -248,6 +267,7 @@ impl Field {
             rows: None,
             label_tag: None,
             aside: None,
+            option_asides: Vec::new(),
             indent: 0,
         }
     }
@@ -289,6 +309,14 @@ impl Field {
         Self::new(label, Kind::Select { options, chosen })
     }
 
+    /// A checkbox labelled `label`; its value reads as the text `yes` when
+    /// checked and `no` when not, and `FormState::checked` gives it as a
+    /// `bool`.
+    #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1951: settings form"))]
+    pub(crate) fn check(label: &str, checked: bool) -> Self {
+        Self::new(label, Kind::Check(checked))
+    }
+
     /// Repeatable items, followed by a row that adds one.
     pub(crate) fn list(label: &str, items: &[&str]) -> Self {
         Self::new(
@@ -317,6 +345,25 @@ impl Field {
 
     pub(crate) fn required(mut self) -> Self {
         self.required = true;
+        self
+    }
+
+    /// A select drawn in a box as a radio group, one row per option under
+    /// no label of its own, so a section above it asks the question.
+    #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1951: settings form"))]
+    pub(crate) fn radio(mut self) -> Self {
+        self.kind = match self.kind {
+            Kind::Select { options, chosen } => Kind::Radio { options, chosen },
+            kind => kind,
+        };
+        self
+    }
+
+    /// Faded words at the right of a radio select's options in a box, one
+    /// per option in their order.
+    #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1951: settings form"))]
+    pub(crate) fn option_asides(mut self, asides: &[&str]) -> Self {
+        self.option_asides = asides.iter().map(|aside| aside.to_string()).collect();
         self
     }
 
@@ -368,8 +415,9 @@ impl Field {
         self
     }
 
-    /// Faded words at the right end of a text field's well, such as what a
-    /// value of it means, when the form is asked in a box.
+    /// Faded words at the right end of a text field's well or a checkbox's
+    /// row, such as what a value of it means, when the form is asked in a
+    /// box.
     pub(crate) fn aside(mut self, aside: &str) -> Self {
         self.aside = Some(aside.to_string());
         self
@@ -393,7 +441,12 @@ impl Field {
             _ if self.locked => 0,
             Kind::Section | Kind::Note | Kind::Hidden(_) => 0,
             Kind::List(items) => items.len() + 1,
-            Kind::Text { .. } | Kind::Select { .. } | Kind::Lines(_) | Kind::Pick(_) => 1,
+            Kind::Text { .. }
+            | Kind::Select { .. }
+            | Kind::Radio { .. }
+            | Kind::Check(_)
+            | Kind::Lines(_)
+            | Kind::Pick(_) => 1,
         }
     }
 
@@ -402,8 +455,27 @@ impl Field {
             Kind::Text { input, .. } | Kind::Lines(input) => input.is_empty(),
             Kind::List(items) => items.iter().all(|item| item.input.is_empty()),
             Kind::Pick(pick) => pick.picked.is_none(),
-            Kind::Section | Kind::Note | Kind::Select { .. } | Kind::Hidden(_) => false,
+            Kind::Section
+            | Kind::Note
+            | Kind::Select { .. }
+            | Kind::Radio { .. }
+            | Kind::Check(_)
+            | Kind::Hidden(_) => false,
         }
+    }
+
+    /// A radio option's or a checkbox's mark, and the columns from the
+    /// start of its row to its text; `None` for any other kind.
+    fn choice_mark(&self, option: usize) -> Option<(&'static str, u16)> {
+        let (mark, gap) = match &self.kind {
+            Kind::Radio { chosen, .. } if option == *chosen => (RADIO_ON, 2),
+            Kind::Radio { .. } => (RADIO_OFF, 2),
+            Kind::Check(true) => (CHECKED, 1),
+            Kind::Check(false) => (UNCHECKED, 1),
+            _ => return None,
+        };
+        let width = u16::try_from(mark.width()).unwrap_or(u16::MAX);
+        Some((mark, width.saturating_add(1 + gap)))
     }
 }
 
@@ -704,13 +776,18 @@ impl FormState {
             } => **text = input(*masked, ""),
             Kind::Lines(text) => **text = input(false, ""),
             Kind::List(items) => items.clear(),
+            Kind::Check(checked) => *checked = false,
             Kind::Pick(pick) => {
                 pick.picked = None;
                 pick.highlighted = None;
                 pick.query = input(false, "");
                 pick.retarget();
             }
-            Kind::Section | Kind::Note | Kind::Select { .. } | Kind::Hidden(_) => {}
+            Kind::Section
+            | Kind::Note
+            | Kind::Select { .. }
+            | Kind::Radio { .. }
+            | Kind::Hidden(_) => {}
         }
         self.focus_field(field);
     }
@@ -729,10 +806,11 @@ impl FormState {
         }
     }
 
-    /// The keys a several-line or pick field takes for itself: in the
-    /// lines, Enter starts a new one and Up and Down move between the rows
-    /// they wrap to; in a pick, Up and Down move the highlight and Enter
-    /// picks.
+    /// The keys a several-line, pick, radio or checkbox field takes for
+    /// itself: in the lines, Enter starts a new one and Up and Down move
+    /// between the rows they wrap to; in a pick, Up and Down move the
+    /// highlight and Enter picks; Space chooses a radio's next option,
+    /// cycling, and toggles a checkbox.
     fn own_key(&mut self, key: PopupKey) -> Option<bool> {
         let stop = self.focus?;
         let code = match (&mut self.fields[stop.field].kind, key) {
@@ -751,6 +829,7 @@ impl FormState {
                 }
                 return Some(true);
             }
+            (Kind::Radio { .. } | Kind::Check(_), PopupKey::Space) => return Some(self.turn(true)),
             _ => return None,
         };
         Some(self.type_key(KeyEvent::from(code)))
@@ -804,6 +883,7 @@ impl FormState {
         match &field.kind {
             Kind::Section | Kind::Note => None,
             Kind::Hidden(value) => Some(Value::Text(value.clone())),
+            Kind::Check(checked) => Some(Value::Text(if *checked { YES } else { NO }.to_string())),
             Kind::Text { input, masked } => {
                 let text = input.lines().join("\n");
                 Some(if *masked {
@@ -812,9 +892,9 @@ impl FormState {
                     Value::Text(text)
                 })
             }
-            Kind::Select { options, chosen } => Some(Value::Text(
-                options.get(*chosen).cloned().unwrap_or_default(),
-            )),
+            Kind::Select { options, chosen } | Kind::Radio { options, chosen } => Some(
+                Value::Text(options.get(*chosen).cloned().unwrap_or_default()),
+            ),
             Kind::List(items) => Some(Value::Items(
                 items
                     .iter()
@@ -839,6 +919,16 @@ impl FormState {
             Some(Value::Text(text)) => text,
             _ => String::new(),
         }
+    }
+
+    /// Whether the checkbox labelled `label` is checked; `None` when there
+    /// is no checkbox so labelled.
+    #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1951: settings form"))]
+    pub(crate) fn checked(&self, label: &str) -> Option<bool> {
+        self.fields.iter().find_map(|field| match field.kind {
+            Kind::Check(checked) if field.label == label => Some(checked),
+            _ => None,
+        })
     }
 
     /// The rows shown out of all of them, as `1-22/25`, when the form
@@ -902,19 +992,23 @@ impl FormState {
         true
     }
 
-    /// Left and Right: a select's previous or next option, or the cursor
-    /// of a text field.
+    /// Left and Right: a select's or radio's previous or next option, a
+    /// checkbox toggled, or the cursor of a text field.
     fn turn(&mut self, forward: bool) -> bool {
         let Some(stop) = self.focus else {
             return false;
         };
         match &mut self.fields[stop.field].kind {
-            Kind::Select { options, chosen } => {
+            Kind::Select { options, chosen } | Kind::Radio { options, chosen } => {
                 let count = options.len();
                 if count == 0 {
                     return false;
                 }
                 *chosen = (*chosen + if forward { 1 } else { count - 1 }) % count;
+                true
+            }
+            Kind::Check(checked) => {
+                *checked = !*checked;
                 true
             }
             _ => {
@@ -969,7 +1063,12 @@ impl FormState {
                 }
                 &mut items[stop.slot].input
             }
-            Kind::Section | Kind::Note | Kind::Select { .. } | Kind::Hidden(_) => return false,
+            Kind::Section
+            | Kind::Note
+            | Kind::Select { .. }
+            | Kind::Radio { .. }
+            | Kind::Check(_)
+            | Kind::Hidden(_) => return false,
         };
         if input.input(key) {
             *error = None;
@@ -1175,10 +1274,14 @@ impl FormView<'_> {
                     );
                 }
             },
-            Kind::Select { options, chosen } => {
+            Kind::Select { options, chosen } | Kind::Radio { options, chosen } => {
                 let option = options.get(*chosen).map_or("", String::as_str);
                 let text = format!("‹ {option} ›"); // debris-exempt: the select's brackets
                 buf.set_stringn(x, line.y, cut(&text, room), room, style);
+            }
+            Kind::Check(checked) => {
+                let mark = if *checked { CHECKED } else { UNCHECKED };
+                buf.set_stringn(x, line.y, mark, room, style);
             }
             Kind::List(items) => match items.get(stop.slot) {
                 Some(item) => {
@@ -1344,6 +1447,7 @@ impl FormView<'_> {
             WellRow::Value(field) => self.draw_well_value(*field, line, buf),
             WellRow::Line { field, row: at } => self.draw_well_line(*field, *at, line, buf),
             WellRow::Pick { field, row } => self.draw_pick_row(*field, *row, line, buf),
+            WellRow::Choice(choice) => self.draw_choice_row(choice, line, buf),
         }
     }
 
@@ -1435,7 +1539,9 @@ impl FormView<'_> {
                     placeholder
                 }
             },
-            Kind::Section | Kind::Note | Kind::Hidden(_) => None,
+            Kind::Section | Kind::Note | Kind::Hidden(_) | Kind::Radio { .. } | Kind::Check(_) => {
+                None
+            }
         };
         if let Some(right) = right {
             let width = u16::try_from(right.width()).unwrap_or(u16::MAX);
@@ -1503,6 +1609,42 @@ impl FormView<'_> {
             buf.set_span(end, line.y, tag, line.right() - end);
         }
         buf.set_line(x, line.y, &text, end.saturating_sub(x + 1));
+    }
+
+    /// A row of a radio option or a checkbox: on its first, the focus mark
+    /// in the blank by the border and the option's mark, then its text and
+    /// its aside against the right edge.
+    fn draw_choice_row(&self, choice: &ChoiceRow, line: Rect, buf: &mut Buffer) {
+        let entry = &self.state.fields[choice.field];
+        let Some((mark, indent)) = entry.choice_mark(choice.option) else {
+            return;
+        };
+        let room = |x: u16| usize::from(line.right().saturating_sub(x));
+        let (mark_style, text_style) = if entry.locked {
+            (self.theme.faded, self.theme.faded)
+        } else {
+            (self.theme.your_turn, Style::new())
+        };
+        if choice.first {
+            let marked = match &entry.kind {
+                Kind::Radio { chosen, .. } => *chosen == choice.option,
+                _ => true,
+            };
+            if marked && self.is_focused(choice.field) {
+                let x = line.x.saturating_sub(1);
+                buf.set_stringn(x, line.y, MARK, 1, self.theme.your_turn);
+            }
+            let x = line.x.saturating_add(1);
+            buf.set_stringn(x, line.y, mark, room(x), mark_style);
+        }
+        let x = line.x.saturating_add(indent);
+        buf.set_stringn(x, line.y, &choice.text, room(x), text_style);
+        if let Some(aside) = &choice.aside {
+            let width = u16::try_from(aside.width()).unwrap_or(u16::MAX);
+            let aside_x = line.right().saturating_sub(width).max(x);
+            let room = room(aside_x);
+            buf.set_stringn(aside_x, line.y, cut(aside, room), room, self.theme.faded);
+        }
     }
 }
 
@@ -1683,7 +1825,63 @@ enum WellRow {
         field: usize,
         row: usize,
     },
+    /// A row of a radio option or a checkbox.
+    Choice(ChoiceRow),
     Error(String),
+}
+
+/// A row of a radio option, or of a checkbox as its only option: the text
+/// wrapped to the row, its mark drawn on the first, and the aside on the
+/// row it fits beside the text or on a row of its own.
+struct ChoiceRow {
+    field: usize,
+    option: usize,
+    first: bool,
+    text: String,
+    aside: Option<String>,
+}
+
+/// The rows of an option whose text starts `indent` columns into a row
+/// `width` wide; text wraps, and an aside that does not fit beside the
+/// last row of text drops to a row of its own.
+fn choice_rows(
+    field: usize,
+    option: usize,
+    text: &str,
+    aside: Option<&str>,
+    indent: u16,
+    width: u16,
+) -> Vec<WellRow> {
+    let room = usize::from(width.saturating_sub(indent));
+    let lines = wrapped(text, room);
+    let beside = aside.is_some_and(|aside| {
+        lines
+            .last()
+            .is_some_and(|last| last.width() + 1 + aside.width() <= room)
+    });
+    let mut rows: Vec<ChoiceRow> = lines
+        .into_iter()
+        .enumerate()
+        .map(|(at, text)| ChoiceRow {
+            field,
+            option,
+            first: at == 0,
+            text,
+            aside: None,
+        })
+        .collect();
+    match (aside, rows.last_mut()) {
+        (Some(aside), Some(last)) if beside => last.aside = Some(aside.to_string()),
+        (Some(aside), _) => rows.push(ChoiceRow {
+            field,
+            option,
+            first: false,
+            text: String::new(),
+            aside: Some(aside.to_string()),
+        }),
+        (None, _) => {}
+    }
+    rows.into_iter().map(WellRow::Choice).collect()
 }
 
 impl FormState {
@@ -1696,7 +1894,13 @@ impl FormState {
         let longest = self
             .fields
             .iter()
-            .filter(|entry| entry.is_input() && !matches!(entry.kind, Kind::Lines(_)))
+            .filter(|entry| {
+                entry.is_input()
+                    && !matches!(
+                        entry.kind,
+                        Kind::Lines(_) | Kind::Radio { .. } | Kind::Check(_)
+                    )
+            })
             .map(|entry| entry.label.width())
             .max()
             .unwrap_or(0);
@@ -1708,7 +1912,8 @@ impl FormState {
     /// Lays the form out as a box shows it, `width` columns wide: each
     /// input a blank row from the next, a focused pick field with the rows
     /// its query finds under it instead, as many as fit under the field in
-    /// `height` rows and with the highlighted one among them.
+    /// `height` rows and with the highlighted one among them, and a radio
+    /// or checkbox as the rows of its options without its label.
     fn well_rows(&self, width: u16, height: usize) -> Vec<WellRow> {
         let mut rows = Vec::new();
         for (field, entry) in self.fields.iter().enumerate() {
@@ -1731,6 +1936,22 @@ impl FormState {
                     rows.push(WellRow::Label(field));
                     let (first, count) = self.lines_window(input, entry.rows);
                     rows.extend((first..first + count).map(|row| WellRow::Line { field, row }));
+                }
+                Kind::Radio { options, .. } => {
+                    for (option, text) in options.iter().enumerate() {
+                        let aside = entry
+                            .option_asides
+                            .get(option)
+                            .map(String::as_str)
+                            .filter(|aside| !aside.is_empty());
+                        let indent = entry.choice_mark(option).map_or(0, |(_, indent)| indent);
+                        rows.extend(choice_rows(field, option, text, aside, indent, width));
+                    }
+                }
+                Kind::Check(_) => {
+                    let indent = entry.choice_mark(0).map_or(0, |(_, indent)| indent);
+                    let aside = entry.aside.as_deref();
+                    rows.extend(choice_rows(field, 0, &entry.label, aside, indent, width));
                 }
                 Kind::Pick(pick) if focused => {
                     rows.push(WellRow::Value(field));
@@ -1763,16 +1984,18 @@ impl FormState {
 
     /// The first of `rows` shown in `height` rows: far enough down to show
     /// the focused field from its label to its cursor's line or its pick
-    /// highlight, and the error under it.
+    /// highlight or a radio's or checkbox's last row, and the error under
+    /// it.
     fn well_top(&self, rows: &[WellRow], height: usize) -> usize {
         let Some(focus) = self.focus else {
             return 0;
         };
         let field = focus.field;
-        let Some(start) = rows
-            .iter()
-            .position(|row| matches!(row, WellRow::Value(at) | WellRow::Label(at) if *at == field))
-        else {
+        let Some(start) = rows.iter().position(|row| match row {
+            WellRow::Value(at) | WellRow::Label(at) => *at == field,
+            WellRow::Choice(choice) => choice.field == field,
+            _ => false,
+        }) else {
             return 0;
         };
         let (cursor, highlighted) = match &self.fields[field].kind {
@@ -1788,6 +2011,7 @@ impl FormState {
             .rposition(|row| match row {
                 WellRow::Line { field: at, row } => *at == field && Some(*row) == cursor,
                 WellRow::Pick { field: at, row } => *at == field && Some(*row) == highlighted,
+                WellRow::Choice(choice) => choice.field == field,
                 _ => false,
             })
             .unwrap_or(start);
@@ -2720,6 +2944,13 @@ mod tests {
                     Field::lines("Message", "one\ntwo\nthree"),
                 ]);
                 draw_dialog(lines, width, height);
+                let choices = FormState::new(vec![
+                    Field::select("Pick", &["one", "two"], 1)
+                        .radio()
+                        .option_asides(&["first", "second"]),
+                    Field::check("Join?", true).aside("enabled"),
+                ]);
+                draw_dialog(choices, width, height);
             }
         }
     }
@@ -3193,5 +3424,181 @@ mod tests {
             .unwrap_or_else(|| panic!("{indented:#?}"));
         assert!(!last.contains("w01"), "{indented:#?}");
         assert_eq!(column(std::slice::from_ref(last), "w"), start);
+    }
+
+    const JOIN: &str = "Join the mesh whenever Coyote starts?";
+    const DEFAULT_RNSD: &str = "The default one";
+    const NAMED_RNSD: &str = "One with its own name";
+    const TCP_RNSD: &str = "One listening on a local TCP port";
+
+    fn choice_fields() -> Vec<Field> {
+        vec![
+            Field::section("Which rnsd should Coyote use?"),
+            Field::select("rnsd", &[DEFAULT_RNSD, NAMED_RNSD, TCP_RNSD], 0)
+                .radio()
+                .option_asides(&["rnsd.instance: default", "rnsd.instance", "rnsd.port"]),
+            Field::check(JOIN, true).aside("enabled"),
+            Field::text("Name", "ann"),
+        ]
+    }
+
+    fn choice_box() -> FormDialog {
+        let state = FormState::new(choice_fields());
+        FormDialog::new("Mesh settings", "", state, &[&["Esc cancel"]]).width_share(112)
+    }
+
+    /// The cells of the first row holding `needle`, from the box's left
+    /// border on.
+    fn boxed_row(rows: &[String], needle: &str) -> Vec<char> {
+        const SIDE: char = '│'; // debris-exempt: the box's drawn border
+        let row = rows
+            .iter()
+            .find(|row| row.contains(needle))
+            .unwrap_or_else(|| panic!("no {needle} in {rows:#?}"));
+        row.chars().skip_while(|&c| c != SIDE).collect()
+    }
+
+    #[test]
+    fn a_radio_and_a_checkbox_draw_a_row_per_option_with_their_asides() {
+        let dialog = choice_box();
+        let terminal = draw_box(&dialog, 120, 36);
+        insta::assert_snapshot!("radio_and_check_120x36", text(&terminal));
+        let rows = rows_of(&terminal);
+        let chosen = boxed_row(&rows, DEFAULT_RNSD);
+        assert_eq!(chosen[1..6].iter().collect::<String>(), "▸ ●  ");
+        let chosen = chosen.iter().collect::<String>();
+        assert!(chosen.contains(&format!("●  {DEFAULT_RNSD} ")), "{rows:#?}");
+        assert!(
+            chosen.trim_end().ends_with("rnsd.instance: default │"), // debris-exempt: the box's drawn border
+            "{rows:#?}"
+        );
+        let other = boxed_row(&rows, NAMED_RNSD);
+        assert_eq!(other[1..6].iter().collect::<String>(), "  ○  ");
+        let check = boxed_row(&rows, JOIN).iter().collect::<String>();
+        assert!(check.starts_with(&format!("│  [x] {JOIN} ")), "{rows:#?}"); // debris-exempt: the box's drawn border
+        assert!(check.trim_end().ends_with("enabled │"), "{rows:#?}"); // debris-exempt: the box's drawn border
+
+        let terminal = draw_box(&dialog, 80, 24);
+        insta::assert_snapshot!("radio_and_check_80x24", text(&terminal));
+        let rows = rows_of(&terminal);
+        for (option, aside) in [
+            (DEFAULT_RNSD, "rnsd.instance: default"),
+            (TCP_RNSD, "rnsd.port"),
+        ] {
+            let row = boxed_row(&rows, option).iter().collect::<String>();
+            assert!(row.contains(aside), "{rows:#?}");
+        }
+    }
+
+    #[test]
+    fn space_and_left_and_right_change_the_radio_choice() {
+        let mut state = FormState::new(choice_fields());
+        assert_eq!(focused(&state), ("rnsd", 0));
+
+        assert!(state.handle(PopupKey::Space));
+        assert_eq!(state.text("rnsd"), NAMED_RNSD);
+        assert!(state.handle(PopupKey::Right));
+        assert_eq!(state.text("rnsd"), TCP_RNSD);
+        assert!(state.handle(PopupKey::Space));
+        assert_eq!(state.text("rnsd"), DEFAULT_RNSD);
+        assert!(state.handle(PopupKey::Left));
+        assert_eq!(state.value("rnsd"), Some(Value::Text(TCP_RNSD.to_string())));
+        assert_eq!(focused(&state), ("rnsd", 0));
+
+        let mut select = FormState::new(vec![Field::select("Transport", &["stdio", "http"], 0)]);
+        assert!(!select.handle(PopupKey::Space));
+        assert_eq!(select.text("Transport"), "stdio");
+    }
+
+    #[test]
+    fn space_and_left_and_right_toggle_a_checkbox_read_back_as_yes_or_no() {
+        let mut state = FormState::new(choice_fields()).focused(JOIN);
+        assert_eq!(state.checked(JOIN), Some(true));
+        assert_eq!(state.text(JOIN), "yes");
+
+        assert!(state.handle(PopupKey::Space));
+        assert_eq!(state.checked(JOIN), Some(false));
+        assert_eq!(state.value(JOIN), Some(Value::Text("no".to_string())));
+        assert!(state.handle(PopupKey::Right));
+        assert_eq!(state.checked(JOIN), Some(true));
+        assert!(state.handle(PopupKey::Left));
+        assert_eq!(state.checked(JOIN), Some(false));
+        assert_eq!(state.checked("rnsd"), None);
+
+        let rows = rows_of(&draw_dialog(state, 120, 36));
+        let check = boxed_row(&rows, JOIN).iter().collect::<String>();
+        assert!(check.starts_with(&format!("│▸ [ ] {JOIN}")), "{rows:#?}"); // debris-exempt: the box's drawn border
+    }
+
+    #[test]
+    fn tab_moves_past_a_radio_and_a_checkbox_like_any_input() {
+        let mut state = FormState::new(choice_fields());
+        assert_eq!(focused(&state), ("rnsd", 0));
+        assert!(state.handle(PopupKey::Tab));
+        assert_eq!(focused(&state), (JOIN, 0));
+        assert!(state.handle(PopupKey::Down));
+        assert_eq!(focused(&state), ("Name", 0));
+        assert!(state.handle(PopupKey::Tab));
+        assert_eq!(focused(&state), ("rnsd", 0));
+        assert!(state.handle(PopupKey::BackTab));
+        assert_eq!(focused(&state), ("Name", 0));
+        assert_eq!(state.text("rnsd"), DEFAULT_RNSD);
+        assert_eq!(state.checked(JOIN), Some(true));
+    }
+
+    #[test]
+    fn long_option_text_wraps_under_its_start_and_its_aside_drops_below() {
+        let long = "One listening on a local TCP port that another program opened first";
+        let label = "Join the mesh whenever Coyote starts, and again after it wakes";
+        let state = FormState::new(vec![
+            Field::select("rnsd", &[DEFAULT_RNSD, long], 1)
+                .radio()
+                .option_asides(&["", "rnsd.port: 37428"]),
+            Field::check(label, false),
+        ]);
+        let dialog = FormDialog::new("Mesh settings", "", state, &[&["Esc cancel"]]);
+
+        let rows = rows_of(&draw_box(&dialog, 40, 24));
+
+        let wrapped_text = |first: &str, end: &str| {
+            let start = column_of(&rows, first);
+            let at = rows.iter().position(|row| row.contains(first)).unwrap();
+            let lines: Vec<String> = rows[at..]
+                .iter()
+                .map(|row| {
+                    let cells = row.chars().collect::<Vec<_>>();
+                    assert_eq!(cells[start - 1], ' ', "{rows:#?}");
+                    let text = cells[start..].iter().collect::<String>();
+                    text.trim_end_matches([' ', '│']).to_string() // debris-exempt: the box's drawn border
+                })
+                .take_while(|text| !text.is_empty() && !text.starts_with(' '))
+                .collect();
+            assert!(lines.len() > 1, "{rows:#?}");
+            assert!(lines.last().unwrap().ends_with(end), "{rows:#?}");
+            lines
+        };
+        let option = wrapped_text("One listening", "first");
+        assert_eq!(option.join(" "), long);
+        assert_eq!(
+            boxed_row(&rows, "One listening")[1..6]
+                .iter()
+                .collect::<String>(),
+            "▸ ●  "
+        );
+        let aside = boxed_row(&rows, "rnsd.port").iter().collect::<String>();
+        assert!(
+            aside.trim_end().ends_with("rnsd.port: 37428 │"),
+            "{rows:#?}"
+        ); // debris-exempt: the box's drawn border
+        assert!(!aside.contains("first"), "{rows:#?}");
+
+        let check = wrapped_text("Join the mesh", "wakes");
+        assert_eq!(check.join(" "), label);
+        assert_eq!(
+            boxed_row(&rows, "Join the mesh")[1..6]
+                .iter()
+                .collect::<String>(),
+            "  [ ]"
+        );
     }
 }
