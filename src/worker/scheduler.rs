@@ -1389,6 +1389,10 @@ fn stage_parts(inputs: &TaskInputs, parts: &[Part]) -> Result<()> {
                 debug!("Part {n} of a work task was not staged, so it is left out");
                 continue;
             }
+            Part::Artifact { .. } => {
+                debug!("Part {n} of a work task is an artifact with no bytes, so it is left out");
+                continue;
+            }
         };
         if WirePath::parse_segment(&name).is_none() {
             debug!(
@@ -2381,6 +2385,42 @@ mod tests {
             "{calls:?}"
         );
         assert!(driver.replies().is_empty());
+    }
+
+    #[test]
+    fn an_artifact_part_is_left_out_of_the_staged_inputs() {
+        let tmp = crate::mesh::test_support::TempDir::new("scheduler-stage-artifact");
+        let work_root = WorkerConfig::default().work_root_in(&tmp.path);
+        let session = WorkSessionKey::new(
+            &parse_hash(ALICE).unwrap(),
+            &parse_hash(DESTINATION).unwrap(),
+            "thread-one",
+        );
+        let area = WorkArea::new(&work_root, &parse_hash(ALICE).unwrap(), &session);
+        fs::create_dir_all(area.session_dir()).unwrap();
+        let task = WorkerTaskId::parse("t1").unwrap();
+        let inputs = area.create_inputs_dir(&task).unwrap();
+        let parts = [
+            Part::Text {
+                text: "notes".to_string(),
+            },
+            Part::Artifact {
+                id: crate::artifacts::ArtifactId::parse("0123456789abcdef").unwrap(),
+                title: "Release notes".to_string(),
+                kind: crate::artifacts::Kind::Html,
+                version: 3,
+            },
+        ];
+
+        stage_parts(&inputs, &parts).unwrap();
+
+        let dir = area.inputs_dir(&task);
+        let staged: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(staged, ["00.txt"]);
+        assert_eq!(fs::read_to_string(dir.join("00.txt")).unwrap(), "notes");
     }
 
     #[tokio::test]

@@ -6330,6 +6330,7 @@ fn a_pending_record_holding_an_artifact_part_round_trips_through_the_store() {
         reply: Some(reply),
         kind: CorrelationKind::Ask,
         sent_by: SentBy::Human,
+        profile: None,
     };
     let store = PendingStore::new(&tmp.path, "inst");
     store.upsert(record.clone(), now).unwrap();
