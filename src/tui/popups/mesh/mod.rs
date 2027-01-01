@@ -49,7 +49,7 @@ use crate::tui::keys::PopupPane;
 use crate::tui::notice_center::side_by_side;
 use crate::tui::theme::Theme;
 use actions::{ActionSpec, Target};
-use dialogs::{Answer, Body, Modal, OpenModal};
+use dialogs::{Answer, Body, FlowStep, Modal, OpenModal};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -474,7 +474,8 @@ impl State {
 
     /// A result that printed nothing and failed with nothing shows no status.
     /// The shown tab drops what the job may have made stale, and its panes
-    /// count afresh when it says so.
+    /// count afresh when it says so. An open flow dialog is handed the
+    /// result first and decides what the status line shows.
     pub(crate) fn on_result(&mut self, result: RunResult) {
         self.back_to_menu_if_cancelled();
         self.run_line = None;
@@ -484,7 +485,21 @@ impl State {
         {
             self.recount = true;
         }
-        self.show_status(result_banner(&result));
+        let banner = match self.modal.as_mut().map(|open| &mut open.body) {
+            Some(Body::Flow(flow)) => match flow.on_result(&result) {
+                FlowStep::Stay | FlowStep::Run(_) => return,
+                FlowStep::Close(_) => {
+                    self.modal = None;
+                    result_banner(&result)
+                }
+                FlowStep::Banner(banner) => {
+                    self.modal = None;
+                    Some(banner)
+                }
+            },
+            _ => result_banner(&result),
+        };
+        self.show_status(banner);
     }
 
     /// Shows the warnings a core job raised on the screen's status line,
@@ -503,10 +518,10 @@ impl State {
         if let Some(open) = &self.modal {
             // A token or a form is typed into fields, so its letters are
             // text, not keys.
-            if matches!(open.body, Body::Typed(_) | Body::Form(_)) {
-                PopupPane::Form
-            } else {
-                PopupPane::Dialog
+            match &open.body {
+                Body::Typed(_) | Body::Form(_) => PopupPane::Form,
+                Body::Choice(_) => PopupPane::Dialog,
+                Body::Flow(flow) => flow.pane(),
             }
         } else if self.status_open {
             PopupPane::Dialog
@@ -634,6 +649,7 @@ impl State {
                 Body::Choice(dialog) => DialogView { dialog, theme }.render(area, buf),
                 Body::Typed(confirm) => TypedConfirmView { confirm, theme }.render(area, buf),
                 Body::Form(dialog) => FormDialogView { dialog, theme }.render(area, buf),
+                Body::Flow(flow) => flow.render(area, buf, theme),
             }
         }
     }
@@ -966,6 +982,34 @@ impl State {
                     }
                     FormEvent::Submit | FormEvent::Unused => return PopupOutcome::None,
                 }
+            }
+            Body::Flow(flow) => {
+                return match flow.on_key(key) {
+                    FlowStep::Stay => PopupOutcome::None,
+                    FlowStep::Run(outcome) => {
+                        self.clear_status();
+                        self.watched_run(outcome)
+                    }
+                    FlowStep::Close(outcome) => {
+                        self.modal = None;
+                        self.on_context(cx);
+                        if matches!(outcome, PopupOutcome::None) {
+                            self.back_to_menu_if_dismissed(cx);
+                        } else {
+                            self.keep_choice_if_taken(&outcome, cx);
+                        }
+                        if matches!(outcome, PopupOutcome::Run(_)) {
+                            self.clear_status();
+                        }
+                        self.watched_run(outcome)
+                    }
+                    FlowStep::Banner(banner) => {
+                        self.modal = None;
+                        self.on_context(cx);
+                        self.show_status(Some(banner));
+                        PopupOutcome::None
+                    }
+                };
             }
         };
         let Some(open) = self.modal.take() else {
