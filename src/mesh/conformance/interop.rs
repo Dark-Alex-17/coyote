@@ -23,6 +23,7 @@ use crate::mesh::node::{
     RecordingEnvoy, session_destination_name,
 };
 use crate::mesh::notify::{NotificationSink, RenderedNotification};
+use crate::mesh::platform::Platform;
 use crate::mesh::propagation_nodes::PROPAGATION_NODE_TABLE_FILE;
 use crate::mesh::request::{FETCH_PATH, MESSAGE_PATH};
 use crate::mesh::snapshot::TurnState;
@@ -558,35 +559,66 @@ fn print_debug_log(mark: Option<usize>) {
 /// crate's nodes attach to it as shared-instance clients, the way they attach to a
 /// host's rnsd.
 /// The config dir outlives a `respawn`, so the second rnsd is the first one restarted:
-/// same endpoint, same `storage/`.
+/// same endpoint, same `storage/`, same PYTHONPATH and stderr sink.
 struct Rnsd {
     child: Child,
     config_dir: TempDir,
     python: PathBuf,
     pythonpath: String,
     entry: MeshRnsd,
+    /// `Some` under `RnsdStderr::Capture`.
+    stderr: Option<Arc<parking_lot::Mutex<String>>>,
     /// As `Reference::debug_mark`: this crate's debug log from the spawn on is printed
     /// at teardown when `COYOTE_MESH_INTEROP_DEBUG` is set.
     debug_mark: Option<usize>,
+}
+
+/// How `Rnsd::instance` puts the shared instance on an endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InstanceTransport {
+    /// What rnsd picks by itself on this host: an abstract socket on Linux and Android,
+    /// loopback TCP everywhere else.
+    Default,
+    /// Loopback TCP on every host, asked for with `shared_instance_type = tcp`.
+    #[expect(dead_code, reason = "constructed by the relay regression tests")] // TASK-2023
+    Tcp,
+}
+
+/// Where rnsd's stderr goes.
+enum RnsdStderr {
+    Inherit,
+    /// Into a buffer `Rnsd::stderr_text` reads. The pipe is drained as rnsd writes, so a
+    /// full pipe never blocks it.
+    #[expect(dead_code, reason = "constructed by the relay regression tests")] // TASK-2023
+    Capture,
 }
 
 impl Rnsd {
     /// `None` when the suite is not switched on; see `require_reference` for what happens
     /// once it is.
     async fn spawn(tag: &str) -> Option<Self> {
-        let (instance, entry) = Self::instance();
+        let (instance, entry) = Self::instance(InstanceTransport::Default);
         Self::spawn_with(
             tag,
             &format!(
                 "[reticulum]\nenable_transport = No\nshare_instance = Yes\n{instance}[logging]\nloglevel = 6\n[interfaces]\n"
             ),
             entry,
+            Vec::new(),
+            RnsdStderr::Inherit,
         )
         .await
     }
 
-    /// rnsd on `config`, ready once `entry` answers.
-    async fn spawn_with(tag: &str, config: &str, entry: MeshRnsd) -> Option<Self> {
+    /// rnsd on `config`, ready once `entry` answers. `pythonpath_prefix` goes in front of
+    /// the pinned RNS and LXMF checkouts on PYTHONPATH, in order.
+    async fn spawn_with(
+        tag: &str,
+        config: &str,
+        entry: MeshRnsd,
+        pythonpath_prefix: Vec<PathBuf>,
+        stderr: RnsdStderr,
+    ) -> Option<Self> {
         if !interop_enabled() {
             eprintln!("{}", off_switch_skip_line("scripts/mesh-interop/setup.sh"));
             return None;
@@ -595,20 +627,26 @@ impl Rnsd {
         let debug_mark = env::var_os("COYOTE_MESH_INTEROP_DEBUG")
             .map(|_| crate::testing::debug_snapshot().len());
         let (dir, python) = require_reference();
-        let pythonpath = format!(
-            "{}:{}",
-            dir.join("reticulum").display(),
-            dir.join("lxmf").display()
-        );
+        let pythonpath = pythonpath_prefix
+            .into_iter()
+            .chain([dir.join("reticulum"), dir.join("lxmf")])
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(":");
+        let stderr = match stderr {
+            RnsdStderr::Inherit => None,
+            RnsdStderr::Capture => Some(Arc::default()),
+        };
         let config_dir = TempDir::new(tag);
         fs::write(config_dir.path.join("config"), config).unwrap();
-        let child = Self::launch(&python, &pythonpath, &config_dir);
+        let child = Self::launch(&python, &pythonpath, &config_dir, stderr.as_ref());
         let mut rnsd = Self {
             child,
             config_dir,
             python,
             pythonpath,
             entry,
+            stderr,
             debug_mark,
         };
         rnsd.wait_ready().await;
@@ -616,28 +654,33 @@ impl Rnsd {
     }
 
     /// The `[reticulum]` lines that put the shared instance on an endpoint of this run's
-    /// own, and the `mesh.rnsd` a node attaches with. rnsd shares on an abstract socket
-    /// named by `instance_name` on Linux and Android and on loopback TCP everywhere else.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn instance() -> (String, MeshRnsd) {
-        let name = format!("coyote-interop-{}-{}", std::process::id(), unix_nanos());
-        (
-            format!("instance_name = {name}\n"),
-            MeshRnsd {
-                port: None,
-                instance: Some(name),
-            },
-        )
-    }
-
-    /// The TCP arm: rnsd also binds its RPC listener on `instance_control_port`, and the
+    /// own, and the `mesh.rnsd` a node attaches with. Under `Default` rnsd shares on an
+    /// abstract socket named by `instance_name` on Linux and Android and on loopback TCP
+    /// everywhere else; `Tcp` names the TCP type so Linux shares on loopback TCP too.
+    ///
+    /// On TCP rnsd also binds its RPC listener on `instance_control_port`, and the
     /// default is the host rnsd's, so both ports are this run's own. A shared port in
     /// use would turn this rnsd into a client of whoever holds it rather than fail.
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    fn instance() -> (String, MeshRnsd) {
+    fn instance(transport: InstanceTransport) -> (String, MeshRnsd) {
+        let shared_instance_type = match transport {
+            InstanceTransport::Tcp => "shared_instance_type = tcp\n",
+            InstanceTransport::Default if Platform::current() == Platform::Linux => {
+                let name = format!("coyote-interop-{}-{}", std::process::id(), unix_nanos());
+                return (
+                    format!("instance_name = {name}\n"),
+                    MeshRnsd {
+                        port: None,
+                        instance: Some(name),
+                    },
+                );
+            }
+            InstanceTransport::Default => "",
+        };
         let (shared, control) = two_free_ports();
         (
-            format!("shared_instance_port = {shared}\ninstance_control_port = {control}\n"),
+            format!(
+                "{shared_instance_type}shared_instance_port = {shared}\ninstance_control_port = {control}\n"
+            ),
             MeshRnsd {
                 port: Some(shared),
                 instance: None,
@@ -668,36 +711,36 @@ impl Rnsd {
         .is_some()
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    /// A TCP entry holds its port; an abstract-socket entry holds none.
     async fn shared_instance_answers(&self) -> bool {
         use rns_transport::iface::local::{LocalUnixEndpoint, preflight_unix_connect};
-        preflight_unix_connect(&LocalUnixEndpoint::from_config_value(&format!(
-            "@rns/{}",
-            self.entry.instance()
-        )))
-        .await
-        .is_ok()
-    }
-
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    async fn shared_instance_answers(&self) -> bool {
-        let Some(port) = self.entry.port else {
-            unreachable!("the TCP arm holds its port")
-        };
-        tokio::net::TcpStream::connect(("127.0.0.1", port))
+        match self.entry.port {
+            Some(port) => tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_ok(),
+            None => preflight_unix_connect(&LocalUnixEndpoint::from_config_value(&format!(
+                "@rns/{}",
+                self.entry.instance()
+            )))
             .await
-            .is_ok()
+            .is_ok(),
+        }
     }
 
     /// rnsd prints through a bare `print()`: a piped stdout nobody reads would block it,
     /// so it is dropped unless `COYOTE_MESH_INTEROP_DEBUG` asks for it.
-    fn launch(python: &Path, pythonpath: &str, config_dir: &TempDir) -> Child {
+    fn launch(
+        python: &Path,
+        pythonpath: &str,
+        config_dir: &TempDir,
+        stderr: Option<&Arc<parking_lot::Mutex<String>>>,
+    ) -> Child {
         let stdout = if env::var_os("COYOTE_MESH_INTEROP_DEBUG").is_some() {
             Stdio::inherit()
         } else {
             Stdio::null()
         };
-        Command::new(python)
+        let mut child = Command::new(python)
             .args(["-m", "RNS.Utilities.rnsd", "--config"])
             .arg(&config_dir.path)
             .arg("-vv")
@@ -705,14 +748,30 @@ impl Rnsd {
             .env("PYTHONUNBUFFERED", "1")
             .stdin(Stdio::null())
             .stdout(stdout)
-            .stderr(Stdio::inherit())
+            .stderr(if stderr.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::inherit()
+            })
             .spawn()
             .unwrap_or_else(|err| {
                 panic!(
                     "failed to spawn {} -m RNS.Utilities.rnsd: {err}; run scripts/mesh-interop/setup.sh",
                     python.display()
                 )
-            })
+            });
+        if let Some(buffer) = stderr {
+            let pipe = child.stderr.take().unwrap();
+            let buffer = Arc::clone(buffer);
+            thread::spawn(move || {
+                for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+                    let mut text = buffer.lock();
+                    text.push_str(&line);
+                    text.push('\n');
+                }
+            });
+        }
+        child
     }
 
     async fn wait_ready(&mut self) {
@@ -737,6 +796,16 @@ impl Rnsd {
         self.entry.clone()
     }
 
+    /// Everything rnsd has written to stderr so far, across respawns; empty unless
+    /// spawned with `RnsdStderr::Capture`.
+    #[expect(dead_code, reason = "read by the relay regression tests")] // TASK-2023
+    fn stderr_text(&self) -> String {
+        self.stderr
+            .as_ref()
+            .map(|buffer| buffer.lock().clone())
+            .unwrap_or_default()
+    }
+
     /// SIGTERM, then the exit status; a child still running `RNSD_EXIT_GRACE` later is
     /// killed.
     fn terminate(&mut self) -> ExitStatus {
@@ -757,7 +826,12 @@ impl Rnsd {
 
     /// rnsd again on the same config dir: the restarted daemon the attached clients redial.
     async fn respawn(&mut self) {
-        self.child = Self::launch(&self.python, &self.pythonpath, &self.config_dir);
+        self.child = Self::launch(
+            &self.python,
+            &self.pythonpath,
+            &self.config_dir,
+            self.stderr.as_ref(),
+        );
         self.wait_ready().await;
     }
 }
@@ -774,7 +848,6 @@ impl Drop for Rnsd {
 
 /// Two distinct loopback ports nothing holds, both bound before either is released so
 /// the second bind cannot be handed the first port back.
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn two_free_ports() -> (u16, u16) {
     let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let second = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -784,7 +857,6 @@ fn two_free_ports() -> (u16, u16) {
     )
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
 fn unix_nanos() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -3664,7 +3736,7 @@ async fn the_first_of_two_sessions_of_one_user_on_one_rnsd_is_reached_after_the_
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs COYOTE_MESH_INTEROP=1 and scripts/mesh-interop/setup.sh"]
 async fn a_node_reads_the_lan_host_count_of_its_rnsd() {
-    let (instance, entry) = Rnsd::instance();
+    let (instance, entry) = Rnsd::instance(InstanceTransport::Default);
     let mut group = [0u8; 8];
     OsRng.fill_bytes(&mut group);
     let (discovery_port, data_port) = auto_interface_ports();
@@ -3672,7 +3744,15 @@ async fn a_node_reads_the_lan_host_count_of_its_rnsd() {
         "[reticulum]\nenable_transport = No\nshare_instance = Yes\n{instance}[logging]\nloglevel = 6\n[interfaces]\n  [[Default Interface]]\n    type = AutoInterface\n    enabled = Yes\n    group_id = coyote-interop-{}\n    discovery_port = {discovery_port}\n    data_port = {data_port}\n",
         hex_lower(&group)
     );
-    let Some(mut rnsd) = Rnsd::spawn_with("interop-rnsd-lan-count", &config, entry).await else {
+    let Some(mut rnsd) = Rnsd::spawn_with(
+        "interop-rnsd-lan-count",
+        &config,
+        entry,
+        Vec::new(),
+        RnsdStderr::Inherit,
+    )
+    .await
+    else {
         return;
     };
     let rnsd_dir = rnsd.config_dir.path.clone();
