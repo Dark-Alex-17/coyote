@@ -713,3 +713,104 @@ fn warn_then_say_outcome_lines_prints_each_line_on_its_own() {
     assert_eq!(printed(say, "".into()), [err("w")]);
     assert_eq!(printed(say, NoticeText::default()), [err("w")]);
 }
+
+const PROGRESS: &str = "Asking Ben which files it shares with you; Ctrl-C cancels...";
+const ROUTE_PROGRESS: &str = "Asking the network for a route to ben...";
+
+/// What a listing verb prints: a route request and its own progress line, each ended
+/// by `result_follows`, then the listing.
+fn list_like_verb() {
+    out_path_text(ROUTE_PROGRESS);
+    result_follows();
+    out_path_text(PROGRESS);
+    result_follows();
+    out_path_text("docs/plan.md");
+    out_path_text("notes/rollout.md");
+}
+
+#[tokio::test]
+async fn capture_core_leaves_out_the_progress_lines_before_the_result() {
+    let (captured, ()) = capture_core(async { list_like_verb() }).await;
+    assert_eq!(captured, "docs/plan.md\nnotes/rollout.md\n");
+}
+
+#[tokio::test]
+async fn capture_core_leaves_out_a_say_progress_line() {
+    let (captured, ()) = capture_core(async {
+        crate::mesh::say_progress(
+            "The route to ben looked stale; asking the network for a new one...",
+        );
+        out_path_text("docs/plan.md");
+    })
+    .await;
+    assert_eq!(captured, "docs/plan.md\n");
+}
+
+#[tokio::test]
+async fn capture_core_keeps_what_a_verb_prints_with_no_progress() {
+    let (captured, ()) = capture_core(async {
+        out_path_text("first");
+        err_path_text("second");
+    })
+    .await;
+    assert_eq!(captured, "first\nsecond\n");
+}
+
+/// A task a verb spawns is handed the caller's sinks, so under `capture_core` its
+/// progress lines are dropped while what it prints is kept.
+#[tokio::test]
+async fn capture_core_leaves_out_the_progress_of_a_task_a_verb_spawns() {
+    let (captured, ()) = capture_core(async {
+        let output = OUTPUT.try_with(Arc::clone).ok();
+        let progress = progress_sink_of_caller();
+        tokio::spawn(with_output_of_caller(
+            output,
+            crate::mesh::with_progress(progress, async {
+                crate::mesh::say_progress(ROUTE_PROGRESS);
+                out_path_text("docs/plan.md");
+            }),
+        ))
+        .await
+        .unwrap();
+    })
+    .await;
+    assert_eq!(captured, "docs/plan.md\n");
+}
+
+#[test]
+#[serial_test::serial]
+fn a_task_a_repl_verb_spawns_prints_its_progress() {
+    let _cap = capture::install();
+    progress_sink_of_caller()(ROUTE_PROGRESS);
+    assert_eq!(capture::stdout_lines(), [ROUTE_PROGRESS]);
+}
+
+#[test]
+#[serial_test::serial]
+fn the_repl_prints_each_progress_line_and_a_blank_line_after_it() {
+    let _cap = capture::install();
+    list_like_verb();
+    assert_eq!(
+        capture::stdout_lines(),
+        [
+            ROUTE_PROGRESS,
+            "",
+            PROGRESS,
+            "",
+            "docs/plan.md",
+            "notes/rollout.md"
+        ]
+    );
+}
+
+/// `run_captured` and a task handed its caller's sink collect without `capture_core`,
+/// so they keep the progress lines and the blank lines as the terminal shows them.
+#[tokio::test]
+async fn a_sink_outside_capture_core_keeps_the_progress_lines() {
+    let sink = Arc::new(parking_lot::Mutex::new(String::new()));
+    with_output_of_caller(Some(Arc::clone(&sink)), async { list_like_verb() }).await;
+    assert_eq!(
+        *sink.lock(),
+        format!("{ROUTE_PROGRESS}\n\n{PROGRESS}\n\ndocs/plan.md\nnotes/rollout.md\n")
+    );
+}

@@ -1,9 +1,10 @@
 //! The status line: the last action's result on the frame's row above the
-//! hint row, cut to that row, with its whole text in a dialog on demand.
+//! hint row, cut to that row, with its whole text in a dialog on demand or,
+//! for a tab whose jobs exist to show what they return, at once.
 
 use super::State;
 use crate::tui::popups::kit::detail::{Banner, BannerKind};
-use crate::tui::popups::kit::dialog::Dialog;
+use crate::tui::popups::kit::dialog::{Dialog, DialogAnswer};
 use crate::tui::popups::kit::frame::HintLadder;
 use crate::tui::popups::{PopupKey, PopupOutcome};
 use crate::tui::theme::Theme;
@@ -20,30 +21,39 @@ const DIALOG_HINTS: HintLadder = &[&["Esc close"]];
 impl State {
     /// Shows `banner` on the status line, in place of the one shown.
     pub(super) fn show_status(&mut self, banner: Option<Banner>) {
-        self.status_open = false;
+        self.status_dialog = None;
         self.banner = banner;
     }
 
     /// Clears the status line; true when it showed a result.
     pub(super) fn clear_status(&mut self) -> bool {
-        self.status_open = false;
+        self.status_dialog = None;
         self.banner.take().is_some()
     }
 
+    /// Opens the status line's whole text in a dialog over the menu. The
+    /// dialog is kept while open, since it holds how far it is paged.
+    pub(super) fn open_status(&mut self) {
+        self.status_dialog = self
+            .banner
+            .as_ref()
+            .map(|banner| Box::new(status_dialog(banner)));
+        self.menu = false;
+    }
+
     /// What `key` does to the status line: while its whole text is open
-    /// that dialog takes every key and Esc closes it, keeping the line;
-    /// the more key opens it over a shown line. `None` for a key the line
-    /// leaves to the area.
+    /// that dialog takes every key, PgUp and PgDn page it and Esc closes
+    /// it, keeping the line; the more key opens it over a shown line.
+    /// `None` for a key the line leaves to the area.
     pub(super) fn status_key(&mut self, key: PopupKey) -> Option<PopupOutcome> {
-        if self.status_open {
-            if key == PopupKey::Esc {
-                self.status_open = false;
+        if let Some(dialog) = &mut self.status_dialog {
+            if dialog.on_key(key) == Some(DialogAnswer::Dismissed) {
+                self.status_dialog = None;
             }
             return Some(PopupOutcome::None);
         }
         if key == PopupKey::Act(MORE_KEY) && self.banner.is_some() {
-            self.status_open = true;
-            self.menu = false;
+            self.open_status();
             return Some(PopupOutcome::None);
         }
         None
@@ -76,12 +86,15 @@ pub(super) fn draw_status(row: Rect, buf: &mut Buffer, banner: &Banner, theme: &
     }
 }
 
-/// The dialog holding `banner`'s whole text, closed by Esc.
-pub(super) fn status_dialog(banner: &Banner) -> Dialog {
+/// The dialog holding `banner`'s whole text, each paragraph wrapped to the
+/// box and paged by PgUp and PgDn when it does not fit, closed by Esc.
+fn status_dialog(banner: &Banner) -> Dialog {
     let title = match banner.kind {
         BannerKind::Ok => "Result",
         BannerKind::Warn => "Warning",
         BannerKind::Error => "Error",
     };
-    Dialog::new(title, banner.paragraphs.clone(), Vec::new(), DIALOG_HINTS).width(DIALOG_WIDTH)
+    Dialog::new(title, banner.paragraphs.clone(), Vec::new(), DIALOG_HINTS)
+        .quoted("")
+        .width(DIALOG_WIDTH)
 }

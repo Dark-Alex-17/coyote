@@ -854,7 +854,7 @@ mod tests {
 
     #[test]
     #[serial]
-    fn a_core_progress_line_is_collected_and_never_reaches_the_terminal() {
+    fn a_core_progress_line_is_left_out_and_never_reaches_the_terminal() {
         let _capture = capture::install();
         let progress = "Core progress line for the capture test.";
         let job = core_job(move |_| {
@@ -869,10 +869,11 @@ mod tests {
         let outcome = run_core_job(job, CommandPrefix::Dot);
         assert_eq!(outcome.error, None);
         assert!(
-            outcome.captured.contains(progress),
+            !outcome.captured.contains(progress),
             "{:?}",
             outcome.captured
         );
+        assert!(outcome.captured.contains("Done."), "{:?}", outcome.captured);
         let leaked = capture::lines();
         assert!(
             !leaked.iter().any(|(_, line)| line.contains(progress)),

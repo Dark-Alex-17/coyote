@@ -276,9 +276,10 @@ async fn send_request(
     // The request runs on its own task, which does not inherit the command's progress
     // or output sink, so it is given both.
     let output = OUTPUT.try_with(Arc::clone).ok();
+    let progress = progress_sink_of_caller();
     let mut handle = tokio::spawn(with_output_of_caller(
         output,
-        crate::mesh::with_progress(Arc::new(out_path_text), async move {
+        crate::mesh::with_progress(progress, async move {
             mesh.request_access(&to, &paths, &why, Some((trusted, route)), SentBy::Human)
                 .await
         }),
