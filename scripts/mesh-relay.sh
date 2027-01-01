@@ -164,6 +164,8 @@ resolve_paths() {
     COYOTE_CONFIG="$HOME/.config/coyote"
   fi
   VENV_DIR="$COYOTE_CONFIG/mesh/rns-venv"
+  GUARD_DIR="$COYOTE_CONFIG/mesh/rnsd-guard"
+  GUARD_FILE="$GUARD_DIR/sitecustomize.py"
 
   if [[ -z "$BIN_DIR" ]]; then
     if [[ -w "/usr/local/bin" ]]; then BIN_DIR="/usr/local/bin"; else BIN_DIR="$HOME/.local/bin"; fi
@@ -823,6 +825,222 @@ firewall_pointer_darwin() {
   log "If macOS asks whether Python may accept incoming connections, allow it, or sessions on the local network cannot find each other (the mesh service logs 'No multicast echoes received'); System Settings > Network > Firewall > Options. Nodes using only the loopback relay are unaffected."
 }
 
+# rnsd imports this as sitecustomize through PYTHONPATH; it drops a local client that
+# stops reading instead of letting it stall every relay.
+rnsd_guard_text() {
+  cat <<'COYOTE_RNSD_GUARD'
+# generated from scripts/rnsd-guard/sitecustomize.py; edit that file, then UPDATE_GOLDENS=1 cargo test --test scripts_pins
+"""Socket timeouts for rnsd, loaded as sitecustomize through PYTHONPATH.
+
+rnsd writes to each local client with a blocking sendall while holding a transport
+lock, so a client that stops reading stalls every relay; its RPC loop serves one
+control client at a time and waits on it forever. This module gives every socket
+the process accepts a send timeout, and every RPC connection a receive timeout, so
+the stuck client is dropped instead. It then runs the next sitecustomize on sys.path.
+"""
+
+import errno
+import importlib.machinery
+import importlib.util
+import os
+import select
+import socket
+import struct
+import sys
+import time
+
+SEND_TIMEOUT = 10
+CONTROL_RECV_TIMEOUT = 5
+
+_WSAETIMEDOUT = 10060
+_TIMEOUT_ERRNOS = {errno.EAGAIN, errno.EWOULDBLOCK, _WSAETIMEDOUT}
+_DONTWAIT = getattr(socket, "MSG_DONTWAIT", 0)
+# macOS reports a socket writable once this much send buffer is free (SO_SNDLOWAT),
+# so a send no larger than this after a writable poll does not block there.
+_SEND_CHUNK = 2048
+
+
+def _log(message):
+    print(f"[coyote-rnsd-guard] {message}", file=sys.stderr, flush=True)
+
+
+def _timed_out(exc):
+    return (
+        isinstance(exc, (BlockingIOError, TimeoutError))
+        or exc.errno in _TIMEOUT_ERRNOS
+        or getattr(exc, "winerror", None) == _WSAETIMEDOUT
+    )
+
+
+def _describe(peer):
+    if isinstance(peer, tuple):
+        return f"{peer[0]}:{peer[1]}"
+    return "a local program"
+
+
+def _timeval(seconds):
+    if os.name == "nt":
+        return seconds * 1000
+    return struct.pack("ll", seconds, 0)
+
+
+def _set_timeout(sock, option, seconds):
+    sock.setsockopt(socket.SOL_SOCKET, option, _timeval(seconds))
+
+
+def _check_readback(option, seconds):
+    want = _timeval(seconds)
+    with socket.socket() as probe:
+        probe.setsockopt(socket.SOL_SOCKET, option, want)
+        if isinstance(want, int):
+            got = probe.getsockopt(socket.SOL_SOCKET, option)
+        else:
+            got = probe.getsockopt(socket.SOL_SOCKET, option, len(want))
+    if got != want:
+        raise OSError(f"socket option {option} reads back {got!r}, not {want!r}")
+
+
+def _wait_writable(sock, timeout):
+    if hasattr(select, "poll"):
+        poller = select.poll()
+        poller.register(sock, select.POLLOUT)
+        return bool(poller.poll(timeout * 1000))
+    return bool(select.select([], [sock], [], timeout)[1])
+
+
+class _GuardedSocket(socket.socket):
+    __slots__ = ()
+
+    def sendall(self, data, flags=0):
+        if self.gettimeout() is not None:
+            return super().sendall(data, flags)
+        try:
+            self._sendall_by_deadline(data, flags)
+        except OSError as exc:
+            if _timed_out(exc):
+                try:
+                    peer = self.getpeername()
+                except OSError:
+                    peer = None
+                _log(f"dropped client {_describe(peer)}: it read nothing for {SEND_TIMEOUT} s")
+            raise
+
+    # SO_SNDTIMEO alone does not bound a blocking sendall: a send that times out after
+    # copying some bytes returns a partial count and sendall blocks again, and macOS
+    # restarts the wait whenever the peer's receive buffer grows and ignores
+    # MSG_DONTWAIT. Small sends only after a writable poll, against one deadline, keep
+    # the whole call within SEND_TIMEOUT.
+    def _sendall_by_deadline(self, data, flags):
+        view = memoryview(data).cast("B")
+        deadline = time.monotonic() + SEND_TIMEOUT
+        while view:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not _wait_writable(self, remaining):
+                raise TimeoutError(
+                    errno.ETIMEDOUT, f"the peer did not take the data within {SEND_TIMEOUT} s"
+                )
+            try:
+                view = view[self.send(view[:_SEND_CHUNK], flags | _DONTWAIT):]
+            except BlockingIOError:
+                pass
+
+
+def _guarded_accept(self):
+    fd, addr = self._accept()
+    sock = _GuardedSocket(self.family, self.type, self.proto, fileno=fd)
+    if socket.getdefaulttimeout() is None and self.gettimeout():
+        sock.setblocking(True)
+    _set_timeout(sock, socket.SO_SNDTIMEO, SEND_TIMEOUT)
+    return sock, addr
+
+
+def _patch_accept():
+    _check_readback(socket.SO_SNDTIMEO, SEND_TIMEOUT)
+    socket.socket.accept = _guarded_accept
+
+
+def _patch_control_listener():
+    import multiprocessing.connection as connection
+
+    class _GuardedConnection(connection.Connection):
+        def __init__(self, handle, peer):
+            super().__init__(handle)
+            self._peer = peer
+
+        def _recv(self, size, *args):
+            try:
+                return super()._recv(size, *args)
+            except OSError as exc:
+                if _timed_out(exc):
+                    _log(
+                        f"dropped control client {_describe(self._peer)}: "
+                        f"it sent nothing for {CONTROL_RECV_TIMEOUT} s"
+                    )
+                raise
+
+        def _send(self, buf, *args):
+            try:
+                return super()._send(buf, *args)
+            except OSError as exc:
+                if _timed_out(exc):
+                    _log(
+                        f"dropped control client {_describe(self._peer)}: "
+                        f"it read nothing for {SEND_TIMEOUT} s"
+                    )
+                raise
+
+    def accept(self):
+        s, self._last_accepted = self._socket.accept()
+        _set_timeout(s, socket.SO_RCVTIMEO, CONTROL_RECV_TIMEOUT)
+        s.setblocking(True)
+        return _GuardedConnection(s.detach(), self._last_accepted)
+
+    _check_readback(socket.SO_RCVTIMEO, CONTROL_RECV_TIMEOUT)
+    connection.SocketListener.accept = accept
+
+
+def _install(patch):
+    try:
+        patch()
+    except Exception as exc:
+        _log(f"not active: {type(exc).__name__}: {exc}")
+        return False
+    return True
+
+
+def _run_next_sitecustomize():
+    here = os.path.dirname(os.path.abspath(__file__))
+    for entry in sys.path:
+        try:
+            if os.path.samefile(entry or os.curdir, here):
+                continue
+        except OSError:
+            pass
+        spec = importlib.machinery.PathFinder.find_spec("sitecustomize", [entry])
+        if spec is not None:
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return
+
+
+if all([_install(_patch_accept), _install(_patch_control_listener)]):
+    _log(
+        f"on: a client that reads nothing for {SEND_TIMEOUT} s is dropped; "
+        f"a control client that sends nothing for {CONTROL_RECV_TIMEOUT} s is dropped"
+    )
+_run_next_sitecustomize()
+COYOTE_RNSD_GUARD
+}
+
+# systemd reads `"` and `%` inside Environment= as syntax, and a newline ends the line.
+refuse_unit_unsafe_guard_dir() {
+  case "$GUARD_DIR" in
+    *'"'*|*%*|*$'\n'*)
+      err "the mesh service guard would live in $GUARD_DIR, and a systemd unit cannot carry a path holding a double quote, a percent sign or a newline; set COYOTE_CONFIG_DIR to a directory without them"
+      exit 2;;
+  esac
+}
+
 systemd_unit_text() {
   cat <<EOF
 [Unit]
@@ -832,6 +1050,7 @@ After=network.target
 [Service]
 ExecStart="$RNSD" --config "$RNS_DIR"
 Environment=PYTHONUNBUFFERED=1
+Environment="PYTHONPATH=$GUARD_DIR"
 Restart=on-failure
 RestartSec=5
 
@@ -847,10 +1066,11 @@ xml_escape() {
 }
 
 launchd_plist_text() {
-  local rnsd dir log
+  local rnsd dir log guard
   rnsd="$(xml_escape "$RNSD")"
   dir="$(xml_escape "$RNS_DIR")"
   log="$(xml_escape "$LAUNCHD_LOG")"
+  guard="$(xml_escape "$GUARD_DIR")"
   cat <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -872,6 +1092,8 @@ launchd_plist_text() {
   <dict>
     <key>PYTHONUNBUFFERED</key>
     <string>1</string>
+    <key>PYTHONPATH</key>
+    <string>$guard</string>
   </dict>
   <key>StandardOutPath</key>
   <string>$log</string>
@@ -961,10 +1183,17 @@ linger_hint() {
 }
 
 service_linux() {
-  local unit
+  local guard unit
+  guard="$(rnsd_guard_text)"
   unit="$(systemd_unit_text)"
   if [[ "$DRY_RUN" -eq 1 ]]; then
     local differs=0
+    if definition_differs "$GUARD_FILE" "$guard"; then
+      differs=1
+      log "Would write $GUARD_FILE"
+    else
+      log "Guard: $GUARD_FILE already present with this content"
+    fi
     if definition_differs "$SYSTEMD_UNIT" "$unit"; then
       differs=1
       log "Would write $SYSTEMD_UNIT:"
@@ -986,9 +1215,16 @@ service_linux() {
     return 0
   fi
 
-  local changed=0
+  local changed=0 reason="the new $GUARD_FILE takes effect"
+  if write_if_changed "$GUARD_FILE" "$guard"; then
+    changed=1
+    log "Wrote $GUARD_FILE"
+  else
+    log "$GUARD_FILE already present with this content"
+  fi
   if write_if_changed "$SYSTEMD_UNIT" "$unit"; then
     changed=1
+    reason="the new unit takes effect"
     log "Wrote $SYSTEMD_UNIT"
   else
     log "$SYSTEMD_UNIT already present with this content"
@@ -1004,7 +1240,7 @@ service_linux() {
   if systemctl --user is-active --quiet "$SERVICE_NAME"; then
     if [[ "$changed" -eq 1 || "$RELAY_ADDED" -eq 1 ]]; then
       if [[ "$changed" -eq 1 ]]; then
-        log "Restarting $SERVICE_NAME so the new unit takes effect..."
+        log "Restarting $SERVICE_NAME so $reason..."
       else
         log "Restarting $SERVICE_NAME so it connects to the new [[Team Relay]]..."
       fi
@@ -1046,10 +1282,17 @@ wait_launchd_unloaded() {
 }
 
 service_darwin() {
-  local plist
+  local guard plist
+  guard="$(rnsd_guard_text)"
   plist="$(launchd_plist_text)"
   if [[ "$DRY_RUN" -eq 1 ]]; then
     local differs=0
+    if definition_differs "$GUARD_FILE" "$guard"; then
+      differs=1
+      log "Would write $GUARD_FILE"
+    else
+      log "Guard: $GUARD_FILE already present with this content"
+    fi
     if definition_differs "$LAUNCHD_PLIST" "$plist"; then
       differs=1
       log "Would write $LAUNCHD_PLIST:"
@@ -1074,9 +1317,16 @@ service_darwin() {
     return 0
   fi
 
-  local changed=0
+  local changed=0 reason="the new $GUARD_FILE takes effect"
+  if write_if_changed "$GUARD_FILE" "$guard"; then
+    changed=1
+    log "Wrote $GUARD_FILE"
+  else
+    log "$GUARD_FILE already present with this content"
+  fi
   if write_if_changed "$LAUNCHD_PLIST" "$plist"; then
     changed=1
+    reason="the new plist takes effect"
     log "Wrote $LAUNCHD_PLIST"
   else
     log "$LAUNCHD_PLIST already present with this content"
@@ -1086,7 +1336,7 @@ service_darwin() {
 
   if launchd_loaded; then
     if [[ "$changed" -eq 1 ]]; then
-      log "Restarting the mesh service agent so the new plist takes effect (launchctl bootout, then bootstrap)..."
+      log "Restarting the mesh service agent so $reason (launchctl bootout, then bootstrap)..."
       # bootout answers "36: Operation now in progress" while the agent is still exiting; the poll below is the real check.
       launchctl bootout "gui/$(id -u)/$LAUNCHD_LABEL" || true
       wait_launchd_unloaded
@@ -1169,6 +1419,7 @@ main() {
   elif [[ "$RNS_DIR_SYSTEM" -eq 1 ]]; then
     log "Service: skipped; the mesh service reads the system config $RNS_CONFIG, so run it the way that config's owner intends (a user service here would start a second mesh service on --config $RNS_DIR)"
   elif [[ "$OS" == "linux" ]]; then
+    refuse_unit_unsafe_guard_dir
     log "Service: systemd user unit $SYSTEMD_UNIT"
   else
     log "Service: launchd agent $LAUNCHD_PLIST"

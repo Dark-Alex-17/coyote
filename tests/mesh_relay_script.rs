@@ -204,6 +204,35 @@ fn write_with_parents(path: &Path, text: &str) {
     fs::write(path, text).unwrap();
 }
 
+/// What the script writes to the guard file: the body of `rnsd_guard_text`'s heredoc,
+/// which `the_embedded_rnsd_guard_is_the_canonical_file` holds to the canonical file.
+fn embedded_guard() -> String {
+    let sh = fs::read_to_string(script()).unwrap();
+    let opener = "  cat <<'COYOTE_RNSD_GUARD'\n";
+    let start = sh.find(opener).expect("mesh-relay.sh embeds the guard") + opener.len();
+    let end = start
+        + sh[start..]
+            .find("\nCOYOTE_RNSD_GUARD\n")
+            .expect("the guard heredoc closes");
+    format!("{}\n", &sh[start..end])
+}
+
+/// The guard file under the test HOME's XDG config dir, written mode 644 with the
+/// embedded guard and no temp file beside it.
+fn assert_guard_written(home: &Home) -> PathBuf {
+    let guard = home
+        .config_home()
+        .join("coyote/mesh/rnsd-guard/sitecustomize.py");
+    assert_eq!(fs::read_to_string(&guard).unwrap(), embedded_guard());
+    assert_eq!(mode_of(&guard), 0o644);
+    assert_eq!(
+        names_in(guard.parent().unwrap()),
+        vec!["sitecustomize.py".to_string()],
+        "the atomic guard write left a temp file behind"
+    );
+    guard
+}
+
 /// What one row of `CASES` left behind, for the checks a row cannot carry as data.
 struct Outcome {
     case: &'static RelayCase,
@@ -1247,9 +1276,10 @@ fn without_a_user_bus_the_unit_is_written_the_enable_command_printed_and_nothing
     );
     let unit = home.config_home().join("systemd/user/coyote-rnsd.service");
     let expected = format!(
-        "[Unit]\nDescription=Reticulum daemon for Coyote mesh\nAfter=network.target\n\n[Service]\nExecStart=\"{}/rnsd\" --config \"{}/.reticulum\"\nEnvironment=PYTHONUNBUFFERED=1\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n",
+        "[Unit]\nDescription=Reticulum daemon for Coyote mesh\nAfter=network.target\n\n[Service]\nExecStart=\"{}/rnsd\" --config \"{}/.reticulum\"\nEnvironment=PYTHONUNBUFFERED=1\nEnvironment=\"PYTHONPATH={}/coyote/mesh/rnsd-guard\"\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n",
         home.bin_dir().display(),
-        home.path().display()
+        home.path().display(),
+        home.config_home().display()
     );
     assert_eq!(fs::read_to_string(&unit).unwrap(), expected);
     assert_eq!(mode_of(&unit), 0o644);
@@ -1258,6 +1288,7 @@ fn without_a_user_bus_the_unit_is_written_the_enable_command_printed_and_nothing
         vec!["coyote-rnsd.service".to_string()],
         "the atomic unit write left a temp file behind"
     );
+    assert_guard_written(home);
     let calls = outcome.calls();
     assert!(
         !calls.contains("daemon-reload") && !calls.contains("enable"),
@@ -1307,10 +1338,11 @@ print(json.dumps(d, sort_keys=True))"#,
         let json = String::from_utf8_lossy(&parsed.stdout);
         let log = home.path().join("Library/Logs/coyote-rnsd.log");
         let expected = format!(
-            r#"{{"EnvironmentVariables": {{"PYTHONUNBUFFERED": "1"}}, "KeepAlive": true, "Label": "com.coyote.rnsd", "ProgramArguments": ["{rnsd}", "--config", "{dir}"], "RunAtLoad": true, "StandardErrorPath": "{log}", "StandardOutPath": "{log}"}}"#,
+            r#"{{"EnvironmentVariables": {{"PYTHONPATH": "{guard}", "PYTHONUNBUFFERED": "1"}}, "KeepAlive": true, "Label": "com.coyote.rnsd", "ProgramArguments": ["{rnsd}", "--config", "{dir}"], "RunAtLoad": true, "StandardErrorPath": "{log}", "StandardOutPath": "{log}"}}"#,
             rnsd = home.bin_dir().join("rnsd").display(),
             dir = home.path().join(".reticulum").display(),
-            log = log.display()
+            log = log.display(),
+            guard = home.config_home().join("coyote/mesh/rnsd-guard").display()
         );
         assert_eq!(json.trim(), expected, "plist:\n{plist}");
     }
@@ -1531,6 +1563,216 @@ fn an_unchanged_service_is_left_alone_a_changed_unit_is_restarted_and_a_squatter
     );
 }
 
+/// A guard file that differs from the one the script carries is rewritten, and an
+/// active service is restarted for it even though its unit is current, so rnsd loads
+/// the new guard; with both current, nothing is restarted.
+/// Not a row: it holds the 4242 lock and its own listener across all three runs, and
+/// makes the guard stale between them.
+#[test]
+fn a_changed_guard_alone_restarts_the_active_linux_service() {
+    let bash = pinned_bash_or_skip!();
+    let _port = hold_loopback_4242();
+    if loopback_4242_in_use() {
+        eprintln!("skipping: something already listens on 127.0.0.1:4242");
+        return;
+    }
+    let Ok(_listener) = TcpListener::bind("127.0.0.1:4242") else {
+        eprintln!("skipping: cannot bind 127.0.0.1:4242");
+        return;
+    };
+    let home = Home::new("guard-linux");
+    home.seed_rnsd();
+    let log = home.path().join("calls.log");
+    let tools = Tools::new(&home);
+    tools
+        .uname_answering("Linux")
+        .fake("systemctl", &log, "exit 0");
+    let unit = home.config_home().join("systemd/user/coyote-rnsd.service");
+
+    let (code, out, err) = run(home.relay(&bash, &[]).env("PATH", tools.path()));
+    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
+    let guard = assert_guard_written(&home);
+    let unit_text = fs::read_to_string(&unit).unwrap();
+    assert!(
+        unit_text.contains(&format!(
+            "Environment=\"PYTHONPATH={}\"\n",
+            guard.parent().unwrap().display()
+        )),
+        "{unit_text}"
+    );
+
+    fs::write(&guard, "# an older guard\n").unwrap();
+    fs::write(&log, "").unwrap();
+    let (code, out, err) = run(home.relay(&bash, &["--dry-run"]).env("PATH", tools.path()));
+    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
+    for needle in [
+        format!("Would write {}", guard.display()),
+        format!(
+            "Service: {} already present with this content",
+            unit.display()
+        ),
+        "Would run: systemctl --user daemon-reload && systemctl --user restart coyote-rnsd"
+            .to_string(),
+    ] {
+        assert!(out.contains(&needle), "{needle:?} missing:\n{out}");
+    }
+    assert_eq!(fs::read_to_string(&guard).unwrap(), "# an older guard\n");
+    assert!(
+        !recorded(&log).contains("restart"),
+        "a dry run restarts nothing"
+    );
+
+    fs::write(&log, "").unwrap();
+    let (code, out, err) = run(home.relay(&bash, &[]).env("PATH", tools.path()));
+    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
+    for needle in [
+        format!("Wrote {}", guard.display()),
+        format!("{} already present with this content", unit.display()),
+        format!(
+            "Restarting coyote-rnsd so the new {} takes effect...",
+            guard.display()
+        ),
+    ] {
+        assert!(out.contains(&needle), "{needle:?} missing:\n{out}");
+    }
+    assert_guard_written(&home);
+    assert_eq!(fs::read_to_string(&unit).unwrap(), unit_text);
+    let calls = recorded(&log);
+    let reload = calls
+        .find("systemctl --user daemon-reload\n")
+        .expect("daemon-reload ran");
+    let restart = calls
+        .find("systemctl --user restart coyote-rnsd\n")
+        .expect("the service was restarted for the guard");
+    assert!(
+        reload < restart,
+        "the daemon-reload must precede the restart:\n{calls}"
+    );
+
+    fs::write(&log, "").unwrap();
+    let (code, out, err) = run(home.relay(&bash, &[]).env("PATH", tools.path()));
+    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
+    assert!(
+        out.contains(&format!(
+            "{} already present with this content",
+            guard.display()
+        )) && out.contains("coyote-rnsd is already running; not restarted"),
+        "{out}"
+    );
+    let calls = recorded(&log);
+    assert!(
+        !calls.contains("restart"),
+        "a current guard and unit restart nothing:\n{calls}"
+    );
+
+    let (code, out, err) = run(home.relay(&bash, &["--dry-run"]).env("PATH", tools.path()));
+    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
+    assert!(
+        out.contains(&format!(
+            "Guard: {} already present with this content",
+            guard.display()
+        )) && !out.contains("systemctl --user restart"),
+        "{out}"
+    );
+}
+
+/// The launchd twin: a stale guard under a loaded agent whose plist is current is
+/// rewritten, and the agent is booted out and bootstrapped again so rnsd loads it.
+#[test]
+fn a_changed_guard_alone_reloads_the_loaded_launchd_agent() {
+    let bash = pinned_bash_or_skip!();
+    let _port = hold_loopback_4242();
+    if loopback_4242_in_use() {
+        eprintln!("skipping: something already listens on 127.0.0.1:4242");
+        return;
+    }
+    let Ok(_listener) = TcpListener::bind("127.0.0.1:4242") else {
+        eprintln!("skipping: cannot bind 127.0.0.1:4242");
+        return;
+    };
+    let home = Home::new("guard-launchd");
+    home.seed_rnsd();
+    let log = home.path().join("calls.log");
+    let tools = Tools::new(&home);
+    tools
+        .uname_answering("Darwin")
+        .fake("launchctl", &log, LAUNCHCTL_LIKE_LAUNCHD);
+    let plist = home
+        .path()
+        .join("Library/LaunchAgents/com.coyote.rnsd.plist");
+    let uid = current_uid();
+
+    let (code, out, err) = run(home.relay(&bash, &[]).env("PATH", tools.path()));
+    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
+    let guard = assert_guard_written(&home);
+    let written = fs::read_to_string(&plist).unwrap();
+
+    fs::write(&guard, "# an older guard\n").unwrap();
+    fs::write(&log, "").unwrap();
+    let (code, out, err) = run(home.relay(&bash, &[]).env("PATH", tools.path()));
+    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
+    for needle in [
+        format!("Wrote {}", guard.display()),
+        format!("{} already present with this content", plist.display()),
+        format!(
+            "Restarting the mesh service agent so the new {} takes effect (launchctl bootout, then bootstrap)...",
+            guard.display()
+        ),
+    ] {
+        assert!(out.contains(&needle), "{needle:?} missing:\n{out}");
+    }
+    assert_guard_written(&home);
+    assert_eq!(fs::read_to_string(&plist).unwrap(), written);
+    let calls = recorded(&log);
+    let bootout = calls
+        .find(&format!("launchctl bootout gui/{uid}/com.coyote.rnsd\n"))
+        .expect("the agent was booted out for the guard");
+    let bootstrap = calls
+        .find(&format!(
+            "launchctl bootstrap gui/{uid} {}\n",
+            plist.display()
+        ))
+        .expect("the agent was bootstrapped again");
+    assert!(
+        bootout < bootstrap,
+        "the bootstrap must follow the bootout:\n{calls}"
+    );
+}
+
+/// systemd reads `"` and `%` inside `Environment=` as syntax, so a coyote config dir
+/// holding either is refused with exit 2 before anything is installed or written.
+#[test]
+fn a_guard_dir_systemd_cannot_carry_exits_2_before_writing_anything() {
+    let bash = pinned_bash_or_skip!();
+    for (label, dir) in [("quote", "co\"yote"), ("percent", "co%yote")] {
+        let home = Home::new(&format!("guard-dir-{label}"));
+        home.seed_rnsd();
+        let log = home.path().join("calls.log");
+        let tools = Tools::new(&home);
+        tools
+            .uname_answering("Linux")
+            .fake("systemctl", &log, "exit 0");
+        let config_dir = home.path().join(dir);
+        for flags in [&[][..], &["--dry-run"][..]] {
+            let before = home.entries();
+            let (code, out, err) = run(home
+                .relay(&bash, flags)
+                .env("PATH", tools.path())
+                .env("COYOTE_CONFIG_DIR", &config_dir));
+            assert_eq!(code, 2, "{label} {flags:?}: stdout:\n{out}\nstderr:\n{err}");
+            assert!(
+                err.contains(&format!(
+                    "Error: the mesh service guard would live in {}/mesh/rnsd-guard, and a systemd unit cannot carry a path holding a double quote, a percent sign or a newline",
+                    config_dir.display()
+                )),
+                "{label} {flags:?}: {err}"
+            );
+            assert_eq!(home.entries(), before, "{label} {flags:?}: {out}");
+            assert_eq!(recorded(&log), "", "{label} {flags:?}");
+        }
+    }
+}
+
 /// A dry run against an active service with a stale unit on disk says what the real
 /// run would do: reload and restart, with the unit text still printed and nothing
 /// written or run.
@@ -1691,6 +1933,8 @@ fn a_darwin_real_run_bootstraps_once_and_reloads_a_changed_plist_after_launchd_u
         vec!["com.coyote.rnsd.plist".to_string()],
         "a temp file was left behind"
     );
+    let guard = assert_guard_written(&home);
+    assert!(out.contains(&format!("Wrote {}", guard.display())), "{out}");
     let written = fs::read_to_string(&plist).unwrap();
     assert!(
         written.contains(&format!("<string>{}</string>", rnsd.display())),
@@ -1716,8 +1960,9 @@ fn a_darwin_real_run_bootstraps_once_and_reloads_a_changed_plist_after_launchd_u
     );
     assert!(!calls.contains("bootout"), "{calls}");
     let modified = fs::metadata(&plist).unwrap().modified().unwrap();
+    let guard_modified = fs::metadata(&guard).unwrap().modified().unwrap();
 
-    // Loaded, and the plist on disk is current: nothing is written or run.
+    // Loaded, and the plist and the guard on disk are current: nothing is written or run.
     fs::write(&log, "").unwrap();
     let (code, out, err) = run(home.relay(&bash, &[]).env("PATH", tools.path()));
     assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
@@ -1728,6 +1973,13 @@ fn a_darwin_real_run_bootstraps_once_and_reloads_a_changed_plist_after_launchd_u
         )) && out.contains("com.coyote.rnsd is already loaded; not restarted"),
         "{out}"
     );
+    assert!(
+        out.contains(&format!(
+            "{} already present with this content",
+            guard.display()
+        )),
+        "{out}"
+    );
     assert!(!out.contains("Restarting the mesh service agent"), "{out}");
     assert!(
         !out.contains(FIREWALL_POINTER),
@@ -1735,6 +1987,10 @@ fn a_darwin_real_run_bootstraps_once_and_reloads_a_changed_plist_after_launchd_u
     );
     assert_eq!(fs::read_to_string(&plist).unwrap(), written);
     assert_eq!(fs::metadata(&plist).unwrap().modified().unwrap(), modified);
+    assert_eq!(
+        fs::metadata(&guard).unwrap().modified().unwrap(),
+        guard_modified
+    );
     let calls = recorded(&log);
     assert!(
         !calls.contains("bootstrap") && !calls.contains("bootout"),
