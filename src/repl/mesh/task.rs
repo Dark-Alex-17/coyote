@@ -1008,6 +1008,24 @@ mod tests {
         assert_eq!(refusal, Some(reason));
     }
 
+    #[test]
+    fn sent_tasks_leave_questions_and_messages_out() {
+        let app = AppState::test_with(|_| {});
+        for (id, kind) in [
+            ("q1", CorrelationKind::Ask),
+            ("t1", CorrelationKind::Task),
+            ("m1", CorrelationKind::Message),
+            ("q2", CorrelationKind::Ask),
+        ] {
+            let mut record = task(id, PendingState::Open, None).record;
+            record.kind = kind;
+            app.mesh.correlations().open(record).unwrap();
+        }
+
+        let ids: Vec<String> = sent_tasks(&app).into_iter().map(|task| task.id).collect();
+        assert_eq!(ids, ["t1"]);
+    }
+
     #[cfg(unix)]
     mod cancel {
         use super::*;
