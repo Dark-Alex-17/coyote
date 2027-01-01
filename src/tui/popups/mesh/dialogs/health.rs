@@ -21,6 +21,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Widget};
+use std::cell::Cell;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 use unicode_width::UnicodeWidthStr;
@@ -121,17 +122,33 @@ pub(in crate::tui::popups::mesh) fn person_job(slot: Slot, destination: String) 
 /// step's `<who>` naming `session`; one line instead while a check runs,
 /// before one has, or when it was refused.
 fn report_lines(health: &Health, session: Option<&str>, theme: &Theme) -> Vec<Line<'static>> {
+    let (mut lines, summary) = report_parts(health, session, theme);
+    if let Some(summary) = summary {
+        lines.push(Line::default());
+        lines.push(summary);
+    }
+    lines
+}
+
+/// The report's check and step lines, and its summary apart from them when
+/// a report came in.
+fn report_parts(
+    health: &Health,
+    session: Option<&str>,
+    theme: &Theme,
+) -> (Vec<Line<'static>>, Option<Line<'static>>) {
     if health.running {
-        return vec![Line::raw(CHECKING)];
+        return (vec![Line::raw(CHECKING)], None);
     }
     let Some(checked) = &health.last else {
-        return vec![Line::raw(NOT_YET)];
+        return (vec![Line::raw(NOT_YET)], None);
     };
     let report = match &checked.report {
         Ok(report) => report,
         Err(reason) => {
             let mark = format!("{} ", BannerKind::Error.glyph());
-            return vec![Line::from(vec![Span::raw(mark), Span::raw(reason.clone())])];
+            let refusal = Line::from(vec![Span::raw(mark), Span::raw(reason.clone())]);
+            return (vec![refusal], None);
         }
     };
     let label = Style::new().add_modifier(Modifier::BOLD);
@@ -156,9 +173,7 @@ fn report_lines(health: &Health, session: Option<&str>, theme: &Theme) -> Vec<Li
             lines.push(Line::from(spans));
         }
     }
-    lines.push(Line::default());
-    lines.push(Line::raw(summary_line(report)));
-    lines
+    (lines, Some(Line::raw(summary_line(report))))
 }
 
 /// `text` in `style`, each span the command put between backticks in `code`
@@ -235,6 +250,45 @@ struct PersonCheck {
     name: String,
     destination: String,
     slot: Slot,
+    /// The first row in view when the rows do not fit.
+    top: Cell<usize>,
+    /// Rows in view in the last frame, what a page step moves by.
+    page: Cell<usize>,
+    /// Rows of the whole body in the last frame.
+    total: Cell<usize>,
+}
+
+/// The person check's rows, wrapped, kept apart by how readily they give
+/// way when the box is short.
+struct PersonRows {
+    checks: Vec<Line<'static>>,
+    summary: Vec<Line<'static>>,
+    rule: Line<'static>,
+    same_as: Vec<Line<'static>>,
+}
+
+impl PersonRows {
+    /// The rows for at most `room` of them: the blank before the summary
+    /// goes first, then the rule. The checks, steps, summary and `Same as`
+    /// stay even when they alone overflow `room`.
+    fn fitted(self, room: usize) -> Vec<Line<'static>> {
+        let Self {
+            mut checks,
+            summary,
+            rule,
+            same_as,
+        } = self;
+        let kept = checks.len() + summary.len() + same_as.len();
+        if !summary.is_empty() && kept + 2 <= room {
+            checks.push(Line::default());
+        }
+        checks.extend(summary);
+        if kept < room {
+            checks.push(rule);
+        }
+        checks.extend(same_as);
+        checks
+    }
 }
 
 impl PersonCheck {
@@ -243,6 +297,9 @@ impl PersonCheck {
             name,
             destination,
             slot: Slot::default(),
+            top: Cell::new(0),
+            page: Cell::new(0),
+            total: Cell::new(0),
         }
     }
 
@@ -257,13 +314,9 @@ impl PersonCheck {
         command_line(&format!("{DOCTOR_LINE} {}", session.short()))
     }
 
-    fn lines(&self, width: usize, theme: &Theme) -> Vec<Line<'static>> {
-        let report = report_lines(&lock(&self.slot), Some(&self.destination), theme);
-        let mut lines: Vec<Line<'static>> = report
-            .iter()
-            .flat_map(|line| wrap_line(line, width))
-            .collect();
-        lines.push(Line::styled(RULE.repeat(width), theme.separator));
+    fn rows(&self, width: usize, theme: &Theme) -> PersonRows {
+        let (checks, summary) = report_parts(&lock(&self.slot), Some(&self.destination), theme);
+        let wrap = |line: &Line<'static>| wrap_line(line, width);
         let same_as = Line::from(vec![
             Span::styled(SAME_AS, theme.faded),
             Span::raw(" "),
@@ -272,19 +325,89 @@ impl PersonCheck {
                 theme.your_turn.remove_modifier(Modifier::BOLD),
             ),
         ]);
-        lines.extend(wrap_line(&same_as, width));
-        lines
+        PersonRows {
+            checks: checks.iter().flat_map(wrap).collect(),
+            summary: summary.iter().flat_map(wrap).collect(),
+            rule: Line::styled(RULE.repeat(width), theme.separator),
+            same_as: wrap(&same_as),
+        }
+    }
+
+    /// `lines` in at most `room` rows: all of them, or else the rows in
+    /// view and a row saying which they are and how to see the rest, as a
+    /// kit dialog's quote does.
+    fn in_view(&self, lines: Vec<Line<'static>>, room: usize, theme: &Theme) -> Vec<Line<'static>> {
+        let total = lines.len();
+        self.total.set(total);
+        if total <= room {
+            self.page.set(total);
+            self.top.set(0);
+            return lines;
+        }
+        let page = if room >= 2 { room - 1 } else { room };
+        self.page.set(page);
+        let top = self.top.get().min(self.bottom());
+        self.top.set(top);
+        let mut shown: Vec<Line<'static>> = lines.into_iter().skip(top).take(page).collect();
+        if page < room {
+            let keys = match (top > 0, top + page < total) {
+                (true, true) => "PgUp/PgDn for more",
+                (false, _) => "PgDn for more",
+                (true, false) => "PgUp for more",
+            };
+            let note = format!("Lines {}-{} of {total}, {keys}", top + 1, top + page);
+            shown.push(Line::styled(note, theme.faded));
+        }
+        shown
+    }
+
+    /// Moves the rows in view by `rows`, no further than the last frame
+    /// allows.
+    fn scroll(&self, rows: isize) {
+        let top = self.top.get().saturating_add_signed(rows);
+        self.top.set(top.min(self.bottom()));
+    }
+
+    /// A page step, keeping one row of the last page in view.
+    fn page_step(&self) -> isize {
+        isize::try_from(self.page.get().saturating_sub(1).max(1)).unwrap_or(isize::MAX)
+    }
+
+    /// The highest `top` that still fills the last frame; before any frame
+    /// there is no bound yet.
+    fn bottom(&self) -> usize {
+        if self.page.get() == 0 {
+            return usize::MAX;
+        }
+        self.total.get().saturating_sub(self.page.get())
     }
 }
 
 impl FlowBody for PersonCheck {
     /// `r` checks again, leaving the box open; `c` closes it with the
-    /// command in the composer, and Esc closes it.
+    /// command in the composer, and Esc closes it. The arrows and page keys
+    /// scroll a box too short for its rows.
     fn on_key(&mut self, key: PopupKey) -> FlowStep {
         match key {
             PopupKey::Act('r') => FlowStep::Run(PopupOutcome::Run(self.job())),
             PopupKey::Act('c') => FlowStep::Close(PopupOutcome::ToComposer(self.command())),
             PopupKey::Esc => FlowStep::Close(PopupOutcome::None),
+            PopupKey::Up => {
+                self.scroll(-1);
+                FlowStep::Stay
+            }
+            PopupKey::Down => {
+                self.scroll(1);
+                FlowStep::Stay
+            }
+            PopupKey::PageUp => {
+                self.scroll(-self.page_step());
+                FlowStep::Stay
+            }
+            PopupKey::PageDown => {
+                self.scroll(self.page_step());
+                FlowStep::Stay
+            }
             _ => FlowStep::Stay,
         }
     }
@@ -298,7 +421,9 @@ impl FlowBody for PersonCheck {
 
     /// Centres the box in `area` a row above the middle, as the boxed
     /// actions sit, as tall as its wrapped lines and no taller than the area,
-    /// with a blank column either side, as a kit dialog has.
+    /// with a blank column either side, as a kit dialog has. The rows are
+    /// fitted to the area on every frame, so a resize never leaves the view
+    /// past the end.
     fn render(&self, area: Rect, buf: &mut Buffer, theme: &Theme) {
         let room = area.inner(MARGIN).intersection(*buf.area());
         let width = share_width(PERSON_SHARE, area.width).min(room.width);
@@ -306,11 +431,12 @@ impl FlowBody for PersonCheck {
             return;
         }
         let text_width = width - CHROME;
-        let lines = self.lines(usize::from(text_width), theme);
+        let rows = usize::from(room.height - 2);
+        let fitted = self.rows(usize::from(text_width), theme).fitted(rows);
+        let lines = self.in_view(fitted, rows, theme);
         let height = u16::try_from(lines.len())
             .unwrap_or(u16::MAX)
-            .saturating_add(2)
-            .min(room.height);
+            .saturating_add(2);
         let frame = Rect {
             x: room.x + (room.width - width) / 2,
             y: room.y + ((room.height - height) / 2).saturating_sub(1),
@@ -621,13 +747,9 @@ mod tests {
         for (width, height) in SIZES {
             let mut harness = checking_bea_over_contacts(width, height, Ok(bea_report()));
             let screen = harness.draw();
-            for essential in [
-                format!("{PERSON_HEADING}Bea:"),
-                "Summary: 0 failed, 3 to look at, 3 passed.".to_string(),
-                "r run again".to_string(),
-            ] {
-                assert!(screen.contains(&essential), "{width}x{height}: {screen}");
-            }
+            let plain = resized(&mut harness, width, height);
+            assert_whole_check(&plain, &format!("{width}x{height}"));
+            assert!(!plain.contains("for more"), "{width}x{height}: {plain}");
             insta::assert_snapshot!(
                 format!("health_person_over_contacts_{width}x{height}"),
                 screen
@@ -638,6 +760,115 @@ mod tests {
             "health_person_over_contacts_tokens_120x36",
             token_screen(&mut harness, 120, 36)
         );
+    }
+
+    /// Every row the check must never lose is on `screen`.
+    fn assert_whole_check(screen: &str, size: &str) {
+        let words = spaced(&inside_the_box(screen));
+        for essential in [
+            format!("{PERSON_HEADING}Bea:"),
+            "Summary: 0 failed, 3 to look at, 3 passed.".to_string(),
+            format!("Same as {}", doctor_line()),
+            "r run again".to_string(),
+        ] {
+            assert!(words.contains(&essential), "{size}: {screen}");
+        }
+        for shown in bea_report().checks {
+            assert!(words.contains(&shown.detail), "{size}: {screen}");
+        }
+        for step in [
+            "! next step: wait until they are seen online, then check again",
+            "! next step: ask them to trust you with .mesh access ask c41d77a0",
+        ] {
+            assert!(words.contains(step), "{size}: {screen}");
+        }
+    }
+
+    /// The rows of the check's box, top and bottom borders included, cut to
+    /// its columns so the screen behind it does not run into its lines.
+    fn inside_the_box(screen: &str) -> String {
+        let rows: Vec<Vec<char>> = screen.lines().map(|row| row.chars().collect()).collect();
+        let top = rows
+            .iter()
+            .position(|row| String::from_iter(row).contains(PERSON_HEADING))
+            .unwrap_or_else(|| panic!("no check box in {screen}"));
+        let left = rows[top].iter().position(|&c| c == '┌').unwrap(); // debris-exempt: the box's drawn corner
+        let right = rows[top].iter().rposition(|&c| c == '┐').unwrap(); // debris-exempt: the box's drawn corner
+        let mut cut = Vec::new();
+        for row in &rows[top..] {
+            cut.push(String::from_iter(&row[left..=right]));
+            let bottom = row[left] == '└'; // debris-exempt: the box's drawn corner
+            if bottom {
+                break;
+            }
+        }
+        cut.join("\n")
+    }
+
+    fn resized(harness: &mut Harness, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| harness.app.render(frame)).unwrap();
+        screen(terminal.backend().buffer())
+    }
+
+    /// The first and last rows in view and the rows in all, from the note
+    /// under a scrolled check.
+    fn lines_in_view(screen: &str) -> (usize, usize, usize) {
+        let note = screen
+            .split("Lines ")
+            .nth(1)
+            .and_then(|rest| rest.split(',').next())
+            .unwrap_or_else(|| panic!("no rows note in {screen}"));
+        let (shown, total) = note.split_once(" of ").unwrap();
+        let (top, last) = shown.split_once('-').unwrap();
+        (
+            top.parse().unwrap(),
+            last.parse().unwrap(),
+            total.parse().unwrap(),
+        )
+    }
+
+    #[test]
+    fn a_short_screen_scrolls_the_person_check_to_its_summary_and_keeps_its_place_on_resize() {
+        let mut harness = checking_bea_over_contacts(80, 16, Ok(bea_report()));
+        let first = resized(&mut harness, 80, 16);
+        assert!(first.contains("Lines 1-"), "{first}");
+        assert!(first.contains("PgDn for more"), "{first}");
+        assert!(!first.contains("Summary:"), "{first}");
+        let mut seen = spaced(&first);
+        let mut screen = first;
+        for _ in 0..20 {
+            if screen.contains("PgUp for more") && !screen.contains("PgDn") {
+                break;
+            }
+            press(&mut harness, KeyCode::Down);
+            screen = resized(&mut harness, 80, 16);
+            seen.push(' ');
+            seen.push_str(&spaced(&screen));
+        }
+        for essential in [
+            "Summary: 0 failed, 3 to look at, 3 passed.".to_string(),
+            format!("Same as {}", doctor_line()),
+        ] {
+            assert!(screen.contains(&essential), "{screen}");
+        }
+        for shown in bea_report().checks {
+            assert!(seen.contains(shown.what), "{} in {seen}", shown.what);
+        }
+        let taller = resized(&mut harness, 80, 19);
+        assert!(taller.contains(SAME_AS), "{taller}");
+        let (top, last, total) = lines_in_view(&taller);
+        assert_eq!(last, total, "{taller}");
+        let shorter = resized(&mut harness, 80, 16);
+        let (kept, last, _) = lines_in_view(&shorter);
+        assert_eq!(kept, top, "{shorter}");
+        assert!(last < total, "{shorter}");
+        press(&mut harness, KeyCode::PageUp);
+        let back = resized(&mut harness, 80, 16);
+        assert!(lines_in_view(&back).0 < top, "{back}");
+        let whole = resized(&mut harness, 80, 24);
+        assert_whole_check(&whole, "80x24");
+        assert!(!whole.contains("for more"), "{whole}");
     }
 
     #[test]
