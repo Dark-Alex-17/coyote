@@ -1342,6 +1342,8 @@ mod tests {
     use crate::mesh::message::PeerInbox;
     use crate::mesh::pending::PendingRecord;
     use crate::mesh::test_support::{TempDir, TrustList};
+    use crate::testing::TestConfigDirGuard;
+    use serial_test::serial;
     use std::collections::BTreeSet;
     use std::fs;
 
@@ -1431,7 +1433,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial]
     async fn with_the_mesh_off_a_load_reads_only_config_and_nobody_is_online() {
+        let _guard = TestConfigDirGuard::new("view-load-off-nobody-online");
         let app = AppState::test_default();
         let view = load(&app).await.unwrap();
         assert!(!view.on && view.me.this.is_none());
@@ -1445,7 +1449,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial]
     async fn with_the_mesh_off_a_load_says_whether_the_config_starts_it() {
+        let _guard = TestConfigDirGuard::new("view-load-off-config-flag");
         for enabled in [false, true] {
             let app = AppState::test_with(|config| config.mesh.enabled = enabled);
             assert_eq!(load(&app).await.unwrap().enabled_in_config, enabled);
@@ -1453,9 +1459,11 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial]
     async fn the_area_reads_whether_the_config_starts_the_mesh_from_the_request_context() {
         use crate::config::{RequestContext, WorkingMode};
 
+        let _guard = TestConfigDirGuard::new("view-load-off-request-context");
         let app = AppState::test_with(|config| config.mesh.enabled = false);
         let mut ctx = RequestContext::new(app, WorkingMode::Repl);
         ctx.mesh_enabled_in_config = true;
