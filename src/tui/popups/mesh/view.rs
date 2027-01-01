@@ -9,6 +9,7 @@ pub(crate) use crate::mesh::human_size;
 use crate::mesh::inbox::{StagedFile, StagedFiles};
 pub(crate) use crate::mesh::invites::InviteScope;
 use crate::mesh::knocks::KnockRecord;
+pub(crate) use crate::mesh::limits::PeerLimitConfig;
 use crate::mesh::message::{PeekedEntry, PeerKind, PeerMessage, PeerVia};
 pub(crate) use crate::mesh::notify::NoticeText;
 pub(crate) use crate::mesh::pending::SentBy;
@@ -18,6 +19,7 @@ use crate::mesh::pending::{
 use crate::mesh::people::Namer;
 use crate::mesh::people::listing::{PeerRow, PeopleRow, listing};
 pub(crate) use crate::mesh::public_nodes::{AddedEntry, EntryState, WiderNetwork, wider_network};
+pub(crate) use crate::mesh::setup::{SettingChange, SettingsAnswers};
 pub(crate) use crate::mesh::shares::WriteScope;
 use crate::mesh::shares::{Layer, RawEntry, RawKind, ShareSet, builtin_deny_list};
 pub(crate) use crate::mesh::snapshot::SteeringView;
@@ -41,6 +43,8 @@ pub(crate) use crate::mesh::notify::MeshVerbError;
 pub(crate) use crate::mesh::notify::command_error_text;
 #[cfg(test)]
 pub(crate) use crate::mesh::say_progress;
+#[cfg(test)]
+pub(crate) use crate::mesh::setup::APPLY_WITH_OFF_ON;
 #[cfg(all(test, unix))]
 pub(crate) use crate::mesh::test_support::{
     Announced, PeerSighting, TempDir, announced, snapshot_fixture, started_runtime,

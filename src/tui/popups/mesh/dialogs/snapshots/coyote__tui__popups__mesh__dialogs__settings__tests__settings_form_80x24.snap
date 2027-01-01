@@ -1,0 +1,28 @@
+---
+source: src/tui/popups/mesh/dialogs/settings.rs
+expression: screen
+---
+"> make the parser tests deterministic                                           "
+"  ┌ Edit settings ─────────────────────────────── mesh: block of config.yaml ┐  "
+"I │ display_name                  Alex                                       │  "
+"  │                               What name should other sessions see for    │  "
+"P │                               this installation?                         │  "
+"• │ person_name                   Alex                                       │  "
+"• │                               Your own name, shown with it (optional):   │  "
+"  │                                                                          │  "
+"  │ Which mesh service on this machine should Coyote use?                    │  "
+"  │▸ ●  The default one                               rnsd.instance: default │  "
+"R │  ○  One with its own name                                  rnsd.instance │  "
+"  │  ○  One listening on a local TCP port                          rnsd.port │  "
+"  │                                                                          │  "
+"  │  [ ] Join the mesh whenever Coyote starts?                       enabled │  "
+"  └ Tab next field  Space choose  Ctrl+S review…  Esc cancel ────────────────┘  "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"Alt+M = close mesh  ? = keys  Alt+A = notifications                             "
+"───────────────────────────────────────────────────────────────────── your turn "
+" Type a prompt or a .command; Enter sends                                       "
+"                                                                                "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"openai:test-model . no session . agents 0 . jobs 0                              "

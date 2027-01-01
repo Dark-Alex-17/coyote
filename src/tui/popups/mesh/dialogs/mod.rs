@@ -8,6 +8,7 @@ pub(super) mod grant;
 pub(super) mod health;
 pub(super) mod invite;
 pub(super) mod network;
+pub(super) mod settings;
 pub(super) mod steer;
 
 use super::DIALOG_HINTS;
@@ -48,6 +49,8 @@ pub(super) enum Modal {
     InviteCreate,
     /// The reply code that trusts who answered an invite.
     InviteAccept,
+    /// Editing the `mesh:` settings of config.yaml.
+    Settings,
 }
 
 impl Modal {
@@ -65,6 +68,7 @@ impl Modal {
             Modal::NetworkRemove => "Remove a public entry",
             Modal::InviteCreate => "Invite someone",
             Modal::InviteAccept => "Accept a reply code",
+            Modal::Settings => "Edit settings",
         }
     }
 
@@ -80,6 +84,7 @@ impl Modal {
             Modal::Health => &health::SPEC,
             Modal::NetworkFind | Modal::NetworkRemove => &network::SPEC,
             Modal::InviteCreate | Modal::InviteAccept => &invite::FLOW,
+            Modal::Settings => &settings::SPEC,
         }
     }
 
@@ -98,7 +103,8 @@ impl Modal {
             | Modal::NetworkFind
             | Modal::NetworkRemove
             | Modal::InviteCreate
-            | Modal::InviteAccept => None,
+            | Modal::InviteAccept
+            | Modal::Settings => None,
         }
     }
 }
