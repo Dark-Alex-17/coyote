@@ -4,9 +4,9 @@
 
 use super::super::tree::printable;
 use super::super::view::SessionId;
-use crate::repl::mesh::CoreOutcome;
-use crate::repl::mesh::doctor::{
-    CheckStatus, DoctorReport, LOCAL_HEADING, NEXT_STEP, PERSON_HEADING, doctor_local,
+use super::{Body, DialogSpec, FlowBody, FlowStep, Modal, OpenModal, no_answer};
+use crate::repl::mesh::{
+    CheckStatus, CoreOutcome, DoctorReport, LOCAL_HEADING, NEXT_STEP, PERSON_HEADING, doctor_local,
     doctor_person, step_for, summary_line,
 };
 use crate::tui::help::MARGIN;
@@ -24,6 +24,12 @@ use ratatui::widgets::{Block, Clear, Widget};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 use unicode_width::UnicodeWidthStr;
+
+/// The person check offers no options; its keys are its own.
+pub(super) static SPEC: DialogSpec = DialogSpec {
+    actions: || &[],
+    on_answer: no_answer,
+};
 
 const LOCAL_TITLE: &str = "Health check";
 const PERSON_HINT: &str = "h on a contact checks that one person.";
@@ -192,17 +198,25 @@ fn checked_ago(at: SystemTime, now: SystemTime) -> String {
     format!("checked {ago} ago")
 }
 
-/// What a key or a result asks of whatever holds the person check.
-pub(in crate::tui::popups::mesh) enum Reply {
-    Stay,
-    /// Hand the outcome on and stay open.
-    Run(PopupOutcome),
-    /// Close and hand the outcome on.
-    Close(PopupOutcome),
+/// The read-only box over the tab that checks the session at `destination`,
+/// called `name`, and the outcome that starts the check.
+pub(in crate::tui::popups::mesh) fn open_person(
+    name: String,
+    destination: String,
+) -> (OpenModal, PopupOutcome) {
+    let check = PersonCheck::new(name, destination);
+    let start = PopupOutcome::Run(check.job());
+    let open = OpenModal {
+        kind: Modal::Health,
+        body: Body::Flow(Box::new(check)),
+        on_yes: None,
+        row: None,
+    };
+    (open, start)
 }
 
 /// The read-only box with the checks between this session and one other.
-pub(in crate::tui::popups::mesh) struct PersonCheck {
+struct PersonCheck {
     /// The peer's name as it came, cleaned only when drawn.
     name: String,
     destination: String,
@@ -210,19 +224,12 @@ pub(in crate::tui::popups::mesh) struct PersonCheck {
 }
 
 impl PersonCheck {
-    /// The box for the session at `destination`, called `name`, and the job
-    /// that checks it, which the caller runs.
-    pub(in crate::tui::popups::mesh) fn open(
-        name: String,
-        destination: String,
-    ) -> (Self, PopupJob) {
-        let check = Self {
+    fn new(name: String, destination: String) -> Self {
+        Self {
             name,
             destination,
             slot: Slot::default(),
-        };
-        let job = check.job();
-        (check, job)
+        }
     }
 
     fn job(&self) -> PopupJob {
@@ -236,27 +243,41 @@ impl PersonCheck {
         command_line(&format!("{DOCTOR_LINE} {}", session.short()))
     }
 
+    fn lines(&self, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+        let rows = report_rows(&lock(&self.slot), Some(&self.destination));
+        let mut lines: Vec<Line<'static>> = rows
+            .into_iter()
+            .flat_map(|row| row_lines(row, width, theme))
+            .collect();
+        lines.push(Line::styled(RULE.repeat(width), theme.separator));
+        let same_as = format!("{SAME_AS}{}", self.command());
+        lines.extend(wrap(&same_as, width).into_iter().map(Line::raw));
+        lines
+    }
+}
+
+impl FlowBody for PersonCheck {
     /// `r` checks again, leaving the box open; `c` closes it with the
     /// command in the composer, and Esc closes it.
-    pub(in crate::tui::popups::mesh) fn on_key(&mut self, key: PopupKey) -> Reply {
+    fn on_key(&mut self, key: PopupKey) -> FlowStep {
         match key {
-            PopupKey::Act('r') => Reply::Run(PopupOutcome::Run(self.job())),
-            PopupKey::Act('c') => Reply::Close(PopupOutcome::ToComposer(self.command())),
-            PopupKey::Esc => Reply::Close(PopupOutcome::None),
-            _ => Reply::Stay,
+            PopupKey::Act('r') => FlowStep::Run(PopupOutcome::Run(self.job())),
+            PopupKey::Act('c') => FlowStep::Close(PopupOutcome::ToComposer(self.command())),
+            PopupKey::Esc => FlowStep::Close(PopupOutcome::None),
+            _ => FlowStep::Stay,
         }
     }
 
     /// A check that ended without storing a report, cancelled or failed,
     /// stops showing as running.
-    pub(in crate::tui::popups::mesh) fn on_result(&mut self, _result: &RunResult) -> Reply {
+    fn on_result(&mut self, _result: &RunResult) -> FlowStep {
         lock(&self.slot).running = false;
-        Reply::Stay
+        FlowStep::Stay
     }
 
     /// Centres the box in `area`, as tall as its wrapped lines and no
     /// taller than the area.
-    pub(in crate::tui::popups::mesh) fn render(&self, area: Rect, buf: &mut Buffer, theme: &Theme) {
+    fn render(&self, area: Rect, buf: &mut Buffer, theme: &Theme) {
         let room = area.inner(MARGIN).intersection(*buf.area());
         let width = share_width(PERSON_SHARE, area.width).min(room.width);
         if width <= CHROME || room.height <= 2 {
@@ -290,18 +311,6 @@ impl PersonCheck {
             buf.set_line(frame.x + 2, y, line, text_width);
         }
     }
-
-    fn lines(&self, width: usize, theme: &Theme) -> Vec<Line<'static>> {
-        let rows = report_rows(&lock(&self.slot), Some(&self.destination));
-        let mut lines: Vec<Line<'static>> = rows
-            .into_iter()
-            .flat_map(|row| row_lines(row, width, theme))
-            .collect();
-        lines.push(Line::styled(RULE.repeat(width), theme.separator));
-        let same_as = format!("{SAME_AS}{}", self.command());
-        lines.extend(wrap(&same_as, width).into_iter().map(Line::raw));
-        lines
-    }
 }
 
 fn row_lines(row: Row, width: usize, theme: &Theme) -> Vec<Line<'static>> {
@@ -334,15 +343,21 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::Tab;
+    use super::super::super::fixtures;
+    use super::super::super::test_support::{CX, open_on, press, state_of};
     use super::super::super::tests::hint_keys;
     use super::*;
     use crate::config::AppState;
     use crate::prompt::ScriptedPrompter;
-    use crate::repl::mesh::doctor::Check;
-    use crate::repl::mesh::{CoreCx, MESH_OFF};
+    use crate::repl::mesh::{Check, CoreCx, MESH_OFF};
     use crate::tui::popups::kit::detail::{DetailPane, DetailView};
+    use crate::tui::tests::Harness;
     use crate::tui::tests::grid::{dark_truecolor_theme, token_grid};
     use crate::utils::create_abort_signal;
+    use crossterm::event::KeyCode;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
     use ratatui::style::Modifier;
     use serial_test::serial;
     use std::time::Duration;
@@ -444,7 +459,7 @@ mod tests {
     }
 
     fn checked_bea(report: Result<DoctorReport, String>) -> PersonCheck {
-        let (check, _job) = PersonCheck::open("Bea".to_string(), BEA.to_string());
+        let check = PersonCheck::new("Bea".to_string(), BEA.to_string());
         finished(&check.slot, report);
         check
     }
@@ -499,6 +514,151 @@ mod tests {
         assert_eq!(outcome.text.plain(), "");
     }
 
+    fn done() -> RunResult {
+        RunResult {
+            output: String::new(),
+            error: None,
+            cancelled: false,
+        }
+    }
+
+    fn on_contacts(width: u16, height: u16) -> Harness {
+        let mut harness = open_on(width, height, fixtures::view());
+        press(&mut harness, KeyCode::Tab);
+        press(&mut harness, KeyCode::Tab);
+        assert_eq!(state_of(&mut harness).tab, Tab::Contacts);
+        harness
+    }
+
+    /// Contacts with the check of Bea open over it, `report` already in.
+    fn checking_bea_over_contacts(
+        width: u16,
+        height: u16,
+        report: Result<DoctorReport, String>,
+    ) -> Harness {
+        let mut harness = on_contacts(width, height);
+        let open = OpenModal {
+            kind: Modal::Health,
+            body: Body::Flow(Box::new(checked_bea(report))),
+            on_yes: None,
+            row: None,
+        };
+        state_of(&mut harness).show_modal(open, &CX);
+        harness.draw();
+        harness
+    }
+
+    /// The whole terminal as a grid of colour tokens, drawn in the theme whose
+    /// tokens are all told apart.
+    fn token_screen(harness: &mut Harness, width: u16, height: u16) -> String {
+        let theme = dark_truecolor_theme();
+        harness.app.set_no_color(false);
+        harness.app.set_theme(dark_truecolor_theme());
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| harness.app.render(frame)).unwrap();
+        token_grid(terminal.backend().buffer(), &theme)
+    }
+
+    #[test]
+    fn the_person_check_over_contacts_snapshots() {
+        for (width, height) in SIZES {
+            let mut harness = checking_bea_over_contacts(width, height, Ok(bea_report()));
+            let screen = harness.draw();
+            for essential in [
+                format!("{PERSON_HEADING}Bea:"),
+                "Summary: 0 failed, 3 to look at, 3 passed.".to_string(),
+                "r run again".to_string(),
+            ] {
+                assert!(screen.contains(&essential), "{width}x{height}: {screen}");
+            }
+            insta::assert_snapshot!(
+                format!("health_person_over_contacts_{width}x{height}"),
+                screen
+            );
+        }
+        let mut harness = checking_bea_over_contacts(120, 36, Ok(bea_report()));
+        insta::assert_snapshot!(
+            "health_person_over_contacts_tokens_120x36",
+            token_screen(&mut harness, 120, 36)
+        );
+    }
+
+    #[test]
+    fn the_person_check_keeps_its_place_as_the_terminal_resizes() {
+        let mut harness = checking_bea_over_contacts(120, 36, Ok(bea_report()));
+        for (width, height) in [(120, 36), (80, 24), (160, 48), (120, 36)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal.draw(|frame| harness.app.render(frame)).unwrap();
+            let screen = screen(terminal.backend().buffer());
+            for essential in [
+                format!("{PERSON_HEADING}Bea:"),
+                "Summary: 0 failed, 3 to look at, 3 passed.".to_string(),
+                "r run again".to_string(),
+                "Esc close".to_string(),
+            ] {
+                assert!(screen.contains(&essential), "{width}x{height}: {screen}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_key_the_person_check_names_does_what_it_says_over_contacts() {
+        for key in hint_keys(PERSON_HINTS) {
+            let mut harness = checking_bea_over_contacts(120, 36, Ok(bea_report()));
+            let state = state_of(&mut harness);
+            match key {
+                "r" => {
+                    let outcome = state.on_key(PopupKey::Act('r'), &CX);
+                    assert!(matches!(outcome, PopupOutcome::Run(PopupJob::Core(_))));
+                    assert!(state.modal.is_some());
+                }
+                "c" => {
+                    let outcome = state.on_key(PopupKey::Act('c'), &CX);
+                    assert!(
+                        matches!(outcome, PopupOutcome::ToComposer(line) if line == doctor_line())
+                    );
+                    assert!(state.modal.is_none());
+                }
+                "Esc" => {
+                    let outcome = state.on_key(PopupKey::Esc, &CX);
+                    assert!(matches!(outcome, PopupOutcome::None));
+                    assert!(state.modal.is_none());
+                }
+                key => panic!("no test presses {key}"),
+            }
+        }
+        let mut harness = checking_bea_over_contacts(120, 36, Ok(bea_report()));
+        let state = state_of(&mut harness);
+        assert!(matches!(
+            state.on_key(PopupKey::Act('x'), &CX),
+            PopupOutcome::None
+        ));
+        assert!(state.modal.is_some());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn opening_the_check_starts_it_and_its_result_shows_in_the_box() {
+        let mut harness = on_contacts(120, 36);
+        let (open, start) = open_person("Bea".to_string(), BEA.to_string());
+        state_of(&mut harness).show_modal(open, &CX);
+        let screen = harness.draw();
+        assert!(screen.contains(NOT_YET), "{screen}");
+        let PopupOutcome::Run(job) = start else {
+            panic!("opening the check starts nothing");
+        };
+        let app = AppState::test_with(|config| config.mesh.enabled = false);
+        run(job, &app).await;
+        let state = state_of(&mut harness);
+        state.on_result(done());
+        assert!(state.modal.is_some());
+        assert_eq!(state.banner, None);
+        let screen = harness.draw();
+        let refusal = format!("{} {MESH_OFF}", BannerKind::Error.glyph());
+        assert!(screen.contains(&refusal), "{screen}");
+        assert!(!screen.contains("Summary:"), "{screen}");
+    }
+
     #[test]
     fn the_person_check_keeps_its_title_every_check_summary_and_keys_at_every_size() {
         let theme = Theme::fallback(false);
@@ -534,16 +694,7 @@ mod tests {
                 assert!(words.contains(step), "{width}x{height}: {screen}");
             }
             assert!(!screen.contains(CUT_MARK), "{width}x{height}: {screen}");
-            insta::assert_snapshot!(format!("health_person_{width}x{height}"), screen);
         }
-    }
-
-    #[test]
-    fn the_person_check_tokens() {
-        let theme = dark_truecolor_theme();
-        let check = checked_bea(Ok(bea_report()));
-        let buf = drawn(&check, 120, 36, &theme);
-        insta::assert_snapshot!("health_person_tokens_120x36", token_grid(&buf, &theme));
     }
 
     #[test]
@@ -601,34 +752,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    #[serial]
-    async fn with_the_mesh_off_the_check_shows_the_refusal_in_the_box() {
-        let theme = dark_truecolor_theme();
-        let app = AppState::test_with(|config| config.mesh.enabled = false);
-        let (mut check, job) = PersonCheck::open("Bea".to_string(), BEA.to_string());
-        run(job, &app).await;
-        assert!(matches!(
-            check.on_result(&RunResult {
-                output: String::new(),
-                error: None,
-                cancelled: false,
-            }),
-            Reply::Stay
-        ));
-        let buf = drawn(&check, 120, 36, &theme);
-        let words = spaced(&screen(&buf));
-        let refusal = format!("{} {MESH_OFF}", BannerKind::Error.glyph());
-        assert!(words.contains(&refusal), "{words}");
-        assert!(!words.contains("Summary:"), "{words}");
-        let mark = buf
-            .content
-            .iter()
-            .find(|cell| cell.symbol() == BannerKind::Error.glyph())
-            .unwrap();
-        assert_eq!(mark.fg, theme.thread_failed.fg.unwrap());
-    }
-
     #[test]
     fn a_check_of_this_session_shows_the_own_session_refusal() {
         let refusal =
@@ -642,7 +765,7 @@ mod tests {
     #[test]
     fn the_box_says_when_no_check_has_run_and_while_one_runs() {
         let theme = Theme::fallback(false);
-        let (mut check, _job) = PersonCheck::open("Bea".to_string(), BEA.to_string());
+        let mut check = PersonCheck::new("Bea".to_string(), BEA.to_string());
         let words = spaced(&screen(&drawn(&check, 120, 36, &theme)));
         assert!(words.contains(NOT_YET), "{words}");
         started(&check.slot);
@@ -650,11 +773,7 @@ mod tests {
         assert!(words.contains(CHECKING), "{words}");
         assert!(!words.contains(NOT_YET), "{words}");
         finished(&check.slot, Ok(bea_report()));
-        check.on_result(&RunResult {
-            output: String::new(),
-            error: None,
-            cancelled: false,
-        });
+        assert!(matches!(check.on_result(&done()), FlowStep::Stay));
         let words = spaced(&screen(&drawn(&check, 120, 36, &theme)));
         assert!(words.contains("Summary: 0 failed"), "{words}");
     }
@@ -672,31 +791,6 @@ mod tests {
         let words = spaced(&screen(&drawn(&check, 120, 36, &theme)));
         assert!(!words.contains(CHECKING), "{words}");
         assert!(words.contains("Summary: 0 failed"), "{words}");
-    }
-
-    #[test]
-    fn every_key_the_person_check_names_does_what_it_says() {
-        let mut check = checked_bea(Ok(bea_report()));
-        for key in hint_keys(PERSON_HINTS) {
-            match key {
-                "r" => assert!(matches!(
-                    check.on_key(PopupKey::Act('r')),
-                    Reply::Run(PopupOutcome::Run(PopupJob::Core(_)))
-                )),
-                "c" => match check.on_key(PopupKey::Act('c')) {
-                    Reply::Close(PopupOutcome::ToComposer(line)) => {
-                        assert_eq!(line, doctor_line());
-                    }
-                    _ => panic!("c sends nothing to the composer"),
-                },
-                "Esc" => assert!(matches!(
-                    check.on_key(PopupKey::Esc),
-                    Reply::Close(PopupOutcome::None)
-                )),
-                key => panic!("no test presses {key}"),
-            }
-        }
-        assert!(matches!(check.on_key(PopupKey::Act('x')), Reply::Stay));
     }
 
     fn local_screen(slot: &Slot, now: SystemTime, width: u16, height: u16) -> String {
