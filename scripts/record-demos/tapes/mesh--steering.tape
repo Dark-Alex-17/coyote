@@ -4,6 +4,9 @@ Output steering.txt
 Hide
 Type "coyote-demo --session planner"
 Enter
+Wait+Screen /your turn/
+Type ".mesh on --yes"
+Enter
 Wait+Screen /Joined the mesh as/
 Sleep 500ms
 Show

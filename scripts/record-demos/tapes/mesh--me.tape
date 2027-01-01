@@ -23,7 +23,7 @@ Ctrl+]
 Type "m"
 Wait+Screen /Received/
 Shift+Tab
-Wait+Screen /Mesh key/
+Wait+Screen /User ID/
 Sleep 500ms
 Show
 
@@ -38,7 +38,10 @@ Type "Fix the flaky parser CI, then review the release notes"
 Sleep 1s
 Enter
 Sleep 3500ms
-# What the envoy answers from, the settings it runs with, and the mesh key.
+# What the envoy answers from, steering, the settings it runs with, and the
+# user ID.
+Down
+Sleep 3500ms
 Down
 Sleep 3500ms
 Down

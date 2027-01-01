@@ -17,7 +17,7 @@
       {"expect": "Joined the mesh as you / ben \\("},
       {"send": "!sleep 25"},
       {"send": ".mesh files request {ada} src/parse.rs src/render.rs --reason \"To review the parser before I rebase\" --yes"},
-      {"expect": "Asking [0-9a-f]{8} for 2 path"},
+      {"expect": "Asking [0-9a-f]{8} / \\S+ for 2 path"},
       {"expect": "request [0-9a-f]{8} to [0-9a-f]{8}", "timeout_s": 120}
     ]
   }
