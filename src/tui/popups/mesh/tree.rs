@@ -23,7 +23,7 @@ const OTHER_SESSION: &str = "your other session";
 const THIS_SESSION: &str = "this session";
 const EVERY_SESSION: &str = "every session";
 const ASKS_FOR_TRUST: &str = "asks for trust";
-/// The tag of a session sent your reply code to its invite that has not answered.
+/// The tag of a session that has not yet accepted the reply code you sent it.
 const AWAITING: &str = "waiting for them to accept";
 /// The tag of a person who may steer the user's sessions.
 const STEERS: &str = "steers";
@@ -778,10 +778,16 @@ fn tag(c: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::super::fixtures::{self, now, session_id, user_id};
+    use super::super::test_support::{open_on, press, select, state_of};
     use super::super::view::KeptOut;
     use super::super::{Tab, tabs};
     use super::*;
     use crate::tui::fold::{fold, unfold};
+    use crate::tui::tests::Harness;
+    use crate::tui::tests::grid::{dark_truecolor_theme, token_grid};
+    use crossterm::event::KeyCode;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
 
     fn build(view: &MeshView, tab: Tab, now: SystemTime) -> Tree {
         super::build(view, tabs::spec(tab), now)
@@ -1011,6 +1017,49 @@ mod tests {
         assert_eq!(row.tag[0], (AWAITING.to_string(), Tone::Attention));
         assert_eq!(row.tag.last(), Some(&("3m".to_string(), Tone::Faded)));
         assert_eq!(tag_text(row), "waiting for them to accept 3m");
+    }
+
+    /// The area open on `view` with the Contacts tab shown.
+    fn on_contacts(width: u16, height: u16, view: MeshView) -> Harness {
+        let mut harness = open_on(width, height, view);
+        press(&mut harness, KeyCode::Tab);
+        press(&mut harness, KeyCode::Tab);
+        harness.draw();
+        assert_eq!(state_of(&mut harness).tab, Tab::Contacts);
+        harness
+    }
+
+    /// The whole terminal as a grid of colour tokens, drawn in the theme
+    /// whose tokens are all told apart.
+    fn token_screen(harness: &mut Harness, width: u16, height: u16) -> String {
+        let theme = dark_truecolor_theme();
+        harness.app.set_no_color(false);
+        harness.app.set_theme(dark_truecolor_theme());
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| harness.app.render(frame)).unwrap();
+        token_grid(terminal.backend().buffer(), &theme)
+    }
+
+    #[test]
+    fn an_awaited_session_on_contacts_snapshots() {
+        let view = fixtures::awaiting_view();
+        let main = RowKey::Session(view.awaiting.keys().next().unwrap().clone());
+        for (width, height) in [(120, 36), (80, 24), (160, 48)] {
+            let mut harness = on_contacts(width, height, view.clone());
+            let state = state_of(&mut harness);
+            state.folds.insert(RowKey::Group(Standing::Known));
+            state.folds.insert(RowKey::Group(Standing::Untrusted));
+            select(state, &main);
+            let text = harness.draw();
+            assert!(text.contains(AWAITING), "{text}");
+            insta::assert_snapshot!(format!("contacts_awaiting_{width}x{height}"), text);
+            if width == 120 {
+                insta::assert_snapshot!(
+                    format!("contacts_awaiting_tokens_{width}x{height}"),
+                    token_screen(&mut harness, width, height)
+                );
+            }
+        }
     }
 
     #[test]
