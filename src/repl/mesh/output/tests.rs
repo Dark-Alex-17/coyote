@@ -756,6 +756,35 @@ async fn capture_core_keeps_what_a_verb_prints_with_no_progress() {
     assert_eq!(captured, "first\nsecond\n");
 }
 
+/// A task a verb spawns is handed the caller's sinks, so under `capture_core` its
+/// progress lines are dropped while what it prints is kept.
+#[tokio::test]
+async fn capture_core_leaves_out_the_progress_of_a_task_a_verb_spawns() {
+    let (captured, ()) = capture_core(async {
+        let output = OUTPUT.try_with(Arc::clone).ok();
+        let progress = progress_sink_of_caller();
+        tokio::spawn(with_output_of_caller(
+            output,
+            crate::mesh::with_progress(progress, async {
+                crate::mesh::say_progress(ROUTE_PROGRESS);
+                out_path_text("docs/plan.md");
+            }),
+        ))
+        .await
+        .unwrap();
+    })
+    .await;
+    assert_eq!(captured, "docs/plan.md\n");
+}
+
+#[test]
+#[serial_test::serial]
+fn a_task_a_repl_verb_spawns_prints_its_progress() {
+    let _cap = capture::install();
+    progress_sink_of_caller()(ROUTE_PROGRESS);
+    assert_eq!(capture::stdout_lines(), [ROUTE_PROGRESS]);
+}
+
 #[test]
 #[serial_test::serial]
 fn the_repl_prints_each_progress_line_and_a_blank_line_after_it() {

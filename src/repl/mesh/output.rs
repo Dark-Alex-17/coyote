@@ -539,6 +539,17 @@ pub(super) fn progress_done() {
     out_text("");
 }
 
+/// Where a task spawned by a verb sends its progress lines: nowhere under
+/// `capture_core`, else the terminal. A spawned task does not inherit the
+/// caller's progress sink.
+pub(super) fn progress_sink_of_caller() -> Arc<dyn Fn(&str) + Send + Sync> {
+    if DROPS_PROGRESS.try_with(|()| ()).is_ok() {
+        Arc::new(|_: &str| {})
+    } else {
+        Arc::new(out_path_text)
+    }
+}
+
 /// Runs `work` with what it prints through `.mesh` output collected and returned
 /// instead of written to fds 1 and 2. Progress lines are left out: those a verb ends
 /// with `progress_done` and every `say_progress` line.

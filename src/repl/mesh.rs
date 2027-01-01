@@ -3823,8 +3823,9 @@ fn follow_up_notice(who: &str, destination: &str) -> NoticeText {
 pub(crate) const FOLLOW_UP_PROGRESS_TEMPLATE: &str =
     "Sending your follow-up to {who}{hash} over the mesh...";
 
-/// The blank line between a verb's progress line and whatever comes next (the result, a
-/// refusal or the interruption notice), so the two read apart on a terminal.
+/// Ends a verb's progress lines: on a terminal a blank line sets them apart from what
+/// comes next (the result, a refusal or the interruption notice); a captured core drops
+/// them.
 fn result_follows() {
     progress_done();
 }
