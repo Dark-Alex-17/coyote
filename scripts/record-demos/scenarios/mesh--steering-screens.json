@@ -1,0 +1,57 @@
+{
+  "note": "ben trusts ada and rejoins so she hears him; the tape trusts and names him from the Contacts tab off camera, then grants him steering on camera. ben waits long enough for that grant, since another user cannot see it, and proposes a change: ada's envoy is the model here and escalates it with user__input, which files it as a steer. Once the tape turns autonomous turns on, the idle TUI starts a turn for the steer, and the scripted working model answers it with mesh__answer_steer, passing on the handle it was handed.",
+  "mesh": "steering:\n  enabled: true\n",
+  "peer": {
+    "name": "ben",
+    "session": "ben",
+    "steps": [
+      {"send": ".mesh status \"Ship the release notes\""},
+      {"expect": "Objective set"},
+      {"until": ".mesh people list", "expect": "│ (?P<adauser>[0-9a-f]{8}) ┆ (?P<ada>[0-9a-f]{8}) ┆", "timeout_s": 60},
+      {"send": ".mesh access trust session {ada} --yes"},
+      {"expect": "Trusted"},
+      {"send": ".mesh off --yes"},
+      {"send": ".mesh on --yes"},
+      {"expect": "Joined the mesh as you / ben \\("},
+      {"send": "!sleep 10"},
+      {"send": ".mesh off --yes"},
+      {"send": ".mesh on --yes"},
+      {"expect": "Joined the mesh as you / ben \\("},
+      {"send": "!sleep 20"},
+      {"send": "!sleep 20"},
+      {"send": "!sleep 20"},
+      {"send": ".mesh messaging send {ada} --yes \"Can I switch the parser tests to the shared fixtures? It touches tests/parse.rs.\""},
+      {"expect": "Sent", "timeout_s": 60}
+    ]
+  },
+  "replies": [
+    {
+      "match": "switch the parser tests",
+      "tool_calls": [
+        {
+          "name": "user__input",
+          "arguments": {
+            "question": "Switch the parser tests to the shared fixtures?"
+          }
+        }
+      ]
+    },
+    {
+      "match": "mesh__answer_steer",
+      "capture": "steer:[0-9a-f]{32}:[0-9a-f]{32}:[A-Za-z0-9_-]+",
+      "tool_calls": [
+        {
+          "name": "mesh__answer_steer",
+          "arguments": {
+            "steer": "{captured}",
+            "answer": "Yes, go ahead. The shared fixtures cover every case in tests/parse.rs."
+          }
+        }
+      ]
+    },
+    {
+      "match_tool": "replied",
+      "text": "I told ben to go ahead with the shared fixtures."
+    }
+  ]
+}
