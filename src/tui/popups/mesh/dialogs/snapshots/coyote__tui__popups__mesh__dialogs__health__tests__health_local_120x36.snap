@@ -1,0 +1,21 @@
+---
+source: src/tui/popups/mesh/dialogs/health.rs
+expression: screen
+---
+Me
+
+Health check                                                                                             checked 3s ago
+Checking this session's mesh:
+
+✓ mesh on: the mesh is on in this session
+✓ connection to the mesh service: connected to the mesh service
+✓ what the mesh service last reported: 2 other machines on this network
+✓ wider network: connected through 'Air Barcelona Node'
+✓ sessions seen: 4 sessions seen
+⚠ mailbox server: no mailbox server seen; messages to people who are offline can't be held for them
+! next step: add one to mesh.propagation_nodes
+
+Summary: 0 failed, 1 to look at, 5 passed.
+
+  h on a contact checks that one person.
+┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄

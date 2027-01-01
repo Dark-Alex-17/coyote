@@ -4,6 +4,8 @@ pub(super) mod answer;
 pub(super) mod compose;
 pub(super) mod confirm;
 pub(super) mod grant;
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1953/1983/1982 open it"))]
+pub(super) mod health;
 pub(super) mod steer;
 
 use super::DIALOG_HINTS;
@@ -33,6 +35,8 @@ pub(super) enum Modal {
     SteerGrant,
     /// Keeping one session out of steering.
     KeepOut,
+    /// Checking one person or session from this session.
+    Health,
 }
 
 impl Modal {
@@ -45,6 +49,7 @@ impl Modal {
             Modal::Grant => "Grant files",
             Modal::SteerGrant => "Grant steering",
             Modal::KeepOut => "Keep out of steering",
+            Modal::Health => health::LOCAL_TITLE,
         }
     }
 
@@ -57,6 +62,7 @@ impl Modal {
             Modal::Grant => &grant::SPEC,
             Modal::SteerGrant => &steer::GRANT,
             Modal::KeepOut => &steer::KEEP_OUT,
+            Modal::Health => &health::SPEC,
         }
     }
 
@@ -70,7 +76,8 @@ impl Modal {
             | Modal::Untrusted
             | Modal::Confirm
             | Modal::Grant
-            | Modal::KeepOut => None,
+            | Modal::KeepOut
+            | Modal::Health => None,
         }
     }
 }
@@ -112,7 +119,6 @@ pub(super) enum Body {
     Choice(Dialog),
     Typed(Box<TypedConfirm>),
     Form(Box<FormDialog>),
-    #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1952: network dialogs"))]
     Flow(Box<dyn FlowBody>),
 }
 

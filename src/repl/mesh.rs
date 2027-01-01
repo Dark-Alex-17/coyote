@@ -33,6 +33,17 @@ pub(crate) use steering::*;
 pub(crate) use args::ForgetScope;
 pub(crate) use args::parse_duration_text;
 use args::*;
+#[cfg(test)]
+pub(crate) use doctor::Check;
+pub(crate) use doctor::CheckStatus;
+pub(crate) use doctor::DoctorReport;
+pub(crate) use doctor::LOCAL_HEADING;
+pub(crate) use doctor::NEXT_STEP;
+pub(crate) use doctor::PERSON_HEADING;
+pub(crate) use doctor::doctor_local;
+pub(crate) use doctor::doctor_person;
+pub(crate) use doctor::step_for;
+pub(crate) use doctor::summary_line;
 use invite::*;
 
 use crate::config::mesh_config::{MeshBrief, mesh_settings_rows};

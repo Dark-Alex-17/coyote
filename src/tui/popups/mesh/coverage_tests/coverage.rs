@@ -177,7 +177,7 @@ const LEAVES: &[(Place, &str, &str)] = &[(
     "turning the mesh off rewrites the session's tool catalog, which only the context can",
 )];
 
-const MODALS: [Modal; 7] = [
+const MODALS: [Modal; 8] = [
     Modal::Answer,
     Modal::Compose,
     Modal::Untrusted,
@@ -185,6 +185,7 @@ const MODALS: [Modal; 7] = [
     Modal::Grant,
     Modal::SteerGrant,
     Modal::KeepOut,
+    Modal::Health,
 ];
 
 /// Each dialog's place in `MODALS`. The match has no catch-all, so a new
@@ -198,6 +199,7 @@ fn modal_index(modal: Modal) -> usize {
         Modal::Grant => 4,
         Modal::SteerGrant => 5,
         Modal::KeepOut => 6,
+        Modal::Health => 7,
     }
 }
 

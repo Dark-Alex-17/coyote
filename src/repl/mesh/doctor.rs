@@ -1,10 +1,12 @@
 use super::*;
-use crate::mesh::doctor::{
-    CheckStatus, DoctorReport, diagnose, diagnose_person, local_facts, person_facts,
-};
+pub(crate) use crate::mesh::doctor::{Check, CheckStatus, DoctorReport};
+use crate::mesh::doctor::{diagnose, diagnose_person, local_facts, person_facts};
 use crate::utils::create_abort_signal;
 
-const LOCAL_HEADING: &str = "Checking this session's mesh:";
+pub(crate) const LOCAL_HEADING: &str = "Checking this session's mesh:";
+/// What the heading over one session's checks says before its name.
+pub(crate) const PERSON_HEADING: &str = "Checking ";
+pub(crate) const NEXT_STEP: &str = "next step: ";
 
 /// This session's checks. `enabled_in_config` comes from the config file, which decides
 /// whether the mesh is set to start even after `.mesh off` turned it off for this session.
@@ -56,7 +58,7 @@ pub(super) async fn doctor(ctx: &RequestContext, rest: Option<&str>) -> Result<(
     let destination = destination_hash(ctx, who)?;
     let report = doctor_person(&cx, &destination).await?;
     let name = runtime.who_at(&destination).to_string();
-    let heading = NoticeText::from("Checking ")
+    let heading = NoticeText::from(PERSON_HEADING)
         .peer(name.as_str())
         .frame(format!("{}:", hash_after(&name, &destination)));
     MeshOutput.say(render_report(heading, &report, Some(&destination)));
@@ -71,33 +73,45 @@ pub(super) fn render_report(
     session: Option<&str>,
 ) -> NoticeText {
     let mut lines = vec![heading];
-    let (mut failed, mut warned, mut passed) = (0, 0, 0);
     for check in &report.checks {
         let mark = match check.status {
-            CheckStatus::Ok => {
-                passed += 1;
-                "pass"
-            }
-            CheckStatus::Warn => {
-                warned += 1;
-                "warn"
-            }
-            CheckStatus::Fail => {
-                failed += 1;
-                "FAIL"
-            }
+            CheckStatus::Ok => "pass",
+            CheckStatus::Warn => "warn",
+            CheckStatus::Fail => "FAIL",
         };
         lines.push(format!("  {mark}  {}: {}", check.what, check.detail).into());
-        if let Some(step) = check.next_step {
-            let step = match session {
-                Some(session) => step.replace("<who>", short(session)),
-                None => step.to_string(),
-            };
-            lines.push(format!("        next step: {step}").into());
+        if let Some(step) = step_for(check, session) {
+            lines.push(format!("        {NEXT_STEP}{step}").into());
         }
     }
-    lines.push(format!("Summary: {failed} failed, {warned} to look at, {passed} passed.").into());
+    lines.push(summary_line(report).into());
     joined_text(lines, "\n")
+}
+
+/// The tally under a report.
+pub(crate) fn summary_line(report: &DoctorReport) -> String {
+    let count = |status| {
+        report
+            .checks
+            .iter()
+            .filter(|check| check.status == status)
+            .count()
+    };
+    format!(
+        "Summary: {} failed, {} to look at, {} passed.",
+        count(CheckStatus::Fail),
+        count(CheckStatus::Warn),
+        count(CheckStatus::Ok)
+    )
+}
+
+/// `check`'s next step, its `<who>` naming `session` by its short hash.
+pub(crate) fn step_for(check: &Check, session: Option<&str>) -> Option<String> {
+    let step = check.next_step?;
+    Some(match session {
+        Some(session) => step.replace("<who>", short(session)),
+        None => step.to_string(),
+    })
 }
 
 #[cfg(test)]
