@@ -33,7 +33,24 @@ pub(crate) use network::network_list_core;
 pub(crate) use output::*;
 pub(crate) use overview::*;
 pub(crate) use people::*;
+#[cfg(test)]
+pub(crate) use setup::ALREADY_MATCH;
+pub(crate) use setup::BAD_MAILBOX_ADDRESS;
+pub(crate) use setup::BAD_PORT;
+pub(crate) use setup::BLANK_INSTANCE;
+pub(crate) use setup::CHANGE_COLUMNS;
+pub(crate) use setup::CONFIRM_QUESTION;
+pub(crate) use setup::NOT_SET;
+pub(crate) use setup::SETTINGS_CHANGED;
+pub(crate) use setup::SettingsPlan;
+pub(crate) use setup::SettingsQuestions;
+#[cfg(test)]
+pub(crate) use setup::WROTE;
 pub(crate) use setup::first_run_offer;
+pub(crate) use setup::settings_confirm;
+pub(crate) use setup::settings_core;
+pub(crate) use setup::settings_form;
+pub(crate) use setup::settings_plan;
 pub(crate) use steering::*;
 
 pub(crate) use args::ForgetScope;

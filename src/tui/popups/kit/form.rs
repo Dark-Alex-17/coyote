@@ -86,6 +86,9 @@ pub(crate) struct Field {
     /// A checkbox drawn in a box with a square mark, its text in line with
     /// a radio option's.
     square: bool,
+    /// A section title in a box is a faded question wrapped over its rows
+    /// rather than a heading.
+    faded: bool,
 }
 
 enum Kind {
@@ -314,6 +317,7 @@ impl Field {
             option_asides: Vec::new(),
             indent: 0,
             square: false,
+            faded: false,
         }
     }
 
@@ -432,7 +436,6 @@ impl Field {
 
     /// Faded words at the right of a radio select's options in a box, one
     /// per option in their order.
-    #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1951: settings form"))]
     pub(crate) fn option_asides(mut self, asides: &[&str]) -> Self {
         self.option_asides = asides.iter().map(|aside| aside.to_string()).collect();
         self
@@ -505,6 +508,13 @@ impl Field {
     /// in the column a radio option's text starts in.
     pub(crate) fn square(mut self) -> Self {
         self.square = true;
+        self
+    }
+
+    /// Draws a section title in a box faded and wrapped to the box, as a
+    /// question put to the reader rather than a heading cut at the border.
+    pub(crate) fn faded(mut self) -> Self {
+        self.faded = true;
         self
     }
 
@@ -751,6 +761,20 @@ pub(crate) struct FormState {
     well_label_gap: Option<u16>,
     /// No blank row after each input in a box.
     compact: bool,
+    /// A fitted label column keeps the fewest gap however wide the box.
+    tight_well_gap: bool,
+    /// In a box, a text well sits directly on the text well or note after it.
+    adjacent_wells: bool,
+    /// In a box, a text well's aside too wide to sit beside its value takes
+    /// rows of its own under the well.
+    wrap_asides: bool,
+    /// In a box, an input's error is wrapped onto as many rows as it takes
+    /// instead of cut at the box's edge.
+    wrap_errors: bool,
+    /// In a box, the dialog's warning stays over the rows that scroll.
+    pin_warning: bool,
+    /// In a box, the focus on the last input shows the rows after it too.
+    last_field_shows_notes: bool,
     /// Enter saves as Ctrl+S does.
     submit_on_enter: bool,
     /// The first row shown while no input has the focus, as in a form
@@ -776,6 +800,12 @@ impl FormState {
             fit_well_labels: false,
             well_label_gap: None,
             compact: false,
+            tight_well_gap: false,
+            adjacent_wells: false,
+            wrap_asides: false,
+            wrap_errors: false,
+            pin_warning: false,
+            last_field_shows_notes: false,
             submit_on_enter: false,
             scroll: 0,
             page: Cell::new(0),
@@ -830,6 +860,51 @@ impl FormState {
     /// between; a blank note puts one back where the form wants a gap.
     pub(crate) fn compact(mut self) -> Self {
         self.compact = true;
+        self
+    }
+
+    /// Fits the label column as `fit_well_labels` does but with the gap
+    /// held at its fewest three columns, for a form whose wells carry long
+    /// asides.
+    pub(crate) fn tight_well_labels(mut self) -> Self {
+        self.fit_well_labels = true;
+        self.tight_well_gap = true;
+        self
+    }
+
+    /// In a box, no blank row parts a text well from a text well or a note
+    /// right after it, so a run of wells reads as one group.
+    pub(crate) fn adjacent_wells(mut self) -> Self {
+        self.adjacent_wells = true;
+        self
+    }
+
+    /// In a box, a text well's aside that does not fit beside its value is
+    /// wrapped onto faded rows under the well instead of left out.
+    pub(crate) fn wrap_asides(mut self) -> Self {
+        self.wrap_asides = true;
+        self
+    }
+
+    /// In a box, an input's error is wrapped under its value, later rows
+    /// indented past the error mark, so a long refusal is read in full.
+    pub(crate) fn wrap_errors(mut self) -> Self {
+        self.wrap_errors = true;
+        self
+    }
+
+    /// In a box, the dialog's warning and the blank after it are drawn
+    /// fixed at the top and only the rows under them scroll, so the
+    /// warning stays in view wherever the focus is.
+    pub(crate) fn pin_warning(mut self) -> Self {
+        self.pin_warning = true;
+        self
+    }
+
+    /// In a box, the focus on the last input scrolls to the notes after it,
+    /// as an unboxed form does, so a closing note can be read.
+    pub(crate) fn last_field_shows_notes(mut self) -> Self {
+        self.last_field_shows_notes = true;
         self
     }
 
@@ -1113,7 +1188,6 @@ impl FormState {
 
     /// Whether the checkbox labelled `label` is checked; `None` when there
     /// is no checkbox so labelled.
-    #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1951: settings form"))]
     pub(crate) fn checked(&self, label: &str) -> Option<bool> {
         self.fields.iter().find_map(|field| match field.kind {
             Kind::Check(checked) if field.label == label => Some(checked),
@@ -1630,6 +1704,14 @@ impl FormView<'_> {
                 let room = usize::from(line.right() - x);
                 buf.set_stringn(x, line.y, text, room, self.error_style());
             }
+            WellRow::Aside(text) => {
+                let x = line
+                    .x
+                    .saturating_add(self.state.well_label_column(line.width).saturating_add(1))
+                    .min(line.right());
+                let room = usize::from(line.right() - x);
+                buf.set_stringn(x, line.y, text, room, self.theme.faded);
+            }
             WellRow::Warning(text) => {
                 let (x, _) = buf.set_stringn(
                     line.x,
@@ -1976,23 +2058,34 @@ impl FormDialog {
         self.accent_note = Some((lead.into(), text.into()));
     }
 
-    /// `rows` after the warning and a blank, with the live note after them,
-    /// the rule over the notes they end with and the accent note last.
-    /// The blank after the warning goes when the rows would not fit in
-    /// `height`, so a short box gives up that gap before its last rows,
-    /// and then each gap field in turn while they still would not.
+    /// The warning's wrapped lines and a blank after them, or no rows while
+    /// there is no warning.
+    fn warning_rows(&self, width: u16) -> Vec<WellRow> {
+        if self.warning.is_empty() {
+            return Vec::new();
+        }
+        let room = usize::from(width).saturating_sub(WARNING_MARK.width());
+        let mut rows: Vec<WellRow> = self
+            .warning
+            .iter()
+            .flat_map(|paragraph| wrapped(paragraph, room))
+            .map(WellRow::Warning)
+            .collect();
+        rows.push(WellRow::Blank);
+        rows
+    }
+
+    /// `rows` after the warning and a blank unless the warning is pinned,
+    /// with the live note after them, the rule over the notes they end with
+    /// and the accent note last. The blank after the warning goes when the
+    /// rows would not fit in `height`, so a short box gives up that gap
+    /// before its last rows, and then each gap field in turn while they
+    /// still would not.
     fn with_notes(&self, mut rows: Vec<WellRow>, width: u16, height: usize) -> Vec<WellRow> {
         let mut warning_gap = None;
-        if !self.warning.is_empty() {
-            let room = usize::from(width).saturating_sub(WARNING_MARK.width());
-            let mut warning: Vec<WellRow> = self
-                .warning
-                .iter()
-                .flat_map(|paragraph| wrapped(paragraph, room))
-                .map(WellRow::Warning)
-                .collect();
-            warning_gap = Some(warning.len());
-            warning.push(WellRow::Blank);
+        if !self.state.pin_warning && !self.warning.is_empty() {
+            let warning = self.warning_rows(width);
+            warning_gap = Some(warning.len() - 1);
             rows.splice(0..0, warning);
         }
         if let Some(note) = &self.live_note {
@@ -2085,6 +2178,8 @@ enum WellRow {
     /// A row of a radio option or a checkbox.
     Choice(ChoiceRow),
     Error(String),
+    /// A row of a text well's aside under the well, under `wrap_asides`.
+    Aside(String),
 }
 
 /// A row of a radio option, or of a checkbox as its only option: the text
@@ -2162,23 +2257,32 @@ impl FormState {
             .max()
             .unwrap_or(0);
         let longest = u16::try_from(longest).unwrap_or(u16::MAX);
-        let gap = self
-            .well_label_gap
-            .unwrap_or_else(|| (text_width.saturating_sub(longest) / 8).max(WELL_LABEL_GAP));
+        let gap = if self.tight_well_gap {
+            WELL_LABEL_GAP
+        } else {
+            self.well_label_gap
+                .unwrap_or_else(|| (text_width.saturating_sub(longest) / 8).max(WELL_LABEL_GAP))
+        };
         longest.saturating_add(gap)
     }
 
     /// Lays the form out as a box shows it, `width` columns wide: each
-    /// input a blank row from the next unless the form is compact, a
-    /// focused pick field with the rows its query finds under it instead,
-    /// as many as fit under the field in `height` rows and with the
-    /// highlighted one among them, and a radio or checkbox as the rows of
-    /// its options without its label.
+    /// input a blank row from the next unless the form is compact or
+    /// `adjacent_wells` joins them, an error under its input's value,
+    /// wrapped under `wrap_errors`, a focused pick field with the rows its
+    /// query finds under it instead, as many as fit under the field in
+    /// `height` rows and with the highlighted one among them, and a radio
+    /// or checkbox as the rows of its options without its label.
     fn well_rows(&self, width: u16, height: usize) -> Vec<WellRow> {
         let mut rows = Vec::new();
         for (field, entry) in self.fields.iter().enumerate() {
             let focused = self.focus.is_some_and(|stop| stop.field == field);
             match &entry.kind {
+                Kind::Section if entry.faded => rows.extend(
+                    command_rows(&entry.label, usize::from(width))
+                        .into_iter()
+                        .map(WellRow::Note),
+                ),
                 Kind::Section => rows.push(WellRow::Section(field)),
                 Kind::Hidden(_) => {}
                 Kind::Note(look) => rows.extend(entry.note_rows(look, width)),
@@ -2227,23 +2331,79 @@ impl FormState {
                             .map(|row| WellRow::Pick { field, row }),
                     );
                 }
+                Kind::Text { .. } => {
+                    rows.push(WellRow::Value(field));
+                    rows.extend(self.aside_rows(entry, width));
+                }
                 _ => rows.push(WellRow::Value(field)),
             }
             if let Some(error) = &entry.error {
-                rows.push(WellRow::Error(format!("{ERROR}{error}")));
+                rows.extend(self.error_rows(error, width));
             }
             let open_pick = focused && matches!(entry.kind, Kind::Pick(_));
-            if entry.is_input() && !open_pick && !self.compact {
+            if entry.is_input() && !open_pick && !self.compact && !self.joins_next(field) {
                 rows.push(WellRow::Blank);
             }
         }
         rows
     }
 
+    /// The rows of an input's error: one the draw cuts at the box's edge,
+    /// or under `wrap_errors` the error wrapped to the room right of the
+    /// label column.
+    fn error_rows(&self, error: &str, width: u16) -> Vec<WellRow> {
+        if !self.wrap_errors {
+            return vec![WellRow::Error(format!("{ERROR}{error}"))];
+        }
+        let column = self.well_label_column(width).saturating_add(1);
+        let room = usize::from(width.saturating_sub(column)).saturating_sub(ERROR.width());
+        wrapped(error, room)
+            .into_iter()
+            .enumerate()
+            .map(|(at, line)| {
+                let prefix = if at == 0 { ERROR } else { ERROR_INDENT };
+                WellRow::Error(format!("{prefix}{line}"))
+            })
+            .collect()
+    }
+
+    /// Under `wrap_asides`, the rows of a text well's aside that does not
+    /// fit beside its value, wrapped to the well; none while it fits, as
+    /// `draw_well_value` then draws it beside the value.
+    fn aside_rows(&self, entry: &Field, width: u16) -> Vec<WellRow> {
+        let well = width.saturating_sub(self.well_label_column(width));
+        let room = usize::from(well.saturating_sub(2));
+        match entry.aside.as_deref() {
+            Some(aside) if self.wrap_asides && aside.width() + 1 >= room => {
+                command_rows(aside, room)
+                    .into_iter()
+                    .map(WellRow::Aside)
+                    .collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Whether `field` is a text well drawn directly on the next shown
+    /// field, under `adjacent_wells`; a well showing an error keeps the
+    /// blank so the error is not read as the next well's.
+    fn joins_next(&self, field: usize) -> bool {
+        let is_text = |entry: &Field| matches!(entry.kind, Kind::Text { .. });
+        let entry = &self.fields[field];
+        self.adjacent_wells
+            && is_text(entry)
+            && entry.error.is_none()
+            && self.fields[field + 1..]
+                .iter()
+                .find(|next| !matches!(next.kind, Kind::Hidden(_)))
+                .is_some_and(|next| is_text(next) || matches!(next.kind, Kind::Note(_)))
+    }
+
     /// The first of `rows` shown in `height` rows: far enough down to show
     /// the focused field from its label to its cursor's line or its pick
-    /// highlight or a radio's or checkbox's last row, and the error under
-    /// it.
+    /// highlight or a radio's or checkbox's last row, and the aside and
+    /// error under it; on the last input of a form whose last field shows
+    /// its notes, every row after it too.
     fn well_top(&self, rows: &[WellRow], height: usize) -> usize {
         let Some(focus) = self.focus else {
             return 0;
@@ -2275,10 +2435,15 @@ impl FormState {
             .unwrap_or(start);
         let errors = rows[anchor + 1..]
             .iter()
-            .take_while(|row| matches!(row, WellRow::Error(_)))
+            .take_while(|row| matches!(row, WellRow::Aside(_) | WellRow::Error(_)))
             .count();
+        let end = if self.last_field_shows_notes && self.stops().last() == Some(&focus) {
+            rows.len() - 1
+        } else {
+            anchor + errors
+        };
         let bottom = rows.len().saturating_sub(height);
-        window_start(anchor + errors, height)
+        window_start(end, height)
             .min(start)
             .min(bottom)
             .max(window_start(anchor, height))
@@ -2373,13 +2538,19 @@ impl Widget for FormDialogView<'_> {
         }
         let text_width = width - BOX_CHROME;
         dialog.state.wrap.set(wrap_width(text_width));
-        let inner = usize::from(room.height - 2);
+        let pinned = if dialog.state.pin_warning {
+            dialog.warning_rows(text_width)
+        } else {
+            Vec::new()
+        };
+        let inner = usize::from(room.height - 2).saturating_sub(pinned.len());
         let rows = dialog.with_notes(dialog.state.well_rows(text_width, inner), text_width, inner);
-        let height = u16::try_from(rows.len())
+        let height = u16::try_from(pinned.len() + rows.len())
             .unwrap_or(u16::MAX)
             .saturating_add(2)
             .min(room.height);
-        let top = dialog.state.well_top(&rows, usize::from(height - 2));
+        let scrolled = usize::from(height - 2).saturating_sub(pinned.len());
+        let top = dialog.state.well_top(&rows, scrolled);
         let spare = room.height - height;
         // Above centre only by a row the room has spare, never out of it.
         let below = (spare / 2)
@@ -2421,7 +2592,7 @@ impl Widget for FormDialogView<'_> {
             theme,
         };
         let x = area.x + 2;
-        for (y, row) in (area.y + 1..area.bottom() - 1).zip(&rows[top..]) {
+        for (y, row) in (area.y + 1..area.bottom() - 1).zip(pinned.iter().chain(&rows[top..])) {
             view.draw_well_row(row, Rect::new(x, y, text_width, 1), buf);
         }
     }
@@ -2878,6 +3049,131 @@ mod tests {
         assert!(matches!(
             state.well_rows(60, 10)[..],
             [WellRow::Value(1), WellRow::Blank]
+        ));
+    }
+
+    #[test]
+    fn wrap_asides_puts_an_aside_too_wide_for_its_well_on_rows_under_it() {
+        let fields = || {
+            vec![
+                Field::text("Port", "80").aside("tcp"),
+                Field::text("Name", "Ada").aside("What should others call you here?"),
+                Field::section("Which desk should the lead sit at today?").faded(),
+            ]
+        };
+        let mut state = FormState::new(fields()).wrap_asides();
+        state.focus = Some(Stop { field: 1, slot: 0 });
+        let rows = state.well_rows(30, 20);
+        assert!(matches!(
+            rows[..],
+            [
+                WellRow::Value(0),
+                WellRow::Blank,
+                WellRow::Value(1),
+                WellRow::Aside(_),
+                WellRow::Aside(_),
+                WellRow::Blank,
+                WellRow::Note(_),
+                WellRow::Note(_),
+            ]
+        ));
+        assert_eq!(state.well_top(&rows, 3), 2);
+        assert!(matches!(
+            FormState::new(fields()).well_rows(30, 20)[..],
+            [
+                WellRow::Value(0),
+                WellRow::Blank,
+                WellRow::Value(1),
+                WellRow::Blank,
+                WellRow::Note(_),
+                WellRow::Note(_),
+            ]
+        ));
+    }
+
+    #[test]
+    fn wrap_errors_wraps_an_error_under_its_well_and_keeps_all_of_it_shown() {
+        let error = "must be an absolute path, as the config check refuses a relative one";
+        let field = || {
+            let mut state = FormState::new(vec![Field::text("Inbox", "in")]);
+            state.set_error("Inbox", Some(error.to_string()));
+            state
+        };
+        let state = field().wrap_errors();
+        let rows = state.well_rows(40, 20);
+        let errors: Vec<&str> = rows
+            .iter()
+            .filter_map(|row| match row {
+                WellRow::Error(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(errors.len() > 1, "{errors:?}");
+        assert!(errors[0].starts_with(ERROR));
+        assert!(
+            errors[1..]
+                .iter()
+                .all(|line| line.starts_with(ERROR_INDENT) && !line.starts_with(ERROR))
+        );
+        let words: Vec<&str> = errors
+            .iter()
+            .flat_map(|line| line.trim_start_matches(ERROR).split_whitespace())
+            .collect();
+        assert_eq!(words.join(" "), error);
+        let height = errors.len() + 1;
+        let top = state.well_top(&rows, height);
+        assert_eq!(top, 0, "the value and every error row fit in {height} rows");
+        assert!(matches!(
+            field().well_rows(40, 20)[..],
+            [WellRow::Value(0), WellRow::Error(ref text), WellRow::Blank]
+                if *text == format!("{ERROR}{error}")
+        ));
+    }
+
+    #[test]
+    fn adjacent_wells_drop_the_blank_between_text_wells_and_before_a_note() {
+        let fields = || {
+            vec![
+                Field::text("Name", "Ada"),
+                Field::text("Role", "lead"),
+                Field::section("Desk"),
+                Field::text("Floor", "4"),
+                Field::check("Join", true),
+                Field::text("Port", "80"),
+                Field::note("Saved on Ctrl+S"),
+            ]
+        };
+        assert!(matches!(
+            FormState::new(fields()).adjacent_wells().well_rows(60, 20)[..],
+            [
+                WellRow::Value(0),
+                WellRow::Value(1),
+                WellRow::Blank,
+                WellRow::Section(_),
+                WellRow::Value(3),
+                WellRow::Blank,
+                WellRow::Choice(_),
+                WellRow::Blank,
+                WellRow::Value(5),
+                WellRow::Note(_),
+            ]
+        ));
+        assert!(matches!(
+            FormState::new(fields()).well_rows(60, 20)[..],
+            [
+                WellRow::Value(0),
+                WellRow::Blank,
+                WellRow::Value(1),
+                WellRow::Blank,
+                WellRow::Section(_),
+                WellRow::Value(3),
+                WellRow::Blank,
+                WellRow::Choice(_),
+                WellRow::Blank,
+                WellRow::Value(5),
+                WellRow::Blank,
+                WellRow::Note(_),
+            ]
         ));
     }
 
@@ -3506,6 +3802,72 @@ mod tests {
     }
 
     #[test]
+    fn a_pinned_warning_stays_over_a_scrolled_box_and_an_unpinned_one_scrolls_away() {
+        const BOTTOM_LEFT: char = '└'; // debris-exempt: the box's drawn corner
+        let labels: Vec<String> = (0..12).map(|at| format!("Field {at}")).collect();
+        let shown = |pinned: bool| {
+            let fields = labels.iter().map(|label| Field::text(label, "")).collect();
+            let mut state = FormState::new(fields).focused("Field 11");
+            if pinned {
+                state = state.pin_warning();
+            }
+            let mut dialog = FormDialog::new("Grant", "", state, &[&["Esc cancel"]]);
+            dialog.set_warning(vec!["This lets Bea steer.".to_string()]);
+            rows_of(&draw_box(&dialog, 120, 16))
+        };
+
+        let rows = shown(true);
+        let box_rows: Vec<&str> = rows
+            .iter()
+            .map(|row| row.trim().trim_matches('│').trim()) // debris-exempt: the box's drawn border
+            .skip_while(|row| !row.starts_with('┌')) // debris-exempt: the box's drawn corner
+            .skip(1)
+            .take_while(|row| !row.starts_with(BOTTOM_LEFT))
+            .collect();
+        assert_eq!(box_rows[0], "! This lets Bea steer.", "{rows:#?}");
+        assert!(box_rows[1].is_empty(), "{rows:#?}");
+        assert!(!box_rows[2].starts_with("Field 0"), "{rows:#?}");
+        assert!(
+            box_rows.last().unwrap().starts_with("Field 11"),
+            "{rows:#?}"
+        );
+
+        let rows = shown(false);
+        assert!(
+            !rows.iter().any(|row| row.contains("This lets Bea steer.")),
+            "{rows:#?}"
+        );
+        assert!(rows.iter().any(|row| row.contains("Field 11")), "{rows:#?}");
+    }
+
+    #[test]
+    fn the_last_field_scrolls_to_the_note_after_it_only_when_it_shows_its_notes() {
+        let shown = |shows_notes: bool| {
+            let mut fields: Vec<Field> = (0..12)
+                .map(|at| Field::text(&format!("Field {at}"), ""))
+                .collect();
+            fields.push(Field::note("Ctrl+S saves."));
+            let mut state = FormState::new(fields).focused("Field 11");
+            if shows_notes {
+                state = state.last_field_shows_notes();
+            }
+            let dialog = FormDialog::new("Grant", "", state, &[&["Esc cancel"]]);
+            rows_of(&draw_box(&dialog, 120, 16))
+        };
+
+        let rows = shown(true);
+        assert!(
+            rows.iter().any(|row| row.contains("Ctrl+S saves.")),
+            "{rows:#?}"
+        );
+        let rows = shown(false);
+        assert!(
+            !rows.iter().any(|row| row.contains("Ctrl+S saves.")),
+            "{rows:#?}"
+        );
+    }
+
+    #[test]
     fn enter_saves_only_a_form_that_saves_on_it() {
         assert_eq!(
             warned_box(true).state.on_key(PopupKey::Enter),
@@ -3589,6 +3951,24 @@ mod tests {
         assert!(wells(80, 24) > 13 + usize::from(WELL_LABEL_GAP));
         assert!(wells(80, 24) < reference);
         assert!(wells(160, 48) > reference);
+    }
+
+    #[test]
+    fn tight_labels_keep_the_wells_the_fewest_gap_past_the_longest_at_every_width() {
+        for (width, height) in [(80, 24), (120, 36), (160, 48)] {
+            let state = FormState::new(vec![
+                Field::text("Name", "ann"),
+                Field::text("Longest label", "bea"),
+            ])
+            .tight_well_labels();
+            let dialog = FormDialog::new("Grant", "", state, &[&["Esc cancel"]]).width_share(84);
+            let rows = rows_of(&draw_box(&dialog, width, height));
+            assert_eq!(
+                column_of(&rows, "bea") - column_of(&rows, "Longest label"),
+                13 + usize::from(WELL_LABEL_GAP) + 1,
+                "{rows:#?}"
+            );
+        }
     }
 
     #[test]
