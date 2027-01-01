@@ -1801,6 +1801,7 @@ fn peer_inbox_evicting_an_owner_only_entry_leaves_the_models_dropped_count_alone
 /// parts.
 #[test]
 fn record_envoy_escalated_files_the_original_for_the_owner_and_nothing_for_the_model() {
+    use crate::config::mesh_envoy::EscalatedTo;
     use crate::mesh::MeshSlot;
 
     let slot = MeshSlot::default();
@@ -1810,7 +1811,7 @@ fn record_envoy_escalated_files_the_original_for_the_owner_and_nothing_for_the_m
         text: "aside".into(),
     }];
 
-    slot.record_envoy_escalated(original.clone());
+    slot.record_envoy_escalated(original.clone(), EscalatedTo::Human);
 
     let (human, _) = slot.peer_inbox().read_for_human();
     assert_eq!(entry_ids(&human), [("m4".to_string(), true)]);

@@ -6,6 +6,7 @@ use crate::config::CommandPrefix;
 use crate::config::mesh_config::{
     EnvoyMemoryConfig, MAX_TIMEOUT_SECS, MeshBrief, MeshRnsd, WorkerConfig,
 };
+use crate::config::mesh_envoy::EscalatedTo;
 use crate::hooks::HookEvent;
 use crate::mesh::access::{AccessOptions, access_message, validate_access};
 #[cfg(unix)]
@@ -3781,7 +3782,7 @@ fn record_envoy_escalated_files_the_original_for_the_human_alone_with_no_model_n
     let idle = RecordingIdleSink::new(true);
     slot.set_idle(Arc::clone(&idle) as Arc<dyn IdleSink>);
 
-    slot.record_envoy_escalated(peer_message(PeerKind::Ask, "a-1", None));
+    slot.record_envoy_escalated(peer_message(PeerKind::Ask, "a-1", None), EscalatedTo::Human);
 
     let (model_reads, model_dropped) = slot.peer_inbox().read_for_model();
     assert!(model_reads.is_empty(), "{model_reads:?}");
@@ -3805,6 +3806,39 @@ fn record_envoy_escalated_files_the_original_for_the_human_alone_with_no_model_n
 }
 
 #[test]
+fn record_envoy_escalated_frames_the_log_line_by_who_the_question_waits_on() {
+    let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
+    for (to, frame) in [
+        (EscalatedTo::Human, "envoy escalated to the human; "),
+        (
+            EscalatedTo::SessionModel,
+            "envoy filed it for this session's model as a steer; ",
+        ),
+        (
+            EscalatedTo::AbsentOwner,
+            "envoy filed it for this session; ",
+        ),
+    ] {
+        let slot = MeshSlot::default();
+        let idle = RecordingIdleSink::new(true);
+        slot.set_idle(Arc::clone(&idle) as Arc<dyn IdleSink>);
+
+        slot.record_envoy_escalated(peer_message(PeerKind::Ask, "a-1", None), to);
+
+        let pushed = idle.notes();
+        assert_eq!(pushed.len(), 1, "{to:?}");
+        assert_eq!(
+            pushed[0].text.plain(),
+            format!("{frame}cdcdcdcd / {dest8} asks: words of a-1"),
+            "{to:?}"
+        );
+        let (human_reads, _) = slot.peer_inbox().read_for_human();
+        assert_eq!(human_reads.len(), 1, "{to:?}");
+        assert!(slot.take_model_notes().is_empty(), "{to:?}");
+    }
+}
+
+#[test]
 fn record_envoy_escalated_names_the_inbox_once_when_the_words_were_cut() {
     let slot = MeshSlot::default();
     let idle = RecordingIdleSink::new(true);
@@ -3812,7 +3846,7 @@ fn record_envoy_escalated_names_the_inbox_once_when_the_words_were_cut() {
     let mut original = peer_message(PeerKind::Ask, "a-1", None);
     original.content = "q".repeat(300);
 
-    slot.record_envoy_escalated(original);
+    slot.record_envoy_escalated(original, EscalatedTo::Human);
 
     let pushed = idle.notes();
     let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
@@ -3858,7 +3892,7 @@ fn only_the_escalation_line_reaches_a_driverless_sink_marked() {
                 .frame(" \"\""),
         ),
     );
-    slot.record_envoy_escalated(peer_message(PeerKind::Ask, "a-1", None));
+    slot.record_envoy_escalated(peer_message(PeerKind::Ask, "a-1", None), EscalatedTo::Human);
     slot.push_idle(IdleNotify {
         source: Source::Message,
         origin: NoticeOrigin::Peer("cdcdcdcd".to_string()),

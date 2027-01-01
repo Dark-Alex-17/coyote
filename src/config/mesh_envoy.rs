@@ -463,7 +463,7 @@ impl EnvoyOutcome {
         }
         match self {
             Self::Answered(text) | Self::Declined(text) => OwnerRecord::Exchange(text),
-            Self::Escalated { .. } => OwnerRecord::Escalated,
+            Self::Escalated { to, .. } => OwnerRecord::Escalated(*to),
             Self::TimedOut => OwnerRecord::Fallback("envoy timed out".to_string()),
             Self::Interrupted => OwnerRecord::Fallback("envoy interrupted".to_string()),
             Self::Unavailable(reason) => {
@@ -494,7 +494,7 @@ enum ReplyForm<'a> {
 enum OwnerRecord<'a> {
     /// The words the node said to the peer, filed as the exchange.
     Exchange(&'a str),
-    Escalated,
+    Escalated(EscalatedTo),
     /// The original goes to the inbox with this reason.
     Fallback(String),
     /// A fallback whose next step is switching the envoy's model.
@@ -696,9 +696,10 @@ impl SteerFiling {
     }
 }
 
-/// Who an escalated question now waits on, which is what the peer is told. With no
-/// human at the session, a steer is taken up by the session's model at its next
-/// request, and a question filed plain waits for the session's user to come back.
+/// Who an escalated question now waits on, which is what the peer is told. A steer is
+/// taken up by the session's model at its next request when one can answer it now or
+/// no human is at the session; otherwise the human is asked. A question filed plain
+/// goes to the human, or waits for the session's user to come back when none is there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EscalatedTo {
     Human,
@@ -707,13 +708,12 @@ pub(crate) enum EscalatedTo {
 }
 
 impl EscalatedTo {
-    fn of(filing: SteerFiling) -> Self {
-        if human_present() {
-            Self::Human
-        } else if filing.is_steer() {
-            Self::SessionModel
-        } else {
-            Self::AbsentOwner
+    fn of(filing: SteerFiling, human: bool, answerable: bool) -> Self {
+        match (filing.is_steer(), human) {
+            (true, false) => Self::SessionModel,
+            (true, true) if answerable => Self::SessionModel,
+            (_, true) => Self::Human,
+            (false, false) => Self::AbsentOwner,
         }
     }
 
@@ -1446,8 +1446,9 @@ impl EnvoyRunner {
             }
             Escalation::Unclassified => SteerFiling::Plain,
         };
-        let to = EscalatedTo::of(filing);
-        let hold = hold.filter(|_| !filing.is_steer() || steer_may_be_answered(&app.mesh));
+        let answerable = steer_may_be_answered(&app.mesh);
+        let to = EscalatedTo::of(filing, human_present(), answerable);
+        let hold = hold.filter(|_| !filing.is_steer() || answerable);
         let _announcing =
             (filing == SteerFiling::New).then(|| app.mesh.steer_announcing(&message.message_id));
         let (wait, displaced) = {
@@ -1769,7 +1770,7 @@ impl EnvoyRunner {
         };
         match note {
             OwnerRecord::Exchange(text) => app.mesh.record_envoy_exchange(&message, text, filing),
-            OwnerRecord::Escalated => app.mesh.record_envoy_escalated(message),
+            OwnerRecord::Escalated(to) => app.mesh.record_envoy_escalated(message, to),
             OwnerRecord::Fallback(reason) => {
                 app.mesh.record_envoy_fallback(message, &reason, filing)
             }
@@ -6173,6 +6174,80 @@ mod tests {
         let _headless = AtomicFlagGuard::set(&crate::utils::HEADLESS, true);
         let _acp = AtomicFlagGuard::set(&crate::utils::ACP_SERVER, false);
         assert_a_granted_sender_s_run_files_a_steer("headless").await;
+    }
+
+    /// With a human present, a granted sender's run files a steer under the published
+    /// `state`, and checks who the peer and the owner's log say it waits on.
+    #[cfg(unix)]
+    async fn assert_a_steer_with_a_human_present_waits_on(
+        label: &str,
+        state: TurnState,
+        to: EscalatedTo,
+        interim: &str,
+        frame: &str,
+    ) {
+        let _headless = AtomicFlagGuard::set(&crate::utils::HEADLESS, false);
+        let _acp = AtomicFlagGuard::set(&crate::utils::ACP_SERVER, false);
+        let id = format!("{label}-present");
+        let _cfg = TestConfigDirGuard::new(&format!("mesh-envoy-{id}"));
+        let (source, _source) = stub_envoy_source();
+        let app = test_app();
+        let link = steering_link(&format!("envoy-{id}"), &app, None).await;
+        publish_steering(&app, state, false);
+        let idle = RecordingIdleSink::attach(&app);
+        let store = app.mesh.inbound_store().expect("install opens the store");
+        let seen = Arc::new(Mutex::new(RunSeen::default()));
+        let runner = EnvoyRunner::start_with(
+            Arc::clone(&app),
+            asking_drive(&seen, "May I tidy the module?"),
+        );
+        runner.attach();
+        app.mesh.deliver_peer(link.ask(&id, "tidy the module"));
+        wait_until("the peer to hear the escalation message", || {
+            link.heard_for(&id).len() >= 2
+        })
+        .await;
+        runner.stop().await;
+
+        let heard = link.heard_for(&id);
+        assert_escalated_notice(&heard[0], &id, to);
+        assert_eq!(heard[1].content, format!("{interim} (ref {id})"));
+        assert!(idle.has(frame), "{:?}", idle.texts());
+        let record = store.get(&id).unwrap().expect("the proposal is filed");
+        assert!(record.steer.is_some(), "the proposal is filed as a steer");
+
+        link.close(&app).await;
+        source.remove_dir();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn with_a_human_present_a_steer_the_working_session_can_answer_is_filed_for_its_model() {
+        assert_a_steer_with_a_human_present_waits_on(
+            "working",
+            TurnState::Working {
+                since: SystemTime::now(),
+            },
+            EscalatedTo::SessionModel,
+            "filed as a steer for this session's model; no answer yet",
+            "envoy filed it for this session's model as a steer; ",
+        )
+        .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn with_a_human_present_a_steer_the_idle_session_cannot_answer_now_asks_the_human() {
+        assert_a_steer_with_a_human_present_waits_on(
+            "idle",
+            TurnState::idle_now(),
+            EscalatedTo::Human,
+            "escalated to the human; no answer yet",
+            "envoy escalated to the human; ",
+        )
+        .await;
     }
 
     #[cfg(unix)]
@@ -11138,6 +11213,31 @@ mod tests {
         for (to, notice, interim) in cases {
             assert_eq!(to.notice("q-1"), notice, "{to:?}");
             assert_eq!(to.interim("q-1"), interim, "{to:?}");
+        }
+    }
+
+    #[test]
+    fn a_steer_waits_on_the_human_only_when_one_is_present_and_it_cannot_be_answered_now() {
+        let steers = [SteerFiling::Kept, SteerFiling::New];
+        let plains = [SteerFiling::Plain, SteerFiling::OverBound { max: 3 }];
+        let cases = [
+            (steers, true, true, EscalatedTo::SessionModel),
+            (steers, true, false, EscalatedTo::Human),
+            (steers, false, true, EscalatedTo::SessionModel),
+            (steers, false, false, EscalatedTo::SessionModel),
+            (plains, true, true, EscalatedTo::Human),
+            (plains, true, false, EscalatedTo::Human),
+            (plains, false, true, EscalatedTo::AbsentOwner),
+            (plains, false, false, EscalatedTo::AbsentOwner),
+        ];
+        for (filings, human, answerable, expected) in cases {
+            for filing in filings {
+                assert_eq!(
+                    EscalatedTo::of(filing, human, answerable),
+                    expected,
+                    "{filing:?} human={human} answerable={answerable}"
+                );
+            }
         }
     }
 

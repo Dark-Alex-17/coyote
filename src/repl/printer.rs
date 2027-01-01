@@ -847,6 +847,7 @@ mod tests {
     /// within the budget and whose tail (the inbox pointer) sits whole after them.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_cut_peer_ask_reaches_the_editor_painted_with_its_tail_whole() {
+        use crate::config::mesh_envoy::EscalatedTo;
         use crate::config::{AppState, RequestContext, WorkingMode};
         use crate::mesh::message::{PeerKind, PeerMessage};
         use crate::repl::idle::IdleDriver;
@@ -878,7 +879,8 @@ mod tests {
             .with_content(words)
             .with_message_id("a-1")
             .with_kind(PeerKind::Ask);
-        app.mesh.record_envoy_escalated(original);
+        app.mesh
+            .record_envoy_escalated(original, EscalatedTo::Human);
 
         let deadline = Instant::now() + Duration::from_secs(5);
         let payload = loop {
@@ -931,6 +933,7 @@ mod tests {
     /// with the whitespace taken out.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_cut_peer_ask_reaches_the_editor_plain_when_colour_is_off() {
+        use crate::config::mesh_envoy::EscalatedTo;
         use crate::config::{AppState, RequestContext, WorkingMode};
         use crate::mesh::message::{PeerKind, PeerMessage};
         use crate::repl::idle::IdleDriver;
@@ -952,7 +955,8 @@ mod tests {
             .with_content("q".repeat(300))
             .with_message_id("a-2")
             .with_kind(PeerKind::Ask);
-        app.mesh.record_envoy_escalated(original);
+        app.mesh
+            .record_envoy_escalated(original, EscalatedTo::Human);
 
         let deadline = Instant::now() + Duration::from_secs(5);
         let payload = loop {
