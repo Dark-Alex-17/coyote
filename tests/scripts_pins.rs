@@ -17,6 +17,7 @@
 //! stub tools on PATH in place of vhs and rnsd and a fake REPL in place of
 //! Coyote.
 
+use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
@@ -543,6 +544,26 @@ fn the_bash_script_restarts_a_changed_service_itself() {
     );
 
     let linux = body("service_linux");
+    for (name, service, definition) in [
+        (
+            "service_linux",
+            linux,
+            "write_if_changed \"$SYSTEMD_UNIT\" \"$unit\"",
+        ),
+        (
+            "service_darwin",
+            darwin,
+            "write_if_changed \"$LAUNCHD_PLIST\" \"$plist\"",
+        ),
+    ] {
+        let guard = service
+            .find("if write_if_changed \"$GUARD_FILE\" \"$guard\"; then\n    changed=1\n")
+            .unwrap_or_else(|| panic!("{name} writes the guard and counts it as a change"));
+        assert!(
+            service.find(definition).is_some_and(|at| guard < at),
+            "{name} must write the guard before the service definition, so the restart that follows loads it"
+        );
+    }
     let bare_restart = "systemctl --user restart \"$SERVICE_NAME\"";
     let restart = linux
         .find(bare_restart)
@@ -571,7 +592,9 @@ fn the_bash_script_restarts_a_changed_service_itself() {
         "service_linux must not run the restart bare: under set -e a failure would exit with systemctl's status and no remedy"
     );
     assert!(
-        linux.contains("log \"Restarting $SERVICE_NAME so the new unit takes effect...\"")
+        linux.contains("log \"Restarting $SERVICE_NAME so $reason...\"")
+            && linux.contains("reason=\"the new unit takes effect\"")
+            && linux.contains("reason=\"the new $GUARD_FILE takes effect\"")
             && linux.contains(
                 "log \"Would run: systemctl --user daemon-reload && systemctl --user restart $SERVICE_NAME\""
             ),
@@ -604,6 +627,17 @@ fn relay_scripts_target_the_config_dir_rnsd_reads_and_compare_the_version() {
     assert!(
         plist.contains("<string>--config</string>"),
         "the launchd ProgramArguments must pass --config"
+    );
+    assert!(
+        unit.contains("Environment=PYTHONUNBUFFERED=1\nEnvironment=\"PYTHONPATH=$GUARD_DIR\"\n"),
+        "the systemd unit must put the guard dir on rnsd's PYTHONPATH, or rnsd runs without the socket guard"
+    );
+    assert!(
+        plist.contains("guard=\"$(xml_escape \"$GUARD_DIR\")\"")
+            && plist.contains(
+                "<string>1</string>\n    <key>PYTHONPATH</key>\n    <string>$guard</string>\n  </dict>"
+            ),
+        "the launchd EnvironmentVariables must put the XML-escaped guard dir on rnsd's PYTHONPATH"
     );
     let action = ps1
         .split("function Get-TaskActionArgument {")
@@ -1205,6 +1239,70 @@ fn relay_scripts_set_unbuffered_service_environment_and_ready_timeout() {
     assert!(
         ps1.contains("$ReadyTimeoutSeconds = if ($env:COYOTE_MESH_READY_TIMEOUT) { [int]$env:COYOTE_MESH_READY_TIMEOUT } else { 30 }"),
         "mesh-relay.ps1 must wait 30 s for the listener (the documented exit 3 contract), with the override reserved for the test harness"
+    );
+}
+
+const RNSD_GUARD_HEADER: &str = "# generated from scripts/rnsd-guard/sitecustomize.py; edit that file, then UPDATE_GOLDENS=1 cargo test --test scripts_pins";
+
+/// Holds the block between the line holding `open_marker` and the next line equal to
+/// `close_line` in `script` to `header`, a newline, then `canonical`. With
+/// `UPDATE_GOLDENS` set it rewrites the block in place instead.
+fn sync_embedded_block(
+    script: &Path,
+    open_marker: &str,
+    close_line: &str,
+    header: &str,
+    canonical: &str,
+) {
+    let name = script.file_name().unwrap().to_string_lossy();
+    let text = read(script);
+    let opener = text
+        .find(open_marker)
+        .unwrap_or_else(|| panic!("{name} has no {open_marker:?}"));
+    let body_start = opener
+        + text[opener..]
+            .find('\n')
+            .unwrap_or_else(|| panic!("{name} ends on the {open_marker:?} line"))
+        + 1;
+    let close = format!("\n{close_line}\n");
+    let body_end = body_start
+        + text[body_start - 1..]
+            .find(&close)
+            .unwrap_or_else(|| panic!("{name} never closes {open_marker:?} with {close_line:?}"));
+    let expected = format!("{header}\n{canonical}");
+    if env::var_os("UPDATE_GOLDENS").is_none() {
+        assert_eq!(
+            &text[body_start..body_end],
+            expected,
+            "{name}'s embedded block differs from the canonical file; run UPDATE_GOLDENS=1 cargo test --test scripts_pins"
+        );
+        return;
+    }
+    let updated = format!("{}{expected}{}", &text[..body_start], &text[body_end..]);
+    fs::write(script, updated).unwrap_or_else(|e| panic!("write {}: {e}", script.display()));
+}
+
+/// mesh-relay.sh carries the rnsd guard itself, since it runs piped from curl without
+/// the rest of the tree; the copy is generated from the one canonical file.
+#[test]
+fn the_embedded_rnsd_guard_is_the_canonical_file() {
+    let canonical = read(scripts_dir().join("rnsd-guard").join("sitecustomize.py"));
+    assert!(
+        canonical.ends_with('\n') && !canonical.ends_with("\n\n"),
+        "the guard must end in exactly one newline: $(rnsd_guard_text) strips trailing newlines and write_if_changed adds one back"
+    );
+    for line in canonical.lines() {
+        assert!(
+            line != "COYOTE_RNSD_GUARD" && !line.starts_with("'@") && line != "}",
+            "the guard line {line:?} would end the embedded block early, or the function bodies the pins slice on a `}}` line"
+        );
+    }
+    sync_embedded_block(
+        &scripts_dir().join("mesh-relay.sh"),
+        "cat <<'COYOTE_RNSD_GUARD'",
+        "COYOTE_RNSD_GUARD",
+        RNSD_GUARD_HEADER,
+        &canonical,
     );
 }
 
