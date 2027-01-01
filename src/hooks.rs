@@ -156,6 +156,12 @@ pub enum HookEvent {
     MeshFetchServed,
     MeshAccessRequested,
     MeshAccessDecided,
+    MeshTaskReceived,
+    MeshTaskAccepted,
+    MeshTaskRefused,
+    MeshTaskStarted,
+    MeshTaskFinished,
+    MeshTaskCancelled,
     MeshSteerHanded,
     MeshSteerAnswered,
     MeshSteerOverBound,
@@ -220,6 +226,12 @@ impl HookEvent {
             HookEvent::MeshFetchServed => "mesh.fetch.served",
             HookEvent::MeshAccessRequested => "mesh.access.requested",
             HookEvent::MeshAccessDecided => "mesh.access.decided",
+            HookEvent::MeshTaskReceived => "mesh.task.received",
+            HookEvent::MeshTaskAccepted => "mesh.task.accepted",
+            HookEvent::MeshTaskRefused => "mesh.task.refused",
+            HookEvent::MeshTaskStarted => "mesh.task.started",
+            HookEvent::MeshTaskFinished => "mesh.task.finished",
+            HookEvent::MeshTaskCancelled => "mesh.task.cancelled",
             HookEvent::MeshSteerHanded => "mesh.steer.handed",
             HookEvent::MeshSteerAnswered => "mesh.steer.answered",
             HookEvent::MeshSteerOverBound => "mesh.steer.over_bound",
@@ -235,7 +247,7 @@ impl HookEvent {
         }
     }
 
-    pub(crate) const ALL: [HookEvent; 59] = [
+    pub(crate) const ALL: [HookEvent; 65] = [
         HookEvent::TurnStarted,
         HookEvent::TurnCompleted,
         HookEvent::TurnInterrupted,
@@ -283,6 +295,12 @@ impl HookEvent {
         HookEvent::MeshFetchServed,
         HookEvent::MeshAccessRequested,
         HookEvent::MeshAccessDecided,
+        HookEvent::MeshTaskReceived,
+        HookEvent::MeshTaskAccepted,
+        HookEvent::MeshTaskRefused,
+        HookEvent::MeshTaskStarted,
+        HookEvent::MeshTaskFinished,
+        HookEvent::MeshTaskCancelled,
         HookEvent::MeshSteerHanded,
         HookEvent::MeshSteerAnswered,
         HookEvent::MeshSteerOverBound,
@@ -879,7 +897,7 @@ fn tool_extras(name: &str, call_id: &str, origin: &Origin) -> Vec<(&'static str,
     if name.starts_with(USER_FUNCTION_PREFIX) {
         extras.push((
             UserInteractionRoute::ENV,
-            UserInteractionRoute::at_depth(origin.depth)
+            UserInteractionRoute::for_run(origin.depth, origin.agent_id.as_deref())
                 .as_str()
                 .to_string(),
         ));
@@ -2200,6 +2218,12 @@ mod tests {
             (HookEvent::MeshFetchServed, "mesh.fetch.served"),
             (HookEvent::MeshAccessRequested, "mesh.access.requested"),
             (HookEvent::MeshAccessDecided, "mesh.access.decided"),
+            (HookEvent::MeshTaskReceived, "mesh.task.received"),
+            (HookEvent::MeshTaskAccepted, "mesh.task.accepted"),
+            (HookEvent::MeshTaskRefused, "mesh.task.refused"),
+            (HookEvent::MeshTaskStarted, "mesh.task.started"),
+            (HookEvent::MeshTaskFinished, "mesh.task.finished"),
+            (HookEvent::MeshTaskCancelled, "mesh.task.cancelled"),
             (HookEvent::MeshSteerHanded, "mesh.steer.handed"),
             (HookEvent::MeshSteerAnswered, "mesh.steer.answered"),
             (HookEvent::MeshSteerOverBound, "mesh.steer.over_bound"),
@@ -2289,7 +2313,7 @@ mod tests {
             .map(|event| event.as_str())
             .filter(|name| name.starts_with("mesh."))
             .collect();
-        assert_eq!(mesh_events.len(), 18);
+        assert_eq!(mesh_events.len(), 24);
         for event in mesh_events {
             assert!(
                 entry_is_valid_wildcard(&format!("{event}.*")),
@@ -2319,7 +2343,7 @@ mod tests {
             .copied()
             .filter(|event| event.as_str().starts_with("mesh."))
             .collect();
-        assert_eq!(mesh_events.len(), 18);
+        assert_eq!(mesh_events.len(), 24);
         let mut global = HooksMap::default();
         for event in &mesh_events {
             global.extend(hooks_map(event.as_str(), &[("watch", "cmd-mesh")]));
@@ -3734,6 +3758,80 @@ mod tests {
         assert_eq!(routes(&ctx, "user__select"), every("acp"));
         drop(headless_on);
         assert_eq!(routes(&ctx, "user__select"), every("acp"));
+    }
+
+    /// A registered envoy run's hooks name the parent route with no human present,
+    /// as its dispatch does, while another subagent's hooks keep the headless or ACP one.
+    #[test]
+    #[serial]
+    fn user_tool_hooks_name_the_parent_route_for_a_registered_envoy_run() {
+        let _sink = test_sink::install();
+        let mut ctx =
+            ctx_with_global_hooks(hooks_map("tool.started", &[("envoy-route-q3j", "true")]));
+        ctx.current_depth = 1;
+        let route = |ctx: &RequestContext| -> Option<String> {
+            test_sink::drain();
+            emit(
+                ctx,
+                Event::ToolStarted {
+                    origin: Origin::from(ctx),
+                    name: "user__select".to_string(),
+                    call_id: "envoy-route-call-q3j".to_string(),
+                    args: "{}".to_string(),
+                },
+            );
+            let [capture] = test_sink::drain()
+                .into_iter()
+                .filter(|capture| capture.hook_name == "envoy-route-q3j")
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
+            capture.envs.get(UserInteractionRoute::ENV).cloned()
+        };
+        let _headless = testing::AtomicFlagGuard::set(&utils::HEADLESS, true);
+        for (acp, fallback) in [(false, "headless"), (true, "acp")] {
+            let _acp = testing::AtomicFlagGuard::set(&utils::ACP_SERVER, acp);
+            ctx.self_agent_id = Some("subagent-q3j".to_string());
+            assert_eq!(route(&ctx).as_deref(), Some(fallback));
+            ctx.self_agent_id = Some("envoy-q3j".to_string());
+            assert_eq!(route(&ctx).as_deref(), Some(fallback));
+            let _envoy = crate::function::user_interaction::EnvoyRunRoute::register("envoy-q3j");
+            assert_eq!(route(&ctx).as_deref(), Some("parent"));
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn user_tool_hooks_in_a_worker_run_carry_the_worker_deny_route() {
+        let _sink = test_sink::install();
+        let mut ctx = ctx_with_global_hooks(hooks_map("tool.started", &[("route-w2d", "true")]));
+        let _worker = crate::function::user_interaction::WorkerRunGuard::set(true);
+        let _acp_on = testing::AtomicFlagGuard::set(&utils::ACP_SERVER, true);
+        let _headless_on = testing::AtomicFlagGuard::set(&utils::HEADLESS, true);
+
+        for depth in [0, 1] {
+            ctx.current_depth = depth;
+            test_sink::drain();
+            emit(
+                &ctx,
+                Event::ToolStarted {
+                    origin: Origin::from(&ctx),
+                    name: "user__input".to_string(),
+                    call_id: "route-call-w2d".to_string(),
+                    args: "{}".to_string(),
+                },
+            );
+            let routes: Vec<_> = test_sink::drain()
+                .into_iter()
+                .filter(|capture| capture.hook_name == "route-w2d")
+                .map(|capture| capture.envs.get(UserInteractionRoute::ENV).cloned())
+                .collect();
+            assert_eq!(
+                routes,
+                vec![Some("worker-deny".to_string())],
+                "depth {depth}"
+            );
+        }
     }
 
     #[test]

@@ -133,6 +133,66 @@ both. Compare the two, and when the change is intended re-run that test with `IN
 reviewer once with `cargo install cargo-insta` and use `cargo insta review`) and commit the updated `.snap`. Never
 commit a `.snap.new` or a `.pending-snap`.
 
+### Sandbox dev kit for worker runs
+A sandboxed run (`coyote --sandbox`, and the worker's sandboxed profiles) does not use the host binary. The box runs
+the released image named on the `FROM darkalex17/coyote:v<version>` line of `assets/sbx-kit/coyote/coyote.dockerfile`,
+whose tag follows the crate version in `Cargo.toml`. The release workflow (`.github/workflows/release.yaml`) rewrites
+that tag and the `version` in `assets/sbx-kit/coyote/coyote.yaml` to the new version, and the release CI publishes the
+image. In-box behaviour that is not released yet, such as the hidden `--worker-run` run protocol, is missing from the
+box until a release image carries it.
+
+To run your own build in the box, build a dev kit and point `COYOTE_SANDBOX_KIT` at it. From the repo root, with Docker
+running (use `--platform linux/amd64` on an x86_64 host):
+
+```shell
+mkdir -p target/sbx-dev-kit/kit/coyote
+docker run --rm --platform linux/arm64 -v "$PWD":/src -w /src -e CARGO_TARGET_DIR=/src/target/sbx-dev-kit \
+  rust:1-trixie sh -c 'apt-get update && apt-get install -y cmake clang libclang-dev pkg-config libssl-dev \
+  && cargo build --locked --bin coyote --features rust-embed/debug-embed \
+  && objcopy --strip-debug target/sbx-dev-kit/debug/coyote target/sbx-dev-kit/kit/coyote/coyote'
+cp assets/sbx-kit/coyote/coyote.yaml assets/sbx-kit/coyote/coyote.dockerfile target/sbx-dev-kit/kit/coyote/
+echo 'COPY --chmod=0755 coyote /home/agent/.cargo/bin/coyote' >> target/sbx-dev-kit/kit/coyote/coyote.dockerfile
+export COYOTE_SANDBOX_KIT="$PWD/target/sbx-dev-kit/kit/coyote"
+cargo run -- --sandbox --sandbox-name coyote-dev --info </dev/null
+```
+
+The Linux build takes about ten minutes, and its own `CARGO_TARGET_DIR` keeps it from invalidating the host build.
+A debug build without `--features rust-embed/debug-embed` reads its assets from the build host's source path, which
+does not exist in the box.
+Stripping the debug info takes the binary from well over a gigabyte to a few hundred megabytes. The kit dir must be
+named `coyote`, because the loader expects exactly one `<dirname>.yaml` beside a `<dirname>.dockerfile`. The dev
+dockerfile is the shipped one plus a `COPY` of your binary over the released one, so it cannot drift from the shipped
+kit. Give `COYOTE_SANDBOX_KIT` an absolute path; Coyote refuses one that does not exist or is not a valid workload
+kit. The first `--sandbox` run builds the box from the kit, which takes a couple of minutes, without a prompt. Run the
+host side from the same checkout (`cargo run --`, as above) so both ends speak the same protocol.
+
+`coyote --version` cannot tell a dev build from a release: both print the crate version. To check which build the
+box runs, compare the binary hashes; the two must match:
+
+```shell
+shasum -a 256 target/sbx-dev-kit/kit/coyote/coyote
+sbx exec coyote-dev sha256sum /home/agent/.cargo/bin/coyote
+```
+
+To check that the box speaks the host's run protocol, ask its coyote for the protocol version. A build that has the
+`--worker-run` entry point prints its run protocol version, which must equal the host's; a build that predates it
+does not answer the probe, which means the box lacks the run protocol:
+
+```shell
+sbx exec coyote-dev coyote --worker-run=probe
+```
+
+The tests that start a worker run its profiles in real boxes, and the worker-run launch tests run in boxes they create,
+so they need `sbx` signed in and a dev kit. With both in place, run them like this:
+
+```shell
+COYOTE_SANDBOX_KIT="$PWD/target/sbx-dev-kit/kit/coyote" COYOTE_TEST_REQUIRE_SBX=1 cargo test --test worker_task_e2e --test worker_binary --test worker_run_binary
+```
+
+Without `sbx`, a signed-in daemon or `COYOTE_SANDBOX_KIT`, those tests print why and skip; `COYOTE_TEST_REQUIRE_SBX`
+turns the skip into a failure. The first boxed test builds the box image from the kit, which takes a few minutes, and
+each test removes the boxes it created when it ends.
+
 ### Recording the docs media
 The TUI and REPL screenshots and gifs in the wiki and the README hero image are recorded by one script:
 
@@ -193,6 +253,15 @@ filmed session to see the peer, the peer's steps wait until `.mesh people list` 
 mesh tape, on free loopback ports and with no interfaces, so nothing from the real mesh or your network can show. Use
 demo names only, such as `ada`, `ben` or `chloe`. The tape fails if the peer did not finish its steps, and the peer's
 log is leak-scanned like the log of the filmed session.
+
+A tape whose scenario's `peer` object has `"mode": "worker"`, such as `mesh--work-task`, starts a hidden
+`coyote --worker` instead, and that worker runs each task in an sbx box. It needs `sbx` on your `PATH` and signed in
+(`sbx ls` must work), and `COYOTE_SANDBOX_KIT` set to the absolute path of a dev kit built from your tree, as described
+above, so the box runs the same code as the release binary. The worker reaches sbx through a wrapper in
+`/tmp/demo/bin` that puts back your `HOME` and `TMPDIR`. The demo model listens on `0.0.0.0` for such a tape, because a
+box reaches the host only as `host.docker.internal`; the worker gets its own copy of the config that names the model
+there, while the filmed session still uses `127.0.0.1`. Afterwards the script removes the `coyote-work-*` boxes the tape
+created and leaves every other box alone; the tape fails if `sbx ls` still lists one of them.
 
 A tape's name picks where its images go. A tape named `<area>--<name>`, such as `agents--sql`, shows a feature of another
 wiki page, so its files land next to that page's REPL images as `images/<area>/tui-<file>`. `<area>` is the image

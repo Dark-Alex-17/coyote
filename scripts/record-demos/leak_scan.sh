@@ -1,11 +1,14 @@
 # shellcheck shell=bash
 # Leak checks for the text a recording leaves behind. record.sh sources this
-# file and calls dump_leaks on each text dump before anything reaches the wiki;
-# tests/tui_docs_media.rs sources it to feed the checks planted dumps.
+# file and calls dump_leaks on each text dump, after demo_names_dropped,
+# before anything reaches the wiki; tests/tui_docs_media.rs sources it to
+# feed the checks planted dumps.
 #
 # The caller sets $here (scripts/record-demos, for the tape names), $demo (the
 # demo HOME) and $run (the run dir) before calling dump_leaks, and may pass it
-# a file of allowed ids printed by harvest_ids for the tape's own HOME.
+# a file of allowed ids printed by harvest_ids and demo_box_names for the
+# tape's own HOME. It sets $demo_ids and $demo_real before calling
+# demo_names_dropped.
 
 # The text mock_llm.py answers with when no scripted reply fits.
 fallback_text="mock llm: no reply scripted"
@@ -148,6 +151,15 @@ for token in sorted(found):
 EOF
 }
 
+# Prints the worker box names the sbx wrapper of the tape kept in $1 logged
+# creating, one per line. A box name is a hash of the worker's session, fresh
+# each run.
+demo_box_names() {
+  local log="$1/.demo/boxes"
+  [[ -f "$log" ]] || return 0
+  { LC_ALL=C grep -aE '^coyote-work-[0-9a-f]+$' "$log" || true; } | sort -u
+}
+
 # Prints the key-shaped runs in dump $1 that are not part of a value in the
 # allowed file $2. A digest that wrapped shows as pieces, so a piece passes
 # when it is part of an allowed value; every run here is at least 32 chars,
@@ -268,6 +280,25 @@ steer_handles_dropped() {
   sed -E -e ':a' -e '$!N' -e '$!ba' \
     -e 's/((^|[^A-Za-z0-9_-])steer:[A-Za-z0-9_:-]*) *\n([A-Za-z0-9_:-])/\1\3/g' \
     -e 's/(^|[^A-Za-z0-9_-])steer:[0-9a-f]{32}:[0-9a-f]{32}:[A-Za-z0-9_-]{43}([^A-Za-z0-9_-]|$)/\1steer:\2/g'
+}
+
+# Prints the text in $1 without what the tape's own mesh minted, which names
+# nothing outside the demo: each 32 hex digit id in $demo_ids (whitespace
+# separated) is taken out, and the demo HOME as a resolved path, $demo_real
+# (/private/tmp/demo on macOS, where /tmp is a link), reads as $demo.
+demo_names_dropped() {
+  local id script=()
+  if [[ -n ${demo_real:-} && $demo_real != "${demo:?}" ]]; then
+    script+=(-e "s|${demo_real}/|${demo}/|g")
+  fi
+  for id in ${demo_ids:-}; do
+    [[ $id =~ ^[0-9a-f]{32}$ ]] && script+=(-e "s/$id//g")
+  done
+  if [[ ${#script[@]} -eq 0 ]]; then
+    cat "$1"
+  else
+    sed "${script[@]}" "$1"
+  fi
 }
 
 # True when dump $1 shows $3 as is or squashed dump $2 shows it with all

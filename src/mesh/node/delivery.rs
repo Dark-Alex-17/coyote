@@ -303,7 +303,8 @@ impl OwnEntryMarks {
 }
 
 /// What `MeshSlot::open_correlation` files: the question sent to one peer and when its
-/// reply is due. `question` is the raw text; the opener shortens it for display.
+/// reply is due. `question` and `profile` are raw text; the opener shortens them for
+/// display.
 pub(crate) struct CorrelationOpen<'a> {
     pub kind: CorrelationKind,
     pub sent_by: SentBy,
@@ -314,6 +315,7 @@ pub(crate) struct CorrelationOpen<'a> {
     pub question: &'a str,
     pub now: SystemTime,
     pub timeout: Duration,
+    pub profile: Option<&'a str>,
 }
 
 /// How `MeshSlot::send_tracked` puts a message on the wire; `Error` is what the send
@@ -397,28 +399,39 @@ pub(crate) struct TrackedSend<'a> {
 /// The correlated reply that closes a peer's message `id` with a typed refusal:
 /// `budget_exhausted` whatever the budget, `retry_after` how long to wait, and `fields`
 /// naming the reason and repeating the wait for readers of the old shape. A loop-guard
-/// refusal is built `refused`, since it is never sent. The reply inherits `thread`, or
-/// names the original as its own root.
+/// refusal is built `refused` with its wait, since it is never sent. Profile and parameter
+/// refusals are `refused` with no wait at all, in `retry_after` or in `fields`: waiting
+/// does not change the outcome of the same request. The reply inherits `thread`, or names
+/// the original as its own root.
 pub(crate) fn refusal_reply(
     id: &str,
     thread: Option<&str>,
     refusal: &PeerRefusal,
 ) -> Result<OutboundPeer, SendError> {
-    let disposition = match refusal.reason {
-        RefusalReason::LoopGuard => Disposition::Refused,
-        _ => Disposition::BudgetExhausted,
-    };
     let retry_after = u32::try_from(refusal.retry_after_secs()).unwrap_or(u32::MAX);
-    let text = refusal.reason.peer_text();
-    OutboundPeer::new(
-        PeerKind::Reply,
-        text,
-        None,
-        Some(id),
-        Some(refusal.fields()),
-    )?
-    .with_thread(Some(thread.unwrap_or(id).to_string()))
-    .map(|out| out.with_disposition(disposition, Some(retry_after)))
+    let (disposition, retry_after, fields) = match refusal.reason {
+        RefusalReason::NoProfile | RefusalReason::InvalidParams => (
+            Disposition::Refused,
+            None,
+            serde_json::json!({"refusal": refusal.reason.as_str()}),
+        ),
+        RefusalReason::LoopGuard => (Disposition::Refused, Some(retry_after), refusal.fields()),
+        RefusalReason::RateLimited
+        | RefusalReason::EnvoyBusy
+        | RefusalReason::EnvoyStopping
+        | RefusalReason::PeerConcurrency
+        | RefusalReason::TokenCeiling
+        | RefusalReason::CostCeiling
+        | RefusalReason::WorkQueueFull => (
+            Disposition::BudgetExhausted,
+            Some(retry_after),
+            refusal.fields(),
+        ),
+    };
+    let text = refusal.reason.peer_text(refusal.window);
+    OutboundPeer::new(PeerKind::Reply, text, None, Some(id), Some(fields))?
+        .with_thread(Some(thread.unwrap_or(id).to_string()))
+        .map(|out| out.with_disposition(disposition, retry_after))
 }
 
 /// Takes `record` out of `store` before anything is sent for it, so two processes
@@ -733,16 +746,18 @@ impl ReceivedFacts {
                 via: self.via,
                 presence: None,
             },
-            PeerKind::Message | PeerKind::Ask | PeerKind::Reply => MeshEvent::MessageReceived {
-                kind: self.kind,
-                id: self.id,
-                in_reply_to: self.in_reply_to,
-                identity: self.identity,
-                destination: self.destination,
-                title: self.title,
-                via: self.via,
-                routed,
-            },
+            PeerKind::Message | PeerKind::Ask | PeerKind::Reply | PeerKind::Task => {
+                MeshEvent::MessageReceived {
+                    kind: self.kind,
+                    id: self.id,
+                    in_reply_to: self.in_reply_to,
+                    identity: self.identity,
+                    destination: self.destination,
+                    title: self.title,
+                    via: self.via,
+                    routed,
+                }
+            }
         }
     }
 }
@@ -793,11 +808,13 @@ impl HumanReply {
 }
 
 /// What became of a refused message, for the REPL line: refused on its link before the
-/// acknowledgement with nothing filed, or filed in the inbox after arriving by `via`.
+/// acknowledgement with nothing filed, filed in the inbox after arriving by `via`, or a
+/// task arriving by `via` that the work queue answered with a refusal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RefusalPath {
     Link,
     Filed(PeerVia),
+    Task(PeerVia),
 }
 
 /// The REPL lines for one refusal of `reason` from `who`, as `note_refusal` folds it:
@@ -841,8 +858,43 @@ pub(super) fn fold_report_lines(who: &str, reports: &[(RefusalReason, u32)]) -> 
 }
 
 fn refusal_phrase(reason: RefusalReason, path: RefusalPath) -> &'static str {
-    use RefusalPath::{Filed, Link};
+    use PeerVia::{Direct, StoreAndForward};
+    use RefusalPath::{Filed, Link, Task};
     match (reason, path) {
+        (RefusalReason::WorkQueueFull, Task(StoreAndForward)) => {
+            "a task was refused, the work queue is full; arrived through a mailbox server, the sender is told once per window"
+        }
+        (RefusalReason::WorkQueueFull, Task(Direct)) => {
+            "a task was refused, the work queue is full; the sender is told by reply"
+        }
+        (RefusalReason::NoProfile, Task(StoreAndForward)) => {
+            "a task named a profile it may not use; arrived through a mailbox server, the sender is told once per window"
+        }
+        (RefusalReason::NoProfile, Task(Direct)) => {
+            "a task named a profile it may not use; the sender is told by reply"
+        }
+        (RefusalReason::InvalidParams, Task(StoreAndForward)) => {
+            "a task sent parameters the profile does not accept; arrived through a mailbox server, the sender is told once per window"
+        }
+        (RefusalReason::InvalidParams, Task(Direct)) => {
+            "a task sent parameters the profile does not accept; the sender is told by reply"
+        }
+        (RefusalReason::TokenCeiling, Task(StoreAndForward)) => {
+            "a task was refused, over its daily token ceiling; arrived through a mailbox server, the sender is told once per window"
+        }
+        (RefusalReason::TokenCeiling, Task(Direct)) => {
+            "a task was refused, over its daily token ceiling; the sender is told by reply"
+        }
+        (RefusalReason::CostCeiling, Task(StoreAndForward)) => {
+            "a task was refused, over its daily cost ceiling; arrived through a mailbox server, the sender is told once per window"
+        }
+        (RefusalReason::CostCeiling, Task(Direct)) => {
+            "a task was refused, over its daily cost ceiling; the sender is told by reply"
+        }
+        (_, Task(StoreAndForward)) => {
+            "a task was refused; arrived through a mailbox server, the sender is told once per window"
+        }
+        (_, Task(Direct)) => "a task was refused; the sender is told by reply",
         (RefusalReason::RateLimited, Filed(PeerVia::StoreAndForward)) => {
             "over the hourly message limit; arrived through a mailbox server, the sender is told once an hour"
         }
@@ -879,6 +931,20 @@ fn refusal_phrase(reason: RefusalReason, path: RefusalPath) -> &'static str {
         }
         (RefusalReason::LoopGuard, Filed(_)) => {
             "sent a reply the envoy will not answer, filed in the inbox"
+        }
+        (RefusalReason::WorkQueueFull, Link) => "the work queue is full, refused on its connection",
+        (RefusalReason::WorkQueueFull, Filed(_)) => "the work queue is full, filed in the inbox",
+        (RefusalReason::NoProfile, Link) => {
+            "named a profile it may not use, refused on its connection"
+        }
+        (RefusalReason::NoProfile, Filed(_)) => {
+            "named a profile it may not use, filed in the inbox"
+        }
+        (RefusalReason::InvalidParams, Link) => {
+            "sent parameters the profile does not accept, refused on its connection"
+        }
+        (RefusalReason::InvalidParams, Filed(_)) => {
+            "sent parameters the profile does not accept, filed in the inbox"
         }
     }
 }

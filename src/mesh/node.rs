@@ -332,6 +332,11 @@ pub(crate) struct NodeOptions {
     /// Where the node looks for the local rnsd's config when it reads that rnsd's LAN
     /// host count.
     pub rnsd: RnsdLocator,
+    /// The worker's work root, already made absolute; `None` resolves
+    /// `mesh.worker.work_root` against the cache dir. A worker passes its own because it
+    /// has moved its cwd into that root, where a relative configured path no longer
+    /// resolves to the same place.
+    pub work_root: Option<PathBuf>,
     /// The stamps the node's transport emits and requires. Only tests choose it;
     /// everything else runs `production_stamp_policy`.
     #[cfg(test)]
@@ -346,6 +351,7 @@ impl Default for NodeOptions {
             translate_inbox_dir: Arc::new(paths::translate_sandboxed_home_dir),
             agent: None,
             rnsd: RnsdLocator::default(),
+            work_root: None,
             #[cfg(test)]
             stamp_policy: test_stamp_policy(),
         }

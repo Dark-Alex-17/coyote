@@ -10,7 +10,7 @@ use crate::mesh::inbox::InboxStaging;
 use crate::mesh::knock::{
     KNOCK_TYPE, KnockIntro, KnockSurface, RecordingSurface as KeyChangeSurface, knock_message,
 };
-use crate::mesh::limits::{PeerLimitConfig, PeerLimits, PeerRefusal, RefusalReason};
+use crate::mesh::limits::{PeerLimitConfig, PeerLimits, PeerRefusal, RefusalReason, RefusalWindow};
 #[cfg(unix)]
 use crate::mesh::node::MeshRuntime;
 use crate::mesh::notify::{MESH_EVENTS_DROPPED_EVENT, MESH_NOTIFICATION_QUEUE_CAPACITY};
@@ -684,6 +684,7 @@ fn request_body_round_trips_and_rejects_malformed() {
             in_reply_to: Some("q-1".into()),
             title: Some("Re: question".into()),
             content: "the answer".into(),
+            content_lossy: false,
             fields: message.fields.clone(),
             timestamp: Some(1_700_000_000.5),
             thread: None,
@@ -991,6 +992,7 @@ fn peer_lxmf_round_trips_and_a_knock_is_not_a_peer() {
             in_reply_to: Some("prev".into()),
             title: Some("ping".into()),
             content: "are you there".into(),
+            content_lossy: false,
             fields: Some(serde_json::json!({ "k": ["v"] })),
             thread: None,
             disposition: None,
@@ -1160,6 +1162,7 @@ fn peer_lxmf_round_trips_and_a_knock_is_not_a_peer() {
             in_reply_to: None,
             title: None,
             content: "\u{FFFD}hi".into(),
+            content_lossy: true,
             fields: None,
             thread: None,
             disposition: None,
@@ -1221,6 +1224,7 @@ fn lxmf_peer_gates_run_in_order_and_the_first_repeated_key_wins() {
             in_reply_to: None,
             title: None,
             content: String::new(),
+            content_lossy: false,
             fields: None,
             thread: None,
             disposition: None,
@@ -2126,6 +2130,7 @@ fn send_error_classes_are_stable_snake_case_tokens() {
             "title_too_long",
         ),
         (SendError::InvalidFields("too deep"), "invalid_fields"),
+        (SendError::InvalidWork("x".into()), "invalid_work"),
         (SendError::UnknownThread("t-1".into()), "unknown_thread"),
         (SendError::Refused(RefusalCode::NoAccess), "refused"),
         (
@@ -2453,6 +2458,7 @@ impl PeerSurface for RecordingSurface {
             return Err(PeerRefusal {
                 reason: RefusalReason::RateLimited,
                 retry_after: Duration::from_secs(1),
+                window: RefusalWindow::Hour,
             });
         }
         Ok(())
@@ -3989,6 +3995,783 @@ fn link_request(out: &OutboundPeer, origin: &OriginName) -> AdmittedRequest {
     }
 }
 
+/// A worker's work inbox: records what it is handed and answers `decision`.
+struct RecordingWorkInbox {
+    routed: Mutex<Vec<(PeerMessage, Origin)>>,
+    decision: IntakeDecision,
+}
+
+impl WorkInbox for RecordingWorkInbox {
+    fn route(&self, message: PeerMessage, origin: Origin) -> IntakeDecision {
+        self.routed.lock().push((message, origin));
+        self.decision.clone()
+    }
+
+    fn reply_owed(&self, _task_id: &str, _reply_id: &str) -> bool {
+        true
+    }
+
+    fn reply_settled(&self, _task_id: &str, _reply_id: &str) {}
+}
+
+/// `inner` on a worker: everything but the work inbox and its followups is delegated
+/// to it.
+struct WorkerSurface {
+    inner: RecordingSurface,
+    inbox: Arc<RecordingWorkInbox>,
+    followups: Mutex<Vec<(WorkRequester, Followup)>>,
+}
+
+impl WorkerSurface {
+    fn new(inner: RecordingSurface, decision: IntakeDecision) -> Self {
+        Self {
+            inner,
+            inbox: Arc::new(RecordingWorkInbox {
+                routed: Mutex::new(Vec::new()),
+                decision,
+            }),
+            followups: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn routed(&self) -> Vec<(PeerMessage, Origin)> {
+        self.inbox.routed.lock().clone()
+    }
+
+    fn followups(&self) -> Vec<(WorkRequester, Followup)> {
+        self.followups.lock().clone()
+    }
+}
+
+impl PeerSurface for WorkerSurface {
+    fn admit_peer_message(&self, request: &PeerAdmission) -> Result<(), PeerRefusal> {
+        self.inner.admit_peer_message(request)
+    }
+
+    fn deliver_peer(&self, message: PeerMessage) {
+        self.inner.deliver_peer(message);
+    }
+
+    fn file_peer(&self, message: PeerMessage) {
+        self.inner.file_peer(message);
+    }
+
+    fn note_farewell(&self, farewell: Farewell) {
+        self.inner.note_farewell(farewell);
+    }
+
+    fn local_destination(&self) -> Option<String> {
+        self.inner.local_destination()
+    }
+
+    fn work_inbox(&self) -> Option<Arc<dyn WorkInbox>> {
+        Some(self.inbox.clone())
+    }
+
+    fn send_work_followup(self: Arc<Self>, requester: WorkRequester, followup: Followup) {
+        self.followups.lock().push((requester, followup));
+    }
+}
+
+fn acked() -> IntakeDecision {
+    IntakeDecision::Acked {
+        ack_id: "ack-1".to_string(),
+        followup: None,
+    }
+}
+
+fn reply_followup() -> Followup {
+    Followup {
+        reply: OutboundPeer::new(PeerKind::Reply, "taken on", None, Some("q-1"), None).unwrap(),
+        refusal: None,
+    }
+}
+
+fn acked_with_followup() -> IntakeDecision {
+    IntakeDecision::Acked {
+        ack_id: "ack-1".to_string(),
+        followup: Some(Box::new(reply_followup())),
+    }
+}
+
+fn owed_followup(decision: &IntakeDecision) -> &Followup {
+    match decision {
+        IntakeDecision::Acked {
+            followup: Some(followup),
+            ..
+        } => followup,
+        other => panic!("no followup is owed: {other:?}"),
+    }
+}
+
+fn task_out() -> OutboundPeer {
+    OutboundPeer::new(PeerKind::Task, "build it", None, Some("q-1"), None).unwrap()
+}
+
+fn cancel_out(cancel: serde_json::Value) -> OutboundPeer {
+    OutboundPeer::new(
+        PeerKind::Message,
+        "stop",
+        None,
+        Some("t-1"),
+        Some(serde_json::json!({ "work": { "cancel": cancel } })),
+    )
+    .unwrap()
+}
+
+/// The sender `lxmf_data` stores as: `hash_of("s")` under origin 7.
+fn stored_sender() -> (OriginName, String) {
+    (OriginName([7u8; NAME_HASH_LEN]), hash_of("s"))
+}
+
+/// A trust list that allows the instance `stored_sender` names.
+fn trusting_stored_sender(tag: &str) -> (Arc<TrustStore>, TempDir) {
+    let (origin, identity) = stored_sender();
+    let destination = destination_address(
+        &origin.0,
+        &AddressHash::new_from_hex_string(&identity).unwrap(),
+    )
+    .to_hex_string();
+    TrustList::default()
+        .destination(&destination, &identity)
+        .open(tag)
+}
+
+/// `out` as `stored_sender` would store it on a propagation node.
+fn stored(out: &OutboundPeer) -> InboundMessage {
+    let (origin, identity) = stored_sender();
+    let stored = peer_lxmf_message(out, &origin);
+    inbound(stored.fields, stored.title, Some(stored.content), &identity)
+}
+
+/// `request` with its body's kind replaced by `kind`.
+fn with_kind(mut request: AdmittedRequest, kind: &str) -> AdmittedRequest {
+    let Value::Map(entries) = &mut request.body else {
+        unreachable!()
+    };
+    set_entry(entries, "kind", Value::from(kind));
+    request.body_bytes = pack(&request.body);
+    request
+}
+
+async fn worker_link_reply(decision: IntakeDecision, out: &OutboundPeer) -> Reply {
+    let surface = Arc::new(WorkerSurface::new(RecordingSurface::default(), decision));
+    let handler = PeerMessageHandler::new(Arc::downgrade(&surface) as Weak<dyn PeerSurface>);
+    handler.handle(link_request(out, &stored_sender().0)).await
+}
+
+fn worker_stored_delivery(decision: IntakeDecision, out: &OutboundPeer) -> Delivery {
+    let surface = Arc::new(WorkerSurface::new(RecordingSurface::default(), decision));
+    let (trust, _tmp) = trusting_stored_sender("work-inbox-decision");
+    let inner = CountingSink::default();
+    PeerRouting {
+        trust: &trust,
+        surface: Some(surface as Arc<dyn PeerSurface>),
+        inner: &inner,
+    }
+    .deliver(stored(out))
+}
+
+/// Without a work inbox a `task` is refused exactly as an unknown kind is, on both
+/// routes and before admission: `InvalidData` (0xf4) on a link, dropped as malformed
+/// when fetched, and never counted against the sender.
+#[tokio::test]
+async fn a_task_without_a_work_inbox_is_refused_as_an_unknown_kind_on_both_routes_uncounted() {
+    let surface = Arc::new(RecordingSurface::default());
+    let handler = PeerMessageHandler::new(Arc::downgrade(&surface) as Weak<dyn PeerSurface>);
+    let task = task_out();
+    let origin = stored_sender().0;
+
+    let Reply::Code(task_code) = handler.handle(link_request(&task, &origin)).await else {
+        panic!("a task over a link is not refused");
+    };
+    let Reply::Code(unknown_code) = handler
+        .handle(with_kind(link_request(&task, &origin), "shout"))
+        .await
+    else {
+        panic!("an unknown kind over a link is not refused");
+    };
+    assert_eq!(task_code, RefusalCode::InvalidData);
+    assert_eq!(pack(&task_code.to_wire()), pack(&unknown_code.to_wire()));
+    assert_eq!(pack(&task_code.to_wire()), vec![0xcc, 0xf4]);
+
+    let (trust, _tmp) = trusting_stored_sender("task-without-work-inbox");
+    let inner = CountingSink::default();
+    let routing = PeerRouting {
+        trust: &trust,
+        surface: Some(surface.clone() as Arc<dyn PeerSurface>),
+        inner: &inner,
+    };
+    let stored_task = stored(&task);
+    let stored_unknown = lxmf_data(PeerKind::Message, |data| {
+        set_entry(data, "kind", Value::from("shout"));
+    });
+    assert_eq!(
+        decode_received_peer_lxmf(&stored_task).0,
+        PeerLxmf::Malformed("kind is missing or unknown")
+    );
+    assert_eq!(
+        decode_received_peer_lxmf(&stored_task).0,
+        decode_received_peer_lxmf(&stored_unknown).0
+    );
+    assert_eq!(routing.deliver(stored_task), Delivery::Dropped);
+    assert_eq!(routing.deliver(stored_unknown), Delivery::Dropped);
+
+    assert_eq!(surface.offered(), 0, "never counted");
+    assert!(surface.delivered.lock().is_empty());
+    assert!(surface.filed.lock().is_empty());
+    assert!(inner.messages.lock().is_empty());
+}
+
+/// On a worker a `task` is counted once by admission and handed to the work inbox on
+/// both routes with its `in_reply_to` dropped, never delivered or filed. The link
+/// acknowledges the id the inbox names.
+#[tokio::test]
+async fn a_task_on_a_worker_is_counted_once_and_routed_to_the_work_inbox_on_both_routes() {
+    let surface = Arc::new(WorkerSurface::new(RecordingSurface::default(), acked()));
+    let handler = PeerMessageHandler::new(Arc::downgrade(&surface) as Weak<dyn PeerSurface>);
+    let task = task_out();
+    let before = SystemTime::now();
+
+    match handler
+        .handle(link_request(&task, &stored_sender().0))
+        .await
+    {
+        Reply::Value(value) => assert!(is_received_reply(&value, "ack-1"), "{value}"),
+        Reply::Settled { .. } | Reply::Code(_) | Reply::Silent => panic!("not acknowledged"),
+    }
+    assert_eq!(surface.inner.offered(), 1);
+    let routed = surface.routed();
+    assert_eq!(routed.len(), 1);
+    let (message, origin) = &routed[0];
+    assert_eq!(
+        (
+            message.kind,
+            message.message_id.as_str(),
+            message.in_reply_to.as_deref()
+        ),
+        (PeerKind::Task, task.id.as_str(), None)
+    );
+    assert_eq!(message.via, PeerVia::Direct);
+    assert_eq!(origin.via, PeerVia::Direct);
+    assert!(origin.received_at >= before);
+
+    let (trust, _tmp) = trusting_stored_sender("task-on-worker");
+    let inner = CountingSink::default();
+    let routing = PeerRouting {
+        trust: &trust,
+        surface: Some(surface.clone() as Arc<dyn PeerSurface>),
+        inner: &inner,
+    };
+    assert_eq!(routing.deliver(stored(&task)), Delivery::Delivered);
+    assert_eq!(surface.inner.offered(), 2);
+    let routed = surface.routed();
+    assert_eq!(routed.len(), 2);
+    let (message, origin) = &routed[1];
+    assert_eq!(
+        (
+            message.kind,
+            message.message_id.as_str(),
+            message.in_reply_to.as_deref()
+        ),
+        (PeerKind::Task, task.id.as_str(), None)
+    );
+    assert_eq!(origin.via, PeerVia::StoreAndForward);
+    assert!(origin.received_at >= before);
+
+    assert!(surface.inner.delivered.lock().is_empty());
+    assert!(surface.inner.filed.lock().is_empty());
+}
+
+/// A task from a sender admission refuses never reaches the work inbox: the link
+/// answers `Throttled`, and a fetched one is filed as any refused message is.
+#[tokio::test]
+async fn a_task_admission_refuses_never_reaches_the_work_inbox() {
+    let surface = Arc::new(WorkerSurface::new(RecordingSurface::admitting(0), acked()));
+    let handler = PeerMessageHandler::new(Arc::downgrade(&surface) as Weak<dyn PeerSurface>);
+    let task = task_out();
+
+    assert!(matches!(
+        handler
+            .handle(link_request(&task, &stored_sender().0))
+            .await,
+        Reply::Code(RefusalCode::Throttled)
+    ));
+    let (trust, _tmp) = trusting_stored_sender("task-refused-on-worker");
+    let inner = CountingSink::default();
+    let routing = PeerRouting {
+        trust: &trust,
+        surface: Some(surface.clone() as Arc<dyn PeerSurface>),
+        inner: &inner,
+    };
+    assert_eq!(routing.deliver(stored(&task)), Delivery::Delivered);
+
+    assert_eq!(surface.inner.offered(), 2);
+    assert!(surface.routed().is_empty());
+    assert_eq!(surface.inner.filed.lock().len(), 1);
+    assert!(surface.inner.delivered.lock().is_empty());
+}
+
+/// On a worker the hourly message budget, a real limiter here, is spent by task bodies
+/// and cancel notices alike: once it is, the next task and the next cancel notice are
+/// refused `Throttled` on their link and never reach the work inbox.
+#[tokio::test]
+async fn the_hourly_message_budget_counts_tasks_and_cancel_notices_on_a_worker() {
+    let identity = PrivateIdentity::new_from_rand(OsRng);
+    let identity_hex = identity.address_hash().to_hex_string();
+    let origin = OriginName([6u8; NAME_HASH_LEN]);
+    let destination = destination_address(&origin.0, identity.address_hash());
+    let limits = Arc::new(PeerLimits::new(PeerLimitConfig {
+        messages_per_hour: 2,
+        ..PeerLimitConfig::default()
+    }));
+    let surface = Arc::new(WorkerSurface::new(
+        RecordingSurface::default().with_limits(limits.clone()),
+        acked(),
+    ));
+    let handler = PeerMessageHandler::new(Arc::downgrade(&surface) as Weak<dyn PeerSurface>);
+    let over_link = |out: &OutboundPeer| {
+        let body = to_request_body(out, 1_700_000_000.0);
+        AdmittedRequest {
+            link_id: LinkId::new_from_rand(OsRng),
+            identity: *identity.as_identity(),
+            destination_hash: destination,
+            request_id: RequestId::from([1u8; 16]),
+            path_hash: PathHash::of(MESSAGE_PATH),
+            body_bytes: pack(&body),
+            body,
+        }
+    };
+    let cancel = || cancel_out(serde_json::Value::Bool(true));
+
+    for within in [task_out(), cancel()] {
+        match handler.handle(over_link(&within)).await {
+            Reply::Value(value) => assert!(is_received_reply(&value, "ack-1"), "{value}"),
+            Reply::Settled { .. } | Reply::Code(_) | Reply::Silent => {
+                panic!("{:?} within the budget is not acknowledged", within.kind)
+            }
+        }
+    }
+    for over in [task_out(), cancel()] {
+        assert!(
+            matches!(
+                handler.handle(over_link(&over)).await,
+                Reply::Code(RefusalCode::Throttled)
+            ),
+            "{:?} over the budget is not throttled",
+            over.kind
+        );
+    }
+
+    let routed: Vec<PeerKind> = surface
+        .routed()
+        .iter()
+        .map(|(message, _)| message.kind)
+        .collect();
+    assert_eq!(routed, [PeerKind::Task, PeerKind::Message]);
+    assert_eq!(
+        limits
+            .window_of(&identity_hex, Instant::now())
+            .unwrap()
+            .messages,
+        2
+    );
+}
+
+/// A message answering a task with `fields.work.cancel: true` is a cancel notice: a
+/// worker hands it to the work inbox on both routes. A node without one delivers it as
+/// an ordinary message, and so does a worker when `cancel` is anything but `true`.
+#[tokio::test]
+async fn a_cancel_notice_reaches_the_work_inbox_on_a_worker_and_is_ordinary_elsewhere() {
+    let cancel = cancel_out(serde_json::Value::Bool(true));
+    let origin = stored_sender().0;
+
+    let worker = Arc::new(WorkerSurface::new(RecordingSurface::default(), acked()));
+    let handler = PeerMessageHandler::new(Arc::downgrade(&worker) as Weak<dyn PeerSurface>);
+    match handler.handle(link_request(&cancel, &origin)).await {
+        Reply::Value(value) => assert!(is_received_reply(&value, "ack-1"), "{value}"),
+        Reply::Settled { .. } | Reply::Code(_) | Reply::Silent => panic!("not acknowledged"),
+    }
+    let (trust, _tmp) = trusting_stored_sender("cancel-notice");
+    let inner = CountingSink::default();
+    let routing = PeerRouting {
+        trust: &trust,
+        surface: Some(worker.clone() as Arc<dyn PeerSurface>),
+        inner: &inner,
+    };
+    assert_eq!(routing.deliver(stored(&cancel)), Delivery::Delivered);
+    let routed = worker.routed();
+    assert_eq!(
+        routed
+            .iter()
+            .map(|(message, origin)| (
+                message.kind,
+                message.message_id.as_str(),
+                message.in_reply_to.as_deref(),
+                origin.via
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                PeerKind::Message,
+                cancel.id.as_str(),
+                Some("t-1"),
+                PeerVia::Direct
+            ),
+            (
+                PeerKind::Message,
+                cancel.id.as_str(),
+                Some("t-1"),
+                PeerVia::StoreAndForward
+            ),
+        ]
+    );
+    assert_eq!(worker.inner.offered(), 2);
+    assert!(worker.inner.delivered.lock().is_empty());
+
+    let not_a_cancel = cancel_out(serde_json::Value::from("true"));
+    match handler.handle(link_request(&not_a_cancel, &origin)).await {
+        Reply::Value(value) => assert!(is_received_reply(&value, &not_a_cancel.id), "{value}"),
+        Reply::Settled { .. } | Reply::Code(_) | Reply::Silent => panic!("not acknowledged"),
+    }
+    assert_eq!(worker.routed().len(), 2);
+    assert_eq!(worker.inner.delivered.lock().len(), 1);
+
+    let plain = Arc::new(RecordingSurface::default());
+    let handler = PeerMessageHandler::new(Arc::downgrade(&plain) as Weak<dyn PeerSurface>);
+    match handler.handle(link_request(&cancel, &origin)).await {
+        Reply::Value(value) => assert!(is_received_reply(&value, &cancel.id), "{value}"),
+        Reply::Settled { .. } | Reply::Code(_) | Reply::Silent => panic!("not acknowledged"),
+    }
+    let routing = PeerRouting {
+        trust: &trust,
+        surface: Some(plain.clone() as Arc<dyn PeerSurface>),
+        inner: &inner,
+    };
+    assert_eq!(routing.deliver(stored(&cancel)), Delivery::Delivered);
+    let delivered = plain.delivered.lock();
+    assert_eq!(delivered.len(), 2);
+    for message in delivered.iter() {
+        assert_eq!(message.kind, PeerKind::Message);
+        assert_eq!(message.in_reply_to.as_deref(), Some("t-1"));
+        assert_eq!(
+            message.fields,
+            Some(serde_json::json!({ "work": { "cancel": true } }))
+        );
+    }
+}
+
+/// A worker hands only tasks and cancel notices to its work inbox: a plain message and
+/// an ask in a thread that carries tasks are delivered as ordinary peer messages on both
+/// routes.
+#[tokio::test]
+async fn a_message_or_ask_in_a_task_thread_is_ordinary_on_a_worker() {
+    let worker = Arc::new(WorkerSurface::new(RecordingSurface::default(), acked()));
+    let handler = PeerMessageHandler::new(Arc::downgrade(&worker) as Weak<dyn PeerSurface>);
+    let origin = stored_sender().0;
+    let in_thread = |kind: PeerKind| {
+        OutboundPeer::new(kind, "how is it going", None, None, None)
+            .unwrap()
+            .with_thread(Some("th-task".to_string()))
+            .unwrap()
+    };
+    let task = OutboundPeer::new(PeerKind::Task, "build it", None, None, None)
+        .unwrap()
+        .with_thread(Some("th-task".to_string()))
+        .unwrap();
+    handler.handle(link_request(&task, &origin)).await;
+    assert_eq!(worker.routed().len(), 1);
+
+    let (trust, _tmp) = trusting_stored_sender("worker-thread-messages");
+    let inner = CountingSink::default();
+    let routing = PeerRouting {
+        trust: &trust,
+        surface: Some(worker.clone() as Arc<dyn PeerSurface>),
+        inner: &inner,
+    };
+    let mut sent = Vec::new();
+    for kind in [PeerKind::Message, PeerKind::Ask] {
+        let direct = in_thread(kind);
+        match handler.handle(link_request(&direct, &origin)).await {
+            Reply::Value(value) | Reply::Settled { value, .. } => {
+                assert!(is_received_reply(&value, &direct.id), "{value}")
+            }
+            Reply::Code(_) | Reply::Silent => panic!("{kind:?} is not acknowledged"),
+        }
+        let stored_one = in_thread(kind);
+        assert_eq!(routing.deliver(stored(&stored_one)), Delivery::Delivered);
+        sent.extend([direct.id, stored_one.id]);
+    }
+
+    assert_eq!(
+        worker.routed().len(),
+        1,
+        "only the task reached the work inbox"
+    );
+    let delivered: Vec<String> = worker
+        .inner
+        .delivered
+        .lock()
+        .iter()
+        .map(|message| message.message_id.clone())
+        .collect();
+    assert_eq!(delivered, sent);
+}
+
+/// The work inbox's decision sets the answer: on a link `Silent` leaves the task
+/// unacknowledged, `Refuse` answers `InvalidData` and `Acked` acknowledges the id it
+/// names; a fetched task the inbox silences is dropped, any other is delivered.
+#[tokio::test]
+async fn the_work_inbox_decision_sets_the_link_reply_and_the_stored_delivery() {
+    let task = task_out();
+    let refuse = IntakeDecision::Refuse(CoreRefusal::unknown_kind());
+
+    assert!(matches!(
+        worker_link_reply(IntakeDecision::Silent, &task).await,
+        Reply::Silent
+    ));
+    assert!(matches!(
+        worker_link_reply(refuse.clone(), &task).await,
+        Reply::Code(RefusalCode::InvalidData)
+    ));
+    match worker_link_reply(acked(), &task).await {
+        Reply::Value(value) => assert!(is_received_reply(&value, "ack-1"), "{value}"),
+        Reply::Settled { .. } | Reply::Code(_) | Reply::Silent => panic!("not acknowledged"),
+    }
+
+    assert_eq!(
+        worker_stored_delivery(IntakeDecision::Silent, &task),
+        Delivery::Dropped
+    );
+    assert_eq!(worker_stored_delivery(refuse, &task), Delivery::Delivered);
+    assert_eq!(worker_stored_delivery(acked(), &task), Delivery::Delivered);
+}
+
+/// The refusal a worker's intake gives a task from a trusted identity holding no work
+/// grant goes out on a link as the very bytes a node that predates work sends for an
+/// unknown kind.
+#[tokio::test]
+async fn a_worker_refusing_an_ungranted_task_sends_the_bytes_a_v1_node_sends_for_an_unknown_kind() {
+    let task = task_out();
+    let Reply::Code(worker_code) =
+        worker_link_reply(IntakeDecision::Refuse(CoreRefusal::unknown_kind()), &task).await
+    else {
+        panic!("the worker does not refuse the task");
+    };
+    let v1 = Arc::new(RecordingSurface::default());
+    let handler = PeerMessageHandler::new(Arc::downgrade(&v1) as Weak<dyn PeerSurface>);
+    let Reply::Code(v1_code) = handler
+        .handle(with_kind(link_request(&task, &stored_sender().0), "shout"))
+        .await
+    else {
+        panic!("an unknown kind over a link is not refused");
+    };
+
+    assert_eq!(pack(&worker_code.to_wire()), pack(&v1_code.to_wire()));
+    assert_eq!(pack(&worker_code.to_wire()), vec![0xcc, 0xf4]);
+}
+
+/// On a link the followup waits on the acknowledgement: the reply is settled, and the
+/// followup goes to the surface once, when the acknowledgement is sent, to the instance
+/// that sent the task.
+#[tokio::test]
+async fn a_followup_on_a_link_goes_once_the_acknowledgement_is_sent() {
+    let surface = Arc::new(WorkerSurface::new(
+        RecordingSurface::default(),
+        acked_with_followup(),
+    ));
+    let handler = PeerMessageHandler::new(Arc::downgrade(&surface) as Weak<dyn PeerSurface>);
+
+    let Reply::Settled { value, settlement } = handler
+        .handle(link_request(&task_out(), &stored_sender().0))
+        .await
+    else {
+        panic!("an acknowledgement owing a followup is not settled");
+    };
+    assert!(is_received_reply(&value, "ack-1"), "{value}");
+    assert!(surface.followups().is_empty(), "sent before the ack");
+
+    settlement.sent();
+    let followups = surface.followups();
+    assert_eq!(followups.len(), 1);
+    let (requester, followup) = &followups[0];
+    let (task, _) = &surface.routed()[0];
+    assert_eq!(
+        (
+            requester.identity.as_str(),
+            requester.destination.as_str(),
+            requester.via
+        ),
+        (
+            task.source_identity.as_str(),
+            task.source_destination.as_str(),
+            PeerVia::Direct
+        )
+    );
+    assert_eq!(followup, owed_followup(&surface.inbox.decision));
+}
+
+/// An acknowledgement that never went out still sends its followup: the task is held,
+/// and the sender's resend is acknowledged with nothing more.
+#[tokio::test]
+async fn a_followup_on_a_link_goes_once_even_when_the_acknowledgement_is_not_sent() {
+    let surface = Arc::new(WorkerSurface::new(
+        RecordingSurface::default(),
+        acked_with_followup(),
+    ));
+    let handler = PeerMessageHandler::new(Arc::downgrade(&surface) as Weak<dyn PeerSurface>);
+
+    let reply = handler
+        .handle(link_request(&task_out(), &stored_sender().0))
+        .await;
+    assert!(matches!(reply, Reply::Settled { .. }));
+    assert!(surface.followups().is_empty());
+    drop(reply);
+    assert_eq!(surface.followups().len(), 1);
+}
+
+/// Store-and-forward has no acknowledgement to wait on, so the followup goes once, as
+/// the inbox decides, to the instance the stored task names.
+#[test]
+fn a_followup_by_store_and_forward_goes_once() {
+    let surface = Arc::new(WorkerSurface::new(
+        RecordingSurface::default(),
+        acked_with_followup(),
+    ));
+    let (trust, _tmp) = trusting_stored_sender("work-followup-stored");
+    let inner = CountingSink::default();
+    let routing = PeerRouting {
+        trust: &trust,
+        surface: Some(surface.clone() as Arc<dyn PeerSurface>),
+        inner: &inner,
+    };
+
+    assert_eq!(routing.deliver(stored(&task_out())), Delivery::Delivered);
+    let followups = surface.followups();
+    assert_eq!(followups.len(), 1);
+    let (requester, followup) = &followups[0];
+    let (task, _) = &surface.routed()[0];
+    assert_eq!(requester.identity, stored_sender().1);
+    assert_eq!(requester.destination, task.source_destination);
+    assert_eq!(requester.via, PeerVia::StoreAndForward);
+    assert_eq!(followup, owed_followup(&surface.inbox.decision));
+}
+
+/// A task the inbox silences, refuses or acknowledges with nothing owed sends no
+/// followup on either route.
+#[tokio::test]
+async fn no_followup_is_sent_unless_the_inbox_owes_one() {
+    let task = task_out();
+    for decision in [
+        IntakeDecision::Silent,
+        IntakeDecision::Refuse(CoreRefusal::unknown_kind()),
+        acked(),
+    ] {
+        let surface = Arc::new(WorkerSurface::new(
+            RecordingSurface::default(),
+            decision.clone(),
+        ));
+        let handler = PeerMessageHandler::new(Arc::downgrade(&surface) as Weak<dyn PeerSurface>);
+        let reply = handler
+            .handle(link_request(&task, &stored_sender().0))
+            .await;
+        assert!(!matches!(reply, Reply::Settled { .. }), "{decision:?}");
+        drop(reply);
+
+        let (trust, _tmp) = trusting_stored_sender("work-no-followup");
+        let inner = CountingSink::default();
+        PeerRouting {
+            trust: &trust,
+            surface: Some(surface.clone() as Arc<dyn PeerSurface>),
+            inner: &inner,
+        }
+        .deliver(stored(&task));
+
+        assert_eq!(surface.routed().len(), 2, "{decision:?}");
+        assert!(surface.followups().is_empty(), "{decision:?}");
+    }
+}
+
+#[test]
+fn a_cancel_notice_is_a_message_naming_what_it_answers_with_work_cancel_exactly_true() {
+    let cancel = serde_json::json!({ "work": { "cancel": true } });
+    assert!(is_cancel_notice(
+        PeerKind::Message,
+        Some("t-1"),
+        Some(&cancel)
+    ));
+    assert!(!is_cancel_notice(PeerKind::Message, None, Some(&cancel)));
+    assert!(!is_cancel_notice(
+        PeerKind::Reply,
+        Some("t-1"),
+        Some(&cancel)
+    ));
+    assert!(!is_cancel_notice(
+        PeerKind::Task,
+        Some("t-1"),
+        Some(&cancel)
+    ));
+    assert!(!is_cancel_notice(PeerKind::Message, Some("t-1"), None));
+    for fields in [
+        serde_json::json!({ "work": { "cancel": false } }),
+        serde_json::json!({ "work": { "cancel": "true" } }),
+        serde_json::json!({ "work": { "cancel": 1 } }),
+        serde_json::json!({ "work": true }),
+        serde_json::json!({ "cancel": true }),
+    ] {
+        assert!(
+            !is_cancel_notice(PeerKind::Message, Some("t-1"), Some(&fields)),
+            "{fields}"
+        );
+    }
+}
+
+/// `accepted` and `failed` read as the worker-lifecycle dispositions on both routes; a
+/// word this build does not know still reads as `Answered`.
+#[test]
+fn accepted_and_failed_dispositions_decode_and_an_unknown_one_reads_as_answered() {
+    for (name, expect) in [
+        ("accepted", Disposition::Accepted),
+        ("failed", Disposition::Failed),
+        ("finished", Disposition::Answered),
+    ] {
+        let reply = |entries: &mut Vec<(Value, Value)>| {
+            set_entry(entries, "kind", Value::from("reply"));
+            set_entry(entries, "in_reply_to", Value::from("q-1"));
+            set_entry(entries, "disposition", Value::from(name));
+        };
+        assert_eq!(
+            from_request_body(&body_entries(PeerKind::Message, reply))
+                .unwrap()
+                .disposition,
+            Some(expect),
+            "link: {name}"
+        );
+        let PeerLxmf::Peer(peer) = decode_peer_lxmf(&lxmf_data(PeerKind::Message, reply)) else {
+            panic!("lxmf: {name} is not a peer message");
+        };
+        assert_eq!(peer.disposition, Some(expect), "lxmf: {name}");
+    }
+}
+
+/// Even where tasks are accepted, a `task`'s `in_reply_to` is dropped once it has
+/// passed the id check, on both routes.
+#[test]
+fn a_decoded_task_drops_its_in_reply_to() {
+    let accepting = DecodeOptions { accept_tasks: true };
+    let task = task_out();
+    assert_eq!(task.in_reply_to.as_deref(), Some("q-1"));
+    let body = to_request_body(&task, 1_700_000_000.0);
+    let (decoded, _) =
+        from_received_body_with(&ReceivedBody::from_value(&body), accepting).unwrap();
+    assert_eq!((decoded.kind, decoded.in_reply_to), (PeerKind::Task, None));
+    let (PeerLxmf::Peer(peer), _) = decode_received_peer_lxmf_with(&stored(&task), accepting)
+    else {
+        panic!("a stored task is not a peer message");
+    };
+    assert_eq!((peer.kind, peer.in_reply_to), (PeerKind::Task, None));
+}
+
 /// A link bulletin saying `presence: leaving` in fields that break a cap loses those
 /// fields on receipt, so it is an ordinary bulletin: admitted and counted, delivered
 /// without fields and acknowledged, and no departure is noted.
@@ -4840,6 +5623,8 @@ async fn the_link_handler_hands_over_every_field_it_decoded() {
                 text: "aside".into()
             }],
             dropped_parts: 0,
+            content_truncated: false,
+            content_lossy: false,
         }]
     );
 }
@@ -4893,9 +5678,177 @@ fn peer_routing_hands_over_every_field_it_decoded() {
                 text: "aside".into()
             }],
             dropped_parts: 0,
+            content_truncated: false,
+            content_lossy: false,
         }]
     );
     assert!(inner.messages.lock().is_empty());
+}
+
+/// What the fetch path hands the surface for a stored message whose content is `content`.
+fn stored_delivery(content: Vec<u8>) -> PeerMessage {
+    let identity = hash_of("id-stored-content");
+    let origin = OriginName([6u8; NAME_HASH_LEN]);
+    let destination = destination_address(
+        &origin.0,
+        &AddressHash::new_from_hex_string(&identity).unwrap(),
+    )
+    .to_hex_string();
+    let (trust, _tmp) = TrustList::default()
+        .destination(&destination, &identity)
+        .open("peer-routing-stored-content");
+    let surface = Arc::new(RecordingSurface::default());
+    let inner = CountingSink::default();
+    let stored = peer_lxmf_message(&outbound(PeerKind::Message, "hi"), &origin);
+    PeerRouting {
+        trust: &trust,
+        surface: Some(surface.clone() as Arc<dyn PeerSurface>),
+        inner: &inner,
+    }
+    .deliver(inbound(stored.fields, None, Some(content), &identity));
+    let delivered = surface.delivered.lock();
+    assert_eq!(delivered.len(), 1, "{delivered:?}");
+    delivered[0].clone()
+}
+
+/// What the link handler hands the surface for a body whose `content` is `content`.
+async fn link_delivery(content: Value) -> PeerMessage {
+    let identity = PrivateIdentity::new_from_rand(OsRng);
+    let origin = OriginName([6u8; NAME_HASH_LEN]);
+    let destination = destination_address(&origin.0, identity.address_hash()).to_hex_string();
+    let surface = Arc::new(RecordingSurface::admitting(1));
+    let handler = PeerMessageHandler::new(Arc::downgrade(&surface) as Weak<dyn PeerSurface>);
+    let body = body_entries(PeerKind::Message, |entries| {
+        set_entry(entries, "content", content)
+    });
+    let request = AdmittedRequest {
+        link_id: LinkId::new_from_rand(OsRng),
+        identity: *identity.as_identity(),
+        destination_hash: AddressHash::new_from_hex_string(&destination).unwrap(),
+        request_id: RequestId::from([1u8; 16]),
+        path_hash: PathHash::of(MESSAGE_PATH),
+        body_bytes: pack(&body),
+        body,
+    };
+    match handler.handle(request).await {
+        Reply::Value(_) | Reply::Settled { .. } => {}
+        Reply::Code(code) => panic!("refused: {code:?}"),
+        Reply::Silent => panic!("not acknowledged"),
+    }
+    let delivered = surface.delivered.lock();
+    assert_eq!(delivered.len(), 1, "{delivered:?}");
+    delivered[0].clone()
+}
+
+/// A stored message is capped rather than refused, and says so; the cap counts the
+/// cleaned text, so escapes and invisibles that clean away never mark it cut.
+#[test]
+fn a_stored_message_over_the_content_cap_is_marked_truncated() {
+    let over = stored_delivery("x".repeat(PEER_CONTENT_MAX_CHARS + 1).into_bytes());
+    assert!(over.content_truncated);
+    assert_eq!(over.content, "x".repeat(PEER_CONTENT_MAX_CHARS));
+
+    let at_cap = stored_delivery("x".repeat(PEER_CONTENT_MAX_CHARS).into_bytes());
+    assert!(!at_cap.content_truncated);
+    assert_eq!(at_cap.content, "x".repeat(PEER_CONTENT_MAX_CHARS));
+
+    let padded = format!(
+        "{}{}",
+        "\u{200B}\u{1b}[0m".repeat(50),
+        "y".repeat(PEER_CONTENT_MAX_CHARS)
+    );
+    let cleaned_under_cap = stored_delivery(padded.into_bytes());
+    assert!(!cleaned_under_cap.content_truncated);
+    assert_eq!(
+        cleaned_under_cap.content,
+        "y".repeat(PEER_CONTENT_MAX_CHARS)
+    );
+}
+
+/// Content bytes that are not UTF-8 mark the message lossy on the fetch path; a literal
+/// U+FFFD the sender wrote in valid UTF-8 does not.
+#[test]
+fn stored_content_that_is_not_utf8_is_marked_lossy() {
+    let lossy = stored_delivery(vec![0xff, b'h', b'i']);
+    assert!(lossy.content_lossy);
+    assert_eq!(lossy.content, "\u{FFFD}hi");
+
+    let literal = stored_delivery("\u{FFFD}hi".as_bytes().to_vec());
+    assert!(!literal.content_lossy);
+    assert_eq!(literal.content, "\u{FFFD}hi");
+
+    let plain = stored_delivery(b"hi".to_vec());
+    assert!(!plain.content_lossy);
+    assert!(!plain.content_truncated);
+}
+
+/// The link path marks a `content` str whose bytes are not UTF-8 lossy, and only that.
+#[tokio::test]
+async fn link_content_that_is_not_utf8_is_marked_lossy() {
+    use crate::mesh::test_support::non_utf8_str;
+
+    let lossy = link_delivery(non_utf8_str(&[0xff, b'h', b'i'])).await;
+    assert!(lossy.content_lossy);
+    assert_eq!(lossy.content, "\u{FFFD}hi");
+
+    let literal = link_delivery(Value::from("\u{FFFD}hi")).await;
+    assert!(!literal.content_lossy);
+    assert_eq!(literal.content, "\u{FFFD}hi");
+
+    let plain = link_delivery(Value::from("hi")).await;
+    assert!(!plain.content_lossy);
+    assert!(!plain.content_truncated);
+}
+
+/// Unset flags are left out of the JSON, so a pending record or an inbox payload reads
+/// as it did before they existed, and a record written before them reads with both unset.
+#[test]
+fn content_flags_are_absent_from_json_until_set() {
+    let message = PeerMessage::new(raw("hi"));
+    let json = serde_json::to_value(&message).unwrap();
+    let mut keys: Vec<&str> = json
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "content",
+            "destination",
+            "dropped_parts",
+            "fields",
+            "in_reply_to",
+            "kind",
+            "message_id",
+            "parts",
+            "source_destination",
+            "source_identity",
+            "thread",
+            "timestamp",
+            "title",
+            "via",
+        ]
+    );
+    let old: PeerMessage = serde_json::from_value(json).unwrap();
+    assert!(!old.content_truncated);
+    assert!(!old.content_lossy);
+    assert_eq!(old, message);
+
+    let flagged = PeerMessage {
+        content_truncated: true,
+        content_lossy: true,
+        ..message
+    };
+    let json = serde_json::to_value(&flagged).unwrap();
+    assert_eq!(json["content_truncated"], serde_json::json!(true));
+    assert_eq!(json["content_lossy"], serde_json::json!(true));
+    assert_eq!(
+        serde_json::from_value::<PeerMessage>(json).unwrap(),
+        flagged
+    );
 }
 
 fn text_part(text: &str) -> RawPart {
@@ -4959,23 +5912,27 @@ fn lxmf_data(kind: PeerKind, edit: impl FnOnce(&mut Vec<(Value, Value)>)) -> Inb
     )
 }
 
-/// Only a reply another session of this identity owns is left on the node. Every
-/// other body is taken: a message (an interim note naming the question included), a
-/// bulletin, an ask, a knock, an access request, a body that is not laid out as a peer
-/// message, a reply this session owns, one from an identity the question was not
-/// asked of and one nobody owns.
+/// Only a reply another session of this identity owns, or a message naming a task it
+/// sent and still awaits, is left on the node. A reply finds its owner through the thread
+/// as well; a message never does. Every other body is taken: a message (an interim note
+/// naming the question, one in a task's thread naming nothing and one naming no task in a
+/// thread the other session holds included), a bulletin, an ask, a knock, an access
+/// request, a body that is not laid out as a peer message, a reply or task notice this
+/// session owns, one from an identity the question or task was not sent to and one nobody
+/// owns.
 #[test]
-fn only_a_reply_another_session_owns_is_left_on_the_node() {
+fn only_a_reply_or_task_notice_another_session_owns_is_left_on_the_node() {
     use crate::mesh::Rfc3339;
     use crate::mesh::access::{access_message, validate_access};
     use crate::mesh::pending::{
         CorrelationKind, PENDING_RECORD_VERSION, PendingRecord, PendingState, PendingStore, SentBy,
     };
+    use crate::mesh::sent_threads::SentThreads;
 
     let tmp = TempDir::new("message-hold-replies");
     let signer = hash_of("s");
     let now = SystemTime::now();
-    let asked = |instance_id: &str, id: &str| {
+    let opened = |instance_id: &str, id: &str, kind: CorrelationKind, state: PendingState| {
         PendingStore::new(&tmp.path, instance_id)
             .upsert(
                 PendingRecord {
@@ -4987,17 +5944,40 @@ fn only_a_reply_another_session_owns_is_left_on_the_node() {
                     question: "what time is it".to_string(),
                     sent_at: Rfc3339::at(now),
                     timeout_at: Rfc3339::at(now + Duration::from_secs(600)),
-                    state: PendingState::Open,
+                    state,
                     reply: None,
-                    kind: CorrelationKind::Ask,
+                    kind,
+                    profile: None,
                     sent_by: SentBy::Human,
                 },
                 now,
             )
             .unwrap();
     };
-    asked("inst-a", "q-a");
-    asked("inst-c", "q-c");
+    opened("inst-a", "q-a", CorrelationKind::Ask, PendingState::Open);
+    opened("inst-c", "q-c", CorrelationKind::Ask, PendingState::Open);
+    opened(
+        "inst-a",
+        "task-a",
+        CorrelationKind::Task,
+        PendingState::Accepted,
+    );
+    opened(
+        "inst-c",
+        "task-c",
+        CorrelationKind::Task,
+        PendingState::Open,
+    );
+    opened(
+        "inst-a",
+        "task-done",
+        CorrelationKind::Task,
+        PendingState::Answered,
+    );
+    SentThreads::open(&tmp.path, "inst-a")
+        .unwrap()
+        .record_sent("t-task-a")
+        .unwrap();
     let policy = RepliesForOtherSessions {
         cache_dir: tmp.path.clone(),
         instance_id: "inst-c".to_string(),
@@ -5015,13 +5995,41 @@ fn only_a_reply_another_session_owns_is_left_on_the_node() {
         let out = OutboundPeer::new(kind, "hi", None, in_reply_to, None).unwrap();
         fetched(peer_lxmf_message(&out, &origin), &signer)
     };
+    let in_thread = |kind: PeerKind, in_reply_to: Option<&str>, thread: &str| {
+        let out = OutboundPeer::new(kind, "hi", None, in_reply_to, None)
+            .unwrap()
+            .with_thread(Some(thread.to_string()))
+            .unwrap();
+        fetched(peer_lxmf_message(&out, &origin), &signer)
+    };
 
-    let left = policy.leave_on_node(&peer(PeerKind::Reply, Some("q-a")));
-    assert!(
-        left.as_deref()
-            .is_some_and(|reader| reader.contains("inst-a")),
-        "{left:?}"
-    );
+    let left = [
+        (
+            "a reply to the question",
+            peer(PeerKind::Reply, Some("q-a")),
+        ),
+        (
+            "a terminal reply to the task",
+            peer(PeerKind::Reply, Some("task-a")),
+        ),
+        (
+            "a progress notice on the task",
+            in_thread(PeerKind::Message, Some("task-a"), "t-task-a"),
+        ),
+        (
+            "a reply naming nothing known in a thread the other session holds",
+            in_thread(PeerKind::Reply, Some("q-none"), "t-task-a"),
+        ),
+    ];
+    for (what, message) in left {
+        let reader = policy.leave_on_node(&message);
+        assert!(
+            reader
+                .as_deref()
+                .is_some_and(|reader| reader.contains("inst-a")),
+            "{what} is left for the session that sent it: {reader:?}"
+        );
+    }
 
     let request = validate_access("acc-1", vec!["docs/a.md".to_string()], "why").unwrap();
     let taken = [
@@ -5029,6 +6037,37 @@ fn only_a_reply_another_session_owns_is_left_on_the_node() {
         (
             "a note on the question",
             peer(PeerKind::Message, Some("q-a")),
+        ),
+        (
+            "a message in the task's thread naming nothing",
+            in_thread(PeerKind::Message, None, "t-task-a"),
+        ),
+        (
+            "a message naming no task in a thread the other session holds",
+            in_thread(PeerKind::Message, Some("task-none"), "t-task-a"),
+        ),
+        (
+            "a progress notice on this session's task",
+            in_thread(PeerKind::Message, Some("task-c"), "t-task-c"),
+        ),
+        (
+            "a progress notice on a task nobody sent",
+            peer(PeerKind::Message, Some("task-none")),
+        ),
+        (
+            "a progress notice on a task already answered",
+            in_thread(PeerKind::Message, Some("task-done"), "t-task-done"),
+        ),
+        (
+            "a progress notice from another identity",
+            fetched(
+                peer_lxmf_message(
+                    &OutboundPeer::new(PeerKind::Message, "hi", None, Some("task-a"), None)
+                        .unwrap(),
+                    &origin,
+                ),
+                &hash_of("someone else"),
+            ),
         ),
         ("a bulletin", peer(PeerKind::Bulletin, None)),
         ("an ask", peer(PeerKind::Ask, None)),
@@ -5580,13 +6619,22 @@ fn kind_and_disposition_names_round_trip_and_match_case_sensitively() {
         PeerKind::Ask,
         PeerKind::Reply,
         PeerKind::Bulletin,
+        PeerKind::Task,
     ] {
         match kind {
-            PeerKind::Message | PeerKind::Ask | PeerKind::Reply | PeerKind::Bulletin => {}
+            PeerKind::Message
+            | PeerKind::Ask
+            | PeerKind::Reply
+            | PeerKind::Bulletin
+            | PeerKind::Task => {}
         }
         assert!(PeerKind::ALL.contains(&kind), "{kind:?} missing from ALL");
     }
-    assert_eq!(PeerKind::ALL.len(), 4);
+    assert_eq!(PeerKind::ALL.len(), 5);
+    assert_eq!(
+        PeerKind::ALL.map(PeerKind::wire_name),
+        ["message", "ask", "reply", "bulletin", "task"]
+    );
     for kind in PeerKind::ALL {
         assert_eq!(PeerKind::from_wire_name(kind.wire_name()), Some(kind));
         assert_eq!(
@@ -5599,19 +6647,34 @@ fn kind_and_disposition_names_round_trip_and_match_case_sensitively() {
         Disposition::Escalated,
         Disposition::Refused,
         Disposition::BudgetExhausted,
+        Disposition::Accepted,
+        Disposition::Failed,
     ] {
         match disposition {
             Disposition::Answered
             | Disposition::Escalated
             | Disposition::Refused
-            | Disposition::BudgetExhausted => {}
+            | Disposition::BudgetExhausted
+            | Disposition::Accepted
+            | Disposition::Failed => {}
         }
         assert!(
             Disposition::ALL.contains(&disposition),
             "{disposition:?} missing from ALL"
         );
     }
-    assert_eq!(Disposition::ALL.len(), 4);
+    assert_eq!(Disposition::ALL.len(), 6);
+    assert_eq!(
+        Disposition::ALL.map(Disposition::wire_name),
+        [
+            "answered",
+            "escalated",
+            "refused",
+            "budget_exhausted",
+            "accepted",
+            "failed"
+        ]
+    );
     for disposition in Disposition::ALL {
         assert_eq!(
             Disposition::from_wire_name(disposition.wire_name()),
@@ -6705,6 +7768,7 @@ fn a_message_at_every_cap_fits_under_both_receiver_bounds_on_both_routes() {
             in_reply_to: Some(in_reply_to.clone()),
             title: Some(title.clone()),
             content: content.clone(),
+            content_lossy: false,
             fields: Some(fields.clone()),
             timestamp: Some(ts),
             thread: Some(thread.clone()),
@@ -6745,6 +7809,7 @@ fn a_message_at_every_cap_fits_under_both_receiver_bounds_on_both_routes() {
             in_reply_to: Some(in_reply_to.clone()),
             title: Some(title.clone()),
             content: content.clone(),
+            content_lossy: false,
             fields: Some(fields.clone()),
             thread: Some(thread.clone()),
             disposition: Some(Disposition::Refused),

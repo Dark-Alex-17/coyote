@@ -433,10 +433,10 @@ fn argv_blocks_match_the_create_and_run_builders() {
             .collect()
     };
     let create = flags("fn build_create_args(");
-    assert_eq!(create, ["create", "--name", "--kit", "--kit", "."]);
+    assert_eq!(create, ["create", "--name", "--kit", "--kit"]);
     // The positional operands sit between the flags: the opening vec! carries
-    // the name and the base kit right after `--name`, and the `.` is the last
-    // push, which is the shape the page's create line spells.
+    // the name and the base kit right after `--name`, and the workspace is the
+    // last push, which is the shape the page's create line spells.
     let create_body = fn_body(&src(&["sandbox", "mod.rs"]), "fn build_create_args(");
     // Folded and stripped of the bracket spacing rustfmt's layout adds, so the
     // pin reads the operand order whether the vec! spans one line or five.
@@ -448,8 +448,12 @@ fn argv_blocks_match_the_create_and_run_builders() {
         "build_create_args opens with create, --name, the name and the base kit"
     );
     assert!(
-        flat(&create_body).ends_with("args.push(\".\".to_string()); Ok(args)"),
-        "the trailing `.` is the last operand build_create_args pushes"
+        flat(&create_body).ends_with("args.push(workspace_str.to_string()); Ok(args)"),
+        "the workspace is the last operand build_create_args pushes"
+    );
+    assert!(
+        flat(&fn_body(&source, "pub fn launch(")).contains("Path::new(\".\"), )?;"),
+        "launch creates the sandbox over the current directory, the `.` the page spells"
     );
     let run = flags("fn run_args(");
     assert_eq!(run, ["run", "--name"]);
@@ -459,8 +463,8 @@ fn argv_blocks_match_the_create_and_run_builders() {
         const_str(&src(&["sandbox", "mcp_credentials.rs"]), "MCP_MIXIN_NAME")
     );
     let create_line = format!(
-        "sbx {} {} <NAME> <base-kit-dir> {} <kit-dir> ... {} {generated} {}",
-        create[0], create[1], create[2], create[3], create[4]
+        "sbx {} {} <NAME> <base-kit-dir> {} <kit-dir> ... {} {generated} .",
+        create[0], create[1], create[2], create[3]
     );
     let run_line = format!("sbx {} {} <NAME>", run[0], run[1]);
 

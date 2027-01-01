@@ -14,7 +14,8 @@
 use super::{Kind, Listed};
 use crate::config::UnavailableReason;
 use crate::config::mesh_envoy::{
-    DECLINED_FALLBACK_TEXT, EnvoyOutcome, RunClass, classify_run, envoy_reply, escalated_notice,
+    DECLINED_FALLBACK_TEXT, EnvoyOutcome, EscalatedTo, RunClass, classify_run, envoy_reply,
+    escalated_notice,
 };
 use crate::hooks::HookEvent;
 use crate::mesh::access::{
@@ -690,6 +691,7 @@ fn delivered(reply: &OutboundPeer) -> PeerMessage {
         destination: hex_lower(&[0x11; 16]),
         title: body.title,
         content: body.content,
+        content_lossy: body.content_lossy,
         fields: body.fields,
         timestamp: body.timestamp.unwrap_or(0.0),
         message_id: body.id,
@@ -1425,6 +1427,7 @@ fn the_requester_collects_the_decision_under_the_access_id() -> Result<(), Strin
             state: PendingState::Open,
             reply: None,
             kind: CorrelationKind::Ask,
+            profile: None,
             sent_by: SentBy::Human,
         })
         .map_err(|err| err.to_string())?;
@@ -1480,7 +1483,8 @@ fn an_answer_is_answered_whatever_marker_it_carries() -> Result<(), String> {
 }
 
 fn the_escalated_notice_names_the_question_in_its_thread() -> Result<(), String> {
-    let notice = escalated_notice(&question("q-1", Some("t-1"))).map_err(|err| err.to_string())?;
+    let notice = escalated_notice(&question("q-1", Some("t-1")), EscalatedTo::Human)
+        .map_err(|err| err.to_string())?;
     same("kind", notice.kind, PeerKind::Reply)?;
     same("in_reply_to", notice.in_reply_to.as_deref(), Some("q-1"))?;
     same("thread", notice.thread.as_deref(), Some("t-1"))?;
@@ -1498,7 +1502,8 @@ fn the_escalated_notice_names_the_question_in_its_thread() -> Result<(), String>
     same("title", notice.title.as_deref(), None)?;
     same("fields", notice.fields.as_ref(), None)?;
     ensure(notice.parts.is_empty(), "the notice carries no part")?;
-    let rooted = escalated_notice(&question("q-2", None)).map_err(|err| err.to_string())?;
+    let rooted = escalated_notice(&question("q-2", None), EscalatedTo::Human)
+        .map_err(|err| err.to_string())?;
     same(
         "a question without a thread is its own",
         rooted.thread.as_deref(),
@@ -1582,14 +1587,17 @@ fn a_blank_run_is_escalated_unclassified() -> Result<(), String> {
         )?;
     }
     let message = question("q-1", Some("t-1"));
-    let notice = escalated_notice(&message).map_err(|err| err.to_string())?;
+    let notice = escalated_notice(&message, EscalatedTo::Human).map_err(|err| err.to_string())?;
     same(
         "the peer first hears escalated",
         notice.disposition,
         Some(Disposition::Escalated),
     )?;
     let escalation = envoy_reply(
-        &EnvoyOutcome::Escalated { cut_short: false },
+        &EnvoyOutcome::Escalated {
+            cut_short: false,
+            to: EscalatedTo::Human,
+        },
         None,
         "escalated to the human; no answer yet (ref q-1)".to_string(),
         &message,

@@ -30,6 +30,8 @@ enum Excluded {
     ReplOnly(&'static str),
     /// The verb has no key on the screen.
     NotOnScreen,
+    /// The verb has no key on the screen yet; the task named puts it there.
+    Pending(&'static str),
 }
 
 /// Where an action is offered.
@@ -39,7 +41,7 @@ enum Place {
     Dialog(Modal),
 }
 
-const VERBS: [Verb; 57] = [
+const VERBS: [Verb; 66] = [
     Verb::Setup,
     Verb::On,
     Verb::Off,
@@ -86,6 +88,15 @@ const VERBS: [Verb; 57] = [
     Verb::FilesRefuse,
     Verb::FilesRequest,
     Verb::FilesFetch,
+    Verb::WorkGrant,
+    Verb::WorkRevoke,
+    Verb::WorkGrants,
+    Verb::WorkProfiles,
+    Verb::WorkQueue,
+    Verb::WorkCancel,
+    Verb::TaskSend,
+    Verb::TaskCancel,
+    Verb::TaskList,
     Verb::ConfigShow,
     Verb::ConfigRotateIdentity,
     Verb::SteeringGrant,
@@ -162,6 +173,15 @@ fn exclusion(verb: Verb) -> Option<Excluded> {
         Verb::ConfigShow => Some(Excluded::EnterOn(Tab::Me)),
         Verb::SteeringLog => Some(Excluded::ShownAs(Tab::Steers)),
         Verb::SteeringList => Some(Excluded::ShownAs(Tab::Me)),
+        Verb::TaskList | Verb::TaskCancel | Verb::WorkQueue | Verb::WorkCancel => {
+            Some(Excluded::Pending("TASK-2005")) // debris-exempt: names the owning task
+        }
+        Verb::WorkGrants | Verb::WorkProfiles => {
+            Some(Excluded::Pending("TASK-2007")) // debris-exempt: names the owning task
+        }
+        Verb::WorkGrant | Verb::WorkRevoke | Verb::TaskSend => {
+            Some(Excluded::Pending("TASK-2008")) // debris-exempt: names the owning task
+        }
     }
 }
 
@@ -284,6 +304,7 @@ fn every_exclusion_names_a_place_the_screen_has() {
                 assert!(table.is_empty(), "{verb:?}: {modal:?} runs a table");
             }
             Some(Excluded::ReplOnly(reason)) => assert!(!reason.is_empty(), "{verb:?}"),
+            Some(Excluded::Pending(task)) => assert!(task.starts_with("TASK-"), "{verb:?}"),
             Some(Excluded::OffPage | Excluded::NotOnScreen) | None => {}
         }
     }

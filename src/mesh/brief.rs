@@ -329,6 +329,7 @@ mod tests {
             }),
             about: None,
             caps: Vec::new(),
+            work: None,
             snapshot_age_secs: Some(0),
             served_at_secs: 1,
         }
@@ -634,6 +635,7 @@ mod tests {
             todo: None,
             about: None,
             caps: Vec::new(),
+            work: None,
             snapshot_age_secs: None,
             served_at_secs: 1,
         };
@@ -673,6 +675,7 @@ mod tests {
             }),
             about: None,
             caps: Vec::new(),
+            work: None,
             snapshot_age_secs: None,
             served_at_secs: 1,
         };

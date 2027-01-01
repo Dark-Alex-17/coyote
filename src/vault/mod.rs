@@ -11,6 +11,7 @@ pub(crate) use references::{Owner, Place, Reference, references};
 pub(crate) use utils::MissingSecretSentinels;
 pub use utils::create_vault_password_file;
 pub use utils::interpolate_secrets;
+pub use utils::interpolate_secrets_leaving;
 pub use utils::interpolate_secrets_marking_missing;
 pub use utils::prompt_provider_choice;
 

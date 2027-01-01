@@ -18,15 +18,14 @@
 //!
 //! With a steer watch installed, the driver also raises the editor's break flag when a
 //! steer turn is ready, so the REPL can start it at an empty prompt. Nothing is filed
-//! through the driver when a steer arrives, and readiness also moves with config, trust
-//! and expiry, so the check runs on a poll tick rather than on an event.
+//! through the driver when a steer arrives, so the check runs on a poll tick rather than
+//! on an event. The tick asks the slot only once the steer epoch moves or a turn ends,
+//! and on every tick while a ready steer waits for the prompt to empty.
 
 mod context_target;
 
 use super::placeholder_edit::DraftView;
-use crate::config::{
-    AppState, CommandPrefix, RequestContext, autonomous_candidates, claimable_steers,
-};
+use crate::config::{AppState, CommandPrefix, RequestContext, claimable_steers};
 use crate::mesh::idle::{
     Coalescer, IDLE_COALESCE_TICK, IDLE_QUEUE_CAPACITY, IdleNotify, IdleSink, NoticeMark,
     NoticeOrigin, RateLimiter, SyncSchedule,
@@ -34,9 +33,10 @@ use crate::mesh::idle::{
 use crate::mesh::notify::{
     MESH_NOTIFICATION_QUEUE_CAPACITY, Notification, Source, mesh_events_dropped,
 };
-use crate::mesh::steering::SteerHandle;
+use crate::mesh::steering::{SteerHandle, SteerRef};
 use crate::mesh::{FetchReport, LoggingInboundSink, NodePurpose, SyncError, redact_hashes, short};
 use crate::supervisor::notification::{NotificationQueue, SystemNotification};
+use crate::turn::steer::{self, SteerLook};
 
 use log::{debug, warn};
 use parking_lot::{Mutex, RwLock};
@@ -153,16 +153,15 @@ impl DeferredSteers {
         self.0.lock().clear();
     }
 
-    /// Whether some steer that could open a turn now was not held back. A steer filed
-    /// after the draft held the others back is one, and once the prompt is empty again
-    /// nothing is held back.
+    /// Whether some steer of `candidates` that could open a turn now was not held back.
+    /// A steer filed after the draft held the others back is one, and once the prompt
+    /// is empty again nothing is held back.
     fn any_ready_undeferred(
         &self,
         ctx: &RequestContext,
-        now: SystemTime,
+        candidates: Vec<SteerRef>,
         draft: &DraftView,
     ) -> bool {
-        let candidates = autonomous_candidates(ctx, now);
         if draft.is_empty() || self.0.lock().is_empty() {
             return ctx.app.mesh.steer_turn_ready(candidates);
         }
@@ -179,6 +178,7 @@ pub(crate) struct SteerWatch {
     flag: Arc<AtomicBool>,
     deferred: DeferredSteers,
     draft: DraftView,
+    steers: Arc<Mutex<steer::SteerWatch>>,
 }
 
 impl SteerWatch {
@@ -193,12 +193,19 @@ impl SteerWatch {
             flag,
             deferred,
             draft,
+            steers: Arc::default(),
         }
+    }
+
+    /// The epoch gate the polls look through, for the REPL to end each turn on.
+    pub(super) fn steers(&self) -> Arc<Mutex<steer::SteerWatch>> {
+        Arc::clone(&self.steers)
     }
 
     /// Does nothing while a turn holds the context: the turn's own start hands steers
     /// over, and the next tick after it asks again. A steer a draft held back breaks on
-    /// the first tick after the draft is cleared, with no line submitted.
+    /// the first tick after the draft is cleared, with no line submitted. Claims
+    /// nothing: the REPL claims at the break.
     pub(super) fn poll(&self) {
         if self.flag.load(Ordering::Acquire) {
             return;
@@ -206,8 +213,18 @@ impl SteerWatch {
         let Some(ctx) = self.ctx.try_read() else {
             return;
         };
-        let now = SystemTime::now();
-        if self.deferred.any_ready_undeferred(&ctx, now, &self.draft) {
+        // The draft gate lives in `any_ready_undeferred`, so a waiting steer is
+        // looked at on every tick.
+        let Some(SteerLook { candidates, ready }) =
+            self.steers.lock().look(&ctx, true, SystemTime::now())
+        else {
+            return;
+        };
+        if ready
+            && self
+                .deferred
+                .any_ready_undeferred(&ctx, candidates, &self.draft)
+        {
             self.flag.store(true, Ordering::Release);
         }
     }
@@ -446,18 +463,19 @@ impl DriverLoop {
     }
 
     /// Local notes always go through, as do escalations, which wait on the human's
-    /// answer, and peer notes from a source bounded upstream. Other peer notes first fold
-    /// against a line the prompt showed this tick, so the same words from the same peer
-    /// print once with a count rather than again; then they spend a token: admitted
-    /// ones go to the prompt at once and queue their model copy; rejected ones are
-    /// folded into the next summary line and their model copy is dropped, since a flood
-    /// must not reach the transcript any more than the prompt.
+    /// answer, and peer notes from a source bounded upstream other than a work progress
+    /// notice. Other peer notes first fold against a line the prompt showed this tick, so
+    /// the same words from the same peer print once with a count rather than again; then
+    /// they spend a token: admitted ones go to the prompt at once and queue their model
+    /// copy; rejected ones are folded into the next summary line and their model copy is
+    /// dropped, since a flood must not reach the transcript any more than the prompt.
     fn on_notify(&mut self, note: IdleNotify, mark: NoticeMark) {
         let IdleNotify {
             source,
             text,
             origin,
             model_note,
+            progress,
         } = note;
         let model_note = model_note.map(|note| *note);
         let escalation = matches!(mark, NoticeMark::Escalation(_));
@@ -467,7 +485,7 @@ impl DriverLoop {
                 self.deliver(notification, model_note);
             }
             NoticeOrigin::Peer(peer) => {
-                if escalation || exempt_from_folding(source) {
+                if escalation || (!progress && exempt_from_folding(source)) {
                     self.deliver(notification, model_note);
                     return;
                 }
@@ -648,7 +666,7 @@ async fn sync_outcome(
     }
 }
 
-/// Knock, reply and access lines are never folded into a summary: each is bounded
+/// Knock, reply, access and work lines are never folded into a summary: each is bounded
 /// upstream and carries something a fold would lose, a line the peer cannot earn again.
 /// A knock surfaces once per instance of an identity until the owner acts on that
 /// identity, only for an identity already trusted at the identity tier
@@ -656,8 +674,16 @@ async fn sync_outcome(
 /// `.mesh access trust` hint needs. A reply answers a question this node asked, so replies are
 /// bounded by our own asks. An access request is capped per identity
 /// (`ACCESS_MAX_PENDING_PER_IDENTITY`) and its line carries the id the grant verb needs.
+/// A work line comes only from the worker a task of ours went to, about that task, and
+/// says where the task stands; a fold would hide its result. That bound holds for the
+/// accepted, answered, failed and refused lines, one each per task, but not for progress
+/// notices, which a worker may send as often as it likes while the task runs, so the
+/// driver checks `IdleNotify::progress` before asking this.
 fn exempt_from_folding(source: Source) -> bool {
-    matches!(source, Source::Knock | Source::Reply | Source::Access)
+    matches!(
+        source,
+        Source::Knock | Source::Reply | Source::Access | Source::Work
+    )
 }
 
 /// Fixtures for tests outside this module that need a driver on a slot without naming
@@ -781,6 +807,7 @@ mod tests {
             text: text.into(),
             origin: NoticeOrigin::Local,
             model_note: model_note.map(Box::new),
+            progress: false,
         }
     }
 
@@ -790,6 +817,7 @@ mod tests {
             text: text.into(),
             origin: NoticeOrigin::Peer(peer.to_string()),
             model_note: model_note.map(Box::new),
+            progress: false,
         }
     }
 
@@ -1174,14 +1202,14 @@ mod tests {
     /// requests by the pending cap, so a burst of any past the bucket's capacity shows
     /// every line and folds none.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn knock_reply_and_access_lines_are_never_folded() {
+    async fn knock_reply_access_and_work_lines_are_never_folded() {
         let ctx = test_ctx(None);
         let sink = install_sink(&ctx);
         let driver = start_driver(&ctx);
 
         let per_source = IDLE_NOTIFY_BURST as usize + 3;
         let mut expected = Vec::new();
-        for source in [Source::Knock, Source::Reply, Source::Access] {
+        for source in [Source::Knock, Source::Reply, Source::Access, Source::Work] {
             for i in 0..per_source {
                 let peer = format!("{:08x}", i + 1);
                 let text = format!("{source:?} {i}");
@@ -1202,7 +1230,7 @@ mod tests {
         let lines = sink.lines();
         assert!(
             fold_summaries(&lines).is_empty(),
-            "a knock, reply or access line was folded: {lines:?}"
+            "a knock, reply, access or work line was folded: {lines:?}"
         );
         assert_eq!(lines, expected);
         driver.stop().await;
@@ -1401,6 +1429,44 @@ mod tests {
             .filter(|line| line.starts_with("[mesh:message] "))
             .collect();
         assert_eq!(shown.len(), IDLE_NOTIFY_BURST as usize, "{lines:?}");
+        assert_eq!(lines.len(), IDLE_NOTIFY_BURST as usize + 1);
+        driver.stop().await;
+    }
+
+    /// A worker may send progress on a task of ours as often as it likes, so unlike the
+    /// other work lines a burst of progress notices spends tokens and folds past the
+    /// bucket.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn work_progress_lines_fold_past_the_burst() {
+        let ctx = test_ctx(None);
+        let sink = install_sink(&ctx);
+        let driver = start_driver(&ctx);
+
+        let pushed = IDLE_NOTIFY_BURST as usize + 3;
+        for i in 0..pushed {
+            driver
+                .handle()
+                .push(IdleNotify {
+                    progress: true,
+                    ..sourced_peer_note(Source::Work, "deadbeef", &format!("progress {i}%"))
+                })
+                .expect("queued");
+        }
+
+        wait_until("the fold summary", || {
+            !fold_summaries(&sink.lines()).is_empty()
+        })
+        .await;
+        let lines = sink.lines();
+        let summaries = fold_summaries(&lines);
+        assert_eq!(summaries.len(), 1, "{lines:?}");
+        assert_eq!(summaries[0], "[mesh] (3 more from deadbeef)");
+        let prefix = format!("{} ", Source::Work.prefix());
+        let shown = lines
+            .iter()
+            .filter(|line| line.starts_with(&prefix))
+            .count();
+        assert_eq!(shown, IDLE_NOTIFY_BURST as usize, "{lines:?}");
         assert_eq!(lines.len(), IDLE_NOTIFY_BURST as usize + 1);
         driver.stop().await;
     }

@@ -1,8 +1,11 @@
-use crate::config::paths::cache_dir;
+use crate::config::paths::{cache_dir, config_dir};
+use crate::utils::get_env_name;
 #[cfg(unix)]
 use crate::utils::sha256;
 #[cfg(unix)]
-use anyhow::{Context, Result, bail};
+use anyhow::bail;
+use anyhow::{Context, Result};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// The longest socket path used as is. macOS and the BSDs cap a unix
@@ -10,10 +13,22 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 const SOCKET_PATH_LIMIT: usize = 100;
 
+/// The variables naming the cache dir and the config dir, which override
+/// the HOME-derived defaults.
+pub(crate) fn locator_names() -> [String; 2] {
+    [cache_dir_locator_name(), get_env_name("config_dir")]
+}
+
+/// The variable naming the cache dir, under which the runs dir lives.
+pub(crate) fn cache_dir_locator_name() -> String {
+    get_env_name("cache_dir")
+}
+
 /// The on-disk layout of the runs queue under `<cache dir>/runs/`.
 #[derive(Debug, Clone)]
 pub(crate) struct RunsPaths {
     dir: PathBuf,
+    config_dir: Option<PathBuf>,
 }
 
 impl RunsPaths {
@@ -24,11 +39,42 @@ impl RunsPaths {
     pub(crate) fn under(cache_dir: &Path) -> Self {
         Self {
             dir: cache_dir.join("runs"),
+            config_dir: None,
+        }
+    }
+
+    /// Pins the config dir `locator_envs` names, in place of reading it from the
+    /// environment, for a caller that has since changed its cwd.
+    pub(crate) fn with_config_dir(self, config_dir: &Path) -> Self {
+        Self {
+            config_dir: Some(config_dir.to_path_buf()),
+            ..self
         }
     }
 
     pub(crate) fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// `locator_names` set to this runs dir's cache dir and to the config
+    /// dir, both absolute. A run that does not inherit the submitter's
+    /// environment has no HOME, so its wrapper finds its record, and a
+    /// `vault:` spec its vault, only through these.
+    pub(crate) fn locator_envs(&self) -> Result<BTreeMap<String, String>> {
+        let cache = self.dir.parent().context("The runs dir has no parent")?;
+        let config = self.config_dir.clone().unwrap_or_else(config_dir);
+        locator_names()
+            .into_iter()
+            .zip([cache.to_path_buf(), config])
+            .map(|(name, dir)| {
+                let dir = std::path::absolute(&dir)
+                    .with_context(|| format!("Failed to make '{}' absolute", dir.display()))?;
+                let value = dir
+                    .to_str()
+                    .with_context(|| format!("The dir '{}' is not UTF-8", dir.display()))?;
+                Ok((name, value.to_string()))
+            })
+            .collect()
     }
 
     pub(crate) fn settings_file(&self) -> PathBuf {
@@ -291,6 +337,37 @@ mod tests {
                 .fallback_dir(Path::new("/tmp/cache/runs/daemon.sock")),
             None
         );
+    }
+
+    #[test]
+    fn the_locator_envs_name_the_runs_cache_dir_and_the_config_dir() {
+        let paths = RunsPaths::under(Path::new("/tmp/cache"));
+
+        let envs = paths.locator_envs().unwrap();
+
+        assert_eq!(
+            envs,
+            BTreeMap::from([
+                ("COYOTE_CACHE_DIR".to_string(), "/tmp/cache".to_string()),
+                (
+                    "COYOTE_CONFIG_DIR".to_string(),
+                    std::path::absolute(config_dir())
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned()
+                ),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_pinned_config_dir_is_named_in_place_of_the_environment_one() {
+        let paths =
+            RunsPaths::under(Path::new("/tmp/cache")).with_config_dir(Path::new("/srv/config"));
+
+        let envs = paths.locator_envs().unwrap();
+
+        assert_eq!(envs["COYOTE_CONFIG_DIR"], "/srv/config");
     }
 
     #[test]

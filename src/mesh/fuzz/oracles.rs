@@ -3745,6 +3745,7 @@ fn check_admission(
             destination: "0c".repeat(ADDRESS_HASH_SIZE),
             title: None,
             content: "hello".to_string(),
+            content_lossy: false,
             fields: None,
             timestamp: FIXED_NOW_SECS as f64,
             message_id: "m-1".to_string(),
@@ -4484,6 +4485,7 @@ impl RecordGen {
             },
             reply,
             kind: CorrelationKind::Ask,
+            profile: None,
             sent_by: SentBy::Human,
         }
     }

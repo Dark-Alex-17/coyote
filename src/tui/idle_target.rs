@@ -1,53 +1,17 @@
-//! Where idle notes land in the full-screen UI.
-
-use crate::config::{CommandPrefix, LivePrefix, RequestContext};
-use crate::repl::idle::ModelNoteTarget;
-use crate::supervisor::notification::NotificationQueue;
-
-use arc_swap::ArcSwap;
-use std::sync::Arc;
-
-/// The notification queue the session holds, followed across session switches. The run
-/// loop moves the context into each line's work task, so the queue is re-read from the
-/// context the line hands back; a note delivered while a line runs goes to the queue
-/// the session held when that line started.
-#[derive(Clone)]
-pub(super) struct SessionQueue {
-    queue: Arc<ArcSwap<NotificationQueue>>,
-    prefix: LivePrefix,
-}
-
-impl SessionQueue {
-    pub(super) fn new(ctx: &RequestContext) -> Self {
-        Self {
-            queue: Arc::new(ArcSwap::new(Arc::clone(&ctx.notification_queue))),
-            prefix: ctx.app.mesh.command_prefix().clone(),
-        }
-    }
-
-    pub(super) fn follow(&self, ctx: &RequestContext) {
-        if !Arc::ptr_eq(&self.queue.load(), &ctx.notification_queue) {
-            self.queue.store(Arc::clone(&ctx.notification_queue));
-        }
-    }
-}
-
-impl ModelNoteTarget for SessionQueue {
-    fn try_deliver(&self, deliver: &mut dyn FnMut(&NotificationQueue, CommandPrefix)) {
-        deliver(&self.queue.load(), self.prefix.load());
-    }
-}
+//! Where idle notes land in the full-screen UI: the session's queue, through the shared
+//! host's `SessionQueue`.
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::config::{AppState, WorkingMode};
+    use crate::config::{AppState, CommandPrefix, RequestContext, WorkingMode};
     use crate::mesh::idle::{IdleNotify, NoticeOrigin};
     use crate::mesh::notify::{Source, mesh_notification};
     use crate::mesh::test_support::RecordingSink;
+    use crate::supervisor::notification::NotificationQueue;
     use crate::tui::mesh_host::MeshHost;
 
     use serial_test::serial;
+    use std::sync::Arc;
     use std::time::Duration;
     use tokio::time::{Instant, sleep};
 
@@ -71,6 +35,7 @@ mod tests {
                 true,
                 "read it".into(),
             ))),
+            progress: false,
         }
     }
 

@@ -953,7 +953,7 @@ fn received_rows(
             id: MessageId::new(&message.message_id),
             from: SessionId::new(&message.source_destination),
             kind: match message.kind {
-                PeerKind::Message => MessageKind::Message,
+                PeerKind::Message | PeerKind::Task => MessageKind::Message,
                 PeerKind::Ask => MessageKind::Question,
                 PeerKind::Reply => MessageKind::Reply,
                 PeerKind::Bulletin => MessageKind::Bulletin,
@@ -1015,7 +1015,8 @@ fn sent_of(entry: Correlation, now: SystemTime) -> Sent {
         id: MessageId::new(&record.id),
         to: SessionId::new(&record.peer_destination),
         kind: match record.kind {
-            CorrelationKind::Ask => SentKind::Question,
+            // The screen has no task view; a task awaits its result as a question does.
+            CorrelationKind::Ask | CorrelationKind::Task => SentKind::Question,
             CorrelationKind::Message => SentKind::Message,
         },
         sent_by: record.sent_by,
@@ -1023,7 +1024,7 @@ fn sent_of(entry: Correlation, now: SystemTime) -> Sent {
         at: record.sent_at.time().unwrap_or(now),
         gives_up_at: record.timeout_at.time(),
         state: match record.state {
-            PendingState::Open => SentState::Open,
+            PendingState::Open | PendingState::Accepted => SentState::Open,
             PendingState::Escalated => SentState::Escalated,
             PendingState::Answered => SentState::Answered,
         },
@@ -1073,7 +1074,10 @@ fn envoy_memory_of<E>(stats: Option<Result<(usize, usize), E>>) -> EnvoyMemory {
 /// With no share root yet, as before the first turn, only the built-in denies are known.
 fn read_shares(slot: &MeshSlot, config: &AppConfig, people: &[Person]) -> Shares {
     let builtin_deny = builtin_denies();
-    let Some((_, locations)) = slot.share_locations(|| config.mesh.fetch.inbox_dir()) else {
+    let Some((_, locations)) = slot.share_locations(
+        || config.mesh.fetch.inbox_dir(),
+        |cache_dir| config.mesh.worker.work_root_in(cache_dir),
+    ) else {
         return Shares {
             builtin_deny,
             ..Shares::default()
@@ -1428,6 +1432,7 @@ mod tests {
             reply: None,
             kind: CorrelationKind::Ask,
             sent_by: SentBy::Model,
+            profile: None,
         };
         let reply = Some(PeerMessage::fixture().with_content("Friday"));
         let sent = sent_of(Correlation { record, reply }, at(1_000));
@@ -1462,6 +1467,7 @@ mod tests {
             caps: Vec::new(),
             snapshot_age_secs: None,
             served_at_secs: 200,
+            work: None,
         }
     }
 

@@ -46,7 +46,10 @@ impl ShareRoot {
         app.mesh.publish(snapshot);
         let (_, locations) = app
             .mesh
-            .share_locations(|| app.config.mesh.fetch.inbox_dir())
+            .share_locations(
+                || app.config.mesh.fetch.inbox_dir(),
+                |cache_dir| app.config.mesh.worker.work_root_in(cache_dir),
+            )
             .unwrap();
         fs::create_dir_all(locations.global.parent().unwrap()).unwrap();
         fs::write(&locations.global, DOCS).unwrap();

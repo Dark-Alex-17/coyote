@@ -185,6 +185,7 @@ mod request_outcome {
             state: PendingState::Open,
             reply: None,
             kind: CorrelationKind::Ask,
+            profile: None,
             sent_by: SentBy::Human,
         };
         let left = Some(now - Duration::from_secs(3600));

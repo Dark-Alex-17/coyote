@@ -143,6 +143,12 @@ pub(super) enum TrustMutation {
     Steering {
         identity: String,
     },
+    /// The identity's work grant changed. Like steering, it is not a trust grant, so
+    /// nobody is notified. The grant stays out of the log line: its label and note are
+    /// the owner's own.
+    Work {
+        identity: String,
+    },
 }
 
 /// Every hash is truncated with `short`, as a log line requires.
@@ -196,9 +202,8 @@ impl fmt::Display for TrustMutation {
                 short(seen_identity)
             ),
             Self::Names { identity } => write!(f, "names of user {}", short(identity)),
-            Self::Steering { identity } => {
-                write!(f, "steering of user {}", short(identity))
-            }
+            Self::Steering { identity } => write!(f, "steering of user {}", short(identity)),
+            Self::Work { identity } => write!(f, "work grant of user {}", short(identity)),
         }
     }
 }
@@ -317,7 +322,8 @@ impl TrustMutation {
             | Self::UnblockIdentity { .. }
             | Self::KeyChanged { .. }
             | Self::Names { .. }
-            | Self::Steering { .. } => {}
+            | Self::Steering { .. }
+            | Self::Work { .. } => {}
         }
     }
 }
@@ -414,6 +420,9 @@ mod tests {
                 seen_identity: identity.clone(),
             },
             TrustMutation::Steering {
+                identity: identity.clone(),
+            },
+            TrustMutation::Work {
                 identity: identity.clone(),
             },
         ];

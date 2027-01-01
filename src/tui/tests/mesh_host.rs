@@ -92,6 +92,22 @@ async fn start_installs_the_hook_sink_the_digest_hook_and_the_envoy() {
     assert!(slot.envoy_attached());
 }
 
+#[tokio::test]
+#[serial]
+async fn start_watches_the_worker_queue_only_when_the_config_enables_a_worker() {
+    let _cache = crate::testing::CacheDirGuard::new("mesh-host-work-watch");
+    for enabled in [false, true] {
+        let mut ctx = chat_ctx();
+        let mut app = (*ctx.app).clone();
+        let mut config = (*app.config).clone();
+        config.mesh.worker.enabled = enabled;
+        app.config = Arc::new(config);
+        ctx.app = Arc::new(app);
+
+        assert_eq!(MeshHost::start(&ctx).watches_work(), enabled);
+    }
+}
+
 /// The envoy follows an app state the line replaced, and the digest observes the
 /// session, which opens a new epoch the first time it sees one and only then.
 #[tokio::test]

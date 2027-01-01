@@ -75,6 +75,13 @@ mod mesh_path {
     pub(super) const FILES_REFUSE: (&str, &str) = ("files", "refuse");
     pub(super) const FILES_REQUEST: (&str, &str) = ("files", "request");
     pub(super) const FILES_FETCH: (&str, &str) = ("files", "fetch");
+    pub(super) const WORK_GRANT: (&str, &str) = ("work", "grant");
+    pub(super) const WORK_REVOKE: (&str, &str) = ("work", "revoke");
+    pub(super) const WORK_GRANTS: (&str, &str) = ("work", "grants");
+    pub(super) const WORK_QUEUE: (&str, &str) = ("work", "queue");
+    pub(super) const WORK_CANCEL: (&str, &str) = ("work", "cancel");
+    pub(super) const TASK_SEND: (&str, &str) = ("task", "send");
+    pub(super) const TASK_CANCEL: (&str, &str) = ("task", "cancel");
     pub(super) const CONFIG_ROTATE_IDENTITY: (&str, &str) = ("config", "rotate-identity");
 
     #[cfg(test)]
@@ -118,6 +125,13 @@ mod mesh_path {
         FILES_REFUSE,
         FILES_REQUEST,
         FILES_FETCH,
+        WORK_GRANT,
+        WORK_REVOKE,
+        WORK_GRANTS,
+        WORK_QUEUE,
+        WORK_CANCEL,
+        TASK_SEND,
+        TASK_CANCEL,
         CONFIG_ROTATE_IDENTITY,
     ];
 }
@@ -228,6 +242,41 @@ fn network_remove_values(rns: Option<&RnsConfig>) -> Vec<(String, Option<String>
         .unwrap_or_default();
     values.push(("--yes".to_string(), None));
     values
+}
+
+/// The flags of `.mesh work grant` not given yet once the user is named, `rest` being
+/// everything after the verb; nothing after a flag that takes a value, and neither
+/// `--profiles` nor `--all-profiles` once either is present, since they are alternatives.
+fn mesh_completion_work_grant(rest: &[&str]) -> Vec<(String, Option<String>)> {
+    let Some((_, prior)) = rest.split_last() else {
+        return Vec::new();
+    };
+    let valued = [
+        "--profiles ",
+        "--concurrency ",
+        "--max-queued ",
+        "--max-tokens-per-day ",
+        "--max-cost-usd-per-day ",
+        "--run-timeout-secs ",
+        "--label ",
+        "--note ",
+    ];
+    if prior
+        .last()
+        .is_some_and(|last| valued.iter().any(|flag| flag.trim_end() == *last))
+    {
+        return Vec::new();
+    }
+    let scoped = prior.contains(&"--profiles") || prior.contains(&"--all-profiles");
+    valued
+        .into_iter()
+        .chain(["--all-profiles", "--yes"])
+        .filter(|flag| match *flag {
+            "--profiles " | "--all-profiles" => !scoped,
+            flag => !prior.contains(&flag.trim_end()),
+        })
+        .map(|flag| (flag.to_string(), None))
+        .collect()
 }
 
 /// Words for `.mesh messaging inbox`, `rest` being everything after the verb: `clear` and
@@ -1103,9 +1152,11 @@ impl RequestContext {
             (mesh_path::SESSION, [_]) => map_completion_values(vec!["name "]),
             (mesh_path::SESSION, ["name", _]) => self.mesh_completion_sessions(),
             (mesh_path::SESSION, ["name", _, _]) => map_completion_values(vec!["--clear"]),
-            (mesh_path::PEOPLE_STATUS, [_]) | (mesh_path::MESSAGING_SEND, ["--yes", _]) => {
+            (mesh_path::PEOPLE_STATUS | mesh_path::TASK_SEND, [_])
+            | (mesh_path::MESSAGING_SEND, ["--yes", _]) => {
                 self.mesh_completion_destinations(DestinationFilter::TrustedAndHeard)
             }
+            (mesh_path::TASK_CANCEL, [_]) => self.mesh_completion_open_tasks(),
             (mesh_path::MESSAGING_SEND, [_]) => {
                 let mut values =
                     self.mesh_completion_destinations(DestinationFilter::TrustedAndHeard);
@@ -1129,6 +1180,17 @@ impl RequestContext {
             }
             (mesh_path::FILES_FETCH, [_, ..]) => self.mesh_completion_fetch(rest),
             (mesh_path::FILES_REQUEST, [_, ..]) => self.mesh_completion_request(rest),
+            (
+                mesh_path::WORK_GRANT
+                | mesh_path::WORK_REVOKE
+                | mesh_path::WORK_GRANTS
+                | mesh_path::WORK_QUEUE,
+                [_],
+            ) => self.mesh_completion_trusted_identities(),
+            (mesh_path::WORK_GRANT, [_, _, ..]) => mesh_completion_work_grant(rest),
+            (mesh_path::WORK_REVOKE | mesh_path::WORK_CANCEL | mesh_path::TASK_CANCEL, [_, _]) => {
+                map_completion_values(vec!["--yes"])
+            }
             (mesh_path::MESSAGING_INBOX, [_, ..]) => mesh_completion_inbox(rest),
             (mesh_path::INVITE_CREATE, [_, ..]) => mesh_completion_invite_create(rest),
             (mesh_path::NETWORK_FIND, [_, ..]) => mesh_completion_network_find(rest),
@@ -1377,6 +1439,31 @@ impl RequestContext {
             .correlations()
             .list()
             .into_iter()
+            .map(|correlation| {
+                let record = correlation.record;
+                let description = self.describe_question(
+                    now,
+                    &record.id,
+                    &record.peer_destination,
+                    &record.peer_identity,
+                    &record.sent_at,
+                    &record.question,
+                );
+                (record.id, Some(description))
+            })
+            .collect()
+    }
+
+    /// Ids for `.mesh task cancel <TAB>`: the tasks this session sent that are still
+    /// sent or accepted, each a `describe_question` row.
+    fn mesh_completion_open_tasks(&self) -> Vec<(String, Option<String>)> {
+        let now = SystemTime::now();
+        self.app
+            .mesh
+            .correlations()
+            .list()
+            .into_iter()
+            .filter(|correlation| correlation.record.is_open_task())
             .map(|correlation| {
                 let record = correlation.record;
                 let description = self.describe_question(
@@ -2724,6 +2811,8 @@ mod tests {
             ("files", "list") => &[&[], &["--effective"], &["ann"]],
             ("files", "grant") => &[&["r1"], &["r1", "--standing"]],
             ("files", "request" | "fetch") => &[&["ann"]],
+            ("work", "grant" | "revoke") => &[&["ann"]],
+            ("work" | "task", "cancel") => &[&["t1"]],
             _ => &[&[]],
         }
     }
@@ -5266,6 +5355,7 @@ mod tests {
                 state: PendingState::Open,
                 reply: None,
                 kind: CorrelationKind::Ask,
+                profile: None,
                 sent_by: SentBy::Human,
             })
             .unwrap();

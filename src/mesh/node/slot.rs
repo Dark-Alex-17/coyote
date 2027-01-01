@@ -1,7 +1,22 @@
 use super::*;
-use crate::mesh::message::Filing;
+use crate::mesh::file_share::{FetchReply, InputFetcher};
+use crate::mesh::message::{Filing, Followup, ReplySender, WorkInbox, WorkRequester};
+use crate::mesh::notify::{
+    work_requester_accepted, work_requester_answered, work_requester_failed,
+    work_requester_progress, work_requester_refused,
+};
+use crate::mesh::people::WHO_MAX_CHARS;
 use crate::mesh::steering::review::{self, note_steer_dismissed, note_steer_settled};
 use crate::mesh::steering::{Eligibility, Policy, SteerRef};
+use crate::mesh::wire_path::WirePath;
+use crate::mesh::work::constants::WORK_PROFILE_MAX_CHARS;
+use crate::mesh::work::fields::{AcceptedFields, FailureReason, ProgressFields};
+use crate::mesh::work::profile::ProfileSet;
+use crate::repl::mesh::JoinedNode;
+use async_trait::async_trait;
+use futures_util::FutureExt;
+use std::task::{Poll, ready};
+use tokio::task::JoinError;
 
 /// Where a slot's human-facing lines go: `current`, which starts as `default`, the
 /// `stderr` sink. `default` is kept so a cleared notifier goes back to the very same
@@ -37,6 +52,17 @@ impl Drop for SteerAnnouncing<'_> {
     fn drop(&mut self) {
         self.slot.steer_announced(&self.id);
     }
+}
+
+/// A join started on a task by `MeshSlot::begin_join`, until a request boundary takes
+/// its result.
+enum ParkedJoin {
+    Running(JoinHandle<Result<JoinedNode>>),
+    Finished(Result<JoinedNode>),
+}
+
+fn join_result(joined: Result<Result<JoinedNode>, JoinError>) -> Result<JoinedNode> {
+    joined.context("The mesh join stopped before it finished")?
 }
 
 /// The process-wide home of the running node. Empty until the mesh is turned on; shared by
@@ -75,6 +101,12 @@ impl Drop for SteerAnnouncing<'_> {
 /// `digest_hook` is who may regenerate the digest after a progress point captures a
 /// snapshot; only the interactive REPL installs a hook.
 ///
+/// `work_offer` is the profiles this node offers to the holders of a work grant; work is
+/// enabled while it is set, and only the worker sets it.
+///
+/// `work` is the worker's work inbox, which tasks and cancel notices go to; every other
+/// mode leaves it empty and refuses a task.
+///
 /// `progress_without_node` lets a test slot take progress points with no node running.
 #[derive(Default)]
 pub(crate) struct MeshSlot {
@@ -100,6 +132,9 @@ pub(crate) struct MeshSlot {
     /// A farewell for this session's own destination was ignored and logged, once per slot.
     own_farewell_told: AtomicBool,
     digest_hook: ArcSwapOption<Arc<dyn MeshDigestHook>>,
+    work_offer: ArcSwapOption<ProfileSet>,
+    work: ArcSwapOption<Arc<dyn WorkInbox>>,
+    join: parking_lot::Mutex<Option<ParkedJoin>>,
     #[cfg(test)]
     progress_without_node: bool,
     #[cfg(test)]
@@ -299,6 +334,94 @@ impl MeshSlot {
             }
             None => Ok(false),
         }
+    }
+
+    /// Parks a join running on a task, for `take_joined` to hand to the next request
+    /// boundary; the task installs the node in this slot itself. A join still running
+    /// from before is aborted, since nothing could take its result any more; a finished
+    /// one nobody took is dropped.
+    pub(crate) fn begin_join(&self, task: JoinHandle<Result<JoinedNode>>) {
+        let replaced = self.join.lock().replace(ParkedJoin::Running(task));
+        if let Some(ParkedJoin::Running(stale)) = replaced {
+            stale.abort();
+        }
+    }
+
+    /// The parked join's result once its task has finished, handed out once; `None`
+    /// while it runs or when nothing is parked. A task that panicked or was aborted
+    /// comes back as an error. Never waits.
+    pub(crate) fn take_joined(&self) -> Option<Result<JoinedNode>> {
+        let mut parked = self.join.lock();
+        match parked.take()? {
+            ParkedJoin::Finished(result) => Some(result),
+            ParkedJoin::Running(mut task) if task.is_finished() => {
+                // A finished handle still reads as pending once the coop budget is spent.
+                let result = (&mut task).now_or_never().map(join_result);
+                if result.is_none() {
+                    *parked = Some(ParkedJoin::Running(task));
+                }
+                result
+            }
+            running => {
+                *parked = Some(running);
+                None
+            }
+        }
+    }
+
+    /// Whether a join is parked that is still running or came up, so a request boundary
+    /// will settle a node from it. A join parked as failed does not count.
+    pub(crate) fn join_parked(&self) -> bool {
+        matches!(
+            self.join.lock().as_ref(),
+            Some(ParkedJoin::Running(_) | ParkedJoin::Finished(Ok(_)))
+        )
+    }
+
+    /// Waits up to `budget` for the parked join to finish. Past it the task is aborted
+    /// and waited for, so the instance and identity locks it took are released before
+    /// this returns, and the join is parked as failed. Either way the next
+    /// `take_joined` has the result. The task is polled where it is parked, so dropping
+    /// this future mid-wait leaves the join parked as it was, still running or already
+    /// aborted, for a later `take_joined` or `await_join` to settle.
+    pub(crate) async fn await_join(&self, budget: Duration) {
+        if timeout(budget, self.settle_running_join(join_result))
+            .await
+            .is_ok()
+        {
+            return;
+        }
+        if let Some(ParkedJoin::Running(task)) = self.join.lock().as_ref() {
+            task.abort();
+        }
+        self.settle_running_join(|joined| match joined {
+            // It finished between the deadline and the abort.
+            Ok(result) => result,
+            Err(_) => Err(anyhow!(
+                "The mesh join did not finish within {}s; this run goes on without the mesh.",
+                budget.as_secs()
+            )),
+        })
+        .await;
+    }
+
+    /// Resolves once no join is running, parking a running one's outcome, read through
+    /// `settle`, as finished. The handle never leaves the slot, and it is swapped for its
+    /// outcome under the same lock that saw it finish, so it is never polled again.
+    async fn settle_running_join(
+        &self,
+        settle: impl Fn(Result<Result<JoinedNode>, JoinError>) -> Result<JoinedNode>,
+    ) {
+        std::future::poll_fn(|cx| {
+            let mut parked = self.join.lock();
+            let Some(ParkedJoin::Running(task)) = parked.as_mut() else {
+                return Poll::Ready(());
+            };
+            let joined = ready!(task.poll_unpin(cx));
+            *parked = Some(ParkedJoin::Finished(settle(joined)));
+            Poll::Ready(())
+        })
+        .await;
     }
 
     /// Re-keys the running node for a forked session and binds the pending questions,
@@ -524,6 +647,18 @@ impl MeshSlot {
     /// so the slot does not keep its driver alive.
     pub(crate) fn clear_digest_hook(&self) {
         self.digest_hook.store(None);
+    }
+
+    pub(crate) fn offer_work(&self, profiles: Arc<ProfileSet>) {
+        self.work_offer.store(Some(profiles));
+    }
+
+    pub(crate) fn work_offer(&self) -> Option<Arc<ProfileSet>> {
+        self.work_offer.load_full()
+    }
+
+    pub(crate) fn set_work_inbox(&self, inbox: Arc<dyn WorkInbox>) {
+        self.work.store(Some(Arc::new(inbox)));
     }
 
     /// Renders once, then hands the lines to the current sink: the one the interactive
@@ -813,6 +948,9 @@ impl MeshSlot {
             state: PendingState::Open,
             reply: None,
             kind: open.kind,
+            profile: open
+                .profile
+                .and_then(|profile| display_text(profile, WORK_PROFILE_MAX_CHARS)),
             sent_by: open.sent_by,
         })
     }
@@ -848,6 +986,7 @@ impl MeshSlot {
             question: &out.content,
             now,
             timeout: DEFAULT_COLLECT_TIMEOUT,
+            profile: None,
         });
         if let Err(err) = opened {
             warn!(
@@ -1094,7 +1233,13 @@ impl MeshSlot {
         let via = original.via;
         self.deliver_to_inbox(original, None, filing);
         let who = || self.who(&identity, &destination);
-        self.surface_refusal(&identity, refusal, who, RefusalPath::Filed(via));
+        self.surface_refusal(
+            &identity,
+            refusal,
+            who,
+            RefusalPath::Filed(via),
+            Instant::now(),
+        );
     }
 
     /// `record_envoy_refusal` plus the correlated reply that tells the peer why, sent
@@ -1115,9 +1260,12 @@ impl MeshSlot {
             return;
         }
         let owed = via == PeerVia::Direct
-            || self
-                .limits
-                .claim_peer_reply(&identity, refusal.reason, Instant::now());
+            || self.limits.claim_peer_reply(
+                &identity,
+                refusal.reason,
+                refusal.window,
+                Instant::now(),
+            );
         if owed {
             self.send_refusal_reply(&destination, &identity, &id, Some(&thread), &refusal);
         }
@@ -1170,6 +1318,81 @@ impl MeshSlot {
         }
     }
 
+    /// `PeerSurface::send_work_followup` at `now`. A refusal tells the owner through the
+    /// fold, and by store-and-forward it goes to the requester once per identity, reason
+    /// and window, on the claim an admission refusal spends: a worker runs no envoy, so
+    /// nothing else spends it. A reply withheld that way is settled at once; one that is
+    /// sent is settled once the send succeeds, so one that fails stays owed. A
+    /// store-and-forward refusal whose send fails has already spent its claim, so it is
+    /// not sent again within the window. Just before the send the inbox is asked whether
+    /// the reply is still owed, so a followup carried out twice sends once.
+    pub(crate) fn send_work_followup_at(
+        self: Arc<Self>,
+        requester: WorkRequester,
+        followup: Followup,
+        now: Instant,
+    ) {
+        let sender = Arc::clone(&self) as Arc<dyn ReplySender>;
+        self.send_work_followup_via(requester, followup, now, sender);
+    }
+
+    /// `send_work_followup_at` with the reply sent through `sender`.
+    pub(crate) fn send_work_followup_via(
+        &self,
+        requester: WorkRequester,
+        followup: Followup,
+        now: Instant,
+        sender: Arc<dyn ReplySender>,
+    ) {
+        let WorkRequester {
+            identity,
+            destination,
+            via,
+        } = requester;
+        let Followup { reply, refusal } = followup;
+        let owed = match &refusal {
+            None => true,
+            Some(refusal) => {
+                let who = || self.who(&identity, &destination);
+                self.surface_refusal(&identity, refusal, who, RefusalPath::Task(via), now);
+                via == PeerVia::Direct
+                    || self
+                        .limits
+                        .claim_peer_reply(&identity, refusal.reason, refusal.window, now)
+            }
+        };
+        let id = reply.id.clone();
+        let dest8 = short(&destination).to_string();
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            warn!(
+                "Mesh work reply {id} to instance {dest8} could not be sent: no async runtime to send it with"
+            );
+            return;
+        };
+        let task = reply.in_reply_to.clone().unwrap_or_default();
+        let inbox = self.work_inbox();
+        handle.spawn_blocking(move || {
+            if owed {
+                if inbox
+                    .as_ref()
+                    .is_some_and(|inbox| !inbox.reply_owed(&task, &id))
+                {
+                    return;
+                }
+                if let Err(err) = sender.send(&destination, reply) {
+                    warn!(
+                        "Mesh work reply {id} to instance {dest8} could not be sent: {}",
+                        redact_hashes(&err.to_string())
+                    );
+                    return;
+                }
+            }
+            if let Some(inbox) = inbox {
+                inbox.reply_settled(&task, &id);
+            }
+        });
+    }
+
     /// Whether a message arriving over a link could start an envoy run right now, asked
     /// before the link acknowledges it. Only a message or question with no `in_reply_to`
     /// is the envoy's, and only when one is attached; anything else, and anything that
@@ -1208,10 +1431,9 @@ impl MeshSlot {
         refusal: &PeerRefusal,
         who: impl FnOnce() -> String,
         path: RefusalPath,
+        now: Instant,
     ) {
-        let notice = self
-            .limits
-            .note_refusal(identity, refusal.reason, Instant::now());
+        let notice = self.limits.note_refusal(identity, refusal.reason, now);
         if notice.surface || !notice.reports.is_empty() {
             self.push_peer_lines(identity, fold_lines(&who(), refusal.reason, path, &notice));
         }
@@ -1330,22 +1552,26 @@ impl MeshSlot {
         self.push_idle(IdleNotify::from_peer(Source::Message, id8, text));
     }
 
-    /// The envoy asked the human about `original` and the answer will go out through
+    /// The envoy filed a question about `original` and the answer will go out through
     /// `answer_inbound`. The original is filed for the person at the keyboard alone:
     /// an escalated message may be written to steer whoever reads it, so the model
-    /// neither reads it nor gets a note. The person at the keyboard gets one line
-    /// saying the envoy escalated.
+    /// neither reads it nor gets a note. The log gets one line saying the envoy
+    /// escalated to the human, or, with no human present, that it filed the question
+    /// for this session.
     pub(crate) fn record_envoy_escalated(&self, original: PeerMessage) {
         let summary = original.summary_line(self.who_of(&original).as_deref());
         let id8 = short(&original.source_identity).to_string();
         self.peer_inbox.deliver_owner_only(original);
-        // The envoy's own escalation line already asked the human.
+        let frame = if crate::prompt::human_present() {
+            "envoy escalated to the human; "
+        } else {
+            "envoy filed it for this session; "
+        };
+        // With a human present, the envoy's own escalation line already asked them.
         self.push_idle_log_only(IdleNotify::from_peer(
             Source::Message,
             id8,
-            NoticeText::default()
-                .frame("envoy escalated to the human; ")
-                .then(summary),
+            NoticeText::default().frame(frame).then(summary),
         ));
     }
 
@@ -1730,6 +1956,7 @@ impl MeshSlot {
             destination: destination.to_string(),
             title: None,
             content: content.to_string(),
+            content_lossy: false,
             fields: None,
             timestamp: unix_now(),
             message_id: uuid::Uuid::new_v4().simple().to_string(),
@@ -1793,9 +2020,14 @@ impl MeshSlot {
                 }
                 let thread = reply.thread.clone();
                 let answered = self.correlations.answer(id, reply);
-                if answered.is_some() {
+                if let Some(outcome) = answered {
                     message.thread = thread;
-                    if message.disposition() != Disposition::Escalated
+                    if outcome == Answered::TaskResult
+                        && message.disposition() == Disposition::Refused
+                    {
+                        message.retry_after = None;
+                    }
+                    if !matches!(outcome, Answered::Escalated | Answered::Accepted)
                         && let Some(runtime) = self.get()
                     {
                         runtime.memory().settle_pending_access(id, &message.parts);
@@ -1950,16 +2182,72 @@ impl MeshSlot {
 
     /// The inbox path: the message lands in the inbox, the model is told what arrived
     /// and what to call, and the person at the keyboard gets one line. The id in the
-    /// model's note is as `file_in_inbox` mints it.
+    /// model's note is as `file_in_inbox` mints it. A reply or progress notice about a
+    /// task this node sent gets the `[mesh:work]` line in place of the summary.
     fn deliver_to_inbox(&self, message: PeerMessage, answered: Option<Answered>, filing: Filing) {
         let id8 = short(&message.source_identity).to_string();
+        let work = self.work_notice(&message, answered);
+        let progress = work.is_some() && answered.is_none();
         let text = self.file_in_inbox(message, answered, filing);
-        let source = if answered.is_some() {
-            Source::Reply
-        } else {
-            Source::Message
+        let (source, text) = match work {
+            Some(work) => (Source::Work, work.text),
+            None if answered.is_some() => (Source::Reply, text),
+            None => (Source::Message, text),
         };
-        self.push_idle(IdleNotify::from_peer(source, id8, text));
+        self.push_idle(IdleNotify {
+            progress,
+            ..IdleNotify::from_peer(source, id8, text)
+        });
+    }
+
+    /// The work notice for `message` when it is the worker's accepted reply, result or
+    /// progress notice for a task this node sent. Progress is a plain message naming a
+    /// task still running, from the identity the task went to; it leaves the task as it
+    /// is. An escalated reply to a task is not work and keeps its reply line.
+    fn work_notice(
+        &self,
+        message: &PeerMessage,
+        answered: Option<Answered>,
+    ) -> Option<Notification> {
+        let task_id = message.in_reply_to.as_deref()?;
+        let worker = || {
+            self.who_of(message)
+                .and_then(|name| display_text(&name, WHO_MAX_CHARS))
+                .unwrap_or_else(|| short(&message.source_destination).to_string())
+        };
+        let fields = message.fields.as_ref().unwrap_or(&serde_json::Value::Null);
+        match answered {
+            Some(Answered::Accepted) => {
+                let accepted = AcceptedFields::read(fields);
+                Some(work_requester_accepted(
+                    &worker(),
+                    task_id,
+                    accepted.session,
+                    accepted.queue_position,
+                ))
+            }
+            Some(Answered::TaskResult) => Some(match message.disposition() {
+                Disposition::Failed => {
+                    work_requester_failed(&worker(), task_id, FailureReason::read(fields))
+                }
+                disposition @ (Disposition::Refused | Disposition::BudgetExhausted) => {
+                    let reason = fields
+                        .get("refusal")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or(disposition.wire_name());
+                    work_requester_refused(&worker(), task_id, reason)
+                }
+                _ => work_requester_answered(&worker(), task_id),
+            }),
+            Some(_) => None,
+            None => (message.kind == PeerKind::Message
+                && self
+                    .correlations
+                    .awaits_task_progress_from(task_id, &message.source_identity))
+            .then(|| {
+                work_requester_progress(&worker(), task_id, ProgressFields::read(fields).percent)
+            }),
+        }
     }
 
     /// The inbox path without its idle line: the message lands in the inbox and the
@@ -1971,8 +2259,9 @@ impl MeshSlot {
     /// event) by `peer:<instance>`, so no peer-chosen text reaches the note. An
     /// escalated reply has no answer to collect yet, so its note points at the inbox
     /// rather than at a `mesh__collect` that would block for its whole timeout, and so
-    /// does a reply to one of our messages, which nothing collects. Filed
-    /// `Filing::OwnerOnly`, the model neither reads the message nor gets a note.
+    /// does an accepted task's and a reply to one of our messages, which nothing
+    /// collects. Filed `Filing::OwnerOnly`, the model neither reads the message nor gets
+    /// a note.
     fn file_in_inbox(
         &self,
         message: PeerMessage,
@@ -1991,12 +2280,12 @@ impl MeshSlot {
                 message.in_reply_to.clone().unwrap_or_default(),
                 CHECK_INBOX_NEXT_ACTION.to_string(),
             ),
-            (Some(Answered::ClosedMessage), _) => (
+            (Some(Answered::ClosedMessage | Answered::Accepted), _) => (
                 MeshNoteEvent::Reply,
                 message.in_reply_to.clone().unwrap_or_default(),
                 CHECK_INBOX_NEXT_ACTION.to_string(),
             ),
-            (Some(Answered::Collectable), _) => {
+            (Some(Answered::Collectable | Answered::TaskResult), _) => {
                 let id = message.in_reply_to.clone().unwrap_or_default();
                 let next_action = collect_next_action(&id);
                 (MeshNoteEvent::Reply, id, next_action)
@@ -2045,7 +2334,7 @@ impl MeshNoteEvent {
         match kind {
             PeerKind::Ask => Self::Ask,
             PeerKind::Bulletin => Self::Bulletin,
-            PeerKind::Message | PeerKind::Reply => Self::Message,
+            PeerKind::Message | PeerKind::Reply | PeerKind::Task => Self::Message,
         }
     }
 }
@@ -2193,10 +2482,12 @@ impl PeerSurface for MeshSlot {
                     PeerVia::Direct => RefusalPath::Link,
                     PeerVia::StoreAndForward => RefusalPath::Filed(PeerVia::StoreAndForward),
                 };
-                self.surface_refusal(identity, &refusal, who, path);
+                self.surface_refusal(identity, &refusal, who, path, Instant::now());
                 if request.via == PeerVia::StoreAndForward
                     && request.in_reply_to.is_none()
-                    && self.limits.claim_peer_reply(identity, refusal.reason, now)
+                    && self
+                        .limits
+                        .claim_peer_reply(identity, refusal.reason, refusal.window, now)
                 {
                     self.send_refusal_reply(
                         request.source_destination,
@@ -2330,6 +2621,48 @@ impl PeerSurface for MeshSlot {
     fn inbox_staging(&self) -> Option<InboxStaging> {
         self.get().map(|runtime| runtime.inbox_staging())
     }
+
+    fn work_inbox(&self) -> Option<Arc<dyn WorkInbox>> {
+        self.work.load_full().map(|inbox| Arc::clone(&*inbox))
+    }
+
+    fn send_work_followup(self: Arc<Self>, requester: WorkRequester, followup: Followup) {
+        self.send_work_followup_at(requester, followup, Instant::now());
+    }
+}
+
+impl ReplySender for MeshSlot {
+    fn send(&self, destination: &str, reply: OutboundPeer) -> Result<()> {
+        let runtime = self.get().context("mesh is off")?;
+        let handle = tokio::runtime::Handle::try_current()?;
+        handle
+            .block_on(runtime.send_peer_first_contact(destination, &reply, false))
+            .map(drop)
+            .map_err(|err| anyhow!(err.log_text()))
+    }
+}
+
+#[async_trait]
+impl InputFetcher for MeshSlot {
+    async fn fetch(&self, destination: &str, path: &str) -> Result<FetchReply> {
+        let runtime = self.get().context("mesh is off")?;
+        let path = match WirePath::parse(path) {
+            Ok(path) => path,
+            Err(invalid) => {
+                return Ok(FetchReply::InvalidPath {
+                    rule: invalid.rule.to_string(),
+                });
+            }
+        };
+        let route = runtime
+            .resolve_route(destination)
+            .await
+            .context("no route to the requester")?;
+        runtime
+            .fetch_reply(route, &path, None)
+            .await
+            .map_err(|err| anyhow!(err.log_text()))
+    }
 }
 
 impl ShareSource for MeshSlot {
@@ -2338,10 +2671,15 @@ impl ShareSource for MeshSlot {
     /// empty. An empty or relative root names nothing: the share set
     /// resolves against its root, and the process's own directory is not the session's.
     /// A hand-built snapshot with a relative `cwd` is refused by the same check.
+    /// A worker publishes no snapshot, so its node's work root is its share root.
     fn share_root(&self) -> Option<PathBuf> {
         self.snapshot()
             .map(|snapshot| snapshot.cwd.clone())
             .filter(|cwd| cwd.is_absolute())
+            .or_else(|| {
+                self.get()
+                    .and_then(|runtime| runtime.worker_work_root().map(Path::to_path_buf))
+            })
     }
 
     fn serving(&self) -> Option<Arc<FetchServing>> {
@@ -2352,22 +2690,25 @@ impl ShareSource for MeshSlot {
 impl MeshSlot {
     /// The share root, the published snapshot's `cwd`, and where its two share files
     /// live; `None` before a snapshot exists. With a running node this is the node's own
-    /// `FetchServing::share_locations`, cache dir and configured inbox protected, and
-    /// `inbox_dir` is never called; while the mesh is off it is built from
+    /// `FetchServing::share_locations`, cache dir and configured inbox protected and work
+    /// root closed, and neither closure is called; while the mesh is off it is built from
     /// `MeshPaths::from_env()` with the directory `inbox_dir` resolves, the configured
-    /// `mesh.fetch.inbox_dir`, protected the same way, so `.mesh files list` and the
-    /// `.mesh on` preview see exactly what the node will serve.
+    /// `mesh.fetch.inbox_dir`, protected the same way, and the work root `work_root`
+    /// resolves against the cache dir, the configured `mesh.worker.work_root`, so
+    /// `.mesh files list` and the `.mesh on` preview see exactly what the node will serve.
     pub(crate) fn share_locations(
         &self,
         inbox_dir: impl FnOnce() -> Option<PathBuf>,
+        work_root: impl FnOnce(&Path) -> PathBuf,
     ) -> Option<(PathBuf, ShareLocations)> {
         let root = ShareSource::share_root(self)?;
         let locations = match self.get() {
             Some(runtime) => runtime.serving().share_locations(&root),
             None => {
                 let paths = MeshPaths::from_env();
-                let locations =
-                    ShareLocations::new(&paths.config_dir, &root).with_cache_dir(&paths.cache_dir);
+                let locations = ShareLocations::new(&paths.config_dir, &root)
+                    .with_cache_dir(&paths.cache_dir)
+                    .with_work_root(&work_root(&paths.cache_dir));
                 match inbox_dir() {
                     Some(inbox_dir) => locations.with_protected(&inbox_dir),
                     None => locations,
@@ -2484,4 +2825,182 @@ impl EnvoySink for FullEnvoy {
     }
 
     fn interrupt(&self) {}
+}
+
+#[cfg(test)]
+mod input_fetcher_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_input_fetch_with_the_mesh_off_is_an_error() {
+        let err = MeshSlot::default()
+            .fetch("cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd", "shared/a.txt")
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "mesh is off");
+    }
+}
+
+#[cfg(test)]
+mod join_tests {
+    use super::*;
+    use tokio::sync::oneshot;
+
+    fn joined(line: &str) -> JoinedNode {
+        JoinedNode {
+            instance_id: None,
+            lines: vec![line.to_string()],
+            warnings: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn take_joined_is_none_while_the_join_runs_and_its_result_exactly_once() {
+        let slot = MeshSlot::default();
+        let (open, gate) = oneshot::channel::<()>();
+        slot.begin_join(tokio::spawn(async move {
+            gate.await?;
+            Ok(joined("join-probe"))
+        }));
+
+        assert!(slot.take_joined().is_none());
+        assert!(slot.take_joined().is_none());
+        open.send(()).unwrap();
+        slot.await_join(Duration::from_secs(5)).await;
+
+        let node = slot.take_joined().expect("the finished join").unwrap();
+        assert_eq!(node.lines, ["join-probe"]);
+        assert!(slot.take_joined().is_none());
+    }
+
+    #[tokio::test]
+    async fn take_joined_hands_out_a_task_that_finished_without_being_awaited() {
+        let slot = MeshSlot::default();
+        slot.begin_join(tokio::spawn(async { Ok(joined("join-probe")) }));
+
+        let mut taken = slot.take_joined();
+        while taken.is_none() {
+            tokio::task::yield_now().await;
+            taken = slot.take_joined();
+        }
+
+        assert_eq!(taken.unwrap().unwrap().lines, ["join-probe"]);
+        assert!(slot.take_joined().is_none());
+    }
+
+    #[tokio::test]
+    async fn join_parked_holds_for_a_running_or_landed_join_until_it_is_taken() {
+        let slot = MeshSlot::default();
+        assert!(!slot.join_parked());
+        let (open, gate) = oneshot::channel::<()>();
+        slot.begin_join(tokio::spawn(async move {
+            gate.await?;
+            Ok(joined("join-probe"))
+        }));
+        assert!(slot.join_parked(), "running");
+        open.send(()).unwrap();
+        slot.await_join(Duration::from_secs(5)).await;
+        assert!(slot.join_parked(), "landed");
+        assert!(slot.take_joined().is_some());
+        assert!(!slot.join_parked(), "taken");
+
+        slot.begin_join(tokio::spawn(async { Err(anyhow!("refused")) }));
+        slot.await_join(Duration::from_secs(5)).await;
+        assert!(!slot.join_parked(), "failed");
+    }
+
+    #[tokio::test]
+    async fn a_join_task_that_panicked_comes_back_as_an_error() {
+        fn explode() -> Result<JoinedNode> {
+            panic!("join-panic-probe")
+        }
+        let slot = MeshSlot::default();
+        slot.begin_join(tokio::spawn(async { explode() }));
+
+        slot.await_join(Duration::from_secs(5)).await;
+
+        let err = slot.take_joined().expect("the ended join").err().unwrap();
+        assert_eq!(err.to_string(), "The mesh join stopped before it finished");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn await_join_aborts_a_join_past_its_budget_and_drops_what_it_held() {
+        let slot = MeshSlot::default();
+        let (_open, gate) = oneshot::channel::<()>();
+        let held = Arc::new(());
+        let in_task = Arc::clone(&held);
+        slot.begin_join(tokio::spawn(async move {
+            let _held = in_task;
+            gate.await?;
+            Ok(joined("late"))
+        }));
+        let started = tokio::time::Instant::now();
+
+        slot.await_join(Duration::from_secs(30)).await;
+
+        assert!(started.elapsed() >= Duration::from_secs(30));
+        assert_eq!(Arc::strong_count(&held), 1);
+        let err = slot.take_joined().expect("the aborted join").err().unwrap();
+        assert_eq!(
+            err.to_string(),
+            "The mesh join did not finish within 30s; this run goes on without the mesh."
+        );
+        assert!(slot.take_joined().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn await_join_with_nothing_parked_returns_at_once() {
+        let slot = MeshSlot::default();
+        let started = tokio::time::Instant::now();
+
+        slot.await_join(Duration::from_secs(30)).await;
+
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert!(slot.take_joined().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_new_join_aborts_the_one_still_running() {
+        let slot = MeshSlot::default();
+        let (_open, gate) = oneshot::channel::<()>();
+        let (held, dropped) = oneshot::channel::<()>();
+        slot.begin_join(tokio::spawn(async move {
+            let _held = held;
+            gate.await?;
+            Ok(joined("stale"))
+        }));
+
+        slot.begin_join(tokio::spawn(async { Ok(joined("fresh")) }));
+
+        assert!(dropped.await.is_err(), "the stale join was aborted");
+        slot.await_join(Duration::from_secs(5)).await;
+        let node = slot.take_joined().expect("the fresh join").unwrap();
+        assert_eq!(node.lines, ["fresh"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_wait_leaves_the_join_parked_and_running() {
+        let slot = MeshSlot::default();
+        let (open, gate) = oneshot::channel::<()>();
+        slot.begin_join(tokio::spawn(async move {
+            gate.await?;
+            Ok(joined("after-the-wait"))
+        }));
+
+        let cut_short = timeout(
+            Duration::from_secs(1),
+            slot.await_join(Duration::from_secs(30)),
+        )
+        .await;
+
+        assert!(cut_short.is_err());
+        assert!(slot.take_joined().is_none(), "the join is still running");
+        open.send(()).unwrap();
+        slot.await_join(Duration::from_secs(5)).await;
+        let node = slot
+            .take_joined()
+            .expect("the join outlived the dropped wait")
+            .unwrap();
+        assert_eq!(node.lines, ["after-the-wait"]);
+    }
 }

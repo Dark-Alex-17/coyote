@@ -1,5 +1,6 @@
 //! Coyote's run vocabulary. Nothing here names the engine underneath.
 
+use crate::runs::records::WorkerRunTag;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize, Serializer};
 use std::collections::{BTreeMap, HashSet};
@@ -109,6 +110,11 @@ pub(crate) struct RunEnv {
     /// `NAME=cmd:...` and `NAME=vault:...` specs, resolved when the run
     /// starts.
     pub(crate) deferred: Vec<String>,
+    /// The names of the `--run-env` values given as is, kept only for a run
+    /// that does not inherit the submitter's environment: its wrapper
+    /// passes just these names, and the deferred ones, to the run child.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) literal_names: Vec<String>,
 }
 
 /// What a finished run child spent, from the same stats `--json` reports.
@@ -152,6 +158,9 @@ pub(crate) struct RunRecord {
     pub(crate) ended_at: Option<DateTime<Utc>>,
     pub(crate) usage: Option<RunUsage>,
     pub(crate) log_path: PathBuf,
+    /// Kept out of the JSON so the requester label never reaches hook payloads.
+    #[serde(skip)]
+    pub(crate) worker: Option<WorkerRunTag>,
 }
 
 fn utc_seconds<S: Serializer>(at: &DateTime<Utc>, serializer: S) -> Result<S::Ok, S::Error> {
@@ -268,6 +277,7 @@ pub(crate) mod test_support {
             ended_at: None,
             usage: None,
             log_path: PathBuf::from(format!("/logs/{id}.log")),
+            worker: None,
         }
     }
 }

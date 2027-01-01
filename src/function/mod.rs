@@ -177,6 +177,14 @@ pub(crate) fn is_builtin_agent(agent_name: Option<&str>) -> bool {
     agent_name.and_then(crate::config::reserved_agent).is_some()
 }
 
+/// The tool families a worker run never declares: the `append_*` calls that add them
+/// do nothing there, and this catches a declaration that came in another way.
+pub(crate) fn is_withheld_from_worker_run(name: &str) -> bool {
+    name.starts_with(MEMORY_FUNCTION_PREFIX)
+        || name.starts_with(RAG_FUNCTION_PREFIX)
+        || is_mesh_tool(name)
+}
+
 /// The envoy's process-environment boundary. Peer-controlled text reaches
 /// the envoy, so its tools must not see the operator's secrets: only the
 /// keys a tool shim needs to run at all survive from the parent env.
@@ -1642,6 +1650,9 @@ impl Functions {
     }
 
     pub fn append_memory_functions(&mut self) {
+        if worker_run_exec() {
+            return;
+        }
         self.declarations
             .extend(memory::memory_function_declarations());
     }
@@ -1668,6 +1679,9 @@ impl Functions {
     }
 
     pub fn append_mesh_functions(&mut self) {
+        if worker_run_exec() {
+            return;
+        }
         self.declarations.extend(mesh::mesh_function_declarations());
     }
 
@@ -1700,6 +1714,9 @@ impl Functions {
     }
 
     pub fn append_rag_query_functions(&mut self) {
+        if worker_run_exec() {
+            return;
+        }
         self.declarations
             .extend(rag_query::rag_query_function_declarations());
     }
@@ -2839,6 +2856,14 @@ impl ToolCall {
         let vision = ctx.current_model().supports_vision();
         let mut attachments: Vec<ImageAttachment> = vec![];
         let output = match cmd_name.as_str() {
+            // A tool the operator declared under a withheld prefix would otherwise reach
+            // the built-in handler that the prefix selects below.
+            _ if worker_run_exec() && is_withheld_from_worker_run(&cmd_name) => {
+                let error_msg = format!("Tool '{cmd_name}' is not available inside a worker run");
+                warn!("{error_msg}");
+                emit_tool_warning(ctx.ui.as_ref(), current_depth, &error_msg, &error_msg);
+                json!({"tool_call_error": error_msg})
+            }
             _ if cmd_name.starts_with(TODO_FUNCTION_PREFIX) => {
                 todo::handle_todo_tool(ctx, &cmd_name, &json_data).unwrap_or_else(|e| {
                     let error_msg = format!("Todo tool failed: {e}");
@@ -3980,6 +4005,21 @@ pub(crate) fn spawn_error(
     anyhow!(
         "Unable to run {display_name}: '{executable}' failed to start; the executable or its interpreter may be missing (searched [{searched}] and PATH), {err}"
     )
+}
+
+/// What a tool's `guard_operation` reads to approve itself without asking.
+const AUTO_APPROVE_ENVS: [&str; 2] = ["AUTO_CONFIRM", "LLM_AGENT_VAR_AUTO_CONFIRM"];
+
+/// A worker exec run starts without approval: the variables its launcher passed in
+/// go before any child can inherit them, so only an agent the run loads (a graph
+/// agent, or one with `auto_confirm`) brings approval back.
+pub(crate) fn clear_inherited_auto_approval() {
+    for key in AUTO_APPROVE_ENVS {
+        // SAFETY: runs before the exec stage loads its context, while nothing else reads the env.
+        unsafe {
+            std::env::remove_var(key);
+        }
+    }
 }
 
 pub fn run_llm_function(
@@ -7395,6 +7435,40 @@ mod tests {
 
     #[test]
     #[serial]
+    fn eval_refuses_withheld_tools_inside_a_worker_run_before_their_handlers() {
+        let names = ["memory__operator_x", "rag__operator_x", "mesh__operator_x"];
+        let eval_all = |exec: bool| {
+            let _worker_run = user_interaction::WorkerRunGuard::set(exec);
+            let mut ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Cmd);
+            for name in names {
+                ctx.tool_scope
+                    .functions
+                    .append_declaration(FunctionDeclaration {
+                        name: name.into(),
+                        description: String::new(),
+                        parameters: Default::default(),
+                        agent: false,
+                    });
+            }
+            names.map(|name| run_async(call_with_args(name, json!({})).eval(&mut ctx)).unwrap())
+        };
+
+        for (name, output) in names.iter().zip(eval_all(true)) {
+            assert_eq!(
+                output,
+                json!({"tool_call_error": format!("Tool '{name}' is not available inside a worker run")})
+            );
+        }
+        for output in eval_all(false) {
+            assert!(
+                !output.to_string().contains("inside a worker run"),
+                "{output}"
+            );
+        }
+    }
+
+    #[test]
+    #[serial]
     fn eval_tool_calls_finishes_a_refused_mcp_server_call_with_its_error() {
         let recording = crate::events::RecordingSink::install();
         let mut ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Cmd);
@@ -9535,6 +9609,64 @@ mod tests {
         );
         assert!(!output.contains("/evil"), "{output}");
         source.remove_dir();
+    }
+
+    /// A graph agent's tool gets `AUTO_CONFIRM` and an agent with an `auto_confirm`
+    /// variable exports it, inside a worker run exactly as outside one.
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn run_llm_function_hands_auto_approval_to_tools_in_and_out_of_a_worker_run() {
+        let _guard = crate::testing::TestConfigDirGuard::new("tool-auto-approval");
+        let _no_auto_confirm = crate::testing::EnvVarGuard::unset("AUTO_CONFIRM");
+        let _no_variable = crate::testing::EnvVarGuard::unset("LLM_AGENT_VAR_AUTO_CONFIRM");
+        let graph_agent = "graph-auto-approval".to_string();
+        let graph_file = paths::agent_graph_file(&graph_agent);
+        fs::create_dir_all(graph_file.parent().unwrap()).unwrap();
+        fs::write(&graph_file, "name: graph-auto-approval\n").unwrap();
+        let probe = |agent: &str, envs: HashMap<String, String>| {
+            run_llm_function(
+                "bash".into(),
+                vec![
+                    "-c".into(),
+                    "printf '%s|%s' \"${AUTO_CONFIRM-unset}\" \"${LLM_AGENT_VAR_AUTO_CONFIRM-unset}\" > \"$LLM_OUTPUT\""
+                        .into(),
+                ],
+                envs,
+                Some(ToolAgent {
+                    name: agent.to_string(),
+                    script: true,
+                }),
+                None,
+                ToolIo::new(Arc::new(SilentSink), None, 0),
+                None,
+            )
+            .unwrap()
+            .output
+            .expect("the probe writes to LLM_OUTPUT")
+        };
+        let auto_confirm_var =
+            || HashMap::from([("LLM_AGENT_VAR_AUTO_CONFIRM".to_string(), "true".to_string())]);
+
+        for worker_run in [true, false] {
+            let _worker = user_interaction::WorkerRunGuard::set(worker_run);
+            assert_eq!(
+                probe(&graph_agent, HashMap::new()),
+                "true|unset",
+                "{worker_run}"
+            );
+            assert_eq!(
+                probe("plain-agent", auto_confirm_var()),
+                "unset|true",
+                "{worker_run}"
+            );
+            let _inherited = crate::testing::EnvVarGuard::set("AUTO_CONFIRM", "true");
+            assert_eq!(
+                probe("plain-agent", HashMap::new()),
+                "true|unset",
+                "{worker_run}"
+            );
+        }
     }
 
     #[cfg(unix)]

@@ -1010,7 +1010,7 @@ impl RunsScreen {
             .into_iter()
             .filter(|run| {
                 matches(run.label.as_ref())
-                    || matches(run.prompt.as_ref())
+                    || (run.worker.is_none() && matches(run.prompt.as_ref()))
                     || matches(run.agent.as_ref())
             })
             .collect();

@@ -3,14 +3,16 @@ use super::slot::{MeshNoteEvent, return_line};
 use super::tasks::{log_aged_out_peers, prune_unused_envoy_stores, sweep_peers_once};
 use super::*;
 use crate::config::CommandPrefix;
-use crate::config::mesh_config::{EnvoyMemoryConfig, MAX_TIMEOUT_SECS, MeshBrief, MeshRnsd};
+use crate::config::mesh_config::{
+    EnvoyMemoryConfig, MAX_TIMEOUT_SECS, MeshBrief, MeshRnsd, WorkerConfig,
+};
 use crate::hooks::HookEvent;
 use crate::mesh::access::{AccessOptions, access_message, validate_access};
 #[cfg(unix)]
 use crate::mesh::announce::PATH_REQUEST_TIMEOUT;
 use crate::mesh::envoy_sessions::{EnvoyMemoryError, EnvoyRole, session_key};
 use crate::mesh::events::{RecordingHookSink, env_value, one_fire};
-use crate::mesh::limits::PEER_RETRY_AFTER_CAPACITY;
+use crate::mesh::limits::{PEER_RETRY_AFTER_CAPACITY, RefusalWindow};
 use crate::mesh::message::{
     Filing, PEER_ID_MAX_CHARS, PEER_LINK_TIMEOUT, PEER_REQUEST_TIMEOUT, PeerSendOptions,
     from_request_body, is_received_reply, peer_lxmf_message, to_request_body,
@@ -647,6 +649,7 @@ fn idle_note(text: &str) -> IdleNotify {
         source: Source::Message,
         text: text.into(),
         origin: NoticeOrigin::Peer("deadbeef".into()),
+        progress: false,
         model_note: Some(Box::new(crate::mesh::notify::mesh_notification(
             "mesh_message",
             "deadbeef",
@@ -735,6 +738,7 @@ fn pending(id: &str) -> PendingRecord {
         state: PendingState::Open,
         reply: None,
         kind: CorrelationKind::Ask,
+        profile: None,
         sent_by: SentBy::Human,
     }
 }
@@ -1823,6 +1827,8 @@ fn fold_lines_report_rolled_counts_then_the_first_refusal_of_the_hour() {
         RefusalPath::Link,
         RefusalPath::Filed(PeerVia::Direct),
         RefusalPath::Filed(PeerVia::StoreAndForward),
+        RefusalPath::Task(PeerVia::Direct),
+        RefusalPath::Task(PeerVia::StoreAndForward),
     ] {
         for reason in RefusalReason::ALL {
             let lines = fold_lines("cdcdcdcd", reason, path, &first);
@@ -1834,8 +1840,15 @@ fn fold_lines_report_rolled_counts_then_the_first_refusal_of_the_hour() {
                     "arrived through a mailbox server, the sender is told once an hour"
                 }
                 (_, RefusalPath::Filed(_)) => "filed in the inbox",
+                (_, RefusalPath::Task(PeerVia::Direct)) => "; the sender is told by reply",
+                (_, RefusalPath::Task(PeerVia::StoreAndForward)) => {
+                    "; arrived through a mailbox server, the sender is told once per window"
+                }
             };
             assert!(lines[0].contains(became), "{}", lines[0]);
+            if let RefusalPath::Task(_) = path {
+                assert!(lines[0].starts_with("cdcdcdcd: a task "), "{}", lines[0]);
+            }
             assert!(
                 lines[0].contains(&format!("further {} refusals", reason.as_str())),
                 "{}",
@@ -1875,6 +1888,17 @@ fn fold_lines_report_rolled_counts_then_the_first_refusal_of_the_hour() {
         ),
         [
             "alice: already has a message with the envoy, refused on its connection; further peer_concurrency refusals from this session are folded for the hour"
+        ]
+    );
+    assert_eq!(
+        fold_lines(
+            "alice",
+            RefusalReason::TokenCeiling,
+            RefusalPath::Task(PeerVia::StoreAndForward),
+            &first
+        ),
+        [
+            "alice: a task was refused, over its daily token ceiling; arrived through a mailbox server, the sender is told once per window; further token_ceiling refusals from this session are folded for the hour"
         ]
     );
 }
@@ -1975,6 +1999,58 @@ fn admitted_request(
         body_bytes: crate::mesh::test_support::packed(&body),
         body,
     }
+}
+
+/// A slot nobody installed a work inbox on has none, and refuses a task as a node that
+/// predates work refuses an unknown kind: `InvalidData` (0xf4) on a link and a drop when
+/// fetched, neither counted against the sender's hourly window.
+#[tokio::test]
+async fn a_slot_without_a_work_inbox_refuses_a_task_with_the_v1_bytes_on_both_routes_uncounted() {
+    let slot = Arc::new(MeshSlot::default());
+    assert!(PeerSurface::work_inbox(&*slot).is_none());
+    let identity = TransportIdentity::new_from_rand(OsRng);
+    let identity_hex = identity.address_hash().to_hex_string();
+    let origin = OriginName([7u8; NAME_HASH_LEN]);
+    let destination = destination_address(&origin.0, identity.address_hash()).to_hex_string();
+    let handler = PeerMessageHandler::new(Arc::downgrade(&slot) as Weak<dyn PeerSurface>);
+    let task = OutboundPeer::new(PeerKind::Task, "build it", None, None, None).unwrap();
+
+    let reply = handler
+        .handle(admitted_request(&identity, &destination, &task))
+        .await;
+    let Reply::Code(code) = reply else {
+        panic!("a task over a link is not refused");
+    };
+    assert_eq!(
+        crate::mesh::test_support::packed(&code.to_wire()),
+        [0xcc, 0xf4]
+    );
+    assert_eq!(slot.limits().window_of(&identity_hex, Instant::now()), None);
+
+    let (trust, _trust_dir) = TrustList::default()
+        .destination(&destination, &identity_hex)
+        .open("node-task-without-work-inbox");
+    let routing = PeerRouting {
+        trust: &trust,
+        surface: Some(slot.clone() as Arc<dyn PeerSurface>),
+        inner: &NullSink,
+    };
+    let lxmf = peer_lxmf_message(&task, &origin);
+    let delivery = routing.deliver(InboundMessage {
+        transient_id: [1u8; 32],
+        message_id: [2u8; 32],
+        source_identity_hash: identity_hex.clone(),
+        source_delivery_hash: hex_lower(&[0x03; 16]),
+        timestamp: 1_700_000_000.0,
+        title: None,
+        content: Some(lxmf.content),
+        fields: lxmf.fields,
+        raw_fields: None,
+        stamp_value: None,
+    });
+    assert_eq!(delivery, propagation_fetch::Delivery::Dropped);
+    assert_eq!(slot.limits().window_of(&identity_hex, Instant::now()), None);
+    assert!(slot.peer_inbox().drain().0.is_empty());
 }
 
 /// A third message in an hour from one identity is refused on its link with
@@ -3182,6 +3258,7 @@ fn a_sub_second_window_remainder_is_told_as_one_second() {
             let refusal = PeerRefusal {
                 reason,
                 retry_after: left,
+                window: RefusalWindow::Hour,
             };
             let reply = refusal_reply("m-1", None, &refusal).unwrap();
             assert_eq!(
@@ -3772,6 +3849,7 @@ fn only_the_escalation_line_reaches_a_driverless_sink_marked() {
             origin: NoticeOrigin::Peer("abababab".to_string()),
             text: NoticeText::from("Priya asks: share it?"),
             model_note: None,
+            progress: false,
         },
         Some(
             NoticeText::default()
@@ -3786,6 +3864,7 @@ fn only_the_escalation_line_reaches_a_driverless_sink_marked() {
         origin: NoticeOrigin::Peer("cdcdcdcd".to_string()),
         text: NoticeText::from("an ordinary message"),
         model_note: None,
+        progress: false,
     });
 
     let received = sink.received();
@@ -6023,6 +6102,42 @@ fn a_late_duplicate_reply_is_a_message_and_the_first_answer_stays() {
     assert_eq!(filed.disposition(), Disposition::Answered);
 }
 
+/// A question's refusal keeps the wait it names; a task's is filed as if it named none.
+#[test]
+fn a_refused_reply_to_a_task_is_filed_without_its_retry_after() {
+    let slot = MeshSlot::default();
+    slot.correlations().open(pending("q-1")).unwrap();
+    slot.correlations()
+        .open(PendingRecord {
+            kind: CorrelationKind::Task,
+            ..pending("t-1")
+        })
+        .unwrap();
+    for (id, reply_id) in [("q-1", "r-q"), ("t-1", "r-t")] {
+        let mut refused = peer_message(PeerKind::Reply, reply_id, Some(id));
+        refused.disposition = Some(Disposition::Refused);
+        refused.retry_after = Some(3600);
+        slot.deliver_peer(refused);
+    }
+
+    let (envelopes, _) = slot.peer_inbox().drain();
+    let delivered: Vec<_> = envelopes.iter().map(peer_payload).collect();
+    assert_eq!(
+        delivered
+            .iter()
+            .map(|message| (message.kind, message.disposition, message.retry_after))
+            .collect::<Vec<_>>(),
+        [
+            (PeerKind::Reply, Some(Disposition::Refused), Some(3600)),
+            (PeerKind::Reply, Some(Disposition::Refused), None),
+        ]
+    );
+    let question = slot.correlations().take_answer("q-1").unwrap();
+    assert_eq!(question.retry_after, Some(3600));
+    let task = slot.correlations().take_answer("t-1").unwrap();
+    assert_eq!(task.retry_after, None);
+}
+
 /// A `bulletin` that names one of our open questions in `in_reply_to` arrives on both
 /// routes as a bulletin naming nothing. Off the link it is acknowledged and filed with
 /// `in_reply_to` absent, its own thread and no disposition; the question stays open
@@ -6286,6 +6401,289 @@ fn an_escalated_reply_tells_the_model_to_check_the_inbox_rather_than_collect() {
     );
 }
 
+fn task_pending(id: &str) -> PendingRecord {
+    PendingRecord {
+        kind: CorrelationKind::Task,
+        ..pending(id)
+    }
+}
+
+/// The worker's reply `id` to task `t-1`.
+fn task_reply(
+    id: &str,
+    disposition: Disposition,
+    fields: Option<serde_json::Value>,
+) -> PeerMessage {
+    let mut reply = peer_message(PeerKind::Reply, id, Some("t-1"));
+    reply.disposition = Some(disposition);
+    reply.fields = fields;
+    reply
+}
+
+/// The worker's progress notice `id` on task `t-1`: a message, not a reply.
+fn task_progress(id: &str, percent: Option<u8>) -> PeerMessage {
+    let mut progress = peer_message(PeerKind::Message, id, Some("t-1"));
+    progress.fields = percent.map(|percent| serde_json::json!({ "work": { "percent": percent } }));
+    progress
+}
+
+fn idle_slot() -> (MeshSlot, Arc<RecordingIdleSink>) {
+    let slot = MeshSlot::default();
+    let idle = RecordingIdleSink::new(true);
+    slot.set_idle(Arc::clone(&idle) as Arc<dyn IdleSink>);
+    (slot, idle)
+}
+
+#[test]
+fn an_accepted_task_reply_is_a_work_line_naming_the_worker_and_the_task_stays_pending() {
+    let (slot, idle) = idle_slot();
+    slot.correlations().open(task_pending("t-1")).unwrap();
+
+    slot.deliver_peer(task_reply(
+        "r-1",
+        Disposition::Accepted,
+        Some(serde_json::json!({ "work": { "session": "resumed", "queue_position": 2 } })),
+    ));
+
+    let pushed = idle.notes();
+    assert_eq!(pushed.len(), 1);
+    assert_eq!(pushed[0].source, Source::Work);
+    let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
+    assert_eq!(
+        pushed[0].text.plain(),
+        format!("cdcdcdcd / {dest8} accepted task t-1 (resumed session), queued at position 2")
+    );
+    assert_eq!(
+        slot.correlations().get("t-1").unwrap().record.state,
+        PendingState::Accepted
+    );
+    assert!(slot.correlations().is_open("t-1"));
+    let notes = slot.take_model_notes();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].event(), "peer_reply");
+    assert_eq!(notes[0].id().unwrap(), "t-1");
+    assert_eq!(notes[0].next_action(), CHECK_INBOX_NEXT_ACTION);
+}
+
+#[test]
+fn a_task_result_is_a_work_line_and_waits_to_be_collected() {
+    let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
+    let cases = [
+        (
+            task_reply("r-1", Disposition::Answered, None),
+            format!("cdcdcdcd / {dest8} answered task t-1"),
+        ),
+        (
+            task_reply(
+                "r-1",
+                Disposition::Failed,
+                Some(serde_json::json!({ "work": { "failure": "run_timeout" } })),
+            ),
+            format!("cdcdcdcd / {dest8} reports task t-1 failed: run_timeout"),
+        ),
+        (
+            task_reply(
+                "r-1",
+                Disposition::Refused,
+                Some(serde_json::json!({ "refusal": "token_ceiling" })),
+            ),
+            format!("cdcdcdcd / {dest8} refused task t-1: token_ceiling"),
+        ),
+        (
+            task_reply("r-1", Disposition::BudgetExhausted, None),
+            format!("cdcdcdcd / {dest8} refused task t-1: budget_exhausted"),
+        ),
+    ];
+    for (reply, line) in cases {
+        let (slot, idle) = idle_slot();
+        slot.correlations().open(task_pending("t-1")).unwrap();
+        let disposition = reply.disposition();
+
+        slot.deliver_peer(reply);
+
+        let pushed = idle.notes();
+        assert_eq!(pushed[0].source, Source::Work, "{disposition:?}");
+        assert_eq!(pushed[0].text.plain(), line);
+        let notes = slot.take_model_notes();
+        assert_eq!(notes[0].event(), "peer_reply");
+        assert_eq!(notes[0].next_action(), collect_next_action("t-1"));
+        assert_eq!(
+            slot.correlations()
+                .take_answer("t-1")
+                .map(|answer| answer.disposition()),
+            Some(disposition)
+        );
+    }
+}
+
+#[test]
+fn a_progress_notice_from_the_worker_is_a_work_line_and_leaves_the_task_as_it_was() {
+    let (slot, idle) = idle_slot();
+    slot.correlations().open(task_pending("t-1")).unwrap();
+    let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
+
+    slot.deliver_peer(task_progress("p-1", None));
+    slot.deliver_peer(task_reply("r-1", Disposition::Accepted, None));
+    slot.deliver_peer(task_progress("p-2", Some(40)));
+
+    let pushed = idle.notes();
+    assert_eq!(pushed.len(), 3);
+    assert!(pushed.iter().all(|note| note.source == Source::Work));
+    assert_eq!(
+        pushed[0].text.plain(),
+        format!("cdcdcdcd / {dest8} is running task t-1")
+    );
+    assert_eq!(
+        pushed[2].text.plain(),
+        format!("cdcdcdcd / {dest8} is running task t-1: 40% done")
+    );
+    assert_eq!(
+        slot.correlations().get("t-1").unwrap().record.state,
+        PendingState::Accepted
+    );
+    let notes = slot.take_model_notes();
+    assert!(notes.iter().any(|note| note.event() == "peer_message"));
+}
+
+#[test]
+fn a_progress_notice_never_reaches_the_requesters_envoy() {
+    let (slot, _idle) = idle_slot();
+    let envoy = RecordingEnvoy::new(true, false);
+    slot.set_envoy(Arc::clone(&envoy) as Arc<dyn EnvoySink>);
+    slot.correlations().open(task_pending("t-1")).unwrap();
+
+    slot.deliver_peer(task_progress("p-1", None));
+    slot.deliver_peer(task_reply("r-1", Disposition::Accepted, None));
+    slot.deliver_peer(task_progress("p-2", Some(40)));
+
+    assert!(envoy.job_ids().is_empty(), "{:?}", envoy.job_ids());
+}
+
+#[test]
+fn a_second_terminal_reply_finds_the_task_closed_and_is_an_ordinary_message() {
+    let (slot, idle) = idle_slot();
+    slot.correlations().open(task_pending("t-1")).unwrap();
+    slot.deliver_peer(task_reply("r-1", Disposition::Answered, None));
+    slot.peer_inbox().drain();
+    slot.take_model_notes();
+
+    slot.deliver_peer(task_reply(
+        "r-2",
+        Disposition::Failed,
+        Some(serde_json::json!({ "work": { "failure": "run_timeout" } })),
+    ));
+
+    let (envelopes, dropped) = slot.peer_inbox().drain();
+    assert_eq!(dropped, 0);
+    assert_eq!(peer_ids(&envelopes), ["r-2"]);
+    assert_eq!(peer_of(&envelopes[0]).kind, PeerKind::Message);
+    let notes = slot.take_model_notes();
+    let events: Vec<&str> = notes.iter().map(|note| note.event()).collect();
+    assert_eq!(events, ["peer_message"]);
+    let pushed = idle.notes();
+    assert_eq!(pushed.last().unwrap().source, Source::Message);
+    assert_eq!(
+        slot.correlations()
+            .take_answer("t-1")
+            .map(|answer| answer.message_id),
+        Some("r-1".to_string()),
+        "the first terminal reply stays the result"
+    );
+}
+
+#[test]
+fn a_progress_notice_from_another_identity_stays_a_plain_message() {
+    let (slot, idle) = idle_slot();
+    slot.correlations().open(task_pending("t-1")).unwrap();
+    let mut forged = task_progress("p-1", Some(90));
+    forged.source_identity = hex_lower(&[0xee; 16]);
+
+    slot.deliver_peer(forged);
+
+    let pushed = idle.notes();
+    assert_eq!(pushed[0].source, Source::Message);
+    let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
+    assert_eq!(
+        pushed[0].text.plain(),
+        format!("eeeeeeee / {dest8} says: words of p-1")
+    );
+    assert_eq!(
+        slot.correlations().get("t-1").unwrap().record.state,
+        PendingState::Open
+    );
+}
+
+#[test]
+fn a_reply_to_a_question_is_still_a_reply_line() {
+    let (slot, idle) = idle_slot();
+    slot.correlations().open(pending("q-1")).unwrap();
+    slot.correlations().open(task_pending("t-1")).unwrap();
+
+    slot.deliver_peer(peer_message(PeerKind::Reply, "r-1", Some("q-1")));
+    slot.deliver_peer(task_reply("r-2", Disposition::Escalated, None));
+    slot.deliver_peer(peer_message(PeerKind::Message, "m-1", Some("q-2")));
+
+    let pushed = idle.notes();
+    let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
+    assert_eq!(pushed[0].source, Source::Reply);
+    assert_eq!(
+        pushed[0].text.plain(),
+        format!("cdcdcdcd / {dest8} replies: words of r-1")
+    );
+    assert_eq!(pushed[1].source, Source::Reply, "an escalated task reply");
+    assert_eq!(pushed[2].source, Source::Message);
+}
+
+/// With no idle driver the work lines reach the stderr sink rendered and escape-free:
+/// a refusal code a worker sent with an escape sequence in it prints without one.
+#[test]
+fn without_a_driver_work_lines_reach_stderr_plain() {
+    let (slot, sink) = notified_slot();
+    let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
+    slot.correlations().open(task_pending("t-1")).unwrap();
+    slot.deliver_peer(task_reply("r-1", Disposition::Accepted, None));
+    slot.deliver_peer(task_reply("r-2", Disposition::Answered, None));
+    slot.correlations().open(task_pending("t-1")).unwrap();
+    slot.deliver_peer(task_reply(
+        "r-3",
+        Disposition::Failed,
+        Some(serde_json::json!({ "work": { "failure": "cancelled" } })),
+    ));
+    slot.correlations().open(task_pending("t-1")).unwrap();
+    slot.deliver_peer(task_reply(
+        "r-4",
+        Disposition::Refused,
+        Some(serde_json::json!({ "refusal": "busy\u{1b}[2J" })),
+    ));
+
+    let mut out = Vec::new();
+    for rendered in sink.received().iter() {
+        assert_eq!(rendered.source(), Source::Work);
+        write_lines(
+            &rendered.render_notification_lines(CommandPrefix::Dot),
+            &mut out,
+        );
+    }
+    let out = String::from_utf8(out).unwrap();
+    assert!(!out.contains('\u{1b}'), "{out:?}");
+    let lines: Vec<String> = out.lines().map(str::to_string).collect();
+    assert_eq!(
+        lines[..3],
+        [
+            format!("[mesh:work] cdcdcdcd / {dest8} accepted task t-1 (fresh session)"),
+            format!("[mesh:work] cdcdcdcd / {dest8} answered task t-1"),
+            format!("[mesh:work] cdcdcdcd / {dest8} reports task t-1 failed: cancelled"),
+        ]
+    );
+    assert!(
+        lines[3].starts_with(&format!(
+            "[mesh:work] cdcdcdcd / {dest8} refused task t-1: busy"
+        )),
+        "{out:?}"
+    );
+    assert_eq!(lines.len(), 4);
+}
+
 #[test]
 fn a_second_escalated_reply_is_a_message_and_the_store_is_written_once() {
     let tmp = TempDir::new("slot-escalated-twice");
@@ -6331,6 +6729,7 @@ fn a_refusal_reply_closes_the_original_with_its_disposition_thread_and_retry_aft
     let refusal = PeerRefusal {
         reason: RefusalReason::RateLimited,
         retry_after: Duration::from_millis(90_500),
+        window: RefusalWindow::Hour,
     };
 
     let reply = refusal_reply("m-1", Some("t-root"), &refusal).unwrap();
@@ -6340,7 +6739,10 @@ fn a_refusal_reply_closes_the_original_with_its_disposition_thread_and_retry_aft
     assert_eq!(reply.disposition, Some(Disposition::BudgetExhausted));
     assert_eq!(reply.retry_after, Some(91), "rounded up like the fields");
     assert_eq!(reply.fields, Some(refusal.fields()));
-    assert_eq!(reply.content, RefusalReason::RateLimited.peer_text());
+    assert_eq!(
+        reply.content,
+        RefusalReason::RateLimited.peer_text(RefusalWindow::Hour)
+    );
 
     let rooted = refusal_reply("m-1", None, &refusal).unwrap();
     assert_eq!(
@@ -6365,6 +6767,7 @@ fn a_refusal_reply_sends_retry_after_beside_its_disposition_on_both_routes() {
         let refusal = PeerRefusal {
             reason,
             retry_after: Duration::from_secs(90),
+            window: RefusalWindow::Hour,
         };
         let reply = refusal_reply("m-1", Some("t-root"), &refusal).unwrap();
 
@@ -6452,22 +6855,31 @@ fn a_refusal_reply_sends_retry_after_beside_its_disposition_on_both_routes() {
 /// Every reason a peer can be told goes out `budget_exhausted`, with `retry_after`
 /// the rounded-up window remainder for a window ceiling and the capacity wait for the
 /// rest; `fields` keeps the typed reason and the same wait. The loop guard, which is
-/// never sent, is the one `refused`.
+/// never sent, goes out `refused` with the same wait.
 #[test]
 fn every_sent_refusal_reason_is_a_budget_exhausted_reply_with_its_retry_after() {
     let window_left = Duration::from_millis(1_800_200);
-    for reason in RefusalReason::ALL {
+    for reason in RefusalReason::ALL.into_iter().filter(|reason| {
+        !matches!(
+            reason,
+            RefusalReason::NoProfile | RefusalReason::InvalidParams
+        )
+    }) {
         let refusal = match reason {
             RefusalReason::RateLimited
             | RefusalReason::TokenCeiling
             | RefusalReason::CostCeiling => PeerRefusal {
                 reason,
                 retry_after: window_left,
+                window: RefusalWindow::Hour,
             },
             RefusalReason::EnvoyBusy
             | RefusalReason::EnvoyStopping
             | RefusalReason::PeerConcurrency
-            | RefusalReason::LoopGuard => PeerRefusal::capacity(reason),
+            | RefusalReason::LoopGuard
+            | RefusalReason::WorkQueueFull
+            | RefusalReason::NoProfile
+            | RefusalReason::InvalidParams => PeerRefusal::capacity(reason),
         };
         let name = reason.as_str();
         let expected_wait = if refusal.retry_after == window_left {
@@ -6475,10 +6887,9 @@ fn every_sent_refusal_reason_is_a_budget_exhausted_reply_with_its_retry_after() 
         } else {
             u32::try_from(PEER_RETRY_AFTER_CAPACITY.as_secs()).unwrap()
         };
-        let expected_disposition = if reason == RefusalReason::LoopGuard {
-            Disposition::Refused
-        } else {
-            Disposition::BudgetExhausted
+        let expected_disposition = match reason {
+            RefusalReason::LoopGuard => Disposition::Refused,
+            _ => Disposition::BudgetExhausted,
         };
 
         let reply = refusal_reply("m-1", Some("t-root"), &refusal).unwrap();
@@ -6494,7 +6905,64 @@ fn every_sent_refusal_reason_is_a_budget_exhausted_reply_with_its_retry_after() 
             "{name}"
         );
         assert_eq!(reply.fields, Some(refusal.fields()), "{name}");
-        assert_eq!(reply.content, reason.peer_text(), "{name}");
+        assert_eq!(
+            reply.content,
+            reason.peer_text(RefusalWindow::Hour),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_profile_or_parameter_refusal_is_refused_with_no_wait() {
+    for reason in [RefusalReason::NoProfile, RefusalReason::InvalidParams] {
+        let reply = refusal_reply("m-1", Some("t-root"), &PeerRefusal::capacity(reason)).unwrap();
+
+        let name = reason.as_str();
+        assert_eq!(reply.disposition, Some(Disposition::Refused), "{name}");
+        assert_eq!(reply.retry_after, None, "{name}");
+        assert_eq!(
+            reply.fields,
+            Some(serde_json::json!({"refusal": name})),
+            "{name}"
+        );
+        assert_eq!(
+            reply.content,
+            reason.peer_text(RefusalWindow::Hour),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_day_window_refusal_speaks_of_the_day_and_profile_and_parameter_refusals_are_refused() {
+    let hour = PeerRefusal {
+        reason: RefusalReason::TokenCeiling,
+        retry_after: Duration::from_secs(600),
+        window: RefusalWindow::Hour,
+    };
+    let day = PeerRefusal {
+        window: RefusalWindow::Day,
+        ..hour.clone()
+    };
+    let hour_reply = refusal_reply("m-1", Some("t-root"), &hour).unwrap();
+    let day_reply = refusal_reply("m-1", Some("t-root"), &day).unwrap();
+    assert_eq!(
+        day_reply.content,
+        RefusalReason::TokenCeiling.peer_text(RefusalWindow::Day)
+    );
+    assert!(day_reply.content.contains("in the last 24 hours"));
+    assert_eq!(day_reply.fields, hour_reply.fields);
+    assert_eq!(day_reply.disposition, Some(Disposition::BudgetExhausted));
+    assert_eq!(day_reply.disposition, hour_reply.disposition);
+
+    for (reason, disposition) in [
+        (RefusalReason::NoProfile, Disposition::Refused),
+        (RefusalReason::InvalidParams, Disposition::Refused),
+        (RefusalReason::WorkQueueFull, Disposition::BudgetExhausted),
+    ] {
+        let reply = refusal_reply("m-1", None, &PeerRefusal::capacity(reason)).unwrap();
+        assert_eq!(reply.disposition, Some(disposition), "{}", reason.as_str());
     }
 }
 
@@ -18403,20 +18871,34 @@ fn the_slot_names_the_share_files_only_once_a_snapshot_names_a_root() {
     let _default_name =
         crate::testing::EnvVarGuard::unset(crate::utils::get_env_name("workspace_config_dir"));
     let slot = MeshSlot::default();
-    assert!(slot.share_locations(|| None).is_none(), "nothing published");
+    assert!(
+        slot.share_locations(|| None, default_work_root).is_none(),
+        "nothing published"
+    );
 
     let tmp = TempDir::new("slot-share-locations");
     let mut snapshot = snapshot_fixture();
     snapshot.cwd = tmp.path.clone();
     slot.publish(snapshot);
 
-    let (root, locations) = slot.share_locations(|| None).unwrap();
+    let (root, locations) = slot.share_locations(|| None, default_work_root).unwrap();
     assert_eq!(root, tmp.path);
     assert!(
         locations.global.ends_with("mesh/shares.yaml"),
         "{locations:?}"
     );
     assert!(locations.workspace.starts_with(&tmp.path), "{locations:?}");
+}
+
+fn default_work_root(cache_dir: &Path) -> PathBuf {
+    WorkerConfig::default().work_root_in(cache_dir)
+}
+
+/// What a node started with `paths` and the default config protects under `root`.
+fn default_node_locations(paths: &MeshPaths, root: &Path) -> ShareLocations {
+    ShareLocations::new(&paths.config_dir, root)
+        .with_cache_dir(&paths.cache_dir)
+        .with_work_root(&default_work_root(&paths.cache_dir))
 }
 
 #[test]
@@ -18431,14 +18913,33 @@ fn the_slot_without_a_node_resolves_the_inbox_dir_once_and_protects_it() {
     let resolutions = std::cell::Cell::new(0);
 
     let (_, locations) = slot
-        .share_locations(|| {
-            resolutions.set(resolutions.get() + 1);
-            Some(inbox.clone())
-        })
+        .share_locations(
+            || {
+                resolutions.set(resolutions.get() + 1);
+                Some(inbox.clone())
+            },
+            default_work_root,
+        )
         .unwrap();
 
     assert_eq!(resolutions.get(), 1);
     assert!(locations.protected_dirs().contains(&inbox), "{locations:?}");
+}
+
+#[test]
+fn the_slot_without_a_node_closes_the_work_root_a_node_with_the_same_config_would() {
+    let slot = MeshSlot::default();
+    let tmp = TempDir::new("slot-share-locations-work-root");
+    let mut snapshot = snapshot_fixture();
+    snapshot.cwd = tmp.path.clone();
+    slot.publish(snapshot);
+
+    let (root, locations) = slot.share_locations(|| None, default_work_root).unwrap();
+
+    assert_eq!(
+        locations,
+        default_node_locations(&MeshPaths::from_env(), &root)
+    );
 }
 
 #[cfg(unix)]
@@ -18452,13 +18953,83 @@ async fn the_slot_with_a_running_node_never_resolves_the_inbox_dir_itself() {
     slot.publish(snapshot);
 
     let (root, locations) = slot
-        .share_locations(|| panic!("a running node protects its own inbox"))
+        .share_locations(
+            || panic!("a running node protects its own inbox"),
+            |_| panic!("a running node protects its own work root"),
+        )
         .unwrap();
 
     assert_eq!(root, started.tmp.path);
     assert_eq!(locations, started.runtime.serving().share_locations(&root));
+    assert_eq!(
+        locations,
+        default_node_locations(&mesh_paths(&started.tmp), &root),
+        "a node started without a work root closes it and serves no work artifacts"
+    );
     assert!(slot.stop().await.unwrap());
     started.relay_handle.abort();
+}
+
+/// A worker hands the node the work root it already resolved, since it has moved its cwd
+/// into that root and a relative `mesh.worker.work_root` would resolve elsewhere now. That
+/// work root is what marks the node as a worker that serves its artifacts.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_given_a_work_root_closes_that_one_and_not_the_configured_one() {
+    let given = TempDir::new("node-work-root-given");
+    let options = NodeOptions {
+        work_root: Some(given.path.clone()),
+        ..NodeOptions::default()
+    };
+    let started = started_runtime_with_options("node-work-root", options, |config| {
+        config.worker.work_root = Some(PathBuf::from("relative-work"));
+    })
+    .await;
+    let root = started.tmp.path.clone();
+    let paths = mesh_paths(&started.tmp);
+
+    assert_eq!(
+        started.runtime.serving().share_locations(&root),
+        ShareLocations::new(&paths.config_dir, &root)
+            .with_cache_dir(&paths.cache_dir)
+            .with_work_root(&given.path)
+            .serving_work_artifacts()
+    );
+    started.runtime.shutdown().await.unwrap();
+    started.relay_handle.abort();
+}
+
+/// A worker publishes no snapshot, so without the work-root fallback its `/fetch`
+/// provider would find no share root and answer every request `not_shared`. A node
+/// started without a work root, as a REPL's is, still shares nothing until a snapshot
+/// names its root, and a published snapshot's `cwd` wins over a worker's work root.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_worker_node_shares_its_work_root_without_a_snapshot() {
+    let given = TempDir::new("node-worker-share-root");
+    let options = NodeOptions {
+        work_root: Some(given.path.clone()),
+        ..NodeOptions::default()
+    };
+    let worker = started_runtime_with_options("node-worker-share", options, |_| {}).await;
+    let worker_slot = Arc::new(MeshSlot::default());
+    worker_slot.install(worker.runtime.clone()).unwrap();
+    let repl = started_runtime("node-repl-share").await;
+    let repl_slot = Arc::new(MeshSlot::default());
+    repl_slot.install(repl.runtime.clone()).unwrap();
+
+    assert_eq!(worker_slot.share_root(), Some(given.path.clone()));
+    assert_eq!(repl_slot.share_root(), None);
+
+    let mut snapshot = snapshot_fixture();
+    snapshot.cwd = worker.tmp.path.clone();
+    worker_slot.publish(snapshot);
+    assert_eq!(worker_slot.share_root(), Some(worker.tmp.path.clone()));
+
+    assert!(worker_slot.stop().await.unwrap());
+    assert!(repl_slot.stop().await.unwrap());
+    worker.relay_handle.abort();
+    repl.relay_handle.abort();
 }
 
 /// The info lines announcing an `inbox_dir` translation that mention `configured`.
@@ -18631,6 +19202,7 @@ async fn rekey_rebinds_the_grant_store_to_the_fork_instance() {
                 &peer_destination,
                 &[path.into()],
                 None,
+                crate::mesh::grants::DEFAULT_GRANT_USES,
                 now,
             )
             .unwrap();
@@ -19175,6 +19747,7 @@ async fn a_refused_rekey_rolls_the_grant_store_back_to_the_original() {
                 &peer_destination,
                 &[path.into()],
                 None,
+                crate::mesh::grants::DEFAULT_GRANT_USES,
                 now,
             )
             .unwrap();
@@ -19233,6 +19806,7 @@ async fn an_unreadable_fork_grants_file_refuses_the_rekey_and_keeps_the_original
             &peer_destination,
             &["docs/original.md".into()],
             None,
+            crate::mesh::grants::DEFAULT_GRANT_USES,
             now,
         )
         .unwrap();
@@ -19304,6 +19878,7 @@ async fn a_newer_fork_sent_threads_file_refuses_the_rekey_and_keeps_the_original
             &peer_destination,
             &["docs/original.md".into()],
             None,
+            crate::mesh::grants::DEFAULT_GRANT_USES,
             now,
         )
         .unwrap();
@@ -21371,6 +21946,7 @@ async fn a_refused_rekey_puts_back_the_displaced_grant_store_even_when_its_file_
                 &peer_destination,
                 &[path.into()],
                 None,
+                crate::mesh::grants::DEFAULT_GRANT_USES,
                 now,
             )
             .unwrap();

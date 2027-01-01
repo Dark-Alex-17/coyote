@@ -2,23 +2,24 @@
 //! `.runs` verbs and the TUI's keys all perform them here.
 
 mod control;
-mod groups;
+pub(crate) mod groups;
 mod list;
 mod log;
 mod login;
 
 use super::engine::{AddSpec, Engine};
+use super::format::group_requester;
 use super::model::{GroupStatus, GroupSummary, RunId, RunRecord, RunStatus, RunsSnapshot};
-use super::paths::RunsPaths;
+use super::paths::{RunsPaths, cache_dir_locator_name};
 use super::records::{self, RunMeta};
-use super::submit::{SubmitRequest, capture_env};
+use super::submit::{CapturedEnv, EnvBase, SubmitRequest, capture_env};
 use crate::cli::Cli;
 use crate::config::Config;
 use anyhow::{Context, Result};
 use chrono::Local;
 use nu_ansi_term::{Color, Style};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use unicode_width::UnicodeWidthStr;
 
 const GROUP_HEADER: [&str; 6] = [
@@ -181,7 +182,8 @@ pub(crate) struct Outcome {
 /// What an action has to show beside its outcomes.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ReportData {
-    Groups(Vec<GroupSummary>),
+    /// The groups, and the requester label of each group with worker runs.
+    Groups(Vec<GroupSummary>, BTreeMap<String, String>),
     Run(Box<RunRecord>),
     List(list::RunList),
     Show(Box<list::RunDetail>),
@@ -216,7 +218,7 @@ impl ActionReport {
     /// The data as `--json` prints it, on one line.
     pub(crate) fn json(&self) -> Option<String> {
         let json = match self.data.as_ref()? {
-            ReportData::Groups(groups) => groups_json(groups),
+            ReportData::Groups(groups, _) => groups_json(groups),
             ReportData::Run(record) => {
                 serde_json::to_string(record).expect("a run record serialises")
             }
@@ -233,7 +235,9 @@ impl ActionReport {
     /// `width` fits the run list to that many columns; `None` never cuts.
     pub(crate) fn text(&self, colour: bool, width: Option<usize>) -> Option<String> {
         match self.data.as_ref()? {
-            ReportData::Groups(groups) => Some(groups_table(groups, colour)),
+            ReportData::Groups(groups, requesters) => {
+                Some(groups_table(groups, requesters, colour))
+            }
             ReportData::Run(_) => None,
             ReportData::List(runs) => list::list_text(runs, &Local::now(), colour, width),
             ReportData::Show(detail) => Some(list::show_text(detail, &Local::now())),
@@ -257,10 +261,21 @@ pub(crate) async fn perform(paths: &RunsPaths, action: RunsAction) -> Result<Act
         RunsAction::Submit(_) | RunsAction::InstallDaemon | RunsAction::UninstallDaemon => {
             unreachable!("performed above")
         }
-        RunsAction::Groups => Ok(ActionReport {
-            outcomes: Vec::new(),
-            data: Some(ReportData::Groups(engine.groups().await?)),
-        }),
+        RunsAction::Groups => {
+            let groups = engine.groups().await?;
+            let runs = engine.snapshot().await?.runs;
+            let requesters = groups
+                .iter()
+                .filter_map(|group| {
+                    let label = group_requester(&runs, &group.name)?;
+                    Some((group.name.clone(), label))
+                })
+                .collect();
+            Ok(ActionReport {
+                outcomes: Vec::new(),
+                data: Some(ReportData::Groups(groups, requesters)),
+            })
+        }
         RunsAction::List { group, all } => list::list(engine, group, all).await,
         RunsAction::Show(id) => list::show(engine, id).await,
         RunsAction::Log { id, lines } => log::log(engine, id, lines).await,
@@ -280,6 +295,28 @@ pub(crate) async fn perform(paths: &RunsPaths, action: RunsAction) -> Result<Act
             groups::set_parallel(engine, group, parallel).await
         }
     }
+}
+
+/// Every run and group as the daemon sees them now, starting it when it is down.
+pub(crate) async fn snapshot(paths: &RunsPaths) -> Result<RunsSnapshot> {
+    Engine::connect_or_start(paths).await?.snapshot().await
+}
+
+/// The environment the daemon holds for run `id`, as its wrapper will receive it.
+#[cfg(test)]
+pub(crate) async fn task_envs(paths: &RunsPaths, id: RunId) -> Result<HashMap<String, String>> {
+    Engine::connect(paths).await?.task_envs(id).await
+}
+
+/// Queues `command` as run `spec.run_id` with no record or submit checks, for tests
+/// that need a real child without the coyote wrapper.
+#[cfg(all(test, unix))]
+pub(crate) async fn add_command(paths: &RunsPaths, spec: AddSpec, command: &str) -> Result<()> {
+    Engine::connect(paths)
+        .await?
+        .add_with_command(spec, command)
+        .await
+        .map(drop)
 }
 
 async fn submit(paths: &RunsPaths, request: SubmitRequest) -> Result<ActionReport> {
@@ -311,8 +348,15 @@ async fn queue_run(
     request: SubmitRequest,
     rerun_of: Option<RunId>,
 ) -> Result<Result<(RunRecord, RunsSnapshot), Vec<Outcome>>> {
-    let config = Config::load_with_interpolation(true, true).await?;
-    let captured = capture_env(&config);
+    let captured = captured_for(request.env_base).await?;
+    let locators = match request.env_base {
+        EnvBase::Submitter => BTreeMap::new(),
+        EnvBase::Empty => {
+            let mut locators = paths.locator_envs()?;
+            locators.extend(child_exe_stand_in());
+            locators
+        }
+    };
     let (mut engine, _autostart) = Engine::connect_or_start_locked(paths).await?;
     let snapshot = engine.snapshot().await?;
     if !snapshot
@@ -348,11 +392,9 @@ async fn queue_run(
         ..request.meta(&captured)
     };
     let stdin = request.stdin;
-    let mut envs: HashMap<String, String> = captured.stored.into_iter().collect();
-    envs.extend(request.literal_env);
     let spec = AddSpec {
         run_id: id,
-        envs,
+        envs: engine_envs(captured.stored, request.literal_env, locators),
         group: request.group,
         label: request.label,
         priority: Some(request.priority),
@@ -380,6 +422,47 @@ async fn queue_run(
         .cloned()
         .with_context(|| format!("Run {id} was queued but the runs daemon does not list it"))?;
     Ok(Ok((record, snapshot)))
+}
+
+/// The config is only loaded for the submitter's environment, which its
+/// `runs.env.exclude` filters.
+async fn captured_for(env_base: EnvBase) -> Result<CapturedEnv> {
+    Ok(match env_base {
+        EnvBase::Submitter => capture_env(&Config::load_with_interpolation(true, true).await?),
+        EnvBase::Empty => CapturedEnv::default(),
+    })
+}
+
+/// The run child's stand-in, in a debug build. The wrapper reads it from its own
+/// env, which a run on an empty base gets only from here; the child's env leaves
+/// it out.
+fn child_exe_stand_in() -> Option<(String, String)> {
+    #[cfg(debug_assertions)]
+    if let Ok(exe) = std::env::var(super::exec::CHILD_EXE_ENV) {
+        return Some((super::exec::CHILD_EXE_ENV.to_string(), exe));
+    }
+    None
+}
+
+/// A literal value wins over a captured one of the same name. The cache dir
+/// locator wins over both, so the run's wrapper always finds the runs dir it
+/// was queued in; any other locator is only a default a literal value
+/// overrides, so a caller can point the run at its own config dir.
+fn engine_envs(
+    captured: BTreeMap<String, String>,
+    literal_env: BTreeMap<String, String>,
+    locators: BTreeMap<String, String>,
+) -> HashMap<String, String> {
+    let cache_name = cache_dir_locator_name();
+    let (forced, defaults): (BTreeMap<_, _>, BTreeMap<_, _>) = locators
+        .into_iter()
+        .partition(|(name, _)| *name == cache_name);
+    captured
+        .into_iter()
+        .chain(defaults)
+        .chain(literal_env)
+        .chain(forced)
+        .collect()
 }
 
 /// Removes the record of a run the daemon did not queue. An add whose answer
@@ -453,14 +536,22 @@ fn queued_message(snapshot: &RunsSnapshot, record: &RunRecord) -> String {
 }
 
 /// The groups as a table: left-aligned columns, each as wide as its widest
-/// cell, two spaces apart. With `colour`, the header is dim and the status
+/// cell, two spaces apart. A group in `requesters` shows its requester
+/// label after its name. With `colour`, the header is dim and the status
 /// coloured.
-fn groups_table(groups: &[GroupSummary], colour: bool) -> String {
+fn groups_table(
+    groups: &[GroupSummary],
+    requesters: &BTreeMap<String, String>,
+    colour: bool,
+) -> String {
     let rows: Vec<[String; 6]> = groups
         .iter()
         .map(|group| {
             [
-                group.name.clone(),
+                match requesters.get(&group.name) {
+                    Some(label) => format!("{} ({label})", group.name),
+                    None => group.name.clone(),
+                },
                 group.status.as_str().to_string(),
                 group.parallel.to_string(),
                 group.running.to_string(),
@@ -568,9 +659,13 @@ mod tests {
     use crate::runs::engine::test_daemon::TestDaemon;
     use crate::runs::model::RunGroup;
     use crate::runs::model::test_support::record;
+    use crate::testing::{EnvVarGuard, TestConfigDirGuard};
     use anyhow::anyhow;
     use clap::Parser;
     use serde_json::json;
+    use serial_test::serial;
+
+    const SENTINEL: &str = "RUNS_ENV_SENTINEL";
 
     fn group(name: &str, status: GroupStatus, counts: [usize; 4]) -> GroupSummary {
         GroupSummary {
@@ -617,6 +712,162 @@ mod tests {
             priority,
             ..record(id, "reviews", status)
         }
+    }
+
+    /// A test daemon writes no `daemon.json`, and `connect_or_start` shuts
+    /// down a daemon of unknown version that has no active runs, which
+    /// would end the test process. This records it as the current version.
+    pub(super) fn record_test_daemon_version(paths: &RunsPaths) {
+        let info = json!({ "pid": std::process::id(), "version": env!("CARGO_PKG_VERSION") });
+        std::fs::write(paths.daemon_info(), info.to_string()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_empty_env_base_captures_nothing_and_skips_the_config() {
+        let captured = captured_for(EnvBase::Empty).await.unwrap();
+
+        assert!(captured.stored.is_empty(), "{:?}", captured.stored);
+        assert!(captured.excluded_names.is_empty());
+    }
+
+    #[test]
+    fn the_engine_envs_of_an_empty_base_are_the_literal_ones_and_the_locators() {
+        let literal = BTreeMap::from([("MODE".to_string(), "fast".to_string())]);
+        let locators = BTreeMap::from([("COYOTE_CACHE_DIR".to_string(), "/cache".to_string())]);
+
+        let envs = engine_envs(CapturedEnv::default().stored, literal, locators);
+
+        assert_eq!(
+            envs,
+            HashMap::from([
+                ("MODE".to_string(), "fast".to_string()),
+                ("COYOTE_CACHE_DIR".to_string(), "/cache".to_string()),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_literal_env_value_wins_over_the_captured_one() {
+        let captured = BTreeMap::from([
+            ("MODE".to_string(), "slow".to_string()),
+            ("PATH".to_string(), "/bin".to_string()),
+        ]);
+        let literal = BTreeMap::from([("MODE".to_string(), "fast".to_string())]);
+
+        let envs = engine_envs(captured, literal, BTreeMap::new());
+
+        assert_eq!(
+            envs,
+            HashMap::from([
+                ("MODE".to_string(), "fast".to_string()),
+                ("PATH".to_string(), "/bin".to_string()),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_literal_config_dir_wins_over_its_locator_but_not_a_literal_cache_dir() {
+        let literal = BTreeMap::from([
+            ("COYOTE_CACHE_DIR".to_string(), "/own-cache".to_string()),
+            ("COYOTE_CONFIG_DIR".to_string(), "/own-config".to_string()),
+        ]);
+        let locators = BTreeMap::from([
+            ("COYOTE_CACHE_DIR".to_string(), "/cache".to_string()),
+            ("COYOTE_CONFIG_DIR".to_string(), "/config".to_string()),
+        ]);
+
+        let envs = engine_envs(CapturedEnv::default().stored, literal, locators);
+
+        assert_eq!(
+            envs,
+            HashMap::from([
+                ("COYOTE_CACHE_DIR".to_string(), "/cache".to_string()),
+                ("COYOTE_CONFIG_DIR".to_string(), "/own-config".to_string()),
+            ])
+        );
+    }
+
+    /// The default group is paused so the run stays queued rather than
+    /// starting the test binary as a run.
+    async fn queue_paused(
+        daemon: &TestDaemon,
+        env_base: EnvBase,
+    ) -> (RunId, HashMap<String, String>) {
+        let paths = daemon.paths();
+        let mut engine = Engine::connect(paths).await.unwrap();
+        engine.pause_group("default").await.unwrap();
+        record_test_daemon_version(paths);
+        let meta = RunMeta {
+            prompt: Some("hi".to_string()),
+            cwd: paths.dir().to_path_buf(),
+            ..RunMeta::default()
+        };
+        let request = SubmitRequest {
+            env_base,
+            literal_env: BTreeMap::from([("MODE".to_string(), "literal-value".to_string())]),
+            deferred_env: vec!["TOKEN=cmd:echo hi".to_string()],
+            ..SubmitRequest::from_meta(&meta, None)
+        };
+
+        let (record, _) = queue_run(paths, request, None).await.unwrap().unwrap();
+
+        (record.id, engine.task_envs(record.id).await.unwrap())
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn an_empty_base_run_reaches_the_engine_with_only_its_literals_and_locators() {
+        let config = TestConfigDirGuard::new("runs-queue-empty");
+        let _sentinel = EnvVarGuard::set(SENTINEL, "leaked");
+        let daemon = TestDaemon::start().await;
+        let paths = daemon.paths();
+
+        let (id, envs) = queue_paused(&daemon, EnvBase::Empty).await;
+
+        let cache = paths.dir().parent().unwrap().to_string_lossy().into_owned();
+        assert_eq!(
+            envs,
+            HashMap::from([
+                ("MODE".to_string(), "literal-value".to_string()),
+                ("COYOTE_RUN_ID".to_string(), id.to_string()),
+                ("COYOTE_CACHE_DIR".to_string(), cache),
+                (
+                    "COYOTE_CONFIG_DIR".to_string(),
+                    config.path.to_string_lossy().into_owned()
+                ),
+            ])
+        );
+        let meta = records::read_meta(paths, id).unwrap().unwrap();
+        assert_eq!(meta.env_base, EnvBase::Empty);
+        assert_eq!(meta.env.literal_names, vec!["MODE".to_string()]);
+        assert_eq!(meta.env.deferred, vec!["TOKEN=cmd:echo hi".to_string()]);
+        assert_eq!(meta.env.inherited, 0);
+        let stored = std::fs::read_to_string(
+            paths
+                .dir()
+                .join("records")
+                .join(id.to_string())
+                .join("meta.json"),
+        )
+        .unwrap();
+        assert!(!stored.contains("literal-value"), "{stored}");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_submitter_base_run_reaches_the_engine_with_the_captured_env() {
+        let _config = TestConfigDirGuard::new("runs-queue-submitter");
+        let _sentinel = EnvVarGuard::set(SENTINEL, "leaked");
+        let daemon = TestDaemon::start().await;
+
+        let (id, envs) = queue_paused(&daemon, EnvBase::Submitter).await;
+
+        assert_eq!(envs.get(SENTINEL).map(String::as_str), Some("leaked"));
+        assert_eq!(envs.get("MODE").map(String::as_str), Some("literal-value"));
+        let meta = records::read_meta(daemon.paths(), id).unwrap().unwrap();
+        assert_eq!(meta.env_base, EnvBase::Submitter);
+        assert!(meta.env.literal_names.is_empty());
+        assert!(meta.env.inherited > 0);
     }
 
     #[test]
@@ -882,7 +1133,7 @@ mod tests {
     #[test]
     fn the_table_pads_each_column_to_its_widest_cell() {
         assert_eq!(
-            groups_table(&sample(), false),
+            groups_table(&sample(), &BTreeMap::new(), false),
             "\
 GROUP    STATUS   PARALLEL  RUNNING  QUEUED  FINISHED
 default  paused   1         0        1       0
@@ -896,7 +1147,7 @@ reviews  running  3         2        1       136"
         let groups = [group("nightly-builds", GroupStatus::Running, [2, 0, 0, 0])];
 
         assert_eq!(
-            groups_table(&groups, false),
+            groups_table(&groups, &BTreeMap::new(), false),
             "\
 GROUP           STATUS   PARALLEL  RUNNING  QUEUED  FINISHED
 nightly-builds  running  2         0        0       0"
@@ -904,8 +1155,25 @@ nightly-builds  running  2         0        0       0"
     }
 
     #[test]
+    fn a_worker_group_shows_its_requester_after_its_name() {
+        let groups = [
+            group("triage", GroupStatus::Running, [5, 1, 0, 4]),
+            group("work-ab12cd34", GroupStatus::Running, [2, 1, 0, 0]),
+        ];
+        let requesters = BTreeMap::from([("work-ab12cd34".to_string(), "alice".to_string())]);
+
+        assert_eq!(
+            groups_table(&groups, &requesters, false),
+            "\
+GROUP                  STATUS   PARALLEL  RUNNING  QUEUED  FINISHED
+triage                 running  5         1        0       4
+work-ab12cd34 (alice)  running  2         1        0       0"
+        );
+    }
+
+    #[test]
     fn colour_dims_the_header_and_colours_only_the_status() {
-        let table = groups_table(&sample()[..2], true);
+        let table = groups_table(&sample()[..2], &BTreeMap::new(), true);
         let lines: Vec<&str> = table.lines().collect();
 
         let dim = Style::new().dimmed();
@@ -1052,14 +1320,15 @@ nightly-builds  running  2         0        0       0"
 
     #[test]
     fn the_groups_report_prints_the_table_or_the_json() {
+        let requesters = BTreeMap::from([("triage".to_string(), "alice".to_string())]);
         let report = ActionReport {
             outcomes: Vec::new(),
-            data: Some(ReportData::Groups(sample())),
+            data: Some(ReportData::Groups(sample(), requesters.clone())),
         };
 
         assert_eq!(
             report.text(false, None),
-            Some(groups_table(&sample(), false))
+            Some(groups_table(&sample(), &requesters, false))
         );
         assert_eq!(report.json(), Some(groups_json(&sample())));
         assert_eq!(report.exit_code(), 0);

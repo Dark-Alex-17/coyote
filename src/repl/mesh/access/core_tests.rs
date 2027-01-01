@@ -1,6 +1,7 @@
 use super::*;
 use crate::mesh::message::unanswered_path_request;
 use crate::mesh::test_support::{PeerSighting, StartedRuntime, derived_sighting, started_runtime};
+use crate::mesh::work::grant::{BudgetOverrides, ProfileScope, WorkGrant};
 use crate::testing::TestConfigDirGuard;
 use serial_test::serial;
 use std::time::Duration;
@@ -113,6 +114,69 @@ async fn forget_core_refuses_a_wrong_or_stale_token_and_changes_nothing() {
             .is_err()
     );
     assert_eq!(node.trust_file(), after);
+
+    node.stop().await;
+}
+
+/// A work grant left behind by a hand edit that took the user's records is still theirs
+/// to forget: the dry run names it rather than calling them a stranger already.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn forget_core_takes_a_work_grant_that_is_all_the_list_holds_of_the_user() {
+    let _guard = TestConfigDirGuard::new("access-core-forget-work");
+    let node = Node::start("access-core-forget-work").await;
+    let abort = create_abort_signal();
+    let cx = CoreCx {
+        app: &node.app,
+        abort: &abort,
+        prompter: &crate::prompt::ScriptedPrompter::refusing(),
+    };
+    let now = SystemTime::now();
+    let (destination, ann) = node.trusted_session("access-core-ann", now);
+    let store = node.store();
+    store
+        .set_work_grant(
+            &ann,
+            WorkGrant::new(
+                ProfileScope::All,
+                BudgetOverrides::default(),
+                None,
+                None,
+                now,
+            ),
+        )
+        .unwrap();
+    let mut yaml: serde_yaml::Value = serde_yaml::from_slice(&node.trust_file()).unwrap();
+    for (section, hash) in [("identities", &ann), ("destinations", &destination)] {
+        yaml[section]
+            .as_mapping_mut()
+            .unwrap()
+            .remove(hash.as_str());
+    }
+    std::fs::write(store.path(), serde_yaml::to_string(&yaml).unwrap()).unwrap();
+    // An mtime in the past lets the store read the edit at once.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(store.path())
+        .unwrap()
+        .set_modified(now - Duration::from_secs(10))
+        .unwrap();
+    assert!(!node.trusted_hashes().contains(&destination));
+    assert!(store.work_grant(&ann).is_some());
+
+    let Confirm::Typed { token, text } = forget_confirm(&node.app, &store, &ann, None).unwrap()
+    else {
+        panic!("a token-consented verb confirms with a typed token");
+    };
+    assert!(text.plain().contains("their work grant"), "{text}");
+    let outcome = forget_core(&cx, &ann, Consent::Token(token)).await.unwrap();
+
+    assert!(
+        outcome.text.plain().contains("their work grant"),
+        "{}",
+        outcome.text
+    );
+    assert_eq!(store.work_grant(&ann), None);
 
     node.stop().await;
 }

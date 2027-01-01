@@ -2004,6 +2004,7 @@ async fn a_decision_for_an_unreachable_requester_is_stored_with_the_propagation_
             state: PendingState::Open,
             reply: None,
             kind: CorrelationKind::Ask,
+            profile: None,
             sent_by: SentBy::Human,
         })
         .unwrap();
@@ -2014,6 +2015,7 @@ async fn a_decision_for_an_unreachable_requester_is_stored_with_the_propagation_
             destination: pair.responder.desc.address_hash.to_hex_string(),
             title: stored.title.clone(),
             content: stored.content.clone(),
+            content_lossy: stored.content_lossy,
             fields: stored.fields.clone(),
             timestamp: 1_700_000_000.0,
             message_id: stored.id.clone(),
@@ -2062,7 +2064,7 @@ fn wire_bytes(value: &Value) -> Vec<u8> {
 /// the hook.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_granted_path_is_served_once_and_a_denied_one_never_over_a_live_pair() {
-    use crate::mesh::grants::GrantStore;
+    use crate::mesh::grants::{DEFAULT_GRANT_USES, GrantStore};
 
     let pair = NodePair::start_with("request-probe-grant-deny", |_| {}, trusting_b).await;
     let (slot, _idle) = installed_slot(&pair);
@@ -2089,6 +2091,7 @@ async fn a_granted_path_is_served_once_and_a_denied_one_never_over_a_live_pair()
             &b_destination,
             &["docs/secret/s.md".to_string(), "src/x.rs".to_string()],
             None,
+            DEFAULT_GRANT_USES,
             SystemTime::now(),
         )
         .unwrap();

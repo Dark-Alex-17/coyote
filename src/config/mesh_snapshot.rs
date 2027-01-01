@@ -19,7 +19,7 @@ impl RequestContext {
         let repo = RepoInfo::discover(&cwd);
         let goal = self.todo().list().goal.trim();
         let brief = self.app.mesh.brief();
-        let (autonomous, autonomous_source) = self.autonomous_turns();
+        let (_, autonomous_source) = self.autonomous_turns();
         MeshSnapshot {
             objective: (!goal.is_empty()).then(|| goal.to_string()),
             state,
@@ -34,8 +34,8 @@ impl RequestContext {
             cwd,
             steering: SteeringView {
                 switch_on: self.steering_switch(),
-                capable: self.steering_capable(),
-                autonomous,
+                capable: self.steering_capable_for_peers(),
+                autonomous: self.runs_autonomous_turns(),
                 autonomous_source,
                 model_can_steer: self.model_can_steer(),
                 model: self.current_model().id(),
@@ -58,18 +58,29 @@ impl RequestContext {
             && (!self.macro_flag || self.macro_non_isolated)
     }
 
-    /// Whether a steer could be handed to this session's model: an interactive top-level
-    /// session whose model calls functions and whose active catalogue declares the mesh
-    /// tools. ACP and headless runs, envoy runs and children are never capable.
+    /// Whether a steer could be handed to this session's model: a top-level session of
+    /// any mode whose model calls functions and whose active catalogue declares the mesh
+    /// tools. Only a join declares those, so this holds only while the session's node is
+    /// up. Envoy runs and children are never capable.
     pub(crate) fn steering_capable(&self) -> bool {
         let functions = match self.agent.as_ref() {
             Some(agent) => agent.functions(),
             None => &self.tool_scope.functions,
         };
-        self.working_mode.is_repl()
-            && self.owns_mesh_session()
-            && self.model_can_steer()
-            && functions.has_mesh_functions()
+        self.owns_mesh_session() && self.model_can_steer() && functions.has_mesh_functions()
+    }
+
+    /// What peers are told about `steering_capable`: it also holds while a join is
+    /// parked for a session that would be capable once it lands, since
+    /// `settle_mesh_join` declares the mesh tools at the head of the next request,
+    /// before that request hands over steers. A steer that arrives in between is filed
+    /// for the model rather than refused.
+    pub(crate) fn steering_capable_for_peers(&self) -> bool {
+        self.steering_capable()
+            || (self.app.mesh.join_parked()
+                && self.owns_mesh_session()
+                && self.model_can_steer()
+                && self.catalog_takes_mesh_tools())
     }
 
     /// The model half of `steering_capable`: function calling is on and the current model
@@ -134,9 +145,12 @@ fn mesh_progress_point_at(ctx: &RequestContext, now: Instant) {
 mod tests {
     use super::*;
     use crate::client::{Model, ModelData};
-    use crate::config::{AppState, Session, SteeringSource, WorkingMode};
+    use crate::config::{
+        Agent, AgentConfig, AppState, RESERVED_AGENT_NAMES, Session, SteeringSource, WorkingMode,
+    };
     use crate::mesh::MeshSlot;
     use crate::mesh::brief::Digest;
+    use crate::repl::mesh::JoinedNode;
     use std::collections::BTreeSet;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -144,6 +158,7 @@ mod tests {
     use std::sync::mpsc;
     use std::thread;
     use std::time::Duration;
+    use tokio::sync::oneshot;
 
     fn create_test_ctx() -> RequestContext {
         RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Cmd)
@@ -294,12 +309,11 @@ mod tests {
     #[test]
     fn steering_capable_needs_every_condition() {
         assert!(capable_ctx(WorkingMode::Repl).steering_capable());
+        // A headless or ACP run is a top-level session too.
+        assert!(capable_ctx(WorkingMode::Cmd).steering_capable());
 
         type Change = fn(&mut RequestContext);
-        let cases: [(&str, Change); 7] = [
-            ("a headless or ACP run", |ctx| {
-                ctx.working_mode = WorkingMode::Cmd
-            }),
+        let cases: [(&str, Change); 6] = [
             ("an envoy run", |ctx| {
                 ctx.current_depth = 1;
                 ctx.self_agent_id = Some("envoy-1".into());
@@ -326,11 +340,78 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_parked_join_publishes_capable_before_the_tools_are_declared() {
+        fn parked_ctx() -> (RequestContext, oneshot::Sender<()>) {
+            let mut ctx = capable_ctx(WorkingMode::Cmd);
+            ctx.tool_scope.functions.remove_mesh_functions();
+            let (open, gate) = oneshot::channel::<()>();
+            ctx.app.mesh.begin_join(tokio::spawn(async move {
+                gate.await?;
+                Ok(JoinedNode {
+                    instance_id: None,
+                    lines: Vec::new(),
+                    warnings: Vec::new(),
+                })
+            }));
+            (ctx, open)
+        }
+
+        let (ctx, _open) = parked_ctx();
+        assert!(!ctx.steering_capable());
+        assert!(ctx.mesh_snapshot(TurnState::idle_now()).steering.capable);
+
+        type Change = fn(&mut RequestContext);
+        let cases: [(&str, Change); 3] = [
+            ("a built-in agent", |ctx| {
+                ctx.agent = Some(Agent::test_new(AgentConfig {
+                    name: RESERVED_AGENT_NAMES[0].to_string(),
+                    ..AgentConfig::default()
+                }))
+            }),
+            ("a model without function calling", |ctx| {
+                ctx.role_like_mut().unwrap().set_model(model(false))
+            }),
+            ("an envoy run", |ctx| {
+                ctx.current_depth = 1;
+                ctx.self_agent_id = Some("envoy-1".into());
+            }),
+        ];
+        for (case, change) in cases {
+            let (mut ctx, _open) = parked_ctx();
+            change(&mut ctx);
+            assert!(
+                !ctx.mesh_snapshot(TurnState::idle_now()).steering.capable,
+                "{case}"
+            );
+        }
+
+        let mut ctx = capable_ctx(WorkingMode::Cmd);
+        ctx.tool_scope.functions.remove_mesh_functions();
+        ctx.app
+            .mesh
+            .begin_join(tokio::spawn(async { Err(anyhow::anyhow!("refused")) }));
+        ctx.app.mesh.await_join(Duration::from_secs(5)).await;
+        assert!(
+            !ctx.mesh_snapshot(TurnState::idle_now()).steering.capable,
+            "a failed join"
+        );
+    }
+
     #[test]
-    fn a_cmd_mode_context_publishes_steering_incapable() {
-        let ctx = capable_ctx(WorkingMode::Cmd);
+    fn a_top_level_cmd_context_with_mesh_tools_publishes_capable_but_not_autonomous() {
+        let mut ctx = capable_ctx(WorkingMode::Cmd);
+        ctx.update_app_config(|app| app.mesh.steering.autonomous_turns = true);
         publish_mesh_snapshot(&ctx, TurnState::idle_now());
-        assert!(!ctx.app.mesh.snapshot().unwrap().steering.capable);
+        let snap = ctx.app.mesh.snapshot().unwrap();
+        assert!(snap.steering.capable);
+        assert!(!snap.steering.autonomous);
+
+        ctx.working_mode = WorkingMode::Repl;
+        publish_mesh_snapshot(&ctx, TurnState::idle_now());
+        let snap = ctx.app.mesh.snapshot().unwrap();
+        assert!(snap.steering.capable);
+        assert!(snap.steering.autonomous);
     }
 
     #[test]

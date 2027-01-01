@@ -15,8 +15,10 @@ mod people;
 mod service_restart;
 mod setup;
 mod steering;
+mod task;
 #[cfg(test)]
 mod test_support;
+mod work;
 
 pub(crate) use access::*;
 pub(crate) use config::*;
@@ -34,6 +36,8 @@ pub(crate) use args::ForgetScope;
 pub(crate) use args::parse_duration_text;
 use args::*;
 use invite::*;
+use task::*;
+use work::*;
 
 use crate::config::mesh_config::{MeshBrief, mesh_settings_rows};
 use crate::config::{AppState, CommandPrefix, MeshConfig, RequestContext, live_prefix, paths};
@@ -206,6 +210,15 @@ pub(crate) enum Verb {
     FilesRefuse,
     FilesRequest,
     FilesFetch,
+    WorkGrant,
+    WorkRevoke,
+    WorkGrants,
+    WorkProfiles,
+    WorkQueue,
+    WorkCancel,
+    TaskSend,
+    TaskCancel,
+    TaskList,
     ConfigShow,
     ConfigRotateIdentity,
 }
@@ -266,6 +279,16 @@ pub(crate) const GROUPS: &[GroupSpec] = &[
     GroupSpec {
         name: "files",
         summary: "Share files, decide requests for them and fetch other sessions' files",
+        default: None,
+    },
+    GroupSpec {
+        name: "work",
+        summary: "Let other users' sessions run tasks on this machine, and see and cancel what is queued",
+        default: None,
+    },
+    GroupSpec {
+        name: "task",
+        summary: "Send tasks to other users' workers, follow them and cancel them",
         default: None,
     },
     GroupSpec {
@@ -932,6 +955,123 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         ),
     },
     VerbSpec {
+        group: "work",
+        verb: "grant",
+        id: Verb::WorkGrant,
+        usage: ".mesh work grant <user> [--profiles a,b|--all-profiles] [--concurrency N] [--max-queued N] [--max-tokens-per-day N] [--max-cost-usd-per-day X] [--run-timeout-secs N] [--label \"text\"] [--note \"text\"] [--yes]",
+        flags: &[
+            "--profiles",
+            "--all-profiles",
+            "--concurrency",
+            "--max-queued",
+            "--max-tokens-per-day",
+            "--max-cost-usd-per-day",
+            "--run-timeout-secs",
+            "--label",
+            "--note",
+            "--yes",
+        ],
+        refused_flags: &[],
+        summary: "Let a user's sessions run tasks on this machine under your worker profiles; run it again to change the grant",
+        note: Some(
+            "It shows what the grant lets them do and asks first; a grant covers every profile unless `--profiles` names some. `--concurrency 0` lets any number of their tasks run at once.",
+        ),
+    },
+    VerbSpec {
+        group: "work",
+        verb: "revoke",
+        id: Verb::WorkRevoke,
+        usage: ".mesh work revoke <user> [--yes]",
+        flags: &["--yes"],
+        refused_flags: &[],
+        summary: "Take back a user's work grant",
+        note: Some(
+            "Their sessions can no longer send this machine tasks; `.mesh work grant` gives one again.",
+        ),
+    },
+    VerbSpec {
+        group: "work",
+        verb: "grants",
+        id: Verb::WorkGrants,
+        usage: ".mesh work grants [<user>]",
+        flags: &[],
+        refused_flags: &[],
+        summary: "List the work grants you gave, to every user or one, with their profiles, limits and labels",
+        note: Some(
+            "A grant that cannot take tasks now says why after `inert:`. Labels and notes are yours alone and never sent.",
+        ),
+    },
+    VerbSpec {
+        group: "work",
+        verb: "profiles",
+        id: Verb::WorkProfiles,
+        usage: ".mesh work profiles",
+        flags: &[],
+        refused_flags: &[],
+        summary: "List the worker profiles: their params, the default and what the card shows",
+        note: Some(
+            "The card column is what a session you granted work sees of each profile. Profiles change in mesh.worker.profiles in config.yaml.",
+        ),
+    },
+    VerbSpec {
+        group: "work",
+        verb: "queue",
+        id: Verb::WorkQueue,
+        usage: ".mesh work queue [<user>]",
+        flags: &[],
+        refused_flags: &[],
+        summary: "List the tasks queued and running on this machine, from every user or one",
+        note: Some(
+            "Each row shows the task id, who sent it, its profile, its state and its run id; `.mesh work cancel <task id>` cancels one.",
+        ),
+    },
+    VerbSpec {
+        group: "work",
+        verb: "cancel",
+        id: Verb::WorkCancel,
+        usage: ".mesh work cancel <task id> [--yes]",
+        flags: &["--yes"],
+        refused_flags: &[],
+        summary: "Cancel a queued or running task on this machine",
+        note: Some("The worker stops it and the session that sent it hears it was cancelled."),
+    },
+    VerbSpec {
+        group: "task",
+        verb: "send",
+        id: Verb::TaskSend,
+        usage: ".mesh task send <session> \"text\" [--profile <name>] [--param key=value] [--file <path>] [--expires-in <secs>] [--thread <id>] [--yes]",
+        flags: &[],
+        refused_flags: &[],
+        summary: "Send a task to a session whose worker takes work from you, checked against its last status card",
+        note: Some(
+            "It shows where the task goes and asks first; `.mesh task list` follows it. `--param` and `--file` may be given more than once, and a param the card describes is typed and checked before anything is sent.",
+        ),
+    },
+    VerbSpec {
+        group: "task",
+        verb: "cancel",
+        id: Verb::TaskCancel,
+        usage: ".mesh task cancel <task id> [--yes]",
+        flags: &["--yes"],
+        refused_flags: &[],
+        summary: "Ask the worker running a task you sent to stop it",
+        note: Some(
+            "Only a task this session sent that is still sent or accepted can be cancelled, and the cancel goes to the session the task went to. The task stays listed until its result arrives.",
+        ),
+    },
+    VerbSpec {
+        group: "task",
+        verb: "list",
+        id: Verb::TaskList,
+        usage: ".mesh task list",
+        flags: &[],
+        refused_flags: &[],
+        summary: "List the tasks this session sent, with their worker, profile, state and last notice",
+        note: Some(
+            "A task reads sent until its worker accepts it, then accepted, then answered or failed once its result arrives; `.mesh task cancel <task id>` stops one.",
+        ),
+    },
+    VerbSpec {
         group: "config",
         verb: "show",
         id: Verb::ConfigShow,
@@ -1113,6 +1253,15 @@ async fn run_verb(
         Verb::FilesRefuse => refuse(ctx, rest).await,
         Verb::FilesRequest => request(ctx, &abort_signal, rest).await,
         Verb::FilesFetch => fetch(ctx, &abort_signal, rest).await,
+        Verb::WorkGrant => work_grant(ctx, rest).await,
+        Verb::WorkRevoke => work_revoke(ctx, rest),
+        Verb::WorkGrants => work_grants(ctx, rest),
+        Verb::WorkProfiles => work_profiles(ctx, rest),
+        Verb::WorkQueue => work_queue(ctx, rest).await,
+        Verb::WorkCancel => work_cancel(ctx, rest),
+        Verb::TaskSend => task_send(ctx, &abort_signal, rest).await,
+        Verb::TaskCancel => task_cancel(ctx, rest).await,
+        Verb::TaskList => task_list(ctx, rest),
         Verb::ConfigShow => {
             parse_args(rest, &[], "config", "show")?;
             show_config(ctx);
@@ -4012,9 +4161,9 @@ struct QuestionRow {
 }
 
 impl QuestionRow {
-    /// A question or message another session on this cache dir sent: its row reads as
-    /// one this node sent, with a line naming that session, since only it can collect a
-    /// question's reply or follow up on either.
+    /// A question, task or message another session on this cache dir sent: its row reads
+    /// as one this node sent, with a line naming that session, since only it can collect
+    /// a question's reply or a task's result, or follow up on a question or a message.
     fn other_session(
         record: &PendingRecord,
         name: String,
@@ -4026,6 +4175,12 @@ impl QuestionRow {
                 format!(
                     "{} . {COLLECT_FROM_THAT_SESSION}",
                     asked_by(ASKED_LABEL, asker)
+                )
+            }
+            CorrelationKind::Task => {
+                format!(
+                    "{} . {COLLECT_FROM_THAT_SESSION}",
+                    asked_by(SENT_LABEL, asker)
                 )
             }
             CorrelationKind::Message => {
@@ -4049,8 +4204,11 @@ impl QuestionRow {
     fn outbound(record: &PendingRecord, name: String) -> Self {
         let state = match record.state {
             PendingState::Open if record.kind == CorrelationKind::Message => OUTBOUND_NO_REPLY_YET,
+            PendingState::Open if record.kind == CorrelationKind::Task => OUTBOUND_TASK_OPEN,
             PendingState::Open => OUTBOUND_OPEN,
             PendingState::Escalated => OUTBOUND_ESCALATED,
+            PendingState::Accepted => OUTBOUND_ACCEPTED,
+            PendingState::Answered if record.kind == CorrelationKind::Task => OUTBOUND_TASK_RESULT,
             PendingState::Answered => AWAITING_THE_MODEL,
         };
         Self {
@@ -4114,7 +4272,10 @@ pub(crate) const COLLECT_FROM_THAT_SESSION: &str = "collect it from that session
 pub(crate) const FOLLOW_UP_FROM_THAT_SESSION: &str = "follow up from that session";
 pub(crate) const OUTBOUND_NO_REPLY_YET: &str = "no reply yet";
 pub(crate) const OUTBOUND_OPEN: &str = "open";
+pub(crate) const OUTBOUND_TASK_OPEN: &str = "task sent, not yet accepted";
 pub(crate) const OUTBOUND_ESCALATED: &str = "escalated: that session's user has been asked";
+pub(crate) const OUTBOUND_ACCEPTED: &str = "task accepted, awaiting the result";
+pub(crate) const OUTBOUND_TASK_RESULT: &str = "task result in, awaiting the model";
 pub(crate) const INBOUND_AWAITING: &str = "awaiting your answer";
 pub(crate) const ACCESS_REQUEST_STATE: &str = "access request";
 pub(crate) const ASKED_LABEL: &str = "asked";
@@ -5089,6 +5250,7 @@ mod tests {
                 state,
                 reply: None,
                 kind: CorrelationKind::Ask,
+                profile: None,
                 sent_by: SentBy::Human,
             },
             reply: None,
@@ -5546,7 +5708,7 @@ mod tests {
             use super::*;
 
             /// Every flag `parse_mutation_args` knows how to read.
-            const KNOWN_FLAGS: [&str; 24] = [
+            const KNOWN_FLAGS: [&str; 31] = [
                 "--yes",
                 "--dry-run",
                 "--stale",
@@ -5566,17 +5728,24 @@ mod tests {
                 "--silent",
                 "--prefix",
                 "--next",
+                "--profiles",
+                "--all-profiles",
+                "--concurrency",
+                "--max-queued",
+                "--max-tokens-per-day",
+                "--max-cost-usd-per-day",
+                "--run-timeout-secs",
+                "--label",
                 "--user",
                 "--session",
                 "--expires",
                 "--uses",
-                "--label",
             ];
 
             /// Every verb that takes a flag and every flag each accepts, refused-with-teaching
             /// ones included, whether `parse_mutation_args` or the verb's own handler reads
             /// them.
-            const ACCEPTED: [(&str, &str, &[&str]); 29] = [
+            const ACCEPTED: [(&str, &str, &[&str]); 33] = [
                 ("", "on", &["--yes", "--fresh"]),
                 ("", "off", &["--yes"]),
                 ("", "connect", &["--user", "--session"]),
@@ -5653,6 +5822,25 @@ mod tests {
                     &["--standing", "--for", "--global", "--workspace"],
                 ),
                 (
+                    "work",
+                    "grant",
+                    &[
+                        "--profiles",
+                        "--all-profiles",
+                        "--concurrency",
+                        "--max-queued",
+                        "--max-tokens-per-day",
+                        "--max-cost-usd-per-day",
+                        "--run-timeout-secs",
+                        "--label",
+                        "--note",
+                        "--yes",
+                    ],
+                ),
+                ("work", "revoke", &["--yes"]),
+                ("work", "cancel", &["--yes"]),
+                ("task", "cancel", &["--yes"]),
+                (
                     "invite",
                     "create",
                     &["--user", "--session", "--expires", "--uses", "--label"],
@@ -5696,7 +5884,12 @@ mod tests {
                     "--uses" => format!("{flag} 2"),
                     "--if-sha256" => format!("{flag} {}", "ab".repeat(32)),
                     "--note" | "--intro" | "--confirm" | "--peer" | "--prefix" | "--next"
-                    | "--label" | "--reason" => format!("{flag} x"),
+                    | "--profiles" | "--label" | "--reason" => format!("{flag} x"),
+                    "--concurrency"
+                    | "--max-queued"
+                    | "--max-tokens-per-day"
+                    | "--run-timeout-secs" => format!("{flag} 1"),
+                    "--max-cost-usd-per-day" => format!("{flag} 1.5"),
                     _ => flag.to_string(),
                 }
             }
@@ -5929,6 +6122,230 @@ mod tests {
                 run_async(run(&mut ctx, ".mesh access revoke session --yes --dry-run"))
                     .expect("with no target the usage is printed instead");
                 assert!(!stdout_lines().is_empty());
+            }
+        }
+
+        mod work_verbs {
+            use super::*;
+            use crate::mesh::trust::TRUST_TEXT_MAX_CHARS;
+
+            #[test]
+            #[serial]
+            fn every_work_verb_is_refused_while_the_mesh_is_off() {
+                let _capture = capture::install();
+                let _script = prompt_script::install(&[]);
+                let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                for line in [
+                    ".mesh work grant bob",
+                    ".mesh work grant bob --concurrency 2 --yes",
+                    ".mesh work revoke bob --yes",
+                    ".mesh work grants",
+                    ".mesh work profiles",
+                    ".mesh work queue",
+                    ".mesh work queue bob",
+                    ".mesh work cancel t0001abc --yes",
+                ] {
+                    assert_eq!(err_of(&mut ctx, line), MESH_OFF, "{line}");
+                }
+                assert!(stdout_lines().is_empty(), "{:?}", stdout_lines());
+            }
+
+            #[test]
+            #[serial]
+            fn a_malformed_work_argument_is_a_usage_error_naming_the_fix() {
+                let _capture = capture::install();
+                let _script = prompt_script::install(&[]);
+                let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                let grant = render_verb_help("work", "grant");
+                let cases = [
+                    (
+                        ".mesh work grant bob --concurrency -1".to_string(),
+                        format!(
+                            "`--concurrency` takes a whole number, 0 for no limit; '-1' is not one. {grant}"
+                        ),
+                    ),
+                    (
+                        ".mesh work grant bob --concurrency many".to_string(),
+                        format!(
+                            "`--concurrency` takes a whole number, 0 for no limit; 'many' is not one. {grant}"
+                        ),
+                    ),
+                    (
+                        ".mesh work grant bob --max-cost-usd-per-day -2".to_string(),
+                        format!(
+                            "`--max-cost-usd-per-day` takes an amount of US dollars, such as 2.50; '-2' is not one. {grant}"
+                        ),
+                    ),
+                    (
+                        ".mesh work grant bob --profiles ,".to_string(),
+                        format!(
+                            "`--profiles` takes at least one profile name, such as `--profiles coding,review`; `--all-profiles` covers them all. {grant}"
+                        ),
+                    ),
+                    (
+                        ".mesh work grant bob --profiles \"\"".to_string(),
+                        format!(
+                            "`--profiles` takes at least one profile name, such as `--profiles coding,review`; `--all-profiles` covers them all. {grant}"
+                        ),
+                    ),
+                    (
+                        ".mesh work grant bob --profiles coding --all-profiles".to_string(),
+                        format!("Pass `--profiles` or `--all-profiles`, not both. {grant}"),
+                    ),
+                    (
+                        ".mesh work grant bob --concurrency".to_string(),
+                        format!("'--concurrency' needs a value. {grant}"),
+                    ),
+                    (
+                        ".mesh work grant".to_string(),
+                        format!("Name the user to grant work to. {grant}"),
+                    ),
+                    (
+                        ".mesh work grant --yes".to_string(),
+                        format!("Name the user to grant work to. {grant}"),
+                    ),
+                    (
+                        ".mesh work revoke --yes".to_string(),
+                        format!(
+                            "Name the user whose work grant to take back. {}",
+                            render_verb_help("work", "revoke")
+                        ),
+                    ),
+                    (
+                        ".mesh work cancel".to_string(),
+                        format!(
+                            "Name the task to cancel by its id; `.mesh work queue` lists them. {}",
+                            render_verb_help("work", "cancel")
+                        ),
+                    ),
+                    (
+                        ".mesh work cancel \"\" --yes".to_string(),
+                        format!(
+                            "Name the task to cancel by its id; `.mesh work queue` lists them. {}",
+                            render_verb_help("work", "cancel")
+                        ),
+                    ),
+                    (
+                        ".mesh work cancel t\u{7}x".to_string(),
+                        format!(
+                            "'t\\u{{7}}x' is not a task id: it holds a control or invisible character; `.mesh work queue` lists the ids. {}",
+                            render_verb_help("work", "cancel")
+                        ),
+                    ),
+                    (
+                        ".mesh work cancel t\u{200b}x".to_string(),
+                        format!(
+                            "'{}' is not a task id: it holds a control or invisible character; `.mesh work queue` lists the ids. {}",
+                            "t\u{200b}x".escape_debug(),
+                            render_verb_help("work", "cancel")
+                        ),
+                    ),
+                    (
+                        ".mesh work grants bob carol".to_string(),
+                        format!("Unexpected 'carol'. {}", render_verb_help("work", "grants")),
+                    ),
+                    (
+                        ".mesh work grants --yes".to_string(),
+                        format!("Unexpected '--yes'. {}", render_verb_help("work", "grants")),
+                    ),
+                    (
+                        ".mesh work queue bob carol".to_string(),
+                        format!("Unexpected 'carol'. {}", render_verb_help("work", "queue")),
+                    ),
+                    (
+                        ".mesh work queue bob --yes".to_string(),
+                        format!("Unexpected '--yes'. {}", render_verb_help("work", "queue")),
+                    ),
+                    (
+                        ".mesh work grant bob --label \"a\u{7}b\"".to_string(),
+                        format!(
+                            "`--label` holds a control or invisible character; type it as plain text. {grant}"
+                        ),
+                    ),
+                    (
+                        ".mesh work grant bob --note \"a\u{200b}b\" --yes".to_string(),
+                        format!(
+                            "`--note` holds a control or invisible character; type it as plain text. {grant}"
+                        ),
+                    ),
+                    (
+                        format!(
+                            ".mesh work grant bob --note {}",
+                            "n".repeat(TRUST_TEXT_MAX_CHARS + 1)
+                        ),
+                        format!(
+                            "`--note` takes at most {TRUST_TEXT_MAX_CHARS} characters; shorten it. {grant}"
+                        ),
+                    ),
+                ];
+                for (line, expected) in cases {
+                    assert_eq!(err_of(&mut ctx, &line), expected, "{line}");
+                }
+                assert!(stdout_lines().is_empty(), "{:?}", stdout_lines());
+            }
+        }
+
+        mod task_verbs {
+            use super::*;
+
+            #[test]
+            #[serial]
+            fn every_task_verb_is_refused_while_the_mesh_is_off() {
+                let _capture = capture::install();
+                let _script = prompt_script::install(&[]);
+                let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                for line in [
+                    ".mesh task send ab12cd34 \"say hi\"",
+                    ".mesh task send ab12cd34 \"say hi\" --param repo=coyote --yes",
+                    ".mesh task cancel t0001abc",
+                    ".mesh task cancel t0001abc --yes",
+                    ".mesh task list",
+                ] {
+                    assert_eq!(err_of(&mut ctx, line), MESH_OFF, "{line}");
+                }
+                assert!(stdout_lines().is_empty(), "{:?}", stdout_lines());
+            }
+
+            #[test]
+            #[serial]
+            fn a_malformed_task_argument_is_a_usage_error_naming_the_fix() {
+                let _capture = capture::install();
+                let _script = prompt_script::install(&[]);
+                let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                let send = render_verb_help("task", "send");
+                let cancel = render_verb_help("task", "cancel");
+                let cases = [
+                    (
+                        ".mesh task send",
+                        format!(
+                            "Name the session to send the task to, then its text in quotes. {send}"
+                        ),
+                    ),
+                    (
+                        ".mesh task send ab12cd34 \"x\" --param repo",
+                        format!(
+                            "`--param` takes key=value, such as `--param repo=coyote`; 'repo' is not one. {send}"
+                        ),
+                    ),
+                    (
+                        ".mesh task cancel",
+                        format!(
+                            "Name the task to cancel by its id; `.mesh task list` lists them. {cancel}"
+                        ),
+                    ),
+                    (
+                        ".mesh task cancel t0001abc t0002abc",
+                        format!("Unexpected 't0002abc'. {cancel}"),
+                    ),
+                    (
+                        ".mesh task list --yes",
+                        format!("Unexpected '--yes'. {}", render_verb_help("task", "list")),
+                    ),
+                ];
+                for (line, expected) in cases {
+                    assert_eq!(err_of(&mut ctx, line), expected, "{line}");
+                }
+                assert!(stdout_lines().is_empty(), "{:?}", stdout_lines());
             }
         }
 
@@ -7222,7 +7639,7 @@ mod tests {
         }
 
         /// The gate behind every automatic join: the loaded config asks, nothing in this
-        /// run said otherwise, no node runs, and it is the REPL itself asking.
+        /// run said otherwise, no node runs, and a top-level session is asking.
         #[test]
         #[serial]
         fn autostart_is_wanted_until_mesh_off_is_typed_and_again_after_mesh_on() {
@@ -7250,12 +7667,12 @@ mod tests {
             ctx.set_mesh_enabled_for_session(true);
             assert!(autostart_wanted(&ctx));
 
-            // Not from a macro step, and not outside the REPL.
+            // Not from a macro step; a top-level session outside the REPL joins too.
             ctx.macro_flag = true;
             assert!(!autostart_wanted(&ctx));
             ctx.macro_flag = false;
             ctx.working_mode = WorkingMode::Cmd;
-            assert!(!autostart_wanted(&ctx));
+            assert!(autostart_wanted(&ctx));
             ctx.working_mode = WorkingMode::Repl;
             assert!(autostart_wanted(&ctx));
 
@@ -7962,11 +8379,11 @@ mod tests {
         const PINNED_HELP: &[(&str, &str)] = &[
             (
                 "--help",
-                "e5d9f6341a51b2ae18bbc367295b02d869c72520c526f1223493c36ae45b0b46",
+                "d6928a09f79376b9b92ae59529c2ebcf2d4e16b414c9e12c5782f88a9635d547",
             ),
             (
                 "help",
-                "e5d9f6341a51b2ae18bbc367295b02d869c72520c526f1223493c36ae45b0b46",
+                "d6928a09f79376b9b92ae59529c2ebcf2d4e16b414c9e12c5782f88a9635d547",
             ),
             (
                 "people",
@@ -8087,6 +8504,38 @@ mod tests {
             (
                 "help files",
                 "53a6e7ce997bcc0dc90b309bf7350f8f2625b21fca83662c716f45542500ab64",
+            ),
+            (
+                "work",
+                "b83fcfe36cd06e0824a59dea86296b9982ef7003c7ef8686d4416024e4803aaa",
+            ),
+            (
+                "work help",
+                "b83fcfe36cd06e0824a59dea86296b9982ef7003c7ef8686d4416024e4803aaa",
+            ),
+            (
+                "work --help",
+                "b83fcfe36cd06e0824a59dea86296b9982ef7003c7ef8686d4416024e4803aaa",
+            ),
+            (
+                "help work",
+                "b83fcfe36cd06e0824a59dea86296b9982ef7003c7ef8686d4416024e4803aaa",
+            ),
+            (
+                "task",
+                "3fc5fe1c862a0a3c826eb1189c8a48898c8b79114f63dcab2ed0283419c74f6c",
+            ),
+            (
+                "task help",
+                "3fc5fe1c862a0a3c826eb1189c8a48898c8b79114f63dcab2ed0283419c74f6c",
+            ),
+            (
+                "task --help",
+                "3fc5fe1c862a0a3c826eb1189c8a48898c8b79114f63dcab2ed0283419c74f6c",
+            ),
+            (
+                "help task",
+                "3fc5fe1c862a0a3c826eb1189c8a48898c8b79114f63dcab2ed0283419c74f6c",
             ),
             (
                 "config",
@@ -8323,6 +8772,42 @@ mod tests {
             (
                 "files fetch --help",
                 "731ab7f9a2a9c1b7a4bace521dd87d5ca7089d7db89d8b89ef0cda972c5f2286",
+            ),
+            (
+                "work grant --help",
+                "ec85cc1dd5a65499023c5a8bb2c93fd0ef7e85153498e187e9e5c176cb9a2244",
+            ),
+            (
+                "work revoke --help",
+                "412885d738f9a34128f4d3a890bd872e19c63d68914fd9d42d4401f4aa50466d",
+            ),
+            (
+                "work grants --help",
+                "74abb2c97c61d82078c493ad3921b7e8fe77c09a4642581acae571876e2d9bfe",
+            ),
+            (
+                "work profiles --help",
+                "8d84f8d6cebd056afd7f2e0cc75a791023728b3532946e45811a9fb4f4004381",
+            ),
+            (
+                "work queue --help",
+                "b30560d5593c07422d864660b55ba555491926abcfcf8ac90e9a003f2f48b391",
+            ),
+            (
+                "work cancel --help",
+                "d0a441623767d761e75f73d86010373f1934347f5080d4f2031584d2ac6360d2",
+            ),
+            (
+                "task send --help",
+                "7a862cf1638b83df803a0eb92e1c27f8f3dc3086e94588e1f20f682036b7b7e1",
+            ),
+            (
+                "task cancel --help",
+                "1f68ca0f3f2fa76c1bd8be345c64dee7138b2d819e961ab3d7d8bc5c0efd528d",
+            ),
+            (
+                "task list --help",
+                "4d1f6ea9e3c6add3a91d6b9cd9db1725a6a6cffafa9a76db6262ea00f03e9227",
             ),
             (
                 "config show --help",
@@ -10770,6 +11255,7 @@ mod tests {
                         text: "still routed".into(),
                         origin: NoticeOrigin::Local,
                         model_note: None,
+                        progress: false,
                     }));
                     assert_eq!(idle.texts().as_slice(), ["still routed"]);
                     ctx.app
@@ -10897,6 +11383,293 @@ mod tests {
                     assert!(ctx.app.mesh.get().is_none());
                     relay_handle.abort();
                 });
+            }
+
+            mod work_verbs {
+                use super::*;
+                use crate::mesh::work::grant::{ProfileScope, WORK_GRANT_WARNING};
+                use crate::mesh::work::queue::WorkQueue;
+                use crate::mesh::work::task::{TaskRecord, TaskState};
+
+                /// A worker that takes work under two profiles.
+                fn working_mesh() -> MeshConfig {
+                    crate::config::Config::load_from_str(
+                        "mesh:\n  worker:\n    enabled: true\n    profiles:\n    - name: coding\n      macro: [\"Code {{r}}\"]\n      params:\n        r: {type: str}\n    - name: shell\n      macro: [\"Run {{r}}\"]\n      params:\n        r: {type: str}\n",
+                    )
+                    .unwrap()
+                    .mesh
+                }
+
+                /// A started node running `working_mesh`, with Tia heard and trusted;
+                /// returns Tia's identity.
+                async fn node_with_tia(tag: &str) -> (StartedRuntime, RequestContext, String) {
+                    let started = started_runtime(tag).await;
+                    let mut ctx = test_ctx(CtxMode::Tools, working_mesh());
+                    ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                    let (_, id) = heard_peer(&started.runtime, "Tia", SystemTime::now());
+                    out_of(&mut ctx, &format!(".mesh access trust user {id} --yes"))
+                        .await
+                        .unwrap();
+                    (started, ctx, id)
+                }
+
+                async fn stop(started: StartedRuntime, ctx: &RequestContext) {
+                    assert!(ctx.app.mesh.stop().await.unwrap());
+                    started.relay_handle.abort();
+                }
+
+                #[test]
+                #[serial]
+                fn a_grant_without_profiles_asks_first_covers_them_all_and_a_rerun_updates_it() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-work-grant");
+                    let _capture = capture::install();
+                    run_async(async {
+                        let (started, mut ctx, id) = node_with_tia("repl-mesh-work-grant").await;
+                        let trust = started.runtime.trust();
+
+                        let declined = prompt_script::install(&[false]);
+                        let out = out_of(&mut ctx, &format!(".mesh work grant {id}"))
+                            .await
+                            .unwrap();
+                        assert!(out.contains(WORK_GRANT_WARNING), "{out}");
+                        assert!(out.contains(NOTHING_CHANGED), "{out}");
+                        assert_eq!(prompt_script::prompts_asked(), 1);
+                        assert_eq!(trust.work_grant(&id), None);
+                        drop(declined);
+
+                        let accepted = prompt_script::install(&[true]);
+                        let out = out_of(&mut ctx, &format!(".mesh work grant {id}"))
+                            .await
+                            .unwrap();
+                        assert!(out.contains("Granted Tia work"), "{out}");
+                        assert_eq!(prompt_script::prompts_asked(), 1);
+                        assert_eq!(trust.work_grant(&id).unwrap().profiles, ProfileScope::All);
+                        drop(accepted);
+
+                        let _script = prompt_script::install(&[]);
+                        let out = out_of(
+                            &mut ctx,
+                            &format!(
+                                ".mesh work grant {id} --profiles coding --label laptop --yes"
+                            ),
+                        )
+                        .await
+                        .unwrap();
+                        assert!(out.contains("Updated the work grant of Tia"), "{out}");
+                        assert_eq!(prompt_script::prompts_asked(), 0);
+                        let held = trust.work_grant(&id).unwrap();
+                        assert_eq!(
+                            held.profiles,
+                            ProfileScope::Named(vec!["coding".to_string()])
+                        );
+                        assert_eq!(held.label.as_deref(), Some("laptop"));
+                        assert_eq!(trust.work_grants().len(), 1);
+
+                        stop(started, &ctx).await;
+                    });
+                }
+
+                #[test]
+                #[serial]
+                fn a_self_grant_discloses_the_work_warning() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-work-self-grant");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install(&[true]);
+                    run_async(async {
+                        let started = started_runtime("repl-mesh-work-self-grant").await;
+                        let mut ctx = test_ctx(CtxMode::Tools, working_mesh());
+                        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                        let own = started.runtime.fingerprint().to_string();
+
+                        let out = out_of(&mut ctx, &format!(".mesh work grant {own}"))
+                            .await
+                            .unwrap();
+
+                        assert!(out.contains(WORK_GRANT_WARNING), "{out}");
+                        assert_eq!(prompt_script::prompts_asked(), 1);
+                        assert_eq!(
+                            started.runtime.trust().work_grant(&own).unwrap().profiles,
+                            ProfileScope::All
+                        );
+
+                        stop(started, &ctx).await;
+                    });
+                }
+
+                #[test]
+                #[serial]
+                fn concurrency_zero_is_stored_as_no_limit() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-work-concurrency-zero");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install(&[]);
+                    run_async(async {
+                        let (started, mut ctx, id) =
+                            node_with_tia("repl-mesh-work-concurrency-zero").await;
+                        let daemon = crate::runs::engine::test_daemon::TestDaemon::start().await;
+                        let info = serde_json::json!({
+                            "pid": std::process::id(),
+                            "version": env!("CARGO_PKG_VERSION"),
+                        });
+                        std::fs::write(daemon.paths().daemon_info(), info.to_string()).unwrap();
+                        let _runs_cache = EnvVarGuard::set(
+                            get_env_name("cache_dir"),
+                            daemon.paths().dir().parent().unwrap(),
+                        );
+
+                        out_of(
+                            &mut ctx,
+                            &format!(".mesh work grant {id} --concurrency 0 --yes"),
+                        )
+                        .await
+                        .unwrap();
+
+                        let held = started.runtime.trust().work_grant(&id).unwrap();
+                        assert_eq!(held.overrides.concurrency, Some(0));
+                        stop(started, &ctx).await;
+                    });
+                }
+
+                #[test]
+                #[serial]
+                fn revoke_asks_first_and_takes_the_grant_back_only_when_accepted() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-work-revoke");
+                    let _capture = capture::install();
+                    run_async(async {
+                        let (started, mut ctx, id) = node_with_tia("repl-mesh-work-revoke").await;
+                        let trust = started.runtime.trust();
+                        out_of(&mut ctx, &format!(".mesh work grant {id} --yes"))
+                            .await
+                            .unwrap();
+
+                        let declined = prompt_script::install(&[false]);
+                        let out = out_of(&mut ctx, &format!(".mesh work revoke {id}"))
+                            .await
+                            .unwrap();
+                        assert!(out.contains(NOTHING_CHANGED), "{out}");
+                        assert_eq!(prompt_script::prompts_asked(), 1);
+                        assert!(trust.work_grant(&id).is_some());
+                        drop(declined);
+
+                        let _script = prompt_script::install(&[]);
+                        let out = out_of(&mut ctx, &format!(".mesh work revoke {id} --yes"))
+                            .await
+                            .unwrap();
+                        assert!(out.contains("Took back the work grant of Tia"), "{out}");
+                        assert_eq!(trust.work_grant(&id), None);
+
+                        stop(started, &ctx).await;
+                    });
+                }
+
+                #[test]
+                #[serial]
+                fn grants_lists_every_grant_or_one_users() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-work-grants");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install(&[]);
+                    run_async(async {
+                        let (started, mut ctx, id) = node_with_tia("repl-mesh-work-grants").await;
+                        let own = started.runtime.fingerprint().to_string();
+                        for who in [&id, &own] {
+                            out_of(&mut ctx, &format!(".mesh work grant {who} --yes"))
+                                .await
+                                .unwrap();
+                        }
+
+                        let every = out_of(&mut ctx, ".mesh work grants").await.unwrap();
+                        assert!(every.contains("2 work grants."), "{every}");
+                        let one = out_of(&mut ctx, &format!(".mesh work grants {id}"))
+                            .await
+                            .unwrap();
+                        assert!(one.contains("1 work grant."), "{one}");
+                        assert!(one.contains(short(&id)), "{one}");
+                        assert!(!one.contains(short(&own)), "{one}");
+
+                        let before = stdout_lines().len();
+                        let err = run(&mut ctx, ".mesh work grants nobody")
+                            .await
+                            .unwrap_err()
+                            .to_string();
+                        assert!(err.contains("nobody"), "{err}");
+                        assert_eq!(stdout_lines().len(), before);
+
+                        stop(started, &ctx).await;
+                    });
+                }
+
+                #[test]
+                #[serial]
+                fn cancel_asks_first_and_records_the_owner_cancel_only_when_accepted() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-work-cancel");
+                    let _capture = capture::install();
+                    run_async(async {
+                        let started = started_runtime("repl-mesh-work-cancel").await;
+                        let mut ctx = test_ctx(CtxMode::Tools, working_mesh());
+                        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                        let cache_dir = MeshPaths::from_env().cache_dir;
+                        std::fs::create_dir_all(&cache_dir).unwrap();
+                        let now = 1_700_000_000;
+                        let task = TaskRecord::admit(
+                            "t0001abc".to_string(),
+                            "ab".repeat(16),
+                            "cd".repeat(16),
+                            "thread-1".to_string(),
+                            "coding".to_string(),
+                            now,
+                            None,
+                        );
+                        WorkQueue::open(&cache_dir)
+                            .unwrap()
+                            .admit(task, now)
+                            .unwrap();
+                        let state = || {
+                            WorkQueue::open(&cache_dir)
+                                .unwrap()
+                                .snapshot()
+                                .unwrap()
+                                .records()
+                                .iter()
+                                .find(|record| record.id == "t0001abc")
+                                .unwrap()
+                                .state()
+                                .clone()
+                        };
+
+                        let unknown = prompt_script::install(&[]);
+                        let err = out_of(&mut ctx, ".mesh work cancel t0009abc")
+                            .await
+                            .unwrap_err()
+                            .to_string();
+                        assert_eq!(
+                            err,
+                            "No task t0009abc is queued or running, so there is nothing to cancel; `.mesh work queue` lists the tasks."
+                        );
+                        assert_eq!(prompt_script::prompts_asked(), 0);
+                        drop(unknown);
+
+                        let declined = prompt_script::install(&[false]);
+                        let out = out_of(&mut ctx, ".mesh work cancel t0001abc")
+                            .await
+                            .unwrap();
+                        assert!(out.contains(NOTHING_CHANGED), "{out}");
+                        assert_eq!(prompt_script::prompts_asked(), 1);
+                        assert!(matches!(state(), TaskState::Admitted {}), "{:?}", state());
+                        drop(declined);
+
+                        let _script = prompt_script::install(&[]);
+                        let out = out_of(&mut ctx, ".mesh work cancel t0001abc --yes")
+                            .await
+                            .unwrap();
+                        assert!(out.contains("Cancelled task t0001abc"), "{out}");
+                        assert!(
+                            matches!(state(), TaskState::Terminal { sent: false, .. }),
+                            "{:?}",
+                            state()
+                        );
+
+                        stop(started, &ctx).await;
+                    });
+                }
             }
 
             mod agent_label {
@@ -11820,6 +12593,7 @@ mod tests {
                                 state: PendingState::Open,
                                 reply: None,
                                 kind: CorrelationKind::Ask,
+                                profile: None,
                                 sent_by: SentBy::Human,
                             })
                             .unwrap();
@@ -11969,6 +12743,7 @@ mod tests {
                             state: PendingState::Open,
                             reply: None,
                             kind: CorrelationKind::Ask,
+                            profile: None,
                             sent_by: SentBy::Human,
                         };
                         temp_slot
@@ -11980,6 +12755,13 @@ mod tests {
                             .open(PendingRecord {
                                 kind: CorrelationKind::Message,
                                 ..record("m-temp-0001")
+                            })
+                            .unwrap();
+                        temp_slot
+                            .correlations()
+                            .open(PendingRecord {
+                                kind: CorrelationKind::Task,
+                                ..record("t-temp-0001")
                             })
                             .unwrap();
                         let gone_id = hex_lower(&[0x0d; 16]);
@@ -12004,9 +12786,14 @@ mod tests {
                         let out = pending_out(&mut ctx, ".").await.unwrap();
 
                         assert!(out.contains("Asked by your sessions (3)"), "{out}");
+                        assert!(out.contains("Tasks by your sessions (1)"), "{out}");
                         assert!(out.contains("Sent by your sessions (1)"), "{out}");
                         assert!(
                             out.contains("sent by you / temp . follow up from that session"),
+                            "{out}"
+                        );
+                        assert!(
+                            out.contains("sent by you / temp . collect it from that session"),
                             "{out}"
                         );
                         for line in [
@@ -12036,6 +12823,15 @@ mod tests {
                         assert_eq!(
                             message,
                             "Message m-temp-0001 was sent by you / temp, not this session; only the session that sent it can follow up: run `.mesh messaging follow-up m-temp-0001 \"<text>\"` in session temp."
+                        );
+                        let task =
+                            out_of(&mut ctx, ".mesh messaging follow-up t-temp-0001 \"more\"")
+                                .await
+                                .unwrap_err()
+                                .to_string();
+                        assert_eq!(
+                            task,
+                            "Task t-temp-0001 was sent by you / temp, not this session; only the session that sent it can collect the result: collect it from session temp."
                         );
                         let gone = out_of(&mut ctx, ".mesh envoy answer q-gone-0001 \"main\"")
                             .await
@@ -12590,6 +13386,7 @@ mod tests {
                         text: "routed after on".into(),
                         origin: NoticeOrigin::Local,
                         model_note: None,
+                        progress: false,
                     }));
                     assert!(
                         idle.texts().contains(&"routed after on".to_string()),
@@ -15513,6 +16310,7 @@ mod tests {
                             state: PendingState::Open,
                             reply: None,
                             kind: CorrelationKind::Ask,
+                            profile: None,
                             sent_by: SentBy::Human,
                         })
                         .unwrap();
@@ -15628,6 +16426,7 @@ mod tests {
                             state: PendingState::Open,
                             reply: None,
                             kind: CorrelationKind::Ask,
+                            profile: None,
                             sent_by: SentBy::Human,
                         })
                         .unwrap();
@@ -15768,6 +16567,7 @@ mod tests {
                             state: PendingState::Open,
                             reply: None,
                             kind: CorrelationKind::Ask,
+                            profile: None,
                             sent_by: SentBy::Human,
                         })
                         .unwrap();
@@ -15960,6 +16760,7 @@ mod tests {
                             state: PendingState::Open,
                             reply: None,
                             kind: CorrelationKind::Ask,
+                            profile: None,
                             sent_by: SentBy::Human,
                         })
                         .unwrap();
@@ -20985,6 +21786,7 @@ mod tests {
                                 state: PendingState::Open,
                                 reply: None,
                                 kind: CorrelationKind::Ask,
+                                profile: None,
                                 sent_by: SentBy::Human,
                             })
                             .unwrap();
@@ -21014,6 +21816,7 @@ mod tests {
                             destination: hex_lower(&[0x11; 16]),
                             title: body.title,
                             content: body.content,
+                            content_lossy: body.content_lossy,
                             fields: body.fields,
                             timestamp: body.timestamp.unwrap_or(0.0),
                             message_id: body.id,
@@ -25825,6 +26628,7 @@ mod tests {
                             state: PendingState::Open,
                             reply: None,
                             kind: CorrelationKind::Ask,
+                            profile: None,
                             sent_by: SentBy::Human,
                         })
                         .unwrap();
@@ -26350,6 +27154,7 @@ mod tests {
                             state: PendingState::Open,
                             reply: None,
                             kind: CorrelationKind::Ask,
+                            profile: None,
                             sent_by: SentBy::Human,
                         })
                         .unwrap();
@@ -36689,6 +37494,371 @@ mod tests {
                 }
             }
 
+            mod task_verbs_live {
+                use super::*;
+                use crate::mesh::card::build_card;
+                use crate::mesh::message::RawPeerMessage;
+                use crate::mesh::test_support::raw_message;
+                use crate::mesh::work::card::WorkOffer;
+                use crate::mesh::work::fields::{ParamDescriptor, ParamType, ProfileDescriptor};
+                use serde_json::{Value, json};
+                use std::time::UNIX_EPOCH;
+
+                fn remember_card(fx: &PeerFixture, caps: &[&str], work: Option<WorkOffer>) {
+                    let caps: Vec<String> = caps.iter().map(|cap| cap.to_string()).collect();
+                    let mut card =
+                        build_card(None, None, None, None, None, &caps, SystemTime::now());
+                    card.caps = caps;
+                    card.work = work;
+                    fx.started
+                        .runtime
+                        .card_memory()
+                        .remember_card(&fx.stub.destination_hex(), card);
+                }
+
+                /// A `coding` profile taking a required `repo` and a whole-number `depth`.
+                fn coding_offer() -> WorkOffer {
+                    let param = |name: &str, kind, required| ParamDescriptor {
+                        name: name.to_string(),
+                        kind,
+                        required,
+                        max_chars: None,
+                        values: None,
+                        pattern: false,
+                    };
+                    WorkOffer {
+                        profiles: vec![ProfileDescriptor {
+                            name: "coding".to_string(),
+                            default: true,
+                            params: Some(vec![
+                                param("repo", ParamType::Str, true),
+                                param("depth", ParamType::Uint, false),
+                            ]),
+                        }],
+                    }
+                }
+
+                fn reply_from_stub(
+                    fx: &PeerFixture,
+                    task_id: &str,
+                    disposition: Disposition,
+                    fields: Option<Value>,
+                ) {
+                    fx.ctx
+                        .app
+                        .mesh
+                        .deliver_peer(PeerMessage::new(RawPeerMessage {
+                            source_identity: fx.stub.identity_hex(),
+                            source_destination: fx.stub.destination_hex(),
+                            disposition: Some(disposition),
+                            fields,
+                            ..raw_message(
+                                PeerKind::Reply,
+                                &format!("r-{disposition:?}"),
+                                Some(task_id),
+                            )
+                        }));
+                }
+
+                fn task_ids(fx: &PeerFixture) -> Vec<String> {
+                    fx.ctx
+                        .app
+                        .mesh
+                        .correlations()
+                        .list()
+                        .into_iter()
+                        .filter(|correlation| correlation.record.kind == CorrelationKind::Task)
+                        .map(|correlation| correlation.record.id)
+                        .collect()
+                }
+
+                async fn task_column(fx: &mut PeerFixture, id: &str, column: usize) -> String {
+                    let listed = out_of(&mut fx.ctx, ".mesh task list").await.unwrap();
+                    table_rows(&listed)
+                        .into_iter()
+                        .find(|row| row[0] == id)
+                        .unwrap_or_else(|| panic!("no {id} row in {listed}"))[column]
+                        .clone()
+                }
+
+                async fn profile_of(fx: &mut PeerFixture, id: &str) -> String {
+                    task_column(fx, id, 2).await
+                }
+
+                async fn state_of(fx: &mut PeerFixture, id: &str) -> String {
+                    task_column(fx, id, 3).await
+                }
+
+                /// The one task id that `before` does not hold.
+                fn new_task_id(fx: &PeerFixture, before: &[String]) -> String {
+                    let added: Vec<String> = task_ids(fx)
+                        .into_iter()
+                        .filter(|id| !before.contains(id))
+                        .collect();
+                    assert_eq!(added.len(), 1, "{added:?}");
+                    added[0].clone()
+                }
+
+                /// A task to a session whose card lists `work` carries the profile, the
+                /// params typed by the card and the expiry, and the list follows it from
+                /// sent through accepted to answered, or to failed on a refusal.
+                #[test]
+                #[serial]
+                fn a_task_goes_out_with_its_work_fields_and_is_listed_as_replies_arrive() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-task-send");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install(&[]);
+                    run_async(async {
+                        let mut fx = PeerFixture::new("repl-mesh-task-send").await;
+                        remember_card(&fx, &["message", "work"], Some(coding_offer()));
+                        let to = fx.stub.destination_hex();
+                        let before = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap()
+                            .as_secs();
+
+                        let out = out_of(
+                            &mut fx.ctx,
+                            &format!(
+                                ".mesh task send {to} \"fix the build\" --profile coding --param repo=coyote --param depth=3 --expires-in 60 --yes"
+                            ),
+                        )
+                        .await
+                        .unwrap();
+
+                        let seen = fx.stub.seen();
+                        assert_eq!(seen.len(), 1, "{seen:?}");
+                        assert_eq!(seen[0].kind, PeerKind::Task);
+                        assert_eq!(seen[0].content, "fix the build");
+                        let work = &seen[0].fields.as_ref().unwrap()["work"];
+                        assert_eq!(work["profile"], json!("coding"));
+                        assert_eq!(work["params"], json!({"repo": "coyote", "depth": 3}));
+                        let expires = work["expires_at_secs"].as_u64().unwrap();
+                        assert!((before + 60..=before + 70).contains(&expires), "{expires}");
+                        let ids = task_ids(&fx);
+                        assert_eq!(ids.len(), 1, "{ids:?}");
+                        let id = ids[0].clone();
+                        assert!(out.contains(&format!("Task {id}: ")), "{out}");
+                        let filed = fx.ctx.app.mesh.correlations().get(&id).unwrap();
+                        assert_eq!(filed.record.profile.as_deref(), Some("coding"));
+
+                        assert_eq!(state_of(&mut fx, &id).await, "sent");
+                        reply_from_stub(&fx, &id, Disposition::Accepted, None);
+                        assert_eq!(state_of(&mut fx, &id).await, "accepted");
+                        reply_from_stub(&fx, &id, Disposition::Answered, None);
+                        assert_eq!(state_of(&mut fx, &id).await, "answered");
+
+                        out_of(
+                            &mut fx.ctx,
+                            &format!(
+                                ".mesh task send {to} \"review it\" --param repo=coyote --yes"
+                            ),
+                        )
+                        .await
+                        .unwrap();
+                        let refused = task_ids(&fx)
+                            .into_iter()
+                            .find(|other| *other != id)
+                            .unwrap();
+                        reply_from_stub(
+                            &fx,
+                            &refused,
+                            Disposition::Refused,
+                            Some(json!({"refusal": "invalid_params"})),
+                        );
+                        assert_eq!(state_of(&mut fx, &refused).await, "failed");
+                        let listed = out_of(&mut fx.ctx, ".mesh task list").await.unwrap();
+                        assert!(listed.contains("refused: invalid_params"), "{listed}");
+                        assert_eq!(profile_of(&mut fx, &id).await, "coding");
+                        assert_eq!(profile_of(&mut fx, &refused).await, "-");
+                        fx.stop().await;
+                    });
+                }
+
+                /// The profile a task went out with, from the REPL or from the model's
+                /// `mesh__send`, is read back from the instance's pending file when the
+                /// node restarts, so the list still shows it; a task sent without one
+                /// shows `-`.
+                #[test]
+                #[serial]
+                fn task_profiles_listed_after_a_session_restart() {
+                    use crate::function::mesh::handle_mesh_tool;
+
+                    let _guard = TestConfigDirGuard::new("repl-mesh-task-profile-restart");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install(&[]);
+                    run_async(async {
+                        let mut fx = PeerFixture::new("repl-mesh-task-profile-restart").await;
+                        remember_card(&fx, &["message", "work"], Some(coding_offer()));
+                        let to = fx.stub.destination_hex();
+
+                        out_of(
+                            &mut fx.ctx,
+                            &format!(
+                                ".mesh task send {to} \"fix the build\" --profile coding --param repo=coyote --yes"
+                            ),
+                        )
+                        .await
+                        .unwrap();
+                        let from_repl = new_task_id(&fx, &[]);
+                        let sent = handle_mesh_tool(
+                            &mut fx.ctx,
+                            "mesh__send",
+                            &json!({
+                                "to": to,
+                                "kind": "task",
+                                "message": "run the tests",
+                                "profile": "coding",
+                                "params": {"repo": "coyote"},
+                            }),
+                        )
+                        .await
+                        .unwrap();
+                        assert_eq!(sent["status"], "sent", "{sent}");
+                        let from_model = new_task_id(&fx, std::slice::from_ref(&from_repl));
+                        out_of(
+                            &mut fx.ctx,
+                            &format!(
+                                ".mesh task send {to} \"review it\" --param repo=coyote --yes"
+                            ),
+                        )
+                        .await
+                        .unwrap();
+                        let unprofiled = new_task_id(&fx, &[from_repl.clone(), from_model.clone()]);
+                        let expected = [
+                            (from_repl.as_str(), "coding"),
+                            (from_model.as_str(), "coding"),
+                            (unprofiled.as_str(), "-"),
+                        ];
+                        for (id, profile) in expected {
+                            assert_eq!(profile_of(&mut fx, id).await, profile, "{id}");
+                        }
+
+                        assert!(fx.ctx.app.mesh.stop().await.unwrap());
+                        assert!(task_ids(&fx).is_empty());
+                        fx.started.restart_on(fx.stub.port()).await;
+                        fx.ctx.app.mesh.install(fx.started.runtime.clone()).unwrap();
+
+                        for (id, profile) in expected {
+                            assert_eq!(profile_of(&mut fx, id).await, profile, "{id}");
+                        }
+                        fx.stop().await;
+                    });
+                }
+
+                /// Without the `work` cap on the last card, or with a param the card's
+                /// descriptor refuses, the task is refused on the line and nothing is
+                /// sent or opened.
+                #[test]
+                #[serial]
+                fn a_task_the_card_rules_out_is_refused_locally_and_nothing_is_sent() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-task-refused");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install(&[]);
+                    run_async(async {
+                        let mut fx = PeerFixture::new("repl-mesh-task-refused").await;
+                        let to = fx.stub.destination_hex();
+                        let line =
+                            format!(".mesh task send {to} \"fix it\" --param depth=deep --yes");
+                        let no_cap = format!(
+                            "{}'s last status card does not list `work`, or no card from it is known, so it is not known to take tasks from you; nothing was sent. `.mesh people status {to}` fetches its card.",
+                            with_hash(&fx.who(), &to)
+                        );
+
+                        assert_eq!(refusal(&mut fx.ctx, &line).await, no_cap);
+                        remember_card(&fx, &["message"], Some(coding_offer()));
+                        assert_eq!(refusal(&mut fx.ctx, &line).await, no_cap);
+                        remember_card(&fx, &["message", "work"], Some(coding_offer()));
+                        assert_eq!(
+                            refusal(
+                                &mut fx.ctx,
+                                &format!(".mesh task send {to} \"fix it\" --param repo=coyote --param depth=deep --yes")
+                            )
+                            .await,
+                            "The task was not sent: param \"depth\" must be a whole number of at least 0."
+                        );
+
+                        assert!(fx.stub.seen().is_empty(), "{:?}", fx.stub.seen());
+                        assert!(task_ids(&fx).is_empty());
+                        fx.stop().await;
+                    });
+                }
+
+                /// A cancel goes only for a task this session holds still sent or
+                /// accepted, to the session it went to, as a message on the task with
+                /// `fields.work.cancel`; an unknown, escalated or finished task is
+                /// refused unsent.
+                #[test]
+                #[serial]
+                fn a_task_cancel_goes_only_for_a_held_open_task_to_its_session() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-task-cancel");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install(&[]);
+                    run_async(async {
+                        let mut fx = PeerFixture::new("repl-mesh-task-cancel").await;
+                        remember_card(&fx, &["work"], None);
+                        let to = fx.stub.destination_hex();
+                        let unheld = |id: &str| {
+                            format!(
+                                "No task {id} that this session sent is still sent or accepted, so there is nothing to cancel; `.mesh task list` lists the tasks."
+                            )
+                        };
+
+                        assert_eq!(
+                            refusal(&mut fx.ctx, ".mesh task cancel t0001abc --yes").await,
+                            unheld("t0001abc")
+                        );
+                        assert!(fx.stub.seen().is_empty(), "{:?}", fx.stub.seen());
+
+                        out_of(
+                            &mut fx.ctx,
+                            &format!(".mesh task send {to} \"say hi\" --yes"),
+                        )
+                        .await
+                        .unwrap();
+                        let id = task_ids(&fx).remove(0);
+                        reply_from_stub(&fx, &id, Disposition::Accepted, None);
+                        out_of(&mut fx.ctx, &format!(".mesh task cancel {id} --yes"))
+                            .await
+                            .unwrap();
+                        let seen = fx.stub.seen();
+                        assert_eq!(seen.len(), 2, "{seen:?}");
+                        assert_eq!(seen[1].kind, PeerKind::Message);
+                        assert_eq!(seen[1].in_reply_to.as_deref(), Some(id.as_str()));
+                        assert_eq!(seen[1].content, "cancel");
+                        assert_eq!(seen[1].fields, Some(json!({"work": {"cancel": true}})));
+
+                        reply_from_stub(
+                            &fx,
+                            &id,
+                            Disposition::Failed,
+                            Some(json!({"work": {"failure": "cancelled"}})),
+                        );
+                        assert_eq!(
+                            refusal(&mut fx.ctx, &format!(".mesh task cancel {id} --yes")).await,
+                            unheld(&id)
+                        );
+                        assert_eq!(fx.stub.seen().len(), 2);
+
+                        out_of(
+                            &mut fx.ctx,
+                            &format!(".mesh task send {to} \"ask me\" --yes"),
+                        )
+                        .await
+                        .unwrap();
+                        let asked = task_ids(&fx).into_iter().find(|task| *task != id).unwrap();
+                        reply_from_stub(&fx, &asked, Disposition::Escalated, None);
+                        assert_eq!(state_of(&mut fx, &asked).await, "escalated");
+                        assert_eq!(
+                            refusal(&mut fx.ctx, &format!(".mesh task cancel {asked} --yes")).await,
+                            unheld(&asked)
+                        );
+                        assert_eq!(fx.stub.seen().len(), 3);
+                        fx.stop().await;
+                    });
+                }
+            }
+
             mod access_verbs {
                 use super::*;
                 use crate::mesh::mesh_config_dir;
@@ -39386,6 +40556,7 @@ mod tests {
                             state: PendingState::Open,
                             reply: None,
                             kind: CorrelationKind::Ask,
+                            profile: None,
                             sent_by: SentBy::Human,
                         })
                         .unwrap();
@@ -39638,6 +40809,7 @@ mod tests {
                         state: PendingState::Open,
                         reply: None,
                         kind: CorrelationKind::Ask,
+                        profile: None,
                         sent_by: SentBy::Human,
                     };
                     let row = QuestionRow::outbound(&record, "bob".to_string());
@@ -39684,6 +40856,7 @@ mod tests {
                             state: PendingState::Open,
                             reply: None,
                             kind: CorrelationKind::Ask,
+                            profile: None,
                             sent_by: SentBy::Human,
                         })
                         .unwrap();
@@ -41667,6 +42840,7 @@ mod tests {
                                     state: PendingState::Open,
                                     reply: None,
                                     kind: CorrelationKind::Ask,
+                                    profile: None,
                                     sent_by: SentBy::Human,
                                 })
                                 .unwrap();
@@ -42699,6 +43873,7 @@ mod tests {
                             state: crate::mesh::pending::PendingState::Open,
                             reply: None,
                             kind: crate::mesh::pending::CorrelationKind::Message,
+                            profile: None,
                             sent_by: crate::mesh::pending::SentBy::Human,
                         })
                         .unwrap();
@@ -43226,6 +44401,7 @@ mod tests {
                                 state: PendingState::Open,
                                 reply: None,
                                 kind: CorrelationKind::Ask,
+                                profile: None,
                                 sent_by: SentBy::Human,
                             })
                             .unwrap();
@@ -43264,9 +44440,8 @@ mod tests {
                         assert_eq!(question, "Send it?");
                         let printed: Vec<String> =
                             capture::lines().into_iter().map(|(_, line)| line).collect();
-                        assert_eq!(
-                            printed.get(1).map(String::as_str),
-                            Some("Attaching `docs/notes.md` (9 bytes) inline."),
+                        assert!(
+                            printed.contains(&inline_line("docs/notes.md", 9)),
                             "what travels is said before the question stands: {printed:?}"
                         );
                         true
@@ -43286,14 +44461,18 @@ mod tests {
                         .unwrap();
 
                         let lines: Vec<&str> = out.lines().collect();
-                        assert_eq!(lines.len(), 3, "{out}");
                         assert!(
-                            lines[0].starts_with("This sends your text to Stub / "),
+                            lines.first().is_some_and(
+                                |first| first.starts_with("This sends your text to Stub / ")
+                            ),
                             "{out}"
                         );
-                        assert_eq!(lines[1], "Attaching `docs/notes.md` (9 bytes) inline.");
-                        assert_eq!(lines[1], inline_line("docs/notes.md", 9));
-                        assert_eq!(lines[2], sent_line(&fx));
+                        let inline = inline_line("docs/notes.md", 9);
+                        assert_eq!(inline, "Attaching `docs/notes.md` (9 bytes) inline.");
+                        let sent = sent_line(&fx);
+                        assert_eq!(lines.last(), Some(&sent.as_str()), "{out}");
+                        let inline_at = lines.iter().position(|line| *line == inline);
+                        assert!(inline_at.is_some_and(|at| at + 1 < lines.len()), "{out}");
                         let seen = fx.stub.seen();
                         assert_eq!(seen[0].kind, PeerKind::Message);
                         assert_eq!(seen[0].content, "see this");
@@ -43405,6 +44584,7 @@ mod tests {
                                 state: PendingState::Open,
                                 reply: None,
                                 kind: CorrelationKind::Ask,
+                                profile: None,
                                 sent_by: SentBy::Human,
                             })
                             .unwrap();
@@ -43501,6 +44681,7 @@ mod tests {
                                 state: PendingState::Open,
                                 reply: None,
                                 kind: CorrelationKind::Ask,
+                                profile: None,
                                 sent_by: SentBy::Human,
                             })
                             .unwrap();
@@ -45213,6 +46394,7 @@ mod tests {
                             destination: b_hex.clone(),
                             title: heard.title.clone(),
                             content: heard.content.clone(),
+                            content_lossy: heard.content_lossy,
                             fields: heard.fields.clone(),
                             timestamp: heard.timestamp.unwrap_or(0.0),
                             message_id: heard.id.clone(),
