@@ -4099,6 +4099,40 @@ nodes:
     }
 
     #[tokio::test]
+    #[serial]
+    async fn a_recorded_denial_outside_a_worker_run_does_not_stop_the_graph() {
+        let _worker = crate::function::user_interaction::WorkerRunGuard::set(false);
+        crate::function::user_interaction::record_worker_denied_question("graph asks h2p");
+        let ws = TestWorkspace::new();
+        let ran = ws.dir.join("ran");
+        ws.write_script(
+            "first.sh",
+            &format!("#!/bin/bash\ntouch '{}'\necho '{{}}'\n", ran.display()),
+        );
+        let yaml = r#"
+name: denial_outside_worker_run
+start: first
+nodes:
+  first:
+    type: script
+    script: first.sh
+    next: done
+  done:
+    type: end
+    output: "finished"
+"#;
+        let graph: Graph = serde_yaml::from_str(yaml).unwrap();
+
+        let out = GraphExecutor::new(graph, &ws.dir)
+            .execute(&mut make_ctx(), create_abort_signal())
+            .await
+            .unwrap();
+
+        assert_eq!(out, "finished");
+        assert!(ran.exists());
+    }
+
+    #[tokio::test]
     async fn execute_with_trace_records_one_step_per_node_and_the_final_state() {
         if !cmd_available("bash") {
             eprintln!("skipping: bash not available");

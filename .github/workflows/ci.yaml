@@ -222,15 +222,16 @@ jobs:
         DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
       run: printf '%s' "$DOCKER_PASSWORD" | sbx login --username "$DOCKER_USERNAME" --password-stdin
 
-    # The box runs the same debug binary the tests start on the host, so both ends speak
-    # the same run protocol. The kit and the requirement reach the conformance step
-    # through GITHUB_ENV, so a run without the secrets sets neither. One throwaway box
-    # builds the kit image up front, so a test's box starts in seconds instead of
-    # waiting out a cold image build.
+    # The box runs a debug build of the same tree the tests start on the host, so both
+    # ends speak the same run protocol; it embeds its assets, because a plain debug build
+    # reads them from this checkout's path, which the box does not have. The kit and the
+    # requirement reach the conformance step through GITHUB_ENV, so a run without the
+    # secrets sets neither. One throwaway box builds the kit image up front, so a test's
+    # box starts in seconds instead of waiting out a cold image build.
     - name: Build The Dev Kit
       if: env.SBX_SECRETS == 'true'
       run: |
-        cargo build --locked --bin coyote
+        cargo build --locked --bin coyote --features rust-embed/debug-embed
         kit="$PWD/target/sbx-dev-kit/kit/coyote"
         mkdir -p "$kit"
         objcopy --strip-debug target/debug/coyote "$kit/coyote"
@@ -350,13 +351,15 @@ jobs:
         DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
       run: printf '%s' "$DOCKER_PASSWORD" | sbx login --username "$DOCKER_USERNAME" --password-stdin
 
-    # The box runs the same debug binary the suite starts on the host, so both ends speak
-    # the same run protocol. One throwaway box builds the kit image up front, so a test's
-    # box starts in seconds instead of waiting out a cold image build.
+    # The box runs a debug build of the same tree the suite starts on the host, so both
+    # ends speak the same run protocol; it embeds its assets, because a plain debug build
+    # reads them from this checkout's path, which the box does not have. One throwaway box
+    # builds the kit image up front, so a test's box starts in seconds instead of waiting
+    # out a cold image build.
     - name: Build The Dev Kit
       if: env.SBX_SECRETS == 'true'
       run: |
-        cargo build --locked --bin coyote
+        cargo build --locked --bin coyote --features rust-embed/debug-embed
         kit="$PWD/target/sbx-dev-kit/kit/coyote"
         mkdir -p "$kit"
         objcopy --strip-debug target/debug/coyote "$kit/coyote"

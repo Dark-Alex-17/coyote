@@ -1040,7 +1040,14 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "send",
         id: Verb::TaskSend,
         usage: ".mesh task send <session> \"text\" [--profile <name>] [--param key=value] [--file <path>] [--expires-in <secs>] [--thread <id>] [--yes]",
-        flags: &[],
+        flags: &[
+            "--profile",
+            "--param",
+            "--file",
+            "--expires-in",
+            "--thread",
+            "--yes",
+        ],
         refused_flags: &[],
         summary: "Send a task to a session whose worker takes work from you, checked against its last status card",
         note: Some(
@@ -5745,7 +5752,7 @@ mod tests {
             /// Every verb that takes a flag and every flag each accepts, refused-with-teaching
             /// ones included, whether `parse_mutation_args` or the verb's own handler reads
             /// them.
-            const ACCEPTED: [(&str, &str, &[&str]); 33] = [
+            const ACCEPTED: [(&str, &str, &[&str]); 34] = [
                 ("", "on", &["--yes", "--fresh"]),
                 ("", "off", &["--yes"]),
                 ("", "connect", &["--user", "--session"]),
@@ -5839,6 +5846,18 @@ mod tests {
                 ),
                 ("work", "revoke", &["--yes"]),
                 ("work", "cancel", &["--yes"]),
+                (
+                    "task",
+                    "send",
+                    &[
+                        "--profile",
+                        "--param",
+                        "--file",
+                        "--expires-in",
+                        "--thread",
+                        "--yes",
+                    ],
+                ),
                 ("task", "cancel", &["--yes"]),
                 (
                     "invite",
@@ -5884,11 +5903,14 @@ mod tests {
                     "--uses" => format!("{flag} 2"),
                     "--if-sha256" => format!("{flag} {}", "ab".repeat(32)),
                     "--note" | "--intro" | "--confirm" | "--peer" | "--prefix" | "--next"
-                    | "--profiles" | "--label" | "--reason" => format!("{flag} x"),
+                    | "--profiles" | "--label" | "--reason" | "--profile" | "--file"
+                    | "--thread" => format!("{flag} x"),
+                    "--param" => format!("{flag} k=v"),
                     "--concurrency"
                     | "--max-queued"
                     | "--max-tokens-per-day"
-                    | "--run-timeout-secs" => format!("{flag} 1"),
+                    | "--run-timeout-secs"
+                    | "--expires-in" => format!("{flag} 1"),
                     "--max-cost-usd-per-day" => format!("{flag} 1.5"),
                     _ => flag.to_string(),
                 }

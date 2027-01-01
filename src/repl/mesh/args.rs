@@ -220,13 +220,9 @@ pub(super) fn parse_task_send_args(rest: &str) -> Result<TaskSendArgs> {
             positional.push(token);
             continue;
         }
-        if token == "--yes" {
-            args.yes = true;
-            continue;
-        }
-        let value = match tokens.next() {
-            Some(value) if !value.starts_with("--") => value,
-            _ => bail!("'{token}' needs a value. {}", usage()),
+        let mut value = || match tokens.next() {
+            Some(value) if !value.starts_with("--") => Ok(value),
+            _ => Err(anyhow!("'{token}' needs a value. {}", usage())),
         };
         let once = |taken: bool| {
             if taken {
@@ -235,11 +231,14 @@ pub(super) fn parse_task_send_args(rest: &str) -> Result<TaskSendArgs> {
             Ok(())
         };
         match token.as_str() {
+            "--yes" => args.yes = true,
             "--profile" => {
+                let value = value()?;
                 once(args.profile.is_some())?;
                 args.profile = Some(value);
             }
             "--param" => {
+                let value = value()?;
                 let Some((key, text)) = value.split_once('=').filter(|(key, _)| !key.is_empty())
                 else {
                     bail!(
@@ -252,8 +251,9 @@ pub(super) fn parse_task_send_args(rest: &str) -> Result<TaskSendArgs> {
                 }
                 args.params.push((key.to_string(), text.to_string()));
             }
-            "--file" => args.files.push(value),
+            "--file" => args.files.push(value()?),
             "--expires-in" => {
+                let value = value()?;
                 once(args.expires_in_secs.is_some())?;
                 let takes = "a whole number of seconds, at least 1";
                 let secs: u64 = whole_number(&value, &token, takes, "task", "send")?;
@@ -263,6 +263,7 @@ pub(super) fn parse_task_send_args(rest: &str) -> Result<TaskSendArgs> {
                 args.expires_in_secs = Some(secs);
             }
             "--thread" => {
+                let value = value()?;
                 once(args.thread.is_some())?;
                 args.thread = Some(value);
             }

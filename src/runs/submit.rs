@@ -179,7 +179,7 @@ impl SubmitRequest {
             literal_env: BTreeMap::new(),
             deferred_env: meta.env.deferred.clone(),
             stdin,
-            worker: None,
+            worker: meta.worker.clone(),
         }
     }
 
@@ -1115,6 +1115,22 @@ mod tests {
         };
 
         assert_eq!(request.meta(&CapturedEnv::default()).worker, Some(tag));
+    }
+
+    #[test]
+    fn from_meta_keeps_the_worker_tag() {
+        let tag = WorkerRunTag {
+            task: "task-7".to_string(),
+            requester_label: "alice".to_string(),
+        };
+        let request = SubmitRequest {
+            worker: Some(tag.clone()),
+            ..request(&["--run", "hi"], None).unwrap()
+        };
+
+        let rebuilt = SubmitRequest::from_meta(&request.meta(&CapturedEnv::default()), None);
+
+        assert_eq!(rebuilt.worker, Some(tag));
     }
 
     #[test]
