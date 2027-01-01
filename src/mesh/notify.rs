@@ -8,7 +8,9 @@ use crate::config::{CommandPrefix, LivePrefix};
 use crate::mesh::{
     AlreadyClosed, display_chars,
     limits::RefusalReason,
-    work::fields::{FailureReason, SessionFlag},
+    message::{Disposition, PeerKind, PeerMessage},
+    pending::Answered,
+    work::fields::{AcceptedFields, FailureReason, ProgressFields, SessionFlag},
 };
 use crate::supervisor::notification::{Channel, SystemNotification};
 use crate::utils::{pretty_error, pretty_error_with};
@@ -624,6 +626,50 @@ pub(crate) fn work_requester_refused(peer: &str, task_id: &str, reason: &str) ->
     Notification::new(Source::Work, text)
 }
 
+/// The work notice for `message` when it is the worker's accepted reply, result or
+/// progress notice for a task this node sent, with `answered` as `Correlations::answer`
+/// decided it and the worker named `worker`. Progress is a plain message naming a task
+/// still running, from the identity the task went to: the caller says whether it is one
+/// with `awaits_progress`. It leaves the task as it is. An escalated reply to a task is
+/// not work and keeps its reply line.
+pub(crate) fn work_notice_of(
+    worker: &str,
+    message: &PeerMessage,
+    answered: Option<Answered>,
+    awaits_progress: bool,
+) -> Option<Notification> {
+    let task_id = message.in_reply_to.as_deref()?;
+    let fields = message.fields.as_ref().unwrap_or(&serde_json::Value::Null);
+    match answered {
+        Some(Answered::Accepted) => {
+            let accepted = AcceptedFields::read(fields);
+            Some(work_requester_accepted(
+                worker,
+                task_id,
+                accepted.session,
+                accepted.queue_position,
+            ))
+        }
+        Some(Answered::TaskResult) => Some(match message.disposition() {
+            Disposition::Failed => {
+                work_requester_failed(worker, task_id, FailureReason::read(fields))
+            }
+            disposition @ (Disposition::Refused | Disposition::BudgetExhausted) => {
+                let reason = fields
+                    .get("refusal")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(disposition.wire_name());
+                work_requester_refused(worker, task_id, reason)
+            }
+            _ => work_requester_answered(worker, task_id),
+        }),
+        Some(_) => None,
+        None => (message.kind == PeerKind::Message && awaits_progress).then(|| {
+            work_requester_progress(worker, task_id, ProgressFields::read(fields).percent)
+        }),
+    }
+}
+
 /// A requesting peer sent this node a task, before it is accepted or refused.
 pub(crate) fn work_worker_arrived(peer: &str, task_id: &str) -> Notification {
     let text = NoticeText::default()
@@ -1201,6 +1247,9 @@ mod tests {
     /// content, params, progress text or run output can reach these lines.
     mod work_notice_tests {
         use super::*;
+        use crate::mesh::message::RawPeerMessage;
+        use crate::mesh::test_support::raw_message;
+        use serde_json::json;
 
         fn lines(note: Notification) -> Vec<String> {
             note.render().render_notification_lines(CommandPrefix::Dot)
@@ -1375,6 +1424,107 @@ mod tests {
                     ["[mesh:work] started task .info from .vault with profile \".mesh files\""],
                 ]
             );
+        }
+
+        fn from_worker(
+            kind: PeerKind,
+            in_reply_to: Option<&str>,
+            disposition: Option<Disposition>,
+            fields: serde_json::Value,
+        ) -> PeerMessage {
+            PeerMessage::new(RawPeerMessage {
+                disposition,
+                fields: Some(fields),
+                ..raw_message(kind, "r1", in_reply_to)
+            })
+        }
+
+        fn result(disposition: Disposition, fields: serde_json::Value) -> PeerMessage {
+            from_worker(PeerKind::Reply, Some("job7"), Some(disposition), fields)
+        }
+
+        fn notice_of(
+            message: &PeerMessage,
+            answered: Option<Answered>,
+            awaits_progress: bool,
+        ) -> Option<Vec<String>> {
+            work_notice_of("Sam", message, answered, awaits_progress).map(lines)
+        }
+
+        #[test]
+        fn an_accepted_reply_names_the_session_and_queue_position() {
+            let accepted = result(
+                Disposition::Accepted,
+                json!({"work": {"session": "resumed", "queue_position": 2}}),
+            );
+            assert_eq!(
+                notice_of(&accepted, Some(Answered::Accepted), false).unwrap(),
+                ["[mesh:work] Sam accepted task job7 (resumed session), queued at position 2"]
+            );
+        }
+
+        #[test]
+        fn progress_is_a_notice_only_while_the_task_awaits_it() {
+            let progress = from_worker(
+                PeerKind::Message,
+                Some("job7"),
+                None,
+                json!({"work": {"percent": 40}}),
+            );
+            assert_eq!(
+                notice_of(&progress, None, true).unwrap(),
+                ["[mesh:work] Sam is running task job7: 40% done"]
+            );
+            assert_eq!(notice_of(&progress, None, false), None);
+        }
+
+        #[test]
+        fn a_task_result_is_answered_failed_or_refused() {
+            let cases = [
+                (
+                    result(Disposition::Answered, json!({})),
+                    "[mesh:work] Sam answered task job7",
+                ),
+                (
+                    result(
+                        Disposition::Failed,
+                        json!({"work": {"failure": "cancelled"}}),
+                    ),
+                    "[mesh:work] Sam reports task job7 failed: cancelled",
+                ),
+                (
+                    result(Disposition::Refused, json!({"refusal": "no_profile"})),
+                    "[mesh:work] Sam refused task job7: no_profile",
+                ),
+                (
+                    result(Disposition::BudgetExhausted, json!({})),
+                    "[mesh:work] Sam refused task job7: budget_exhausted",
+                ),
+            ];
+            for (message, line) in cases {
+                assert_eq!(
+                    notice_of(&message, Some(Answered::TaskResult), false).unwrap(),
+                    [line]
+                );
+            }
+        }
+
+        #[test]
+        fn an_escalation_or_a_message_naming_no_task_is_not_work() {
+            let escalated = result(Disposition::Escalated, json!({}));
+            assert_eq!(notice_of(&escalated, Some(Answered::Escalated), true), None);
+            let unthreaded = from_worker(
+                PeerKind::Reply,
+                None,
+                Some(Disposition::Answered),
+                json!({}),
+            );
+            assert_eq!(
+                notice_of(&unthreaded, Some(Answered::TaskResult), true),
+                None
+            );
+            let message = from_worker(PeerKind::Message, None, None, json!({}));
+            assert_eq!(notice_of(&message, None, true), None);
         }
     }
 
