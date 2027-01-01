@@ -6,6 +6,7 @@ pub(super) mod confirm;
 pub(super) mod grant;
 #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1953/1983/1982 open it"))]
 pub(super) mod health;
+pub(super) mod network;
 pub(super) mod steer;
 
 use super::DIALOG_HINTS;
@@ -37,6 +38,10 @@ pub(super) enum Modal {
     KeepOut,
     /// Checking one person or session from this session.
     Health,
+    /// Choosing public entries to add to the mesh service config.
+    NetworkFind,
+    /// Removing a public entry Coyote added.
+    NetworkRemove,
 }
 
 impl Modal {
@@ -50,6 +55,8 @@ impl Modal {
             Modal::SteerGrant => "Grant steering",
             Modal::KeepOut => "Keep out of steering",
             Modal::Health => health::LOCAL_TITLE,
+            Modal::NetworkFind => "Find public nodes",
+            Modal::NetworkRemove => "Remove a public entry",
         }
     }
 
@@ -63,6 +70,7 @@ impl Modal {
             Modal::SteerGrant => &steer::GRANT,
             Modal::KeepOut => &steer::KEEP_OUT,
             Modal::Health => &health::SPEC,
+            Modal::NetworkFind | Modal::NetworkRemove => &network::SPEC,
         }
     }
 
@@ -77,7 +85,9 @@ impl Modal {
             | Modal::Confirm
             | Modal::Grant
             | Modal::KeepOut
-            | Modal::Health => None,
+            | Modal::Health
+            | Modal::NetworkFind
+            | Modal::NetworkRemove => None,
         }
     }
 }
@@ -152,7 +162,6 @@ pub(super) trait FlowBody: Send {
 }
 
 /// What a flow dialog does after a key or a result.
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1952: network dialogs"))]
 pub(super) enum FlowStep {
     /// Stays open. For a result, the body took it and the area shows no
     /// status for it.

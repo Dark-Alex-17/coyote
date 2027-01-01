@@ -1,0 +1,28 @@
+---
+source: src/tui/popups/mesh/dialogs/network.rs
+expression: screen
+---
+"> make the parser tests deterministic                                           "
+"  ┌ Write this change? ──────────────────────────────────────────────────────┐  "
+"I │ Before you add a public entry:                                           │  "
+"  │ • Everyone on the public network can see this session when it is seen    │  "
+"P │   online, its display name included.                                     │  "
+"• │ • Strangers can send this session a request to be trusted. Only sessions │  "
+"• │   you trust get in.                                                      │  "
+"  │ • This machine passes other people's traffic along on the public         │  "
+"  │   network.                                                               │  "
+"  │ • Messages stay end-to-end encrypted.                                    │  "
+"R │ ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄ │  "
+"  │ Coyote will change the mesh service (rnsd) config at ~/.reticulum/       │  "
+"  │ config:                                                                  │  "
+"  │   add  Air Barcelona Node  airbarcelona.strangled.net:4242, used until   │  "
+"  └ y yes  n no  k kept for good  ↑↓ scroll ─────────────────────────────────┘  "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"Alt+M = close mesh  ? = keys  Alt+A = notifications                             "
+"───────────────────────────────────────────────────────────────────── your turn "
+" Type a prompt or a .command; Enter sends                                       "
+"                                                                                "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"openai:test-model . no session . agents 0 . jobs 0                              "
