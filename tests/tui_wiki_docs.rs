@@ -45,11 +45,12 @@ const MATH_HEADING: &str = "## Math";
 const MESH_HEADING: &str = "# Mesh screen";
 /// The recordings of the mesh screen, each with the part of the section
 /// that shows it; `None` lets it sit anywhere in the section.
-const MESH_IMAGES: [(Option<&str>, &str); 7] = [
+const MESH_IMAGES: [(Option<&str>, &str); 8] = [
     (None, "tui-main-screen-hints.png"),
     (Some("## Inbox"), "tui-inbox-answer.gif"),
     (Some("## Inbox"), "tui-compose.gif"),
     (Some("## Requests"), "tui-requests.gif"),
+    (Some("## Contacts"), "tui-steering-screens.gif"),
     (Some("## Contacts"), "tui-contacts.gif"),
     (Some("## Files"), "tui-files.gif"),
     (Some("## Me"), "tui-me.gif"),
