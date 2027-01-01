@@ -1258,9 +1258,9 @@ fn pick_dialog(choices: &[CancelChoice]) -> Dialog {
 
 /// The yes/no for cancelling `choice`, under its label and terms.
 fn cancel_form(choice: &CancelChoice) -> FormDialog {
-    let terms = format!("{BETWEEN}{}", choice.terms);
+    let summary = format!("{}{BETWEEN}{}", choice.label, choice.terms);
     let state = FormState::new(vec![
-        Field::inked_note(&[(Ink::Bold, &choice.label), (Ink::Text, &terms)]),
+        Field::inked_note(&[(Ink::Text, &summary)]),
         Field::note(CANCEL_NOTE).indent(NOTE_INDENT),
     ]);
     let mut form = FormDialog::new(CANCEL_TITLE, "", state, CANCEL_HINTS)
