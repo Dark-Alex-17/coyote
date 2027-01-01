@@ -467,6 +467,14 @@ jobs:
         if [ "$RUNNER_OS" = macOS ]; then bash=/bin/bash; fi
         "$bash" scripts/install_coyote.sh --help | grep -- --with-mesh
 
+    - name: Rnsd Guard
+      if: runner.os != 'Windows'
+      run: python3 scripts/rnsd-guard/test_sitecustomize.py
+
+    - name: Rnsd Guard (Windows)
+      if: runner.os == 'Windows'
+      run: python scripts/rnsd-guard/test_sitecustomize.py
+
     - name: The Bash Relay Refuses Git Bash With Exit 2
       if: runner.os == 'Windows'
       shell: bash
