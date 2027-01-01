@@ -21,10 +21,6 @@ pub(crate) const NOTHING_SENT: &str = "Nothing was sent.";
 
 pub(crate) const TASK_SEND_QUESTION: &str = "Send the task?";
 
-/// The same words as the messaging cores' refusal of a token where a yes was asked.
-const TOKEN_NOT_ASKED: &str =
-    "This command is confirmed with a yes, not a typed token; nothing was done.";
-
 /// Where a task this session sent stands, as `.mesh task list` names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TaskState {
@@ -254,9 +250,7 @@ pub(crate) async fn task_send_core(
     task: PreparedTask,
     consent: Consent,
 ) -> Result<CoreOutcome> {
-    if let Consent::Token(_) = consent {
-        bail!(TOKEN_NOT_ASKED);
-    }
+    yes_only(consent)?;
     let runtime = live_runtime(cx.app)?;
     let PreparedTask {
         out,

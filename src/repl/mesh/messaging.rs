@@ -16,7 +16,7 @@ const TOKEN_NEEDED: &str =
     "This command is confirmed with the token its preview gave; nothing was done.";
 
 /// The consent of a core whose question is a plain yes or no.
-fn yes_only(consent: Consent) -> Result<()> {
+pub(super) fn yes_only(consent: Consent) -> Result<()> {
     match consent {
         Consent::Yes => Ok(()),
         Consent::Token(_) => bail!(TOKEN_NOT_ASKED),
