@@ -60,15 +60,32 @@ pub(crate) fn render(artifact: &VerifiedArtifact, provenance: &Provenance) -> St
     shell::wrap(&inner::document(artifact), &header)
 }
 
+/// A viewer page `prepare` wrote; only `prepare` builds one, so `launch` never opens
+/// anything else.
+#[derive(Debug)]
+pub(crate) struct PreparedPage(PathBuf);
+
+impl PreparedPage {
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
 /// Writes the viewer page to a fresh file under `<cache_root>/artifacts/view/`, first
-/// removing pages left there for more than a day, and returns the new file's path.
+/// removing pages left there for more than a day.
 pub(crate) fn prepare(
     cache_root: &Path,
     artifact: &VerifiedArtifact,
     provenance: &Provenance,
-) -> Result<PathBuf> {
+) -> Result<PreparedPage> {
     let dir = cache_root.join("artifacts").join("view");
     fs::create_dir_all(&dir).with_context(|| format!("Failed to create '{}'", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("Failed to restrict '{}'", dir.display()))?;
+    }
     prune(&dir, SystemTime::now());
     let mut name = [0u8; NAME_BYTES];
     rand::rng().fill_bytes(&mut name);
@@ -85,7 +102,7 @@ pub(crate) fn prepare(
         .with_context(|| format!("Failed to write '{}'", path.display()))?;
     file.write_all(render(artifact, provenance).as_bytes())
         .with_context(|| format!("Failed to write '{}'", path.display()))?;
-    Ok(path)
+    Ok(PreparedPage(path))
 }
 
 /// Removes regular `*.html` files older than `MAX_AGE`; symlinks and anything else stay.
@@ -112,13 +129,13 @@ fn prune(dir: &Path, now: SystemTime) {
     }
 }
 
-/// Opens a page `prepare` wrote in the default browser.
-pub(crate) fn launch(path: &Path) -> Result<()> {
+/// Opens `page` in the default browser.
+pub(crate) fn launch(page: &PreparedPage) -> Result<()> {
     if HEADLESS.load(Ordering::SeqCst) {
         bail!("Artifacts open in a browser only from an interactive session.");
     }
-    open::that_detached(path)
-        .with_context(|| format!("Failed to open '{}' in a browser", path.display()))
+    open::that_detached(page.path())
+        .with_context(|| format!("Failed to open '{}' in a browser", page.path().display()))
 }
 
 #[cfg(test)]
@@ -257,7 +274,9 @@ mod tests {
         for item in one_of_each() {
             let document = srcdoc(&render(&item, &Provenance::Own));
             assert!(
-                document.starts_with(r#"<meta http-equiv="Content-Security-Policy" content=""#),
+                document.starts_with(
+                    r#"<!DOCTYPE html><meta http-equiv="Content-Security-Policy" content=""#
+                ),
                 "{document}"
             );
             let directives = csp_directives(&document);
@@ -412,12 +431,24 @@ mod tests {
 
     #[test]
     fn an_html_artifact_is_its_entry_file_after_the_policy() {
-        let body = "<!DOCTYPE html><p>hi</p>";
-        let document = srcdoc(&render(
-            &artifact(Kind::Html, "index.html", body.as_bytes(), "Page", None),
-            &Provenance::Own,
-        ));
-        assert_eq!(document, format!("{}{body}", shell::inner_csp_meta()));
+        let cases = [
+            ("<!DOCTYPE html><p>hi</p>", "<p>hi</p>"),
+            ("<!doctype html>\n<p>hi</p>", "\n<p>hi</p>"),
+            ("\u{feff} \n\t<!DocType html><p>hi</p>", "<p>hi</p>"),
+            ("<p>hi</p><!DOCTYPE html>", "<p>hi</p><!DOCTYPE html>"),
+            ("  <p>hi</p>", "  <p>hi</p>"),
+        ];
+        for (entry, body) in cases {
+            let document = srcdoc(&render(
+                &artifact(Kind::Html, "index.html", entry.as_bytes(), "Page", None),
+                &Provenance::Own,
+            ));
+            assert_eq!(
+                document,
+                format!("{}{body}", shell::inner_document_prefix()),
+                "{entry:?}"
+            );
+        }
     }
 
     #[test]
@@ -466,30 +497,49 @@ mod tests {
     }
 
     #[test]
+    fn a_peer_name_is_escaped_in_the_header_and_the_notice() {
+        let page = render(
+            &markdown("hi"),
+            &Provenance::Peer {
+                who: r#"<i>"mallory"</i>"#.to_string(),
+            },
+        );
+        let escaped = "&lt;i&gt;&quot;mallory&quot;&lt;/i&gt;";
+        assert!(page.contains(&format!("<dd>{escaped}</dd>")), "{page}");
+        assert!(
+            page.contains(&format!("made by {escaped}&#39;s AI session")),
+            "{page}"
+        );
+        assert!(!page.contains("<i>"), "{page}");
+        assert!(!page.contains(r#""mallory""#), "{page}");
+    }
+
+    #[test]
     fn prepare_writes_a_private_page_under_the_view_dir() {
         let scratch = ScratchDirGuard::new("artifact-view");
         let item = markdown("hi");
-        let path = prepare(&scratch.path, &item, &Provenance::Own).unwrap();
-        assert_eq!(
-            path.parent().unwrap(),
-            scratch.path.join("artifacts").join("view")
-        );
+        let page = prepare(&scratch.path, &item, &Provenance::Own).unwrap();
+        let path = page.path();
+        let dir = scratch.path.join("artifacts").join("view");
+        assert_eq!(path.parent().unwrap(), dir);
         let name = path.file_name().unwrap().to_str().unwrap();
         let stem = name.strip_suffix(".html").unwrap();
         assert_eq!(stem.len(), NAME_BYTES * 2);
         assert!(stem.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
         assert_eq!(
-            fs::read_to_string(&path).unwrap(),
+            fs::read_to_string(path).unwrap(),
             render(&item, &Provenance::Own)
         );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&path).unwrap().permissions().mode();
+            let mode = fs::metadata(path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
+            let dir_mode = fs::metadata(&dir).unwrap().permissions().mode();
+            assert_eq!(dir_mode & 0o777, 0o700);
         }
         let second = prepare(&scratch.path, &item, &Provenance::Own).unwrap();
-        assert_ne!(path, second);
+        assert_ne!(path, second.path());
     }
 
     #[test]
@@ -528,7 +578,7 @@ mod tests {
         assert!(!stale.exists());
         assert!(fresh.exists());
         assert!(other.exists());
-        assert!(page.exists());
+        assert!(page.path().exists());
         #[cfg(unix)]
         {
             assert!(outside.exists());
@@ -540,7 +590,8 @@ mod tests {
     #[serial]
     fn launch_refuses_in_a_headless_run() {
         let _headless = AtomicFlagGuard::set(&HEADLESS, true);
-        let err = launch(Path::new("/nonexistent/view.html")).unwrap_err();
+        let page = PreparedPage(PathBuf::from("/nonexistent/view.html"));
+        let err = launch(&page).unwrap_err();
         assert!(err.to_string().contains("interactive session"), "{err:#}");
     }
 }

@@ -1,6 +1,6 @@
 //! The document inside the viewer's sandboxed frame, rendered by kind.
 
-use super::shell::{escape_html, inner_csp_meta};
+use super::shell::{escape_html, inner_document_prefix};
 use crate::artifacts::Kind;
 use crate::artifacts::manifest::VerifiedArtifact;
 use crate::render::MarkdownRender;
@@ -54,9 +54,26 @@ pub(super) fn document(artifact: &VerifiedArtifact) -> String {
             page(&code(&String::from_utf8_lossy(entry), &hints))
         }
         Kind::Svg => svg(entry, manifest.title()),
-        Kind::Html => String::from_utf8_lossy(entry).into_owned(),
+        Kind::Html => without_doctype(&String::from_utf8_lossy(entry)).to_string(),
     };
-    format!("{}{body}", inner_csp_meta())
+    format!("{}{body}", inner_document_prefix())
+}
+
+/// `html` without one leading DOCTYPE (after an optional BOM and ASCII whitespace), so
+/// the prefix's DOCTYPE is the only one; unchanged when it has none.
+fn without_doctype(html: &str) -> &str {
+    const OPEN: &str = "<!doctype";
+    let rest = html
+        .strip_prefix('\u{feff}')
+        .unwrap_or(html)
+        .trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let starts_with_doctype = rest
+        .get(..OPEN.len())
+        .is_some_and(|open| open.eq_ignore_ascii_case(OPEN));
+    match rest.find('>') {
+        Some(end) if starts_with_doctype => &rest[end + 1..],
+        _ => html,
+    }
 }
 
 fn page(body: &str) -> String {

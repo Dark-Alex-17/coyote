@@ -4,7 +4,9 @@
 use super::Provenance;
 
 /// A srcdoc frame inherits this policy on top of its own, so it allows the inline script
-/// and style the frame needs even though the shell itself runs no script.
+/// and style the frame needs even though the shell itself runs no script. The shell
+/// therefore permits inline script too, and `escape_html` on every interpolated value is
+/// its only guard against injection.
 const SHELL_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; script-src 'unsafe-inline'; frame-src 'self'";
 
 const INNER_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; media-src data:; connect-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'; worker-src 'none'; manifest-src 'none'";
@@ -33,9 +35,10 @@ pub(super) struct Header<'a> {
     pub(super) manifest_sha256: &'a str,
 }
 
-/// The tag every inner document starts with.
-pub(super) fn inner_csp_meta() -> String {
-    format!(r#"<meta http-equiv="Content-Security-Policy" content="{INNER_CSP}">"#)
+/// What every inner document starts with. A browser honours a DOCTYPE only when it comes
+/// first, so it precedes the policy.
+pub(super) fn inner_document_prefix() -> String {
+    format!(r#"<!DOCTYPE html><meta http-equiv="Content-Security-Policy" content="{INNER_CSP}">"#)
 }
 
 pub(super) fn wrap(inner: &str, header: &Header<'_>) -> String {
