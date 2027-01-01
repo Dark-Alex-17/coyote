@@ -37784,6 +37784,437 @@ mod tests {
                     });
                 }
 
+                /// A trusted session whose row no longer re-derives from its identity, with
+                /// no session trust record binding one, has no known user: the task is
+                /// refused on the line, since its result could not be matched, and nothing
+                /// is opened.
+                #[test]
+                #[serial]
+                fn a_task_to_a_session_of_an_unknown_user_is_refused_and_nothing_is_sent() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-task-unknown-user");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install(&[]);
+                    run_async(async {
+                        let started = started_runtime("repl-mesh-task-unknown-user").await;
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                        let runtime = started.runtime.clone();
+                        let now = SystemTime::now();
+                        let (destination, identity) = heard_peer(&runtime, "Tia", now);
+                        out_of(
+                            &mut ctx,
+                            &format!(".mesh access trust user {identity} --yes"),
+                        )
+                        .await
+                        .unwrap();
+                        runtime.peers().observe(
+                            PeerSighting {
+                                destination_hash: destination.clone(),
+                                identity_hash: identity.clone(),
+                                name_hash: String::new(),
+                                public_key: None,
+                                display_name: Some("Tia".to_string()),
+                                protocol_version: 1,
+                            },
+                            now,
+                        );
+                        assert_eq!(runtime.identity_at(&destination), None);
+
+                        assert_eq!(
+                            refusal(
+                                &mut ctx,
+                                &format!(".mesh task send {destination} \"fix it\" --yes")
+                            )
+                            .await,
+                            format!(
+                                "The user behind {} is not known yet, so the result of a task could not be matched to it; nothing was sent. `.mesh people info {destination}` shows what is known of it.",
+                                with_hash(&runtime.who_at(&destination).to_string(), &destination)
+                            )
+                        );
+                        assert!(
+                            ctx.app
+                                .mesh
+                                .correlations()
+                                .list()
+                                .iter()
+                                .all(|correlation| correlation.record.kind != CorrelationKind::Task)
+                        );
+
+                        assert!(ctx.app.mesh.stop().await.unwrap());
+                        started.relay_handle.abort();
+                    });
+                }
+
+                /// A task sent with `--yes` prints the line naming where it goes, the sent
+                /// line and the line naming the commands that follow and stop it, and
+                /// nothing else.
+                #[test]
+                #[serial]
+                fn a_task_send_prints_its_preview_then_the_sent_and_follow_up_lines() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-task-send-lines");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install(&[]);
+                    run_async(async {
+                        let mut fx = PeerFixture::new("repl-mesh-task-send-lines").await;
+                        remember_card(&fx, &["message", "work"], Some(coding_offer()));
+                        let to = fx.stub.destination_hex();
+
+                        let out = out_of(
+                            &mut fx.ctx,
+                            &format!(
+                                ".mesh task send {to} \"fix the build\" --profile coding --param repo=coyote --yes"
+                            ),
+                        )
+                        .await
+                        .unwrap();
+
+                        let id = new_task_id(&fx, &[]);
+                        let seen = fx.stub.seen();
+                        assert_eq!(seen.len(), 1, "{seen:?}");
+                        assert_eq!(
+                            out,
+                            format!(
+                                "This sends a task to {who} (profile: coding) over the mesh.\nSent {sent} to {who} (via direct).\nTask {id}: `.mesh task list` follows it and `.mesh task cancel {id}` stops it.",
+                                who = fx.who(),
+                                sent = short(&seen[0].id),
+                            )
+                        );
+                        assert_eq!(prompt_script::prompts_asked(), 0);
+                        fx.stop().await;
+                    });
+                }
+
+                /// A no to the question prints the preview, then says nothing was sent,
+                /// and nothing is sent or opened.
+                #[test]
+                #[serial]
+                fn a_task_send_answered_no_says_nothing_was_sent() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-task-send-no");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install(&[false]);
+                    run_async(async {
+                        let mut fx = PeerFixture::new("repl-mesh-task-send-no").await;
+                        remember_card(&fx, &["message", "work"], Some(coding_offer()));
+                        let to = fx.stub.destination_hex();
+
+                        let out = out_of(
+                            &mut fx.ctx,
+                            &format!(".mesh task send {to} \"fix the build\" --param repo=coyote"),
+                        )
+                        .await
+                        .unwrap();
+
+                        assert_eq!(
+                            out,
+                            format!(
+                                "This sends a task to {} (profile: the worker's default) over the mesh.\nNothing was sent.",
+                                fx.who()
+                            )
+                        );
+                        assert_eq!(prompt_script::prompts_asked(), 1);
+                        assert!(fx.stub.seen().is_empty(), "{:?}", fx.stub.seen());
+                        assert!(task_ids(&fx).is_empty());
+                        fx.stop().await;
+                    });
+                }
+
+                /// A zero expiry and a required param left out are refused on the line,
+                /// worded as before, and nothing is sent.
+                #[test]
+                #[serial]
+                fn a_task_send_refuses_a_zero_expiry_and_a_missing_param_unsent() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-task-send-refusals");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install(&[]);
+                    run_async(async {
+                        let mut fx = PeerFixture::new("repl-mesh-task-send-refusals").await;
+                        remember_card(&fx, &["message", "work"], Some(coding_offer()));
+                        let to = fx.stub.destination_hex();
+
+                        assert_eq!(
+                            refusal(
+                                &mut fx.ctx,
+                                &format!(".mesh task send {to} \"fix it\" --param repo=coyote --expires-in 0 --yes")
+                            )
+                            .await,
+                            format!(
+                                "`--expires-in` takes a whole number of seconds, at least 1; '0' is not one. {}",
+                                render_verb_help("task", "send")
+                            )
+                        );
+                        assert_eq!(
+                            refusal(
+                                &mut fx.ctx,
+                                &format!(".mesh task send {to} \"fix it\" --param depth=3 --yes")
+                            )
+                            .await,
+                            "The task was not sent: the profile requires param \"repo\"."
+                        );
+
+                        assert!(fx.stub.seen().is_empty(), "{:?}", fx.stub.seen());
+                        assert!(task_ids(&fx).is_empty());
+                        fx.stop().await;
+                    });
+                }
+
+                /// The send's cores: a yes sends the prepared task once and opens its task
+                /// correlation; a typed token is refused and sends nothing.
+                #[test]
+                #[serial]
+                fn the_task_send_core_sends_on_a_yes_and_refuses_a_token() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-task-send-core");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install(&[]);
+                    run_async(async {
+                        let fx = PeerFixture::new("repl-mesh-task-send-core").await;
+                        remember_card(&fx, &["message", "work"], Some(coding_offer()));
+                        let to = fx.stub.destination_hex();
+                        let abort = create_abort_signal();
+                        let cx = CoreCx {
+                            app: &fx.ctx.app,
+                            abort: &abort,
+                            prompter: fx.ctx.prompter.as_ref(),
+                        };
+                        let input = || TaskSendInput {
+                            destination: to.clone(),
+                            text: "fix the build".to_string(),
+                            profile: Some("coding".to_string()),
+                            params: vec![("repo".to_string(), "coyote".to_string())],
+                            files: Vec::new(),
+                            expires_in_secs: None,
+                            thread: None,
+                        };
+
+                        let (ask, task) =
+                            task_send_prepare(&cx, input(), &to).await.unwrap().unwrap();
+                        assert_eq!(ask.question, "Send the task?");
+                        let Err(refused) =
+                            task_send_core(&cx, task, Consent::Token("yes".to_string())).await
+                        else {
+                            panic!("the token was taken as a yes");
+                        };
+                        assert_eq!(
+                            refused.to_string(),
+                            "This command is confirmed with a yes, not a typed token; nothing was done."
+                        );
+                        assert!(fx.stub.seen().is_empty(), "{:?}", fx.stub.seen());
+                        assert!(task_ids(&fx).is_empty());
+
+                        let (_, task) =
+                            task_send_prepare(&cx, input(), &to).await.unwrap().unwrap();
+                        let outcome = task_send_core(&cx, task, Consent::Yes).await.unwrap();
+                        let id = new_task_id(&fx, &[]);
+                        let seen = fx.stub.seen();
+                        assert_eq!(seen.len(), 1, "{seen:?}");
+                        assert_eq!(seen[0].kind, PeerKind::Task);
+                        let filed = fx.ctx.app.mesh.correlations().get(&id).unwrap();
+                        assert_eq!(filed.record.kind, CorrelationKind::Task);
+                        assert_eq!(filed.record.sent_by, SentBy::Human);
+                        assert_eq!(filed.record.profile.as_deref(), Some("coding"));
+                        assert!(
+                            outcome.text.plain().ends_with(&format!(
+                                "\nTask {id}: `.mesh task list` follows it and `.mesh task cancel {id}` stops it."
+                            )),
+                            "{}",
+                            outcome.text
+                        );
+                        fx.stop().await;
+                    });
+                }
+
+                /// A task with a file prints its preview, the attaching line, then the
+                /// sent and follow-up lines, and nothing else.
+                #[test]
+                #[serial]
+                fn a_task_send_with_a_file_prints_the_attaching_line_after_its_preview() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-task-send-file");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install(&[]);
+                    run_async(async {
+                        let mut fx = PeerFixture::new("repl-mesh-task-send-file").await;
+                        remember_card(&fx, &["message", "work"], Some(coding_offer()));
+                        fs::create_dir_all(fx.root.path.join("docs")).unwrap();
+                        fs::write(fx.root.path.join("docs/notes.md"), b"# notes\n\n").unwrap();
+                        let to = fx.stub.destination_hex();
+
+                        let out = out_of(
+                            &mut fx.ctx,
+                            &format!(
+                                ".mesh task send {to} \"fix the build\" --param repo=coyote --file docs/notes.md --yes"
+                            ),
+                        )
+                        .await
+                        .unwrap();
+
+                        let id = new_task_id(&fx, &[]);
+                        let seen = fx.stub.seen();
+                        assert_eq!(seen.len(), 1, "{seen:?}");
+                        assert_eq!(seen[0].parts.len(), 1, "{:?}", seen[0].parts);
+                        assert_eq!(
+                            out,
+                            format!(
+                                "This sends a task to {who} (profile: the worker's default) over the mesh.\nAttaching `docs/notes.md` (9 bytes) inline.\nSent {sent} to {who} (via direct).\nTask {id}: `.mesh task list` follows it and `.mesh task cancel {id}` stops it.",
+                                who = fx.who(),
+                                sent = short(&seen[0].id),
+                            )
+                        );
+                        fx.stop().await;
+                    });
+                }
+
+                /// The prepared question for a task with a file is a yes or no over the
+                /// preview line and the attaching line.
+                #[test]
+                #[serial]
+                fn the_task_send_prepare_asks_a_yes_or_no_over_the_preview_and_notices() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-task-send-prepare-file");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install(&[]);
+                    run_async(async {
+                        let fx = PeerFixture::new("repl-mesh-task-send-prepare-file").await;
+                        remember_card(&fx, &["message", "work"], Some(coding_offer()));
+                        fs::create_dir_all(fx.root.path.join("docs")).unwrap();
+                        fs::write(fx.root.path.join("docs/notes.md"), b"# notes\n\n").unwrap();
+                        let to = fx.stub.destination_hex();
+                        let abort = create_abort_signal();
+                        let cx = CoreCx {
+                            app: &fx.ctx.app,
+                            abort: &abort,
+                            prompter: fx.ctx.prompter.as_ref(),
+                        };
+                        let input = TaskSendInput {
+                            destination: to.clone(),
+                            text: "fix the build".to_string(),
+                            profile: Some("coding".to_string()),
+                            params: vec![("repo".to_string(), "coyote".to_string())],
+                            files: vec!["docs/notes.md".to_string()],
+                            expires_in_secs: None,
+                            thread: None,
+                        };
+
+                        let (ask, _) = task_send_prepare(&cx, input, &to).await.unwrap().unwrap();
+
+                        assert!(matches!(ask.confirm, Confirm::YesNo(_)));
+                        assert_eq!(
+                            ask.confirm.text().render(live_prefix()),
+                            format!(
+                                "This sends a task to {} (profile: coding) over the mesh.\nAttaching `docs/notes.md` (9 bytes) inline.",
+                                fx.who()
+                            )
+                        );
+                        assert_eq!(ask.question, TASK_SEND_QUESTION);
+                        assert!(fx.stub.seen().is_empty(), "{:?}", fx.stub.seen());
+                        assert!(task_ids(&fx).is_empty());
+                        fx.stop().await;
+                    });
+                }
+
+                /// Ctrl-C during the wait for an unheard destination makes the prepare
+                /// step come back empty, with nothing sent or opened.
+                #[test]
+                #[serial]
+                fn the_task_send_prepare_interrupted_while_looking_sends_nothing() {
+                    use crate::mesh::hex_lower;
+
+                    let _guard = TestConfigDirGuard::new("repl-mesh-task-send-prepare-ctrl-c");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install(&[]);
+                    run_async(async {
+                        let fx = PeerFixture::new("repl-mesh-task-send-prepare-ctrl-c").await;
+                        let unheard = hex_lower(&[0x6e; 16]);
+                        let abort = create_abort_signal();
+                        abort.set_ctrlc();
+                        let cx = CoreCx {
+                            app: &fx.ctx.app,
+                            abort: &abort,
+                            prompter: fx.ctx.prompter.as_ref(),
+                        };
+                        let input = TaskSendInput {
+                            destination: unheard.clone(),
+                            text: "x".to_string(),
+                            profile: None,
+                            params: Vec::new(),
+                            files: Vec::new(),
+                            expires_in_secs: None,
+                            thread: None,
+                        };
+
+                        let prepared = task_send_prepare(&cx, input, &unheard).await.unwrap();
+
+                        assert!(prepared.is_none());
+                        assert!(fx.stub.seen().is_empty(), "{:?}", fx.stub.seen());
+                        assert!(task_ids(&fx).is_empty());
+                        fx.stop().await;
+                    });
+                }
+
+                /// Ctrl-C during the wait for an unheard destination prints the wait's
+                /// own lines and nothing after them: no "Nothing was sent.", no prompt.
+                #[test]
+                #[serial]
+                fn a_task_send_interrupted_while_looking_prints_only_the_wait() {
+                    use crate::mesh::hex_lower;
+
+                    let _guard = TestConfigDirGuard::new("repl-mesh-task-send-ctrl-c");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install(&[]);
+                    run_async(async {
+                        let mut fx = PeerFixture::new("repl-mesh-task-send-ctrl-c").await;
+                        let unheard = hex_lower(&[0x6e; 16]);
+                        let abort = create_abort_signal();
+                        abort.set_ctrlc();
+
+                        let before = stdout_lines().len();
+                        let line = format!(".mesh task send {unheard} \"x\" --yes");
+                        let outcome = Box::pin(run_repl_command(&mut fx.ctx, abort, &line)).await;
+
+                        assert!(
+                            outcome.is_ok(),
+                            "an interrupted wait is not an error: {outcome:?}"
+                        );
+                        let out = stdout_lines()[before..].join("\n");
+                        assert_eq!(
+                            out,
+                            format!(
+                                "{ANNOUNCE_WAIT_LEAD}{short}{ANNOUNCE_WAIT_TAIL}\n\nStopped looking for {short}; nothing changed. Run the command again to ask once more.",
+                                short = short(&unheard)
+                            )
+                        );
+                        assert!(!out.contains(NOTHING_SENT), "{out}");
+                        assert!(fx.stub.seen().is_empty(), "{:?}", fx.stub.seen());
+                        assert!(task_ids(&fx).is_empty());
+                        assert_eq!(prompt_script::prompts_asked(), 0);
+                        fx.stop().await;
+                    });
+                }
+
+                /// A `--thread` this session never sent or received is refused, and
+                /// nothing is sent or opened.
+                #[test]
+                #[serial]
+                fn a_task_send_on_an_unseen_thread_is_refused_unsent() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-task-send-thread");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install(&[]);
+                    run_async(async {
+                        let mut fx = PeerFixture::new("repl-mesh-task-send-thread").await;
+                        remember_card(&fx, &["message", "work"], Some(coding_offer()));
+                        let to = fx.stub.destination_hex();
+
+                        assert_eq!(
+                            refusal(
+                                &mut fx.ctx,
+                                &format!(".mesh task send {to} \"x\" --param repo=coyote --thread nope --yes")
+                            )
+                            .await,
+                            "\"nope\" is not a thread this session sent or received; leave `--thread` out to start a new one. Nothing was sent."
+                        );
+                        assert!(fx.stub.seen().is_empty(), "{:?}", fx.stub.seen());
+                        assert!(task_ids(&fx).is_empty());
+                        fx.stop().await;
+                    });
+                }
+
                 /// A cancel goes only for a task this session holds still sent or
                 /// accepted, to the session it went to, as a message on the task with
                 /// `fields.work.cancel`; an unknown, escalated or finished task is
