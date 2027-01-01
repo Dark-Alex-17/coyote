@@ -453,6 +453,9 @@ pub enum WorkerConfigError {
         cost: String,
     },
     ArtifactGrantUsesZero,
+    WorkRootNotAbsolute {
+        path: PathBuf,
+    },
 }
 
 impl fmt::Display for WorkerConfigError {
@@ -528,6 +531,11 @@ impl fmt::Display for WorkerConfigError {
             Self::ArtifactGrantUsesZero => f.write_str(
                 "mesh.worker.artifact_grant_uses is 0, which is out of range; use 1 or more",
             ),
+            Self::WorkRootNotAbsolute { path } => write!(
+                f,
+                "mesh.worker.work_root is '{}', which is not absolute; use an absolute path",
+                path.display()
+            ),
         }
     }
 }
@@ -552,6 +560,11 @@ impl WorkerConfig {
         }
         if self.artifact_grant_uses == 0 {
             return Err(WorkerConfigError::ArtifactGrantUsesZero);
+        }
+        if let Some(path) = &self.work_root
+            && !path.is_absolute()
+        {
+            return Err(WorkerConfigError::WorkRootNotAbsolute { path: path.clone() });
         }
         let count = self.profiles.len();
         if count > WORKER_PROFILES_MAX {
@@ -2413,6 +2426,36 @@ mod tests {
         assert_eq!(
             err,
             "mesh.fetch.inbox_dir is 'relative/inbox', which is not absolute; use an absolute path"
+        );
+    }
+
+    #[test]
+    fn validate_requires_an_absolute_worker_work_root_when_one_is_set() {
+        let enabled = MeshConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let mesh = MeshConfig {
+            worker: WorkerConfig {
+                work_root: Some(std::env::temp_dir()),
+                ..Default::default()
+            },
+            ..enabled.clone()
+        };
+        mesh.validate(true).unwrap();
+
+        let relative = MeshConfig {
+            worker: WorkerConfig {
+                work_root: Some(PathBuf::from("relative/work")),
+                ..Default::default()
+            },
+            ..enabled
+        };
+        assert!(!relative.worker.enabled);
+        let err = relative.validate(true).unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "mesh.worker.work_root is 'relative/work', which is not absolute; use an absolute path"
         );
     }
 
