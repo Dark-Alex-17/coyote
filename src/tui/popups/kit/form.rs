@@ -1941,7 +1941,11 @@ impl FormState {
                     // A radio with no options still holds a focus stop, so it
                     // draws one empty option, as a select draws an empty well.
                     let blank = [String::new()];
-                    let options = if options.is_empty() { &blank[..] } else { options };
+                    let options = if options.is_empty() {
+                        &blank[..]
+                    } else {
+                        options
+                    };
                     for (option, text) in options.iter().enumerate() {
                         let aside = entry
                             .option_asides
