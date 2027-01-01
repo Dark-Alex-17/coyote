@@ -37803,6 +37803,67 @@ mod tests {
                     });
                 }
 
+                /// A trusted session whose row no longer re-derives from its identity, with
+                /// no session trust record binding one, has no known user: the task is
+                /// refused on the line, since its result could not be matched, and nothing
+                /// is opened.
+                #[test]
+                #[serial]
+                fn a_task_to_a_session_of_an_unknown_user_is_refused_and_nothing_is_sent() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-task-unknown-user");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install(&[]);
+                    run_async(async {
+                        let started = started_runtime("repl-mesh-task-unknown-user").await;
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                        let runtime = started.runtime.clone();
+                        let now = SystemTime::now();
+                        let (destination, identity) = heard_peer(&runtime, "Tia", now);
+                        out_of(
+                            &mut ctx,
+                            &format!(".mesh access trust user {identity} --yes"),
+                        )
+                        .await
+                        .unwrap();
+                        runtime.peers().observe(
+                            PeerSighting {
+                                destination_hash: destination.clone(),
+                                identity_hash: identity.clone(),
+                                name_hash: String::new(),
+                                public_key: None,
+                                display_name: Some("Tia".to_string()),
+                                protocol_version: 1,
+                            },
+                            now,
+                        );
+                        assert_eq!(runtime.identity_at(&destination), None);
+
+                        assert_eq!(
+                            refusal(
+                                &mut ctx,
+                                &format!(".mesh task send {destination} \"fix it\" --yes")
+                            )
+                            .await,
+                            format!(
+                                "The user behind {} is not known yet, so the result of a task could not be matched to it; nothing was sent. `.mesh people info {destination}` shows what is known of it.",
+                                with_hash(&runtime.who_at(&destination).to_string(), &destination)
+                            )
+                        );
+                        assert!(
+                            ctx.app
+                                .mesh
+                                .correlations()
+                                .list()
+                                .iter()
+                                .all(|correlation| correlation.record.kind != CorrelationKind::Task)
+                        );
+
+                        assert!(ctx.app.mesh.stop().await.unwrap());
+                        started.relay_handle.abort();
+                    });
+                }
+
                 /// A task sent with `--yes` prints the line naming where it goes, the sent
                 /// line and the line naming the commands that follow and stop it, and
                 /// nothing else.
