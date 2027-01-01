@@ -415,8 +415,7 @@ pub(crate) struct SentTask {
     )]
     pub(crate) question: String,
     pub(crate) reply: Option<PeerMessage>,
-    /// The work notice for the worker's newest word on the task, or `-` when it has sent
-    /// none.
+    /// The work notice for the worker's newest word on the task, else for the result it holds, else `-`.
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "TASK-2000: the Tasks Sent tab reads it")
