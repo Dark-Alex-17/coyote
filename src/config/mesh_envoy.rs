@@ -288,7 +288,8 @@ fn envoy_parts_summary(message: &PeerMessage) -> String {
                 kind,
                 version,
             } => Some(format!(
-                "shared artifact \"{title}\" ({}, v{version}) id {id}",
+                "shared artifact \"{}\" ({}, v{version}) id {id}",
+                display_text(title, usize::MAX).unwrap_or_default(),
                 kind.label()
             )),
         })
@@ -10354,6 +10355,49 @@ mod tests {
                 envoy_parts_summary(&message),
                 "shared artifact \"Release notes\" (Markdown, v3) id 0123456789abcdef"
             );
+        }
+
+        #[test]
+        fn an_artifact_title_is_shown_cleaned() {
+            let message = message_carrying(
+                vec![part(json!({
+                    "type": "artifact",
+                    "id": "0123456789abcdef",
+                    "title": "Release\u{1b}[2J notes\nv2",
+                    "kind": "markdown",
+                    "version": 3,
+                }))],
+                0,
+            );
+            assert_eq!(
+                envoy_parts_summary(&message),
+                "shared artifact \"Release notes v2\" (Markdown, v3) id 0123456789abcdef"
+            );
+        }
+
+        #[test]
+        fn a_steer_leaves_an_artifact_out_without_counting_it_as_a_file() {
+            let message = message_carrying(
+                vec![
+                    part(json!({"type": "text", "text": "have a look"})),
+                    part(json!({
+                        "type": "artifact",
+                        "id": "0123456789abcdef",
+                        "title": "Release notes",
+                        "kind": "markdown",
+                        "version": 3,
+                    })),
+                ],
+                0,
+            );
+            let proposal = steer_proposal(&message);
+            assert_eq!(
+                proposal.parts,
+                [SteerPart::Text {
+                    text: "have a look".into(),
+                }]
+            );
+            assert_eq!(proposal.files_withheld, 0);
         }
 
         #[test]
