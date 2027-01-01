@@ -1,16 +1,12 @@
 use super::*;
 use crate::mesh::file_share::{FetchReply, InputFetcher};
 use crate::mesh::message::{Filing, Followup, ReplySender, WorkInbox, WorkRequester};
-use crate::mesh::notify::{
-    work_requester_accepted, work_requester_answered, work_requester_failed,
-    work_requester_progress, work_requester_refused,
-};
+use crate::mesh::notify::work_notice_of;
 use crate::mesh::people::WHO_MAX_CHARS;
 use crate::mesh::steering::review::{self, note_steer_dismissed, note_steer_settled};
 use crate::mesh::steering::{Eligibility, Policy, SteerRef};
 use crate::mesh::wire_path::WirePath;
 use crate::mesh::work::constants::WORK_PROFILE_MAX_CHARS;
-use crate::mesh::work::fields::{AcceptedFields, FailureReason, ProgressFields};
 use crate::mesh::work::profile::ProfileSet;
 use crate::repl::mesh::JoinedNode;
 use async_trait::async_trait;
@@ -2200,54 +2196,33 @@ impl MeshSlot {
         });
     }
 
-    /// The work notice for `message` when it is the worker's accepted reply, result or
-    /// progress notice for a task this node sent. Progress is a plain message naming a
-    /// task still running, from the identity the task went to; it leaves the task as it
-    /// is. An escalated reply to a task is not work and keeps its reply line.
+    /// `work_notice_of` for `message`. Only an unanswered plain message naming a task
+    /// asks the correlations whether that task still waits on progress from its sender.
     fn work_notice(
         &self,
         message: &PeerMessage,
         answered: Option<Answered>,
     ) -> Option<Notification> {
         let task_id = message.in_reply_to.as_deref()?;
-        let worker = || {
-            self.who_of(message)
-                .and_then(|name| display_text(&name, WHO_MAX_CHARS))
-                .unwrap_or_else(|| short(&message.source_destination).to_string())
-        };
-        let fields = message.fields.as_ref().unwrap_or(&serde_json::Value::Null);
-        match answered {
-            Some(Answered::Accepted) => {
-                let accepted = AcceptedFields::read(fields);
-                Some(work_requester_accepted(
-                    &worker(),
-                    task_id,
-                    accepted.session,
-                    accepted.queue_position,
-                ))
-            }
-            Some(Answered::TaskResult) => Some(match message.disposition() {
-                Disposition::Failed => {
-                    work_requester_failed(&worker(), task_id, FailureReason::read(fields))
-                }
-                disposition @ (Disposition::Refused | Disposition::BudgetExhausted) => {
-                    let reason = fields
-                        .get("refusal")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or(disposition.wire_name());
-                    work_requester_refused(&worker(), task_id, reason)
-                }
-                _ => work_requester_answered(&worker(), task_id),
-            }),
-            Some(_) => None,
-            None => (message.kind == PeerKind::Message
-                && self
-                    .correlations
-                    .awaits_task_progress_from(task_id, &message.source_identity))
-            .then(|| {
-                work_requester_progress(&worker(), task_id, ProgressFields::read(fields).percent)
-            }),
-        }
+        let awaits_progress = answered.is_none()
+            && message.kind == PeerKind::Message
+            && self
+                .correlations
+                .awaits_task_progress_from(task_id, &message.source_identity);
+        work_notice_of(
+            &self.work_peer_name(message),
+            message,
+            answered,
+            awaits_progress,
+        )
+    }
+
+    /// The name a `[mesh:work]` line gives the worker that sent `message`: its sender
+    /// cleaned and cut for a line, or its short destination when that names no one.
+    pub(crate) fn work_peer_name(&self, message: &PeerMessage) -> String {
+        self.who_of(message)
+            .and_then(|name| display_text(&name, WHO_MAX_CHARS))
+            .unwrap_or_else(|| short(&message.source_destination).to_string())
     }
 
     /// The inbox path without its idle line: the message lands in the inbox and the

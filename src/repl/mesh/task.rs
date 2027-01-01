@@ -1,6 +1,8 @@
 use super::*;
 use crate::mesh::CorrelationOpen;
-use crate::mesh::pending::{DEFAULT_COLLECT_TIMEOUT, SentBy};
+use crate::mesh::message::PeekedEntry;
+use crate::mesh::notify::work_notice_of;
+use crate::mesh::pending::{Answered, DEFAULT_COLLECT_TIMEOUT, SentBy};
 use crate::mesh::work::constants::WORK_PROFILE_MAX_CHARS;
 use crate::mesh::work::fields::{
     FailureReason, FieldsRefusal, ParamDescriptor, ParamType, unix_secs,
@@ -8,6 +10,7 @@ use crate::mesh::work::fields::{
 use crate::mesh::work::requester::{
     CANCEL_TEXT, CancelDraft, DraftError, TaskDraft, described_params,
 };
+use crate::utils::create_abort_signal;
 use serde_json::{Map, Value};
 
 const TASKS_TABLE_HEADER: [&str; 5] = ["task", "worker", "profile", "state", "last notice"];
@@ -19,7 +22,7 @@ const TASK_REFUSAL_TAIL: &str = "A task goes only to a session you trust.";
 
 /// Where a task this session sent stands, as `.mesh task list` names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TaskState {
+pub(crate) enum TaskState {
     Sent,
     Accepted,
     /// The worker asked something back. Only a sent or accepted task can be cancelled.
@@ -55,7 +58,7 @@ impl TaskState {
         }
     }
 
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Sent => "sent",
             Self::Accepted => "accepted",
@@ -266,42 +269,56 @@ pub(super) async fn task_cancel(ctx: &RequestContext, rest: Option<&str>) -> Res
             render_verb_help("task", "cancel")
         ),
     };
-    let runtime = live(ctx)?;
-    let Some(task) = ctx.app.mesh.correlations().open_task(id) else {
-        bail!(
-            "No task {} that this session sent is still sent or accepted, so there is nothing to cancel; `.mesh task list` lists the tasks.",
-            id.escape_debug()
-        );
-    };
-    let destination = task.record.peer_destination;
-    let name = runtime
-        .namer()
-        .who(Some(&task.record.peer_identity), &destination)
-        .to_string();
-    let out = ctx.app.mesh.inherit_reply_thread(
-        CancelDraft {
-            task_id: id,
-            text: CANCEL_TEXT,
-            title: None,
-            thread: None,
-        }
-        .build()?,
-    )?;
-    let disclosure = out_text_shown(&format!(
-        "This asks {} to stop task {id}; the task stays listed until its result arrives.",
-        with_hash(&name, &destination)
-    ));
+    let Ask { confirm, question } = task_cancel_confirm(&ctx.app, id)?;
+    let disclosure = out_text_shown(&confirm.text().plain());
     if !confirm_preview_or_flag(
         ctx.prompter.as_ref(),
         &disclosure,
-        &format!("Cancel task {id}?"),
+        &question,
         "--yes",
         args.yes,
     )? {
         MeshOutput.say("Nothing was sent.");
         return Ok(());
     }
-    let (sent, ()) = ctx
+    let abort = create_abort_signal();
+    let cx = CoreCx {
+        app: &ctx.app,
+        abort: &abort,
+        prompter: ctx.prompter.as_ref(),
+    };
+    say_outcome_always(task_cancel_core(&cx, id, Consent::Yes).await?);
+    Ok(())
+}
+
+/// What `.mesh task cancel` shows before it asks. Refuses, with nothing sent, a task
+/// that is not still sent or accepted.
+pub(crate) fn task_cancel_confirm(app: &AppState, id: &str) -> Result<Ask> {
+    let runtime = live_runtime(app)?;
+    let task = open_task(app, id)?;
+    let name = worker_name(&runtime, &task);
+    cancel_message(app, id)?;
+    Ok(Ask {
+        confirm: Confirm::YesNo(
+            cancel_disclosure(&with_hash(&name, &task.record.peer_destination), id).into(),
+        ),
+        question: format!("Cancel task {id}?"),
+    })
+}
+
+/// Asks the worker to stop task `id`. The task is read afresh, so one that finished
+/// or escalated since the confirmation is refused unsent.
+pub(crate) async fn task_cancel_core(
+    cx: &CoreCx<'_>,
+    id: &str,
+    _consent: Consent,
+) -> Result<CoreOutcome> {
+    let runtime = live_runtime(cx.app)?;
+    let task = open_task(cx.app, id)?;
+    let name = worker_name(&runtime, &task);
+    let destination = task.record.peer_destination;
+    let out = cancel_message(cx.app, id)?;
+    let (sent, ()) = cx
         .app
         .mesh
         .send_tracked(
@@ -321,31 +338,179 @@ pub(super) async fn task_cancel(ctx: &RequestContext, rest: Option<&str>) -> Res
         )
         .await?;
     sent.map_err(|err| quoted_send_failure(err, &name))?;
-    out_text(&format!(
-        "Asked {} to stop task {id}. `.mesh task list` shows it failed once the worker stops it, or answered if the cancel came too late.",
-        with_hash(&name, &destination)
-    ));
-    Ok(())
+    Ok(CoreOutcome {
+        text: format!(
+            "Asked {} to stop task {id}. `.mesh task list` shows it failed once the worker stops it, or answered if the cancel came too late.",
+            with_hash(&name, &destination)
+        )
+        .into(),
+        warnings: Vec::new(),
+    })
+}
+
+fn open_task(app: &AppState, id: &str) -> Result<Correlation> {
+    match app.mesh.correlations().open_task(id) {
+        Some(task) => Ok(task),
+        None => bail!(
+            "No task {} that this session sent is still sent or accepted, so there is nothing to cancel; `.mesh task list` lists the tasks.",
+            id.escape_debug()
+        ),
+    }
+}
+
+fn worker_name(runtime: &MeshRuntime, task: &Correlation) -> String {
+    runtime
+        .namer()
+        .who(
+            Some(&task.record.peer_identity),
+            &task.record.peer_destination,
+        )
+        .to_string()
+}
+
+fn cancel_message(app: &AppState, id: &str) -> Result<OutboundPeer> {
+    Ok(app.mesh.inherit_reply_thread(
+        CancelDraft {
+            task_id: id,
+            text: CANCEL_TEXT,
+            title: None,
+            thread: None,
+        }
+        .build()?,
+    )?)
+}
+
+fn cancel_disclosure(worker: &str, id: &str) -> String {
+    format!("This asks {worker} to stop task {id}; the task stays listed until its result arrives.")
 }
 
 pub(super) fn task_list(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     parse_args(rest, &[], "task", "list")?;
     let runtime = live(ctx)?;
-    let tasks: Vec<Correlation> = ctx
-        .app
-        .mesh
+    MeshOutput.say(render_tasks(&runtime.namer(), &sent_tasks(&ctx.app)));
+    Ok(())
+}
+
+/// A task this session sent, as a screen lists it. Every text is the record's or the
+/// worker's own, unsanitised.
+pub(crate) struct SentTask {
+    pub(crate) id: String,
+    pub(crate) worker_identity: String,
+    pub(crate) worker_destination: String,
+    pub(crate) profile: Option<String>,
+    pub(crate) state: TaskState,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "TASK-2000: the Tasks Sent tab reads it")
+    )]
+    pub(crate) sent_by: SentBy,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "TASK-2000: the Tasks Sent tab reads it")
+    )]
+    pub(crate) sent_at: Rfc3339,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "TASK-2000: the Tasks Sent tab reads it")
+    )]
+    pub(crate) question: String,
+    pub(crate) reply: Option<PeerMessage>,
+    /// The work notice for the worker's newest word on the task, or `-` when it has sent
+    /// none.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "TASK-2000: the Tasks Sent tab reads it")
+    )]
+    pub(crate) last_notice: String,
+}
+
+impl SentTask {
+    fn of(correlation: Correlation, last_notice: String) -> Self {
+        let state = TaskState::of(&correlation);
+        let Correlation { record, reply } = correlation;
+        Self {
+            id: record.id,
+            worker_identity: record.peer_identity,
+            worker_destination: record.peer_destination,
+            profile: record.profile,
+            state,
+            sent_by: record.sent_by,
+            sent_at: record.sent_at,
+            question: record.question,
+            reply,
+            last_notice,
+        }
+    }
+}
+
+/// The tasks this session sent, newest first, each with the work notice for the newest
+/// inbox entry its worker sent about it.
+pub(crate) fn sent_tasks(app: &AppState) -> Vec<SentTask> {
+    let inbox = app.mesh.peer_inbox().peek();
+    app.mesh
         .correlations()
         .list()
         .into_iter()
         .filter(|correlation| correlation.record.kind == CorrelationKind::Task)
-        .collect();
-    MeshOutput.say(render_tasks(&runtime.namer(), &tasks));
-    Ok(())
+        .map(|correlation| {
+            let notice = newest_work_notice(app, &inbox, &correlation);
+            SentTask::of(correlation, notice)
+        })
+        .collect()
+}
+
+/// The work notice of the newest inbox entry from the task's worker that names it, with
+/// its reply read as `Correlations::answer` reads one. An entry that makes no notice
+/// falls back to the result the task holds, then to `last_notice`.
+fn newest_work_notice(app: &AppState, inbox: &[PeekedEntry], task: &Correlation) -> String {
+    let record = &task.record;
+    let newest = inbox
+        .iter()
+        .rev()
+        .find_map(|entry| match &entry.envelope.payload {
+            EnvelopePayload::Peer(message)
+                if message.in_reply_to.as_deref() == Some(record.id.as_str())
+                    && message
+                        .source_identity
+                        .eq_ignore_ascii_case(&record.peer_identity) =>
+            {
+                Some(message.as_ref())
+            }
+            _ => None,
+        });
+    let from_inbox = newest.and_then(|message| {
+        let answered = (message.kind == PeerKind::Reply).then(|| match message.disposition() {
+            Disposition::Escalated => Answered::Escalated,
+            Disposition::Accepted => Answered::Accepted,
+            _ => Answered::TaskResult,
+        });
+        let awaits_progress = matches!(TaskState::of(task), TaskState::Sent | TaskState::Accepted);
+        work_notice_of(
+            &app.mesh.work_peer_name(message),
+            message,
+            answered,
+            awaits_progress,
+        )
+    });
+    let from_result = || {
+        task.reply.as_ref().and_then(|reply| {
+            work_notice_of(
+                &app.mesh.work_peer_name(reply),
+                reply,
+                Some(Answered::TaskResult),
+                false,
+            )
+        })
+    };
+    from_inbox
+        .or_else(from_result)
+        .map(|notice| notice.text.plain())
+        .unwrap_or_else(|| last_notice(task.reply.as_ref()))
 }
 
 /// The tasks as a table. Workers' names and their refusal reasons are their own text, so
 /// the table is quoted as it stands.
-fn render_tasks(namer: &Namer, tasks: &[Correlation]) -> NoticeText {
+fn render_tasks(namer: &Namer, tasks: &[SentTask]) -> NoticeText {
     if tasks.is_empty() {
         return NoticeText::from(
             "No tasks sent from this session. `.mesh task send <session> \"text\"` sends one.",
@@ -353,18 +518,16 @@ fn render_tasks(namer: &Namer, tasks: &[Correlation]) -> NoticeText {
     }
     let mut table = mesh_table(&TASKS_TABLE_HEADER);
     for task in tasks {
-        let record = &task.record;
         table.add_row([
-            record.id.clone(),
+            task.id.clone(),
             namer
-                .who(Some(&record.peer_identity), &record.peer_destination)
+                .who(Some(&task.worker_identity), &task.worker_destination)
                 .to_string(),
-            record
-                .profile
+            task.profile
                 .as_deref()
                 .and_then(|profile| display_text(profile, WORK_PROFILE_MAX_CHARS))
                 .unwrap_or_else(|| "-".to_string()),
-            TaskState::of(task).as_str().to_string(),
+            task.state.as_str().to_string(),
             last_notice(task.reply.as_ref()),
         ]);
     }
@@ -449,6 +612,43 @@ mod tests {
         }
     }
 
+    fn listed(tasks: impl IntoIterator<Item = Correlation>) -> Vec<SentTask> {
+        tasks
+            .into_iter()
+            .map(|task| SentTask::of(task, "-".to_string()))
+            .collect()
+    }
+
+    fn from_worker(
+        id: &str,
+        kind: PeerKind,
+        task_id: &str,
+        disposition: Option<Disposition>,
+        fields: Value,
+    ) -> PeerMessage {
+        PeerMessage::new(RawPeerMessage {
+            disposition,
+            fields: Some(fields),
+            ..raw_message(kind, id, Some(task_id))
+        })
+    }
+
+    fn result(id: &str, task_id: &str, disposition: Disposition, fields: Value) -> PeerMessage {
+        from_worker(id, PeerKind::Reply, task_id, Some(disposition), fields)
+    }
+
+    /// Files `reply` as the node does: through the correlations, then into the inbox.
+    fn answered_in_inbox(app: &AppState, reply: PeerMessage) {
+        let task_id = reply.in_reply_to.clone().unwrap();
+        assert!(
+            app.mesh
+                .correlations()
+                .answer(&task_id, reply.clone())
+                .is_some()
+        );
+        app.mesh.peer_inbox().deliver(reply);
+    }
+
     #[test]
     fn the_task_states_are_sent_accepted_escalated_answered_and_failed() {
         assert_eq!(
@@ -514,7 +714,7 @@ mod tests {
             .into_iter()
             .map(|(correlation, _)| correlation)
             .collect();
-        let text = render_tasks(&Namer::default(), &correlations).plain();
+        let text = render_tasks(&Namer::default(), &listed(correlations)).plain();
 
         for header in TASKS_TABLE_HEADER {
             assert!(text.contains(header), "{header}: {text}");
@@ -556,7 +756,7 @@ mod tests {
         hostile.record.profile = Some("deep\u{1b}[31m".to_string());
         let plain = task("t3", PendingState::Open, None);
 
-        let text = render_tasks(&Namer::default(), &[notes, hostile, plain]).plain();
+        let text = render_tasks(&Namer::default(), &listed([notes, hostile, plain])).plain();
 
         let profile_of = |id: &str| {
             let line = text
@@ -652,5 +852,195 @@ mod tests {
             Value::Object(typed_params(&unreadable, Some(&declared))),
             json!({"depth": "-1", "dry": "yes"})
         );
+    }
+
+    /// Each task's notice comes from the newest inbox entry its own worker sent about it,
+    /// read as the node read it when it arrived; a task whose entry is gone falls back to
+    /// the result it holds, and one with neither shows a dash.
+    #[test]
+    fn a_sent_task_carries_the_notice_of_its_workers_newest_word_on_it() {
+        let app = AppState::test_with(|_| {});
+        for id in ["t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8"] {
+            app.mesh
+                .correlations()
+                .open(task(id, PendingState::Open, None).record)
+                .unwrap();
+        }
+        answered_in_inbox(
+            &app,
+            result(
+                "r1",
+                "t1",
+                Disposition::Accepted,
+                json!({"work": {"session": "fresh", "queue_position": 2}}),
+            ),
+        );
+        answered_in_inbox(&app, result("r2", "t2", Disposition::Accepted, json!({})));
+        app.mesh.peer_inbox().deliver(from_worker(
+            "r3",
+            PeerKind::Message,
+            "t2",
+            None,
+            json!({"work": {"percent": 40}}),
+        ));
+        answered_in_inbox(&app, result("r4", "t3", Disposition::Answered, json!({})));
+        answered_in_inbox(
+            &app,
+            result(
+                "r5",
+                "t4",
+                Disposition::Failed,
+                json!({"work": {"failure": "cancelled"}}),
+            ),
+        );
+        answered_in_inbox(
+            &app,
+            result(
+                "r6",
+                "t5",
+                Disposition::Refused,
+                json!({"refusal": "no_profile"}),
+            ),
+        );
+        assert!(
+            app.mesh
+                .correlations()
+                .answer("t7", result("r7", "t7", Disposition::Answered, json!({})))
+                .is_some()
+        );
+        app.mesh.peer_inbox().deliver(
+            from_worker(
+                "r8",
+                PeerKind::Message,
+                "t8",
+                None,
+                json!({"work": {"percent": 10}}),
+            )
+            .with_source_identity("ef".repeat(16)),
+        );
+
+        let tasks = sent_tasks(&app);
+
+        let notice_of = |id: &str| {
+            tasks
+                .iter()
+                .find(|task| task.id == id)
+                .unwrap_or_else(|| panic!("{id}"))
+                .last_notice
+                .clone()
+        };
+        let worker = "cdcdcdcd / abababab";
+        assert_eq!(
+            notice_of("t1"),
+            format!("{worker} accepted task t1 (fresh session), queued at position 2")
+        );
+        assert_eq!(
+            notice_of("t2"),
+            format!("{worker} is running task t2: 40% done")
+        );
+        assert_eq!(notice_of("t3"), format!("{worker} answered task t3"));
+        assert_eq!(
+            notice_of("t4"),
+            format!("{worker} reports task t4 failed: cancelled")
+        );
+        assert_eq!(
+            notice_of("t5"),
+            format!("{worker} refused task t5: no_profile")
+        );
+        assert_eq!(notice_of("t6"), "-");
+        assert_eq!(notice_of("t7"), format!("{worker} answered task t7"));
+        assert_eq!(notice_of("t8"), "-");
+    }
+
+    #[test]
+    fn a_sent_task_keeps_the_record_as_it_was_sent() {
+        let app = AppState::test_with(|_| {});
+        let mut sent = task("t1", PendingState::Open, None);
+        sent.record.profile = Some("notes".to_string());
+        let sent_at = sent.record.sent_at.raw().to_string();
+        app.mesh.correlations().open(sent.record).unwrap();
+
+        let tasks = sent_tasks(&app);
+
+        let [task] = tasks.as_slice() else {
+            panic!("{} tasks", tasks.len());
+        };
+        assert_eq!(task.id, "t1");
+        assert_eq!(task.worker_identity, "cd".repeat(16));
+        assert_eq!(task.worker_destination, "ab".repeat(16));
+        assert_eq!(task.profile.as_deref(), Some("notes"));
+        assert_eq!(task.state, TaskState::Sent);
+        assert_eq!(task.sent_by, SentBy::Human);
+        assert_eq!(task.sent_at.raw(), sent_at);
+        assert_eq!(task.question, "fix the build");
+        assert!(task.reply.is_none());
+    }
+
+    #[cfg(unix)]
+    mod cancel {
+        use super::*;
+        use crate::mesh::test_support::started_runtime;
+        use crate::testing::TestConfigDirGuard;
+        use serial_test::serial;
+
+        fn unheld(id: &str) -> String {
+            format!(
+                "No task {id} that this session sent is still sent or accepted, so there is nothing to cancel; `.mesh task list` lists the tasks."
+            )
+        }
+
+        /// Only a task still sent or accepted is asked about, and the core reads the task
+        /// afresh, so one answered after the question is refused with nothing printed.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn a_cancel_asks_only_about_a_task_still_open_and_refuses_one_answered_since() {
+            let _guard = TestConfigDirGuard::new("task-core-cancel");
+            let started = started_runtime("task-core-cancel").await;
+            let app = AppState::test_with(|_| {});
+            app.mesh.install(started.runtime.clone()).unwrap();
+            for id in ["t1", "t2"] {
+                app.mesh
+                    .correlations()
+                    .open(task(id, PendingState::Open, None).record)
+                    .unwrap();
+            }
+
+            let Err(err) = task_cancel_confirm(&app, "t9") else {
+                panic!("an unknown task was asked about");
+            };
+            assert_eq!(err.to_string(), unheld("t9"));
+
+            let Ask { confirm, question } = task_cancel_confirm(&app, "t1").unwrap();
+            assert_eq!(question, "Cancel task t1?");
+            assert!(matches!(confirm, Confirm::YesNo(_)));
+            assert_eq!(
+                confirm.text().plain(),
+                "This asks cdcdcdcd / abababab to stop task t1; the task stays listed until its result arrives."
+            );
+
+            answered_in_inbox(&app, result("r1", "t1", Disposition::Answered, json!({})));
+            let Err(err) = task_cancel_confirm(&app, "t1") else {
+                panic!("an answered task was asked about");
+            };
+            assert_eq!(err.to_string(), unheld("t1"));
+
+            task_cancel_confirm(&app, "t2").unwrap();
+            answered_in_inbox(&app, result("r2", "t2", Disposition::Answered, json!({})));
+            let abort = create_abort_signal();
+            let cx = CoreCx {
+                app: &app,
+                abort: &abort,
+                prompter: &crate::prompt::ScriptedPrompter::refusing(),
+            };
+            let (printed, outcome) = capture_core(task_cancel_core(&cx, "t2", Consent::Yes)).await;
+            assert_eq!(printed, "");
+            match outcome {
+                Ok(outcome) => panic!("the cancel went: {}", outcome.text),
+                Err(err) => assert_eq!(err.to_string(), unheld("t2")),
+            }
+
+            assert!(app.mesh.stop().await.unwrap());
+            started.relay_handle.abort();
+        }
     }
 }
