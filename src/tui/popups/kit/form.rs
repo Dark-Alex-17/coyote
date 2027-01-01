@@ -84,7 +84,7 @@ pub(crate) struct Field {
 
 enum Kind {
     Section,
-    Note,
+    Note(NoteLook),
     Text {
         input: Box<TextArea<'static>>,
         masked: bool,
@@ -107,6 +107,43 @@ enum Kind {
     Pick(Box<Pick>),
     /// A value the form carries for its caller and never draws.
     Hidden(String),
+}
+
+/// How a note is drawn in a box.
+enum NoteLook {
+    /// Its text, faded.
+    Plain,
+    /// Runs of text each drawn in its own ink, wrapped as one paragraph.
+    Inked(Vec<(Ink, String)>),
+    /// Its text in the warning colour, each row it wraps to marked.
+    Warning,
+    /// A dashed rule across the box.
+    Rule,
+}
+
+/// What a run of an inked note, or a box's frame, is drawn in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1947: the invite dialogs"))]
+pub(crate) enum Ink {
+    Text,
+    Bold,
+    Accent,
+    Faded,
+    Ok,
+    Error,
+}
+
+impl Ink {
+    fn style(self, theme: &Theme) -> Style {
+        match self {
+            Self::Text => Style::new(),
+            Self::Bold => Style::new().add_modifier(Modifier::BOLD),
+            Self::Accent => theme.your_turn,
+            Self::Faded => theme.faded,
+            Self::Ok => theme.thread_completed,
+            Self::Error => theme.thread_failed,
+        }
+    }
 }
 
 struct Item {
@@ -277,7 +314,32 @@ impl Field {
     }
 
     pub(crate) fn note(text: &str) -> Self {
-        Self::new(text, Kind::Note)
+        Self::new(text, Kind::Note(NoteLook::Plain))
+    }
+
+    /// A note of `runs`, each in its own ink, wrapped in a box as one
+    /// paragraph; a form outside a box draws its text as a plain note.
+    #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1947: the invite dialogs"))]
+    pub(crate) fn inked_note(runs: &[(Ink, &str)]) -> Self {
+        let text: String = runs.iter().map(|(_, run)| *run).collect();
+        let runs = runs
+            .iter()
+            .map(|(ink, run)| (*ink, run.to_string()))
+            .collect();
+        Self::new(&text, Kind::Note(NoteLook::Inked(runs)))
+    }
+
+    /// A paragraph drawn in a box in the warning colour where it stands
+    /// among the fields, each row it wraps to after the warning mark.
+    #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1947: the invite dialogs"))]
+    pub(crate) fn warning_note(text: &str) -> Self {
+        Self::new(text, Kind::Note(NoteLook::Warning))
+    }
+
+    /// A dashed rule across a box, between the fields it stands among.
+    #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1947: the invite dialogs"))]
+    pub(crate) fn rule() -> Self {
+        Self::new("", Kind::Note(NoteLook::Rule))
     }
 
     /// A value read back with `FormState::value` that takes no row and no
@@ -431,7 +493,7 @@ impl Field {
     }
 
     fn is_input(&self) -> bool {
-        !matches!(self.kind, Kind::Section | Kind::Note | Kind::Hidden(_))
+        !matches!(self.kind, Kind::Section | Kind::Note(_) | Kind::Hidden(_))
     }
 
     /// How many places in it the focus can be: one per list item plus
@@ -439,7 +501,7 @@ impl Field {
     fn stops(&self) -> usize {
         match &self.kind {
             _ if self.locked => 0,
-            Kind::Section | Kind::Note | Kind::Hidden(_) => 0,
+            Kind::Section | Kind::Note(_) | Kind::Hidden(_) => 0,
             Kind::List(items) => items.len() + 1,
             Kind::Text { .. }
             | Kind::Select { .. }
@@ -456,7 +518,7 @@ impl Field {
             Kind::List(items) => items.iter().all(|item| item.input.is_empty()),
             Kind::Pick(pick) => pick.picked.is_none(),
             Kind::Section
-            | Kind::Note
+            | Kind::Note(_)
             | Kind::Select { .. }
             | Kind::Radio { .. }
             | Kind::Check(_)
@@ -476,6 +538,31 @@ impl Field {
         };
         let width = u16::try_from(mark.width()).unwrap_or(u16::MAX);
         Some((mark, width.saturating_add(1 + gap)))
+    }
+
+    /// The rows a note drawn as `look` takes in a box `width` columns wide,
+    /// set in by its indent.
+    fn note_rows(&self, look: &NoteLook, width: u16) -> Vec<WellRow> {
+        let room = usize::from(width.saturating_sub(self.indent));
+        let indent = " ".repeat(usize::from(self.indent));
+        match look {
+            NoteLook::Plain => wrapped(&self.label, room)
+                .into_iter()
+                .map(|line| WellRow::Note(format!("{indent}{line}")))
+                .collect(),
+            NoteLook::Inked(runs) => wrap_runs(runs, room)
+                .into_iter()
+                .map(|mut line| {
+                    line.insert(0, (Ink::Text, indent.clone()));
+                    WellRow::Inked(line)
+                })
+                .collect(),
+            NoteLook::Warning => wrapped(&self.label, room.saturating_sub(WARNING_MARK.width()))
+                .into_iter()
+                .map(WellRow::Warning)
+                .collect(),
+            NoteLook::Rule => vec![WellRow::Rule],
+        }
     }
 }
 
@@ -502,6 +589,41 @@ fn wrapped(text: &str, width: usize) -> Vec<String> {
     textwrap::wrap(text, width.max(1))
         .into_iter()
         .map(|line| line.into_owned())
+        .collect()
+}
+
+/// `runs` wrapped as `wrapped` wraps their text, each row keeping the ink
+/// of the runs its text came from, as the detail pane wraps its spans.
+fn wrap_runs(runs: &[(Ink, String)], width: usize) -> Vec<Vec<(Ink, String)>> {
+    let text: String = runs.iter().map(|(_, run)| run.as_str()).collect();
+    let mut ends = Vec::new();
+    let mut end = 0;
+    for (ink, run) in runs {
+        end += run.len();
+        ends.push((end, *ink));
+    }
+    let mut cursor = 0;
+    wrapped(&text, width)
+        .into_iter()
+        .map(|piece| {
+            let start = cursor + text[cursor..].find(&piece).unwrap_or(0);
+            let stop = start + piece.len();
+            cursor = stop;
+            let mut from = start;
+            let mut line = Vec::new();
+            for &(end, ink) in &ends {
+                if end <= from {
+                    continue;
+                }
+                let to = end.min(stop);
+                if to <= from {
+                    break;
+                }
+                line.push((ink, text[from..to].to_string()));
+                from = to;
+            }
+            line
+        })
         .collect()
 }
 
@@ -603,6 +725,11 @@ pub(crate) struct FormState {
     /// The label column in a box is fitted to the longest label rather than
     /// fixed.
     fit_well_labels: bool,
+    /// The blank columns after the longest label in a box whose labels are
+    /// fitted, in place of a gap that grows with the box.
+    well_label_gap: Option<u16>,
+    /// No blank row after each input in a box.
+    compact: bool,
     /// Enter saves as Ctrl+S does.
     submit_on_enter: bool,
     /// The first row shown while no input has the focus, as in a form
@@ -626,6 +753,8 @@ impl FormState {
             banner: None,
             label_width: LABEL_WIDTH,
             fit_well_labels: false,
+            well_label_gap: None,
+            compact: false,
             submit_on_enter: false,
             scroll: 0,
             page: Cell::new(0),
@@ -646,6 +775,23 @@ impl FormState {
     /// the gap grows with the box.
     pub(crate) fn fit_well_labels(mut self) -> Self {
         self.fit_well_labels = true;
+        self
+    }
+
+    /// In a box, the wells start `gap` columns past the longest label
+    /// whatever the box's width.
+    #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1947: the invite dialogs"))]
+    pub(crate) fn well_label_gap(mut self, gap: u16) -> Self {
+        self.fit_well_labels = true;
+        self.well_label_gap = Some(gap);
+        self
+    }
+
+    /// In a box, each input follows the one before with no blank row
+    /// between; a blank note puts one back where the form wants a gap.
+    #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1947: the invite dialogs"))]
+    pub(crate) fn compact(mut self) -> Self {
+        self.compact = true;
         self
     }
 
@@ -693,7 +839,7 @@ impl FormState {
         let kept = self
             .fields
             .iter()
-            .rposition(|field| !matches!(field.kind, Kind::Note))
+            .rposition(|field| !matches!(field.kind, Kind::Note(_)))
             .map_or(0, |at| at + 1);
         self.fields.truncate(kept);
         self.fields
@@ -784,7 +930,7 @@ impl FormState {
                 pick.retarget();
             }
             Kind::Section
-            | Kind::Note
+            | Kind::Note(_)
             | Kind::Select { .. }
             | Kind::Radio { .. }
             | Kind::Hidden(_) => {}
@@ -810,7 +956,8 @@ impl FormState {
     /// itself: in the lines, Enter starts a new one and Up and Down move
     /// between the rows they wrap to; in a pick, Up and Down move the
     /// highlight and Enter picks; Space chooses a radio's next option,
-    /// cycling, and toggles a checkbox.
+    /// cycling, and toggles a checkbox, whether it comes as a key or as
+    /// typed in a pane that types.
     fn own_key(&mut self, key: PopupKey) -> Option<bool> {
         let stop = self.focus?;
         let code = match (&mut self.fields[stop.field].kind, key) {
@@ -830,6 +977,11 @@ impl FormState {
                 return Some(true);
             }
             (Kind::Radio { .. } | Kind::Check(_), PopupKey::Space) => return Some(self.turn(true)),
+            (Kind::Radio { .. } | Kind::Check(_), PopupKey::Text(event))
+                if event.code == KeyCode::Char(' ') && event.modifiers == KeyModifiers::NONE =>
+            {
+                return Some(self.turn(true));
+            }
             _ => return None,
         };
         Some(self.type_key(KeyEvent::from(code)))
@@ -881,7 +1033,7 @@ impl FormState {
             (field.is_input() || matches!(field.kind, Kind::Hidden(_))) && field.label == label
         })?;
         match &field.kind {
-            Kind::Section | Kind::Note => None,
+            Kind::Section | Kind::Note(_) => None,
             Kind::Hidden(value) => Some(Value::Text(value.clone())),
             Kind::Check(checked) => Some(Value::Text(if *checked { YES } else { NO }.to_string())),
             Kind::Text { input, masked } => {
@@ -1064,7 +1216,7 @@ impl FormState {
                 &mut items[stop.slot].input
             }
             Kind::Section
-            | Kind::Note
+            | Kind::Note(_)
             | Kind::Select { .. }
             | Kind::Radio { .. }
             | Kind::Check(_)
@@ -1099,7 +1251,9 @@ impl FormState {
                     }
                     rows.push(Row::Section(field));
                 }
-                Kind::Note => rows.extend(wrapped(&entry.label, width).into_iter().map(Row::Note)),
+                Kind::Note(_) => {
+                    rows.extend(wrapped(&entry.label, width).into_iter().map(Row::Note));
+                }
                 Kind::Hidden(_) => {}
                 kind => {
                     if rows
@@ -1252,7 +1406,7 @@ impl FormView<'_> {
             Style::new()
         };
         match &field.kind {
-            Kind::Section | Kind::Note | Kind::Hidden(_) => {}
+            Kind::Section | Kind::Note(_) | Kind::Hidden(_) => {}
             Kind::Text { input, .. } | Kind::Lines(input) => {
                 let placeholder = field.placeholder.as_deref();
                 self.draw_input(input, placeholder, focused, style, (x, line.y, room), buf);
@@ -1402,6 +1556,13 @@ impl FormView<'_> {
             WellRow::Note(text) => {
                 buf.set_stringn(line.x, line.y, text, room, self.theme.faded);
             }
+            WellRow::Inked(runs) => {
+                let mut x = line.x;
+                for (ink, run) in runs {
+                    let room = usize::from(line.right().saturating_sub(x));
+                    (x, _) = buf.set_stringn(x, line.y, run, room, ink.style(self.theme));
+                }
+            }
             WellRow::Rule => {
                 buf.set_stringn(
                     line.x,
@@ -1539,9 +1700,11 @@ impl FormView<'_> {
                     placeholder
                 }
             },
-            Kind::Section | Kind::Note | Kind::Hidden(_) | Kind::Radio { .. } | Kind::Check(_) => {
-                None
-            }
+            Kind::Section
+            | Kind::Note(_)
+            | Kind::Hidden(_)
+            | Kind::Radio { .. }
+            | Kind::Check(_) => None,
         };
         if let Some(right) = right {
             let width = u16::try_from(right.width()).unwrap_or(u16::MAX);
@@ -1661,6 +1824,9 @@ pub(crate) struct FormDialog {
     /// A note after the form's own, made from what the form holds each
     /// time the box is drawn.
     live_note: Option<LiveNote>,
+    /// Notes after the live note, inked or plain, made from what the form
+    /// holds each time the box is drawn.
+    live_notes: Option<LiveNotes>,
     /// The columns the box takes on a 120-column screen, kept as its share
     /// of any other; without it the box grows to `FORM_WIDTH`.
     width_share: Option<u16>,
@@ -1670,11 +1836,15 @@ pub(crate) struct FormDialog {
     /// The line under a dashed rule that ends the box: faded words, then
     /// words in the accent.
     accent_note: Option<(String, String)>,
+    /// The frame's ink while the box has no warning; without one the
+    /// frame is drawn in the text colour.
+    frame_ink: Option<Ink>,
     /// Sits one row above centre, as a menu dialog does.
     above_centre: bool,
 }
 
 type LiveNote = Box<dyn Fn(&FormState) -> String + Send>;
+type LiveNotes = Box<dyn Fn(&FormState) -> Vec<Field> + Send>;
 
 impl FormDialog {
     pub(crate) fn new(
@@ -1690,9 +1860,11 @@ impl FormDialog {
             hints,
             rule_above_notes: false,
             live_note: None,
+            live_notes: None,
             width_share: None,
             warning: Vec::new(),
             accent_note: None,
+            frame_ink: None,
             above_centre: false,
         }
     }
@@ -1707,6 +1879,25 @@ impl FormDialog {
         note: impl Fn(&FormState) -> String + Send + 'static,
     ) -> Self {
         self.live_note = Some(Box::new(note));
+        self
+    }
+
+    /// Notes the box draws after its fields, as `notes` makes them from
+    /// what the form holds each time the box is drawn, so a note can take
+    /// an ink from what it says.
+    #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1947: the invite dialogs"))]
+    pub(crate) fn live_notes(
+        mut self,
+        notes: impl Fn(&FormState) -> Vec<Field> + Send + 'static,
+    ) -> Self {
+        self.live_notes = Some(Box::new(notes));
+        self
+    }
+
+    /// Draws the frame in `ink` while the box has no warning.
+    #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1947: the invite dialogs"))]
+    pub(crate) fn frame_ink(mut self, ink: Ink) -> Self {
+        self.frame_ink = Some(ink);
         self
     }
 
@@ -1763,6 +1954,13 @@ impl FormDialog {
                     .map(WellRow::Note),
             );
         }
+        if let Some(notes) = &self.live_notes {
+            for note in notes(&self.state) {
+                if let Kind::Note(look) = &note.kind {
+                    rows.extend(note.note_rows(look, width));
+                }
+            }
+        }
         let notes = rows
             .iter()
             .rev()
@@ -1794,6 +1992,8 @@ enum WellRow {
     Blank,
     Section(usize),
     Note(String),
+    /// A row of an inked note, each run in its ink.
+    Inked(Vec<(Ink, String)>),
     Rule,
     /// A line of the warning, drawn after its mark.
     Warning(String),
@@ -1905,15 +2105,18 @@ impl FormState {
             .max()
             .unwrap_or(0);
         let longest = u16::try_from(longest).unwrap_or(u16::MAX);
-        let gap = (text_width.saturating_sub(longest) / 8).max(WELL_LABEL_GAP);
+        let gap = self
+            .well_label_gap
+            .unwrap_or_else(|| (text_width.saturating_sub(longest) / 8).max(WELL_LABEL_GAP));
         longest.saturating_add(gap)
     }
 
     /// Lays the form out as a box shows it, `width` columns wide: each
-    /// input a blank row from the next, a focused pick field with the rows
-    /// its query finds under it instead, as many as fit under the field in
-    /// `height` rows and with the highlighted one among them, and a radio
-    /// or checkbox as the rows of its options without its label.
+    /// input a blank row from the next unless the form is compact, a
+    /// focused pick field with the rows its query finds under it instead,
+    /// as many as fit under the field in `height` rows and with the
+    /// highlighted one among them, and a radio or checkbox as the rows of
+    /// its options without its label.
     fn well_rows(&self, width: u16, height: usize) -> Vec<WellRow> {
         let mut rows = Vec::new();
         for (field, entry) in self.fields.iter().enumerate() {
@@ -1921,17 +2124,7 @@ impl FormState {
             match &entry.kind {
                 Kind::Section => rows.push(WellRow::Section(field)),
                 Kind::Hidden(_) => {}
-                Kind::Note => {
-                    let indent = " ".repeat(usize::from(entry.indent));
-                    rows.extend(
-                        wrapped(
-                            &entry.label,
-                            usize::from(width.saturating_sub(entry.indent)),
-                        )
-                        .into_iter()
-                        .map(|line| WellRow::Note(format!("{indent}{line}"))),
-                    );
-                }
+                Kind::Note(look) => rows.extend(entry.note_rows(look, width)),
                 Kind::Lines(input) => {
                     rows.push(WellRow::Label(field));
                     let (first, count) = self.lines_window(input, entry.rows);
@@ -1983,7 +2176,7 @@ impl FormState {
                 rows.push(WellRow::Error(format!("{ERROR}{error}")));
             }
             let open_pick = focused && matches!(entry.kind, Kind::Pick(_));
-            if entry.is_input() && !open_pick {
+            if entry.is_input() && !open_pick && !self.compact {
                 rows.push(WellRow::Blank);
             }
         }
@@ -2151,10 +2344,10 @@ impl Widget for FormDialogView<'_> {
         Clear.render(band, buf);
         buf.set_style(band, theme.surface_chrome);
         let hints = dialog.state.keys().unwrap_or(dialog.hints);
-        let frame_style = if dialog.warning.is_empty() {
-            Style::new()
-        } else {
-            theme.thread_running
+        let frame_style = match dialog.frame_ink {
+            _ if !dialog.warning.is_empty() => theme.thread_running,
+            Some(ink) => ink.style(theme),
+            None => Style::new(),
         };
         let mut block = Block::bordered()
             .border_style(frame_style)
@@ -3512,6 +3705,8 @@ mod tests {
         assert!(state.handle(PopupKey::Left));
         assert_eq!(state.value("rnsd"), Some(Value::Text(TCP_RNSD.to_string())));
         assert_eq!(focused(&state), ("rnsd", 0));
+        assert!(state.handle(key(KeyCode::Char(' '))));
+        assert_eq!(state.text("rnsd"), DEFAULT_RNSD);
 
         let mut select = FormState::new(vec![Field::select("Transport", &["stdio", "http"], 0)]);
         assert!(!select.handle(PopupKey::Space));
@@ -3632,5 +3827,113 @@ mod tests {
                 .collect::<String>(),
             "  [ ]"
         );
+    }
+
+    /// The column where `text` starts on the row of `rows` that holds it,
+    /// and that row.
+    fn found(rows: &[String], text: &str) -> (u16, u16) {
+        let at = rows
+            .iter()
+            .position(|row| row.contains(text))
+            .unwrap_or_else(|| panic!("no {text:?} in {rows:#?}"));
+        let byte = rows[at].find(text).unwrap();
+        let x = rows[at][..byte].chars().count();
+        (u16::try_from(x).unwrap(), u16::try_from(at).unwrap())
+    }
+
+    #[test]
+    fn inked_and_warning_notes_and_a_rule_draw_in_order_among_the_fields() {
+        let theme = crate::tui::tests::grid::dark_truecolor_theme();
+        let state = FormState::new(vec![
+            Field::inked_note(&[
+                (Ink::Text, "Send them "),
+                (Ink::Bold, "this code"),
+                (Ink::Text, " or run "),
+                (Ink::Accent, ".mesh on"),
+            ]),
+            Field::warning_note("Share it only with them."),
+            Field::note("Faded words.").indent(2),
+            Field::rule(),
+            Field::text("Reply", ""),
+        ]);
+        let dialog = FormDialog::new("Ready", "", state, &[&["Esc done"]]).frame_ink(Ink::Ok);
+        let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
+        terminal
+            .draw(|frame| {
+                let view = FormDialogView {
+                    dialog: &dialog,
+                    theme: &theme,
+                };
+                frame.render_widget(view, frame.area());
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let rows = rows_of(&terminal);
+        let fg = |(x, y): (u16, u16)| buf[(x, y)].fg;
+
+        let (left, top) = found(&rows, "Ready");
+        assert_eq!(fg((left - 2, top)), theme.thread_completed.fg.unwrap());
+        let send = found(&rows, "Send them this code or run .mesh on");
+        assert_eq!(send.1, top + 1);
+        assert_ne!(fg(send), theme.faded.fg.unwrap());
+        let bold = found(&rows, "this code");
+        assert!(buf[bold].modifier.contains(Modifier::BOLD));
+        assert_eq!(fg(found(&rows, ".mesh on")), theme.your_turn.fg.unwrap());
+        let warning = found(&rows, "! Share it only with them.");
+        assert_eq!(warning, (send.0, top + 2));
+        assert_eq!(fg(warning), theme.thread_running.fg.unwrap());
+        assert_eq!(found(&rows, "Faded words."), (send.0 + 2, top + 3));
+        assert_eq!(found(&rows, RULE).1, top + 4);
+        assert_eq!(found(&rows, "Reply").1, top + 5);
+    }
+
+    #[test]
+    fn an_inked_note_keeps_each_runs_ink_across_the_rows_it_wraps_to() {
+        let runs = [
+            (Ink::Faded, "one two ".to_string()),
+            (Ink::Error, "three four".to_string()),
+        ];
+        assert_eq!(
+            wrap_runs(&runs, 13),
+            vec![
+                vec![
+                    (Ink::Faded, "one two ".to_string()),
+                    (Ink::Error, "three".to_string())
+                ],
+                vec![(Ink::Error, "four".to_string())],
+            ]
+        );
+    }
+
+    #[test]
+    fn a_compact_form_with_a_set_label_gap_stacks_its_inputs_and_notes() {
+        let state = FormState::new(vec![
+            Field::text("Label", "Sam"),
+            Field::text("Expires after", "24h"),
+        ])
+        .well_label_gap(2)
+        .compact();
+        let dialog = FormDialog::new("Invite", "", state, &[&["Esc cancel"]]).live_notes(|state| {
+            vec![
+                Field::inked_note(&[(Ink::Ok, &format!("Label is {}", state.text("Label")))]),
+                Field::note("After."),
+            ]
+        });
+        let terminal = draw_box(&dialog, 120, 36);
+        let buf = terminal.backend().buffer();
+        let rows = rows_of(&terminal);
+        let (label, top) = found(&rows, "Label ");
+        let expires = found(&rows, "Expires after");
+        assert_eq!(expires, (label, top + 1));
+        let value = "Expires after".len() + 2;
+        assert_eq!(
+            found(&rows, "24h").0,
+            label + u16::try_from(value).unwrap() + 1
+        );
+        let note = found(&rows, "Label is Sam");
+        assert_eq!(note, (label, top + 2));
+        let ok = Theme::fallback(false).thread_completed.fg.unwrap();
+        assert_eq!(buf[note].fg, ok);
+        assert_eq!(found(&rows, "After."), (label, top + 3));
     }
 }
