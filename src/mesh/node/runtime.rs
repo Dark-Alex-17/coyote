@@ -324,6 +324,8 @@ pub(crate) struct MeshRuntime {
     inbox_dir: Option<PathBuf>,
     pub(super) cache_dir: PathBuf,
     serving: Arc<FetchServing>,
+    /// The work root a worker started the node with; `None` for every other node.
+    worker_work_root: Option<PathBuf>,
     /// What the envoy remembers of each peer thread; `None` while `mesh.envoy_memory`
     /// is off. Bound to the instance the node currently serves: a re-key's `Rebinding`
     /// re-points it at the fork's store.
@@ -486,14 +488,20 @@ impl MeshRuntime {
                 resolved.display()
             );
         }
-        let serving = Arc::new(FetchServing::new(
+        let serving = FetchServing::new(
             paths.config_dir,
             paths.cache_dir.clone(),
             inbox_dir.clone(),
             config.fetch.max_bytes,
             grants,
             options.hooks.clone(),
-        ));
+        );
+        // Only a worker hands the node its work root, so only a worker serves artifacts.
+        let worker_work_root = options.work_root.clone();
+        let serving = Arc::new(match worker_work_root.clone() {
+            Some(work_root) => serving.with_worker_work_root(work_root),
+            None => serving.with_work_root(config.worker.work_root_in(&paths.cache_dir)),
+        });
 
         let transport = Transport::new(transport_config_with(
             SCOPE_APP_NAME,
@@ -624,6 +632,7 @@ impl MeshRuntime {
             inbox_dir,
             cache_dir: paths.cache_dir,
             serving,
+            worker_work_root,
             envoy_memory: ArcSwapOption::new(envoy_memory),
             envoy_memory_config: config.envoy_memory.clone(),
             sent_threads: ArcSwap::from_pointee(sent_threads),
@@ -1031,6 +1040,10 @@ impl MeshRuntime {
         &self.serving
     }
 
+    pub(crate) fn worker_work_root(&self) -> Option<&Path> {
+        self.worker_work_root.as_deref()
+    }
+
     /// What this node last heard from each peer: listing pages and claims.
     pub(crate) fn memory(&self) -> &PeerMemory {
         &self.memory
@@ -1214,6 +1227,7 @@ impl MeshRuntime {
                 destination_hex,
                 &references,
                 None,
+                crate::mesh::grants::DEFAULT_GRANT_USES,
                 SystemTime::now(),
             )?;
         }

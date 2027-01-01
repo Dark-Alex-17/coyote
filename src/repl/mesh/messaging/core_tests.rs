@@ -314,6 +314,7 @@ mod live {
                 reply: None,
                 kind: CorrelationKind::Ask,
                 sent_by: SentBy::Human,
+                profile: None,
             })
             .unwrap();
         app.mesh.correlations().get(id).unwrap()

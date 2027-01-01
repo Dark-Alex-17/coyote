@@ -42,6 +42,7 @@ use crate::events::{self, AgentOutcome, Event, NoticeKind, Origin};
 use crate::function::{
     FunctionDeclaration, Functions, ToolCall, ToolCallTracker, ToolResult,
     agents::{AGENT_FUNCTION_PREFIX, is_spawn_tool},
+    is_withheld_from_worker_run,
     jobs::{DEFAULT_MAX_CONCURRENT_JOBS, JOB_FUNCTION_PREFIX, is_backgroundable_tool},
     memory::MEMORY_FUNCTION_PREFIX,
     mesh::MESH_FUNCTION_PREFIX,
@@ -83,6 +84,7 @@ use crate::utils::process::ProcessStamp;
 use crate::utils::{
     AbortSignal, OutputSink, UserInterrupt, abortable_run_with_spinner, create_abort_signal,
     edit_file, estimate_token_length, fuzzy_filter, get_env_name, now, render_prompt, temp_file,
+    worker_run_exec,
 };
 use comfy_table::{ContentArrangement, Table, presets::UTF8_FULL};
 use serde::Serialize;
@@ -312,9 +314,9 @@ pub fn jobs_enabled(agent: Option<&Agent>, app: &AppConfig) -> bool {
 }
 
 /// A spawned child gets a fresh, empty slot, so this is false for every child even when
-/// the parent's is on.
+/// the parent's is on. A worker run keeps off the mesh whatever the config says.
 pub fn mesh_tools_available(app: &AppConfig, mesh: &MeshSlot) -> bool {
-    app.function_calling_support && app.mesh.enabled && mesh.get().is_some()
+    app.function_calling_support && app.mesh.enabled && mesh.get().is_some() && !worker_run_exec()
 }
 
 /// The canonical hashes among `excluded`, and the entries that are not hashes.
@@ -3582,7 +3584,11 @@ impl RequestContext {
     /// and `should_register_memory_tools()` holds, so the memory tools are
     /// also executable inside the graph's own llm nodes; without the flag (or
     /// without a block) memory is off regardless of the cascade.
+    /// A worker exec run serves a peer's task, so the operator's memory stays out of it.
     pub fn memory_config(&self) -> MemoryConfig {
+        if worker_run_exec() {
+            return MemoryConfig::disabled();
+        }
         if let Some(agent) = self.chat_agent()
             && (agent.is_builtin()
                 || (graph::agent_has_graph(agent.name())
@@ -5447,6 +5453,10 @@ impl RequestContext {
 
             let todo_access = TodoAccess::of(self);
             functions.retain(|v| todo_access.offers(&v.name));
+
+            if worker_run_exec() {
+                functions.retain(|v| !is_withheld_from_worker_run(&v.name));
+            }
         }
 
         functions
@@ -8224,13 +8234,14 @@ impl RequestContext {
         self.update_app_config(|app| app.mesh.brief = brief);
     }
 
-    /// The share root and its two share files, the configured inbox protected whether or
-    /// not a node is running; `None` before a snapshot names the root. The inbox is
-    /// resolved from config only when no node is running to protect its own.
+    /// The share root and its two share files, the configured inbox protected and work
+    /// root closed whether or not a node is running; `None` before a snapshot names the
+    /// root. Both are resolved from config only when no node is running to protect its own.
     pub(crate) fn share_locations(&self) -> Option<(PathBuf, crate::mesh::shares::ShareLocations)> {
-        self.app
-            .mesh
-            .share_locations(|| self.app.config.mesh.fetch.inbox_dir())
+        self.app.mesh.share_locations(
+            || self.app.config.mesh.fetch.inbox_dir(),
+            |cache_dir| self.app.config.mesh.worker.work_root_in(cache_dir),
+        )
     }
 
     fn compute_mcp_tool_filters(&self) -> HashMap<String, ToolFilter> {
@@ -11655,6 +11666,7 @@ mod steer_delivery_tests {
                 reply: None,
                 kind: CorrelationKind::Ask,
                 sent_by: SentBy::Human,
+                profile: None,
             })
             .unwrap();
         let app = Arc::clone(&session.ctx.app);
@@ -11717,7 +11729,7 @@ mod steer_delivery_tests {
             "rc-steer-mesh-collect",
             "mesh__collect",
             json!({"id": "q1", "timeout_secs": 60}),
-            "mesh__collect returned early because a steer from another session arrived; it is in this tool round's notifications. Question 'q1' is still open: once you have dealt with the steer, call mesh__collect on it again.",
+            "mesh__collect returned early because a steer from another session arrived; it is in this tool round's notifications. The question is still open: once you have dealt with the steer, call mesh__collect on it again.",
         )
         .await;
     }
@@ -12397,6 +12409,7 @@ mod tests {
     use crate::config::tool_scope::test_fixtures::{FixtureServer, fixture_runtime};
     use crate::config::{AppState, SESSIONS_DIR_NAME, StubSpawnsGuard, WORKSPACE_COYOTE_DIR_NAME};
     use crate::function::jobs::RingBuf;
+    use crate::function::user_interaction::WorkerRunGuard;
     use crate::function::{ToolCall, skill};
     use crate::graph::{GraphRunResult, LastRun};
     use crate::hooks::{HookDef, HooksMap, test_sink};
@@ -21579,6 +21592,117 @@ mod tests {
         }
     }
 
+    /// A context with a memory store, a RAG attached and the mesh enabled, rebuilt and
+    /// then offered the mesh tools, as the scope refreshes do.
+    fn worker_run_scope_ctx() -> RequestContext {
+        let index = paths::global_memory_index_file();
+        create_dir_all(index.parent().unwrap()).unwrap();
+        write(index, "# Memory\n").unwrap();
+        let mut ctx = RequestContext::new(app_state_with_mcp_config(false, &[]), WorkingMode::Cmd);
+        ctx.update_app_config(|app| {
+            app.memory = Some(true);
+            app.mesh.enabled = true;
+        });
+        ctx.rag = Some(yaml_rag("worker-run-scope"));
+        let app = ctx.app.config.clone();
+        run_async(ctx.rebuild_tool_scope(&app, None, utils::create_abort_signal())).unwrap();
+        ctx.tool_scope.functions.append_mesh_functions();
+        ctx
+    }
+
+    fn every_tool_role() -> Role {
+        let mut role = Role::new("r", "p");
+        role.set_enabled_tools(Some(vec!["all".to_string()]));
+        role
+    }
+
+    fn withheld_families(names: impl IntoIterator<Item = String>) -> BTreeSet<&'static str> {
+        let mut families = BTreeSet::new();
+        for name in names {
+            for prefix in [
+                MEMORY_FUNCTION_PREFIX,
+                RAG_FUNCTION_PREFIX,
+                MESH_FUNCTION_PREFIX,
+            ] {
+                if name.starts_with(prefix) {
+                    families.insert(prefix);
+                }
+            }
+        }
+        families
+    }
+
+    fn scope_names(ctx: &RequestContext) -> Vec<String> {
+        ctx.tool_scope
+            .functions
+            .declarations()
+            .iter()
+            .map(|f| f.name.clone())
+            .collect()
+    }
+
+    fn enabled_names(ctx: &RequestContext) -> Vec<String> {
+        ctx.select_enabled_functions(&every_tool_role())
+            .into_iter()
+            .map(|f| f.name)
+            .collect()
+    }
+
+    #[test]
+    #[serial]
+    fn outside_a_worker_run_the_scope_declares_memory_rag_and_mesh_tools() {
+        let _guard = HelperConfigDirGuard::new();
+        let _worker = WorkerRunGuard::set(false);
+        let ctx = worker_run_scope_ctx();
+        let all = BTreeSet::from([
+            MEMORY_FUNCTION_PREFIX,
+            RAG_FUNCTION_PREFIX,
+            MESH_FUNCTION_PREFIX,
+        ]);
+
+        assert_eq!(withheld_families(scope_names(&ctx)), all);
+        assert_eq!(withheld_families(enabled_names(&ctx)), all);
+    }
+
+    #[test]
+    #[serial]
+    fn a_worker_run_scope_declares_no_memory_rag_or_mesh_tool() {
+        let _guard = HelperConfigDirGuard::new();
+        let _worker = WorkerRunGuard::set(true);
+        let mut ctx = worker_run_scope_ctx();
+
+        assert!(!ctx.should_register_memory_tools());
+        let declared = scope_names(&ctx);
+        assert!(
+            withheld_families(declared.clone()).is_empty(),
+            "{declared:?}"
+        );
+        assert!(
+            declared
+                .iter()
+                .any(|name| name.starts_with(JOB_FUNCTION_PREFIX))
+        );
+
+        // A declaration that bypasses the `append_*` calls is still never selected.
+        let bypassing = crate::function::memory::memory_function_declarations()
+            .into_iter()
+            .chain(crate::function::rag_query::rag_query_function_declarations())
+            .chain(crate::function::mesh::mesh_function_declarations());
+        for declaration in bypassing {
+            ctx.tool_scope.functions.append_declaration(declaration);
+        }
+        let selected = enabled_names(&ctx);
+        assert!(
+            withheld_families(selected.clone()).is_empty(),
+            "{selected:?}"
+        );
+        assert!(
+            selected
+                .iter()
+                .any(|name| name.starts_with(JOB_FUNCTION_PREFIX))
+        );
+    }
+
     #[test]
     #[serial]
     fn exit_agent_rebuild_retains_job_functions_when_enabled() {
@@ -30622,6 +30746,7 @@ mod tests {
                 state: PendingState::Open,
                 reply: None,
                 kind: CorrelationKind::Ask,
+                profile: None,
                 sent_by: SentBy::Human,
             })
             .unwrap();
@@ -34131,6 +34256,52 @@ mod tests {
                 .prompt()
                 .contains(prompts::DEFAULT_MEMORY_INSTRUCTIONS)
         );
+    }
+
+    #[test]
+    #[serial]
+    fn a_worker_run_prompt_carries_no_memory_section_or_memory_instructions() {
+        let _guard = HelperConfigDirGuard::new();
+        write_global_memory_store();
+        let agent_name = unique_name("test_config_agent");
+        let agent_dir = paths::agent_data_dir(&agent_name);
+        create_dir_all(&agent_dir).unwrap();
+        write(
+            agent_dir.join("config.yaml"),
+            format!("name: {agent_name}\ninstructions: hi\n"),
+        )
+        .unwrap();
+        let prompts_for = |worker_run: bool| -> Vec<String> {
+            let _worker = WorkerRunGuard::set(worker_run);
+            let plain = create_test_ctx();
+            let app = plain.app.config.clone();
+            let mut agent = create_test_ctx();
+            run_async(agent.use_agent(&app, &agent_name, None, utils::create_abort_signal()))
+                .unwrap();
+            [plain, agent]
+                .iter()
+                .map(|ctx| ctx.extract_role(&app).unwrap().prompt().to_string())
+                .collect()
+        };
+
+        for prompt in prompts_for(false) {
+            assert!(prompt.contains("<memory>"), "{prompt}");
+            assert!(
+                prompt.contains(prompts::DEFAULT_MEMORY_INSTRUCTIONS),
+                "{prompt}"
+            );
+        }
+        for prompt in prompts_for(true) {
+            assert!(!prompt.contains("<memory>"), "{prompt}");
+            assert!(
+                !prompt.contains(prompts::DEFAULT_MEMORY_INSTRUCTIONS),
+                "{prompt}"
+            );
+            assert!(
+                !prompt.contains(prompts::DEFAULT_MEMORY_INSTRUCTIONS_READONLY),
+                "{prompt}"
+            );
+        }
     }
 
     #[test]

@@ -246,6 +246,54 @@ fn group_concepts(group: &str) -> Vec<(String, String)> {
                 "Where fetched files land, outside your project, until you move them.",
             ),
         ],
+        "work" => &[
+            (
+                "work grant",
+                "Lets a user's sessions send this machine tasks under the profiles it covers, within its limits.",
+            ),
+            (
+                "profile",
+                "A kind of task your worker runs, set in mesh.worker.profiles in config.yaml; every task runs inside a sandbox.",
+            ),
+            (
+                "inert",
+                "A grant that cannot take tasks now, such as while work is turned off here; the reason follows.",
+            ),
+            (
+                "concurrency",
+                "How many of a user's tasks run at once; 0 is no limit, and without it the worker's default holds.",
+            ),
+            (
+                "label / note",
+                "Your own words on a grant; they are never sent.",
+            ),
+            (
+                "queued / running",
+                "A task waiting for its turn, or one handed to its run.",
+            ),
+        ],
+        "task" => &[
+            (
+                "task",
+                "Work you send another user's worker; its result comes back to this session.",
+            ),
+            (
+                "worker",
+                "What runs tasks for a user who granted you work; a session's status card lists `work` when it takes yours.",
+            ),
+            (
+                "profile / param",
+                "The kind of task you ask for and the values it takes, as the worker's card describes them.",
+            ),
+            (
+                "sent / accepted",
+                "Waiting for the worker to take the task on, or taken on and running.",
+            ),
+            (
+                "answered / failed",
+                "The result arrived; failed means the worker reported a failure, refused the task or was over its budget.",
+            ),
+        ],
         "config" => &[
             (
                 "settings",
@@ -290,6 +338,12 @@ fn group_under_the_hood(group: &str) -> &'static str {
         }
         "files" => {
             "Under the hood: share rules live in two files, a global one and one per workspace, which `.mesh files list` names; a fetch opens a connection to the session that shares the file, which checks its trust list first."
+        }
+        "work" => {
+            "Under the hood: a work grant is kept beside the user it covers in your trust list, mesh/trust.yaml, and the worker (`coyote --worker`) reads it for every task; each task runs in the runs queue, in a run group named after the user whose limit is the grant's concurrency."
+        }
+        "task" => {
+            "Under the hood: a task is a mesh message of kind task whose fields.work carries the profile, params and expiry, checked first against the last status card the worker's session sent; this session keeps it with the questions it asked until its result arrives, and a cancel is a message on the task with fields.work.cancel set."
         }
         "config" => {
             "Under the hood: your user ID comes from the key under the mesh/ directory, and each session's address is derived from it, so rotating the key changes your user ID and every session address."
@@ -354,6 +408,8 @@ mod help_output_tests {
                 ".mesh messaging | Send to people's sessions, read your inbox and follow up on what you asked",
                 ".mesh envoy | Shape what your envoy tells other sessions and handle what it escalates to you",
                 ".mesh files | Share files, decide requests for them and fetch other sessions' files",
+                ".mesh work | Let other users' sessions run tasks on this machine, and see and cancel what is queued",
+                ".mesh task | Send tasks to other users' workers, follow them and cancel them",
                 ".mesh config | Show your mesh settings and replace your user ID",
                 "What the words mean:",
                 "word | meaning",

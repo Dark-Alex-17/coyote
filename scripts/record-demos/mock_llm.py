@@ -42,7 +42,10 @@ config.yaml, where its top-level keys replace the same keys of the shared
 config; this server ignores it, and any other top-level key, such as a
 "note" explaining the scenario.
 
-Usage: mock_llm.py --scenario <file> --port-file <file> [--log <file>]
+It listens on 127.0.0.1 unless --host names another address; record.sh
+passes 0.0.0.0 when a worker box must reach it as host.docker.internal.
+
+Usage: mock_llm.py --scenario <file> --port-file <file> [--log <file>] [--host <addr>]
 """
 
 import argparse
@@ -324,13 +327,14 @@ def main():
     parser.add_argument("--scenario", required=True)
     parser.add_argument("--port-file", required=True)
     parser.add_argument("--log")
+    parser.add_argument("--host", default="127.0.0.1")
     args = parser.parse_args()
 
     Handler.scenario = Scenario(args.scenario)
     if args.log:
         Handler.log_file = open(args.log, "a", buffering=1, encoding="utf-8")
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-    server = LoopbackServer(("127.0.0.1", 0), Handler)
+    server = LoopbackServer((args.host, 0), Handler)
     server.daemon_threads = True
     with open(args.port_file + ".part", "w", encoding="utf-8") as f:
         f.write(str(server.server_address[1]))

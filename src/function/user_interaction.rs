@@ -3,10 +3,13 @@ use crate::config::RequestContext;
 use crate::hooks::{self, HookEvent};
 use crate::prompt::{NeedsHuman, PromptAction, PromptAnswer, PromptRequest, headless_reply};
 use crate::supervisor::escalation::{EscalationRequest, new_escalation_id};
-use crate::utils::{ACP_SERVER, AbortSignal, HEADLESS, queue_acp_permission, wait_abort_signal};
+use crate::utils::{
+    ACP_SERVER, AbortSignal, HEADLESS, queue_acp_permission, wait_abort_signal, worker_run_exec,
+};
 
 use anyhow::{Result, anyhow, bail};
 use indexmap::IndexMap;
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
@@ -15,11 +18,55 @@ use tokio::sync::oneshot;
 
 pub const USER_FUNCTION_PREFIX: &str = "user__";
 pub const HEADLESS_GUIDANCE: &str = "No human is available to answer. Go with the recommended option; if none is marked, use your best judgment.";
+const WORKER_DENY_REASON: &str =
+    "No user can answer inside a worker run; the run ends and the question goes to the requester.";
 
 const DEFAULT_ESCALATION_TIMEOUT_SECS: u64 = 0;
 
+/// The first question a worker run denied. One worker-run exec process serves one run,
+/// so a process-wide slot reaches child agents and graph branches, which fork or build
+/// fresh request contexts.
+static WORKER_DENIED_QUESTION: Mutex<Option<String>> = Mutex::new(None);
+
+/// Keeps the first question: the requester answers the one that stopped the run.
+pub(crate) fn record_worker_denied_question(question: &str) {
+    WORKER_DENIED_QUESTION
+        .lock()
+        .get_or_insert_with(|| question.to_string());
+}
+
+/// Set once a worker run denied a question; every model loop stops before its next
+/// provider call when it is.
+pub(crate) fn worker_denied_question() -> Option<String> {
+    WORKER_DENIED_QUESTION.lock().clone()
+}
+
+pub(crate) fn take_worker_denied_question() -> Option<String> {
+    WORKER_DENIED_QUESTION.lock().take()
+}
+
+/// Fails once a worker run denied a question, so graph steps stop instead of running
+/// on. The question stays out of the message: its text must not read as a transient
+/// error that a retry would answer.
+pub(crate) fn stop_if_worker_question_denied() -> Result<()> {
+    if worker_run_exec() && worker_denied_question().is_some() {
+        bail!("The worker run stopped: {WORKER_DENY_REASON}");
+    }
+    Ok(())
+}
+
+/// The graph approval and input nodes' twin of the `WorkerDeny` route: under a worker
+/// run the question is recorded and the node fails instead of taking a default.
+pub(crate) fn deny_in_worker_run(question: &str) -> Result<()> {
+    if !worker_run_exec() {
+        return Ok(());
+    }
+    record_worker_denied_question(question);
+    stop_if_worker_question_denied()
+}
+
 /// The agent ids of the mesh envoy runs in flight; see [`EnvoyRunRoute`].
-static ENVOY_RUNS: parking_lot::Mutex<BTreeSet<String>> = parking_lot::Mutex::new(BTreeSet::new());
+static ENVOY_RUNS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 pub fn user_interaction_function_declarations() -> Vec<FunctionDeclaration> {
     vec![
@@ -146,6 +193,18 @@ pub async fn handle_user_tool(
     )?;
 
     match UserInteractionRoute::for_run(ctx.current_depth, ctx.self_agent_id.as_deref()) {
+        UserInteractionRoute::WorkerDeny => {
+            let question = args
+                .get("question")
+                .and_then(Value::as_str)
+                .unwrap_or(action.name());
+            record_worker_denied_question(question);
+            Ok(json!({
+                "denied": true,
+                "reason": WORKER_DENY_REASON,
+                "question": question,
+            }))
+        }
         UserInteractionRoute::Acp => {
             let result = headless_value(ctx, headless_request(ctx, action, args))?;
             queue_acp_permission(json!({
@@ -173,6 +232,7 @@ pub async fn handle_user_tool(
 /// sees the same decision `handle_user_tool` dispatches on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UserInteractionRoute {
+    WorkerDeny,
     Acp,
     Headless,
     Human,
@@ -182,21 +242,27 @@ pub(crate) enum UserInteractionRoute {
 impl UserInteractionRoute {
     pub(crate) const ENV: &'static str = "COYOTE_USER_INTERACTION_ROUTE";
 
-    /// A registered envoy run goes to its runner's queue even with no human present,
-    /// since the runner decides what reaches the human; every other run falls back
-    /// to [`Self::at_depth`].
+    /// A worker run is denied before the envoy lookup so a registered envoy id cannot
+    /// escape it. A registered envoy run goes to its runner's queue even with no human
+    /// present, since the runner decides what reaches the human; every other run falls
+    /// back to [`Self::at_depth`].
     pub(crate) fn for_run(depth: usize, agent_id: Option<&str>) -> Self {
-        if agent_id.is_some_and(|id| ENVOY_RUNS.lock().contains(id)) {
+        if worker_run_exec() {
+            Self::WorkerDeny
+        } else if agent_id.is_some_and(|id| ENVOY_RUNS.lock().contains(id)) {
             Self::Parent
         } else {
             Self::at_depth(depth)
         }
     }
 
-    /// ACP is checked before `HEADLESS` because an ACP server sets both and
-    /// relays questions to its client instead of answering with defaults.
+    /// A worker run is checked first because no one can answer inside it, not even
+    /// with a default. ACP is checked before `HEADLESS` because an ACP server sets
+    /// both and relays questions to its client instead of answering with defaults.
     fn at_depth(depth: usize) -> Self {
-        if ACP_SERVER.load(Ordering::SeqCst) {
+        if worker_run_exec() {
+            Self::WorkerDeny
+        } else if ACP_SERVER.load(Ordering::SeqCst) {
             Self::Acp
         } else if HEADLESS.load(Ordering::SeqCst) {
             Self::Headless
@@ -209,6 +275,7 @@ impl UserInteractionRoute {
 
     pub(crate) fn as_str(self) -> &'static str {
         match self {
+            Self::WorkerDeny => "worker-deny",
             Self::Acp => "acp",
             Self::Headless => "headless",
             Self::Human => "human",
@@ -295,6 +362,32 @@ impl Drop for HeadlessModeGuard {
     fn drop(&mut self) {
         HEADLESS.store(self.headless, Ordering::SeqCst);
         ACP_SERVER.store(self.acp, Ordering::SeqCst);
+    }
+}
+
+/// Sets the worker-run marker for a test with the denied-question slot empty, and on
+/// drop restores the marker and empties the slot again. Tests holding one must be
+/// `#[serial]`.
+#[cfg(test)]
+pub(crate) struct WorkerRunGuard {
+    previous: bool,
+}
+
+#[cfg(test)]
+impl WorkerRunGuard {
+    pub(crate) fn set(exec: bool) -> Self {
+        take_worker_denied_question();
+        Self {
+            previous: crate::utils::WORKER_RUN_EXEC.swap(exec, Ordering::SeqCst),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for WorkerRunGuard {
+    fn drop(&mut self) {
+        crate::utils::WORKER_RUN_EXEC.store(self.previous, Ordering::SeqCst);
+        take_worker_denied_question();
     }
 }
 
@@ -1186,6 +1279,143 @@ mod tests {
     }
 
     #[test]
+    #[serial]
+    fn outside_a_worker_run_the_route_follows_acp_headless_and_depth() {
+        let _worker = WorkerRunGuard::set(false);
+        for (headless, acp, depth, expected) in [
+            (false, false, 0, UserInteractionRoute::Human),
+            (false, false, 2, UserInteractionRoute::Parent),
+            (true, false, 0, UserInteractionRoute::Headless),
+            (true, false, 1, UserInteractionRoute::Headless),
+            (true, true, 0, UserInteractionRoute::Acp),
+            (false, true, 1, UserInteractionRoute::Acp),
+        ] {
+            let _mode = HeadlessModeGuard::set(headless, acp);
+            assert_eq!(
+                UserInteractionRoute::at_depth(depth),
+                expected,
+                "headless={headless} acp={acp} depth={depth}"
+            );
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn a_worker_run_routes_every_mode_and_depth_to_the_denial() {
+        let _worker = WorkerRunGuard::set(true);
+        for (headless, acp) in [(false, false), (true, false), (true, true)] {
+            let _mode = HeadlessModeGuard::set(headless, acp);
+            for depth in [0, 1, 3] {
+                let route = UserInteractionRoute::at_depth(depth);
+                assert_eq!(route, UserInteractionRoute::WorkerDeny);
+                assert_eq!(route.as_str(), "worker-deny");
+            }
+        }
+    }
+
+    /// The denial carries no answer and no headless guidance, asks no one, and the
+    /// first question denied is the one kept for the requester.
+    #[tokio::test]
+    #[serial]
+    async fn a_worker_run_denies_each_action_without_a_default_and_keeps_the_first_question() {
+        let _worker = WorkerRunGuard::set(true);
+        let _mode = HeadlessModeGuard::set(true, true);
+        take_captured_headless_lines();
+        drain_acp_permissions();
+        let (mut ctx, prompter) = scripted_ctx(vec![]);
+        let queue = attach_escalation_queue(&mut ctx, 1);
+
+        for (index, action) in ["input", "select", "confirm", "checkbox"]
+            .iter()
+            .enumerate()
+        {
+            let question = format!("worker deny {action} w3d");
+            let args = json!({ "question": question, "options": ["a", "b"] });
+            let result = handle_user_tool(&mut ctx, &format!("user__{action}"), &args)
+                .await
+                .unwrap();
+
+            assert_eq!(
+                result,
+                json!({
+                    "denied": true,
+                    "reason": WORKER_DENY_REASON,
+                    "question": question,
+                })
+            );
+            assert!(result.get("answer").is_none());
+            assert!(result.get("guidance").is_none());
+            if index == 0 {
+                assert_eq!(
+                    worker_denied_question().as_deref(),
+                    Some("worker deny input w3d")
+                );
+            }
+        }
+
+        assert_eq!(
+            take_worker_denied_question().as_deref(),
+            Some("worker deny input w3d")
+        );
+        assert!(take_captured_headless_lines().is_empty());
+        assert!(drain_acp_permissions().is_empty());
+        assert!(queue.pending_summary().is_empty());
+        assert!(prompter.requests().is_empty());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_worker_run_denial_without_a_question_records_the_action_name() {
+        let _worker = WorkerRunGuard::set(true);
+        let (mut ctx, _prompter) = scripted_ctx(vec![]);
+
+        let result = handle_user_tool(&mut ctx, "user__confirm", &json!({}))
+            .await
+            .unwrap();
+
+        assert_eq!(result["question"], json!("confirm"));
+        assert_eq!(take_worker_denied_question().as_deref(), Some("confirm"));
+    }
+
+    #[test]
+    #[serial]
+    fn outside_a_worker_run_graph_nodes_are_not_denied() {
+        let _worker = WorkerRunGuard::set(false);
+        deny_in_worker_run("not denied g5n").unwrap();
+        assert_eq!(worker_denied_question(), None);
+        stop_if_worker_question_denied().unwrap();
+    }
+
+    #[test]
+    #[serial]
+    fn a_recorded_denial_stops_nothing_outside_a_worker_run() {
+        let _worker = WorkerRunGuard::set(false);
+        record_worker_denied_question("recorded outside r7m");
+        stop_if_worker_question_denied().unwrap();
+        assert_eq!(
+            take_worker_denied_question().as_deref(),
+            Some("recorded outside r7m")
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn a_worker_run_graph_node_records_its_question_and_fails() {
+        let _worker = WorkerRunGuard::set(true);
+        let err = deny_in_worker_run("graph denied g5n").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("The worker run stopped: {WORKER_DENY_REASON}")
+        );
+        assert!(!crate::graph::is_transient_error(&err));
+        assert_eq!(
+            worker_denied_question().as_deref(),
+            Some("graph denied g5n")
+        );
+        assert!(stop_if_worker_question_denied().is_err());
+    }
+
+    #[test]
     fn escalation_timeout_defaults_to_unlimited() {
         assert_eq!(DEFAULT_ESCALATION_TIMEOUT_SECS, 0);
     }
@@ -1209,6 +1439,23 @@ mod tests {
             assert_eq!(route(None), fallback);
             drop(registered);
             assert_eq!(route(Some("envoy-route-a1")), fallback);
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn a_worker_run_denies_a_registered_envoy_run() {
+        let _worker = WorkerRunGuard::set(true);
+        for (headless, acp) in [(false, false), (true, false), (true, true)] {
+            let _mode = HeadlessModeGuard::set(headless, acp);
+            let _registered = EnvoyRunRoute::register("envoy-route-w7k");
+            for depth in [0, 1] {
+                assert_eq!(
+                    UserInteractionRoute::for_run(depth, Some("envoy-route-w7k")),
+                    UserInteractionRoute::WorkerDeny,
+                    "headless={headless} acp={acp} depth={depth}"
+                );
+            }
         }
     }
 

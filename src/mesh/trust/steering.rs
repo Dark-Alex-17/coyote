@@ -21,17 +21,18 @@ impl SteeringGrant {
     }
 }
 
-/// The steering records of an identity that a sweep of it takes, or would take.
+/// The delegations of an identity that a sweep of it takes, or would take.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct DroppedDelegations {
     pub(crate) steering_grant: bool,
     /// How many of its sessions were kept out of steering.
     pub(crate) exclusions: usize,
+    pub(crate) work_grant: bool,
 }
 
 impl DroppedDelegations {
     pub(crate) fn is_empty(&self) -> bool {
-        !self.steering_grant && self.exclusions == 0
+        !self.steering_grant && self.exclusions == 0 && !self.work_grant
     }
 }
 
@@ -220,28 +221,31 @@ pub(super) fn drop_delegations_of(file: &mut TrustFile, identity: &str) -> Dropp
 }
 
 fn delegations_in(file: &TrustFile, identity: &str) -> DroppedDelegations {
+    let grants = file.delegations.get(identity);
     DroppedDelegations {
-        steering_grant: file
-            .delegations
-            .get(identity)
-            .is_some_and(|grants| grants.iter().any(is_steering)),
+        steering_grant: grants.is_some_and(|grants| grants.iter().any(is_steering)),
         exclusions: file
             .steering_exclusions
             .get(identity)
             .map_or(0, BTreeSet::len),
+        work_grant: grants.is_some_and(|grants| {
+            grants
+                .iter()
+                .any(|grant| matches!(grant.kind, DelegationKind::Work(_)))
+        }),
     }
 }
 
 fn steering_grant_in(grants: &[DelegationGrant]) -> Option<SteeringGrant> {
-    grants.iter().find(|grant| is_steering(grant)).map(|grant| {
-        let DelegationKind::Steering {
+    grants.iter().find_map(|grant| match grant.kind {
+        DelegationKind::Steering {
             granted_at,
             max_per_hour,
-        } = grant.kind;
-        SteeringGrant {
+        } => Some(SteeringGrant {
             granted_at: granted_at.0,
             max_per_hour,
-        }
+        }),
+        DelegationKind::Work(_) => None,
     })
 }
 
@@ -249,7 +253,8 @@ fn is_steering(grant: &DelegationGrant) -> bool {
     matches!(grant.kind, DelegationKind::Steering { .. })
 }
 
-fn known_on_disk(file: &TrustFile, identity: &str) -> bool {
+/// An identity record on disk, or a destination record on disk bound to the identity.
+pub(super) fn known_on_disk(file: &TrustFile, identity: &str) -> bool {
     file.identities.contains_key(identity)
         || file
             .destinations

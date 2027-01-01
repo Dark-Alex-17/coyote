@@ -467,7 +467,7 @@ fn command_line(notice: &Notice) -> Option<String> {
     }
     let listing = match notice.source() {
         NoticeSource::Escalation => ".mesh envoy questions",
-        NoticeSource::Message | NoticeSource::Reply => ".mesh messaging inbox",
+        NoticeSource::Message | NoticeSource::Reply | NoticeSource::Work => ".mesh messaging inbox",
         NoticeSource::Knock => ".mesh access requests",
         NoticeSource::Access => ".mesh files requests",
         NoticeSource::Propagation
@@ -820,6 +820,7 @@ mod tests {
             (NoticeSource::Escalation, ".mesh envoy questions"),
             (NoticeSource::Message, ".mesh messaging inbox"),
             (NoticeSource::Reply, ".mesh messaging inbox"),
+            (NoticeSource::Work, ".mesh messaging inbox"),
             (NoticeSource::Knock, ".mesh access requests"),
             (NoticeSource::Access, ".mesh files requests"),
         ] {

@@ -4,6 +4,8 @@ use crate::mesh::doctor::reply_code_waiting_tail;
 use crate::mesh::message::PeerVia;
 use crate::mesh::pending::SentBy;
 use crate::mesh::steering::answer;
+use crate::mesh::work::fields::unix_secs;
+use crate::mesh::work::requester::{CANCEL_TEXT, CancelDraft, DraftError, TaskDraft};
 use crate::repl::mesh::reply_code_failure_tail;
 
 /// Command hints in the result's top-level prose (`message`, `next_action`) are written
@@ -229,45 +231,110 @@ async fn resolved_destination(
 /// interim note on the question: a message that still carries `in_reply_to`, which the
 /// receiver files in its inbox without closing the question. An ask or a bulletin never
 /// answers anything, so for those both arguments are ignored. A bulletin is in no
-/// conversation either, so its `thread` is ignored too.
+/// conversation either, so its `thread` is ignored too. A message whose `kind` is `task`
+/// is checked against no card here, so it is refused as `send_outbound` refuses a task
+/// to a session whose card is unknown.
 pub(crate) fn outbound_from_args(
     kind: PeerKind,
     message: &str,
     args: &Value,
 ) -> Result<OutboundPeer, SendError> {
+    match kind {
+        PeerKind::Message => send_outbound(send_kind(args)?, message, args, None),
+        kind => peer_outbound(kind, message, None, args),
+    }
+}
+
+/// The `mesh__send` body of `kind`. A task is built against `card`, the destination's
+/// last status card, and a cancel notice's `message` is its text.
+fn send_outbound(
+    kind: SendKind,
+    message: &str,
+    args: &Value,
+    card: Option<&StatusCard>,
+) -> Result<OutboundPeer, SendError> {
+    let in_reply_to = reply_target(args);
+    match kind {
+        SendKind::Plain | SendKind::Note => {
+            peer_outbound(PeerKind::Message, message, in_reply_to, args)
+        }
+        SendKind::Reply => peer_outbound(PeerKind::Reply, message, in_reply_to, args),
+        SendKind::Task => {
+            let now = unix_secs(SystemTime::now());
+            Ok(task_draft(message, args)?.build(card, now)?)
+        }
+        SendKind::Cancel => CancelDraft {
+            task_id: in_reply_to.ok_or(SendError::InvalidFields(CANCEL_NEEDS_IN_REPLY_TO))?,
+            text: message,
+            title: optional_str(args, "title"),
+            thread: thread_arg(args),
+        }
+        .build(),
+    }
+}
+
+fn peer_outbound(
+    kind: PeerKind,
+    message: &str,
+    in_reply_to: Option<&str>,
+    args: &Value,
+) -> Result<OutboundPeer, SendError> {
     let title = args.get("title").and_then(Value::as_str);
-    let in_reply_to = args
-        .get("in_reply_to")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|id| !id.is_empty() && kind == PeerKind::Message);
-    let kind = if kind == PeerKind::Message {
-        send_kind(in_reply_to.is_some(), args)?
-    } else {
-        kind
-    };
-    let thread = args
-        .get("thread")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|id| !id.is_empty() && kind != PeerKind::Bulletin)
-        .map(str::to_string);
+    let thread = thread_arg(args).filter(|_| kind != PeerKind::Bulletin);
     OutboundPeer::new(kind, message, title, in_reply_to, None)?.with_thread(thread)
 }
 
-fn send_kind(has_in_reply_to: bool, args: &Value) -> Result<PeerKind, SendError> {
-    let kind = args
-        .get("kind")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|kind| !kind.is_empty());
+fn reply_target(args: &Value) -> Option<&str> {
+    optional_str(args, "in_reply_to")
+}
+
+fn thread_arg(args: &Value) -> Option<String> {
+    optional_str(args, "thread").map(str::to_string)
+}
+
+/// The task `mesh__send` describes; the shape rules are the draft's to judge.
+fn task_draft<'a>(message: &'a str, args: &'a Value) -> Result<TaskDraft<'a>, DraftError> {
+    let params = match args.get("params") {
+        None | Some(Value::Null) => serde_json::Map::new(),
+        Some(Value::Object(params)) => params.clone(),
+        Some(_) => return Err(DraftError::ParamsNotAMap),
+    };
+    let expires_in_secs = match args.get("expires_in_secs") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(value.as_u64().ok_or(DraftError::BadExpiry)?),
+    };
+    Ok(TaskDraft {
+        profile: optional_str(args, "profile"),
+        params,
+        expires_in_secs,
+        thread: thread_arg(args),
+        files: Vec::new(),
+        title: optional_str(args, "title"),
+        text: message,
+    })
+}
+
+/// What a `mesh__send` call sends: its `kind`, read beside whether it carries
+/// `in_reply_to`.
+pub(super) fn send_kind(args: &Value) -> Result<SendKind, SendError> {
+    let has_in_reply_to = reply_target(args).is_some();
+    let Some(word) = optional_str(args, "kind") else {
+        return Ok(if has_in_reply_to {
+            SendKind::Reply
+        } else {
+            SendKind::Plain
+        });
+    };
+    let kind = SendKind::from_word(word).ok_or(SendError::InvalidFields(KIND_IS_REPLY_OR_NOTE))?;
     match (kind, has_in_reply_to) {
-        (None, true) | (Some("reply"), true) => Ok(PeerKind::Reply),
-        (None, false) => Ok(PeerKind::Message),
-        (Some("note"), true) => Ok(PeerKind::Message),
-        (Some("note"), false) => Err(SendError::InvalidFields(NOTE_NEEDS_IN_REPLY_TO)),
-        (Some("reply"), false) => Err(SendError::InvalidFields(REPLY_NEEDS_IN_REPLY_TO)),
-        (Some(_), _) => Err(SendError::InvalidFields(KIND_IS_REPLY_OR_NOTE)),
+        (SendKind::Reply | SendKind::Note | SendKind::Cancel, true) | (SendKind::Task, false) => {
+            Ok(kind)
+        }
+        (SendKind::Note, false) => Err(SendError::InvalidFields(NOTE_NEEDS_IN_REPLY_TO)),
+        (SendKind::Reply, false) => Err(SendError::InvalidFields(REPLY_NEEDS_IN_REPLY_TO)),
+        (SendKind::Cancel, false) => Err(SendError::InvalidFields(CANCEL_NEEDS_IN_REPLY_TO)),
+        (SendKind::Task, true) => Err(SendError::InvalidFields(TASK_TAKES_NO_IN_REPLY_TO)),
+        (SendKind::Plain, _) => Err(SendError::InvalidFields(KIND_IS_REPLY_OR_NOTE)),
     }
 }
 
@@ -400,18 +467,39 @@ pub(super) async fn handle_send(
     args: &Value,
 ) -> Result<Value> {
     let to = required_str(args, "to")?;
-    let message = required_str(args, "message")?;
+    // The kind is judged before `message` is required, so a bad kind sent without a
+    // message is refused for the kind.
+    let kind = match send_kind(args) {
+        Ok(kind) => kind,
+        Err(err) => return Ok(send_error(&err)),
+    };
+    let message = match kind {
+        SendKind::Cancel => optional_str(args, "message").unwrap_or(CANCEL_TEXT),
+        _ => required_str(args, "message")?,
+    };
 
     let Some(destination) = canonical_hash(to) else {
         return Ok(not_a_session_hash("to", to, "Nothing was sent."));
     };
-    let out = match outbound_from_args(PeerKind::Message, message, args)
-        .and_then(|out| slot.refuse_unseen_thread(&out).map(|()| out))
-        .and_then(|out| slot.inherit_reply_thread(out))
-    {
+    // The card is read before anything is sent or opened, so a task to a session not
+    // known to take one goes nowhere.
+    let card = (kind == SendKind::Task)
+        .then(|| runtime.last_card(&destination))
+        .flatten();
+    let built = send_outbound(kind, message, args, card.as_ref()).and_then(|out| {
+        slot.refuse_unseen_thread(&out)?;
+        slot.inherit_reply_thread(out)
+    });
+    let out = match built {
         Ok(out) => out,
         Err(err) => return Ok(send_error(&err)),
     };
+    if kind == SendKind::Cancel
+        && let Some(task_id) = out.in_reply_to.as_deref()
+        && let Some(err) = unheld_cancel(slot, task_id, &destination)
+    {
+        return Ok(send_error(&err));
+    }
     // mesh__send does not pass trusted_peer, so the own-session refusal is checked here,
     // after the message fields, as an access request checks its paths first.
     if runtime.is_own_destination(&destination) {
@@ -440,15 +528,40 @@ pub(super) async fn handle_send(
     }
     let known = runtime.identity_at(&destination);
     let thread = sent_thread(&out);
+    let open = match (kind, known.as_deref()) {
+        (SendKind::Task, Some(identity)) => Some(TrackedOpen::Required(CorrelationOpen {
+            kind: CorrelationKind::Task,
+            sent_by: SentBy::Model,
+            destination: &destination,
+            identity,
+            id: &out.id,
+            thread: thread.unwrap_or(&out.id),
+            question: message,
+            now: SystemTime::now(),
+            timeout: DEFAULT_COLLECT_TIMEOUT,
+            profile: optional_str(args, "profile"),
+        })),
+        // Only a session whose user is known can answer a task this node collects.
+        (SendKind::Task, None) => {
+            let heard = runtime.peer_row(&destination).is_some();
+            return Ok(named_send_error(
+                &SendError::NotTrusted { destination, heard },
+                &naming,
+                None,
+            ));
+        }
+        (_, Some(identity)) => Some(TrackedOpen::Message {
+            destination: &destination,
+            identity,
+        }),
+        (_, None) => None,
+    };
     let (sent, identity) = slot
         .send_tracked(
             runtime,
             Background { first_contact },
             TrackedSend {
-                open: known.as_deref().map(|identity| TrackedOpen::Message {
-                    destination: &destination,
-                    identity,
-                }),
+                open,
                 sent_by: SentBy::Model,
                 to,
                 out: &out,
@@ -490,7 +603,15 @@ pub(super) async fn handle_send(
                 "thread": thread,
             });
             naming.name(&mut result, identity.as_deref(), &destination);
-            if is_interim_note(&out) {
+            if kind == SendKind::Task {
+                result["next_action"] = json!(collect_next_action(&outcome.id));
+                result["message"] = json!(format!(
+                    "Its `accepted` reply and then its result arrive as system_notifications entries; collect them with mesh__collect --id {}.",
+                    outcome.id
+                ));
+            } else if kind == SendKind::Cancel {
+                result["note"] = json!(CANCEL_KEEPS_THE_TASK_OPEN);
+            } else if is_interim_note(&out) {
                 result["note"] = json!(INTERIM_NOTE_KEEPS_THE_QUESTION_OPEN);
             } else if thread.is_none() {
                 result["note"] = json!(REPLY_THREAD_IS_THE_RECEIVERS);
@@ -606,6 +727,23 @@ fn sent_thread(out: &OutboundPeer) -> Option<&str> {
     }
 }
 
+/// Why a cancel naming `task_id` may not go to `destination`: a cancel stops only a task
+/// this session sent that is still sent or accepted, and goes only where that task went.
+fn unheld_cancel(slot: &MeshSlot, task_id: &str, destination: &str) -> Option<SendError> {
+    match slot.correlations().open_task(task_id) {
+        None => Some(SendError::InvalidWork(format!(
+            "in_reply_to \"{task_id}\" names no task this session sent that is still sent or accepted, so there is nothing to cancel; kind: \"cancel\" stops only a task this session's mesh__send kind: \"task\" sent and whose result has not arrived"
+        ))),
+        Some(correlation) if correlation.record.peer_destination != destination => {
+            Some(SendError::InvalidWork(format!(
+                "task \"{task_id}\" went to {}, not to {destination}; send its cancel with that session as `to`",
+                correlation.record.peer_destination
+            )))
+        }
+        Some(_) => None,
+    }
+}
+
 /// The correlation is opened before the send so a reply that beats the send's
 /// acknowledgement still matches; a send that fails abandons it again.
 pub(super) async fn handle_ask(
@@ -652,6 +790,7 @@ pub(super) async fn handle_ask(
                     question: message,
                     now,
                     timeout,
+                    profile: None,
                 })),
                 sent_by: SentBy::Model,
                 to: &destination,
@@ -771,8 +910,10 @@ enum SlicedWait<T> {
     /// The last outcome: settled, or the one in hand when the deadline passed.
     Done(T),
     Interrupted,
-    Woken(Wake),
-    Escalations(Vec<Value>),
+    /// A user message or a steer arrived: the outcome in hand, and why.
+    Woken(T, Wake),
+    /// Child escalations are pending: the outcome in hand, and their summary.
+    Escalations(T, Vec<Value>),
 }
 
 /// Runs `wait` in slices of at most `COLLECT_WAIT_SLICE` until `settled` holds or
@@ -802,12 +943,12 @@ where
         }
         crate::function::wait_race_point();
         if let Some(wake) = ctx.wake_reason() {
-            return SlicedWait::Woken(wake);
+            return SlicedWait::Woken(outcome, wake);
         }
         if let Some(queue) = ctx.root_escalation_queue()
             && queue.has_pending()
         {
-            return SlicedWait::Escalations(queue.pending_summary());
+            return SlicedWait::Escalations(outcome, queue.pending_summary());
         }
         if tokio::time::Instant::now() >= deadline {
             return SlicedWait::Done(outcome);
@@ -826,9 +967,21 @@ async fn wait_for_reply(ctx: &RequestContext, tool: &str, id: &str, timeout: Dur
         ctx,
         timeout,
         |slice| correlations.wait(id, slice),
-        |outcome| *outcome != WaitOutcome::Pending,
+        |outcome| !matches!(outcome, WaitOutcome::Pending | WaitOutcome::Accepted),
     )
     .await;
+    let still_open = |outcome: &WaitOutcome| {
+        if *outcome == WaitOutcome::Accepted {
+            "The task was accepted and is still running"
+        } else if correlations
+            .get(id)
+            .is_some_and(|correlation| correlation.record.kind == CorrelationKind::Task)
+        {
+            "The task is still open"
+        } else {
+            "The question is still open"
+        }
+    };
     let outcome = match waited {
         SlicedWait::Done(outcome) => outcome,
         SlicedWait::Interrupted => {
@@ -838,26 +991,35 @@ async fn wait_for_reply(ctx: &RequestContext, tool: &str, id: &str, timeout: Dur
                 "message": "mesh__collect was interrupted; the question stays open. Collect it again later.",
             });
         }
-        SlicedWait::Woken(wake) => {
-            return json!({
+        SlicedWait::Woken(outcome, wake) => {
+            let mut woken = json!({
                 "status": wake.status(),
                 "id": id,
                 "next_action": collect_next_action(id),
                 "message": wake.early_return_message(
                     tool,
-                    &format!("Question '{id}' is still open"),
+                    still_open(&outcome),
                     "call mesh__collect on it again",
                 ),
             });
+            if outcome == WaitOutcome::Accepted {
+                woken["disposition"] = json!("accepted");
+            }
+            return woken;
         }
-        SlicedWait::Escalations(pending) => {
-            return json!({
+        SlicedWait::Escalations(outcome, pending_escalations) => {
+            let still = still_open(&outcome);
+            let mut pending = json!({
                 "status": "pending",
                 "id": id,
                 "next_action": collect_next_action(id),
-                "pending_escalations": pending,
-                "message": "The question is still open, but child agents have pending escalations that need your reply. Reply via agent__reply_escalation, then call mesh__collect again.",
+                "pending_escalations": pending_escalations,
+                "message": format!("{still}, but child agents have pending escalations that need your reply. Reply via agent__reply_escalation, then call mesh__collect again."),
             });
+            if outcome == WaitOutcome::Accepted {
+                pending["disposition"] = json!("accepted");
+            }
+            return pending;
         }
     };
     match outcome {
@@ -900,6 +1062,13 @@ async fn wait_for_reply(ctx: &RequestContext, tool: &str, id: &str, timeout: Dur
             "id": id,
             "next_action": collect_next_action(id),
             "message": "That session's user has been asked; the question stays open. Collect again later.",
+        }),
+        WaitOutcome::Accepted => json!({
+            "status": "pending",
+            "id": id,
+            "disposition": "accepted",
+            "next_action": collect_next_action(id),
+            "message": "The task was accepted and is still running; you will get a system_notifications entry when its result lands. Continue with other work or collect again.",
         }),
         WaitOutcome::Unknown => asked_by_another_session(ctx, id).unwrap_or_else(|| {
             json!({
@@ -1042,7 +1211,7 @@ pub(super) async fn handle_wait(ctx: &RequestContext, args: &Value) -> Result<Va
                 "message": "mesh__wait was interrupted; the questions stay open. Wait again later or collect them with mesh__collect.",
             }));
         }
-        SlicedWait::Woken(wake) => {
+        SlicedWait::Woken(_, wake) => {
             return Ok(json!({
                 "status": wake.status(),
                 "ready": [],
@@ -1054,7 +1223,7 @@ pub(super) async fn handle_wait(ctx: &RequestContext, args: &Value) -> Result<Va
                 ),
             }));
         }
-        SlicedWait::Escalations(pending) => {
+        SlicedWait::Escalations(_, pending) => {
             return Ok(json!({
                 "status": "pending",
                 "ready": [],

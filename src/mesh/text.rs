@@ -21,14 +21,19 @@ pub(crate) fn session_tail<'a>(text: &'a str, lead: &str) -> Option<&'a str> {
 /// and text the cut leaves empty, is `None`. Escapes go first so a sequence's own bytes
 /// never survive as spaces.
 pub(crate) fn display_text(text: &str, max_chars: usize) -> Option<String> {
+    display_text_cut(text, max_chars).0
+}
+
+/// `display_text`, and whether the cleaned text ran past `max_chars` and was cut.
+pub(crate) fn display_text_cut(text: &str, max_chars: usize) -> (Option<String>, bool) {
     let cleaned = display_chars(text);
     let trimmed = cleaned.trim();
-    let capped = match trimmed.char_indices().nth(max_chars) {
-        Some((cut, _)) => &trimmed[..cut],
-        None => trimmed,
+    let (capped, cut) = match trimmed.char_indices().nth(max_chars) {
+        Some((cut, _)) => (&trimmed[..cut], true),
+        None => (trimmed, false),
     };
     let capped = capped.trim_end();
-    (!capped.is_empty()).then(|| capped.to_string())
+    ((!capped.is_empty()).then(|| capped.to_string()), cut)
 }
 
 /// `display_text` before it trims and cuts, for a caller that cleans the runs of one line

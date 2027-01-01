@@ -61,6 +61,7 @@ fn peer_note(id: &str) -> IdleNotify {
             true,
             "read it".into(),
         ))),
+        progress: false,
     }
 }
 

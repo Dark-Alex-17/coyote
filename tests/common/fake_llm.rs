@@ -349,9 +349,23 @@ fn json_response(reply: &Reply) -> Vec<u8> {
 }
 
 fn json_response_with(reply: &Reply, usage: Option<&Value>) -> Vec<u8> {
+    let body = chat_completion_with(reply, usage);
+    http_response(200, "application/json", body.to_string().as_bytes())
+}
+
+/// The body a non-streaming chat-completions request gets for `reply`, for a server
+/// that replays the script where a `FakeLlm` cannot be reached.
+pub fn chat_completion(reply: &Reply) -> Value {
+    match reply {
+        Reply::WithUsage { reply, usage } => chat_completion_with(reply, Some(usage)),
+        _ => chat_completion_with(reply, None),
+    }
+}
+
+fn chat_completion_with(reply: &Reply, usage: Option<&Value>) -> Value {
     let (message, finish_reason) = match reply {
         Reply::After { reply, .. } | Reply::WithUsage { reply, .. } => {
-            return json_response_with(reply, usage);
+            return chat_completion_with(reply, usage);
         }
         Reply::Text(text) => (json!({"role": "assistant", "content": text}), "stop"),
         Reply::Streamed(chunks) => (
@@ -400,7 +414,7 @@ fn json_response_with(reply: &Reply, usage: Option<&Value>) -> Vec<u8> {
     if let Some(usage) = usage {
         body["usage"] = usage.clone();
     }
-    http_response(200, "application/json", body.to_string().as_bytes())
+    body
 }
 
 fn sse_response(reply: &Reply) -> Vec<u8> {

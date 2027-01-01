@@ -6,7 +6,7 @@ use crate::mesh::idle::NoticeOrigin;
 use crate::mesh::knock::{
     KnockError, KnockFallback, KnockIntro, KnockMessage, KnockOutcome, KnockSurface, KnockVia,
 };
-use crate::mesh::limits::{PeerRefusal, RefusalReason};
+use crate::mesh::limits::{PeerRefusal, RefusalReason, RefusalWindow};
 use crate::mesh::message::{
     Departure, Disposition, LxmfPeer, OutboundPeer, PEER_WIRE_VERSION, Part, PartLimits, PeerKind,
     PeerLxmf, PeerSendOptions, PeerVia, RawPart, Route, SendError, SendOutcome, from_request_body,
@@ -80,6 +80,7 @@ fn pending_for(ask: &OutboundPeer, responder: &Responder) -> PendingRecord {
         state: PendingState::Open,
         reply: None,
         kind: CorrelationKind::Ask,
+        profile: None,
         sent_by: SentBy::Human,
     }
 }
@@ -414,7 +415,10 @@ async fn a_refused_message_is_answered_with_a_budget_exhausted_disposition_and_r
     assert!(reply.retry_after.is_some_and(|secs| secs >= 1), "{reply:?}");
     let refusal = PeerRefusal::capacity(RefusalReason::EnvoyBusy);
     assert_eq!(reply.fields, Some(refusal.fields()));
-    assert_eq!(reply.content, RefusalReason::EnvoyBusy.peer_text());
+    assert_eq!(
+        reply.content,
+        RefusalReason::EnvoyBusy.peer_text(RefusalWindow::Hour)
+    );
     let (envelopes, _) = slot.peer_inbox().drain();
     assert_eq!(only_peer(&envelopes).message_id, message.id);
     pair.stop_node_a().await;
@@ -1126,6 +1130,7 @@ async fn an_unreachable_peer_message_is_stored_with_the_propagation_node_as_coyo
             in_reply_to: None,
             title: Some("ping".to_string()),
             content: "are you there".to_string(),
+            content_lossy: false,
             fields: Some(serde_json::json!({ "n": 1 })),
             thread: None,
             disposition: None,

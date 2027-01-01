@@ -131,14 +131,14 @@ impl Drop for LivePrefixRestore {
     }
 }
 
-struct MacroModeGuard<'a> {
+pub(crate) struct MacroModeGuard<'a> {
     ctx: &'a mut RequestContext,
     prev_flag: bool,
     prev_non_isolated: bool,
 }
 
 impl<'a> MacroModeGuard<'a> {
-    fn new(ctx: &'a mut RequestContext) -> Self {
+    pub(crate) fn new(ctx: &'a mut RequestContext) -> Self {
         let prev_flag = ctx.macro_flag;
         let prev_non_isolated = ctx.macro_non_isolated;
         ctx.macro_flag = true;

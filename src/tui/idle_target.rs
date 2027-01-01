@@ -35,6 +35,7 @@ mod tests {
                 true,
                 "read it".into(),
             ))),
+            progress: false,
         }
     }
 

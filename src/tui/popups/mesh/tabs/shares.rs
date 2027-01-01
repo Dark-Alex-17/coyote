@@ -1345,7 +1345,10 @@ mod tests {
             app.mesh.publish(snapshot);
             let (_, locations) = app
                 .mesh
-                .share_locations(|| app.config.mesh.fetch.inbox_dir())
+                .share_locations(
+                    || app.config.mesh.fetch.inbox_dir(),
+                    |cache_dir| app.config.mesh.worker.work_root_in(cache_dir),
+                )
                 .unwrap();
             for file in [&locations.global, &locations.workspace] {
                 fs::create_dir_all(file.parent().unwrap()).unwrap();

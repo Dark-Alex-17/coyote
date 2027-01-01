@@ -56,32 +56,47 @@ pub(crate) enum PendingState {
     /// The peer's human has been asked; still waiting, like `Open`, for the answer.
     Escalated,
     Answered,
+    /// The peer took the task on and is still running it; waiting, like `Open`, for its
+    /// result.
+    Accepted,
 }
 
 impl PendingState {
     pub(crate) fn awaits_reply(self) -> bool {
-        matches!(self, Self::Open | Self::Escalated)
+        matches!(self, Self::Open | Self::Escalated | Self::Accepted)
     }
 
     /// Escalation is one-shot: a second `escalated` reply to a question already
-    /// `Escalated` is a message, not an answer.
-    fn accepts(self, disposition: Disposition) -> bool {
+    /// `Escalated` is a message, not an answer. Acceptance is one-shot the same way.
+    /// A task never moves between the two: an `escalated` reply to an `Accepted` task,
+    /// or an `accepted` one to an `Escalated` task, is a message too, since a worker
+    /// sends at most one `accepted` per task. A question that was escalated is still
+    /// closed by an `accepted` reply, as an open one is.
+    fn accepts(self, kind: CorrelationKind, disposition: Disposition) -> bool {
         match self {
             Self::Open => true,
-            Self::Escalated => disposition != Disposition::Escalated,
+            Self::Escalated => {
+                disposition != Disposition::Escalated
+                    && !(kind == CorrelationKind::Task && disposition == Disposition::Accepted)
+            }
+            Self::Accepted => {
+                !matches!(disposition, Disposition::Accepted | Disposition::Escalated)
+            }
             Self::Answered => false,
         }
     }
 }
 
 /// What a correlation was opened for. A question's answer waits to be collected; a
-/// message's reply closes it, since nobody collects one.
+/// message's reply closes it, since nobody collects one. A task stays open through an
+/// `accepted` reply and its result waits to be collected like an answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum CorrelationKind {
     #[default]
     Ask,
     Message,
+    Task,
 }
 
 impl CorrelationKind {
@@ -94,6 +109,7 @@ impl CorrelationKind {
         match self {
             Self::Ask => "question",
             Self::Message => "message",
+            Self::Task => "task",
         }
     }
 }
@@ -119,8 +135,9 @@ impl SentBy {
 /// keeps the version because a line written without it still loads: `reply` is such a
 /// field, skipped when `None`, and a line without one loads as a question not yet
 /// answered; `kind` is another, skipped for a question, so a line without one loads as
-/// a question; `sent_by` is a third, skipped for a human send, so a line without one
-/// loads as sent by the human.
+/// a question; `profile` is a third, skipped when `None`, so a line without one loads as
+/// a task that named no profile; `sent_by` is a fourth, skipped for a human send, so a
+/// line without one loads as sent by the human.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PendingRecord {
@@ -148,6 +165,9 @@ pub(crate) struct PendingRecord {
     /// answer waits to be collected.
     #[serde(default, skip_serializing_if = "CorrelationKind::is_ask")]
     pub kind: CorrelationKind,
+    /// The profile a task was sent with, when the sender named one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
     /// Who asked for the send this record tracks; a line without it loads as the human's.
     /// `Human` is never written, so a human send's line is the same bytes as one from
     /// before the field and an older reader still loads it. An older reader refuses a
@@ -170,6 +190,15 @@ pub(crate) const PENDING_STORE: Store = Store {
 const STORE_OPTIONS: StoreOptions = StoreOptions {
     lock_wait: LockWait::Blocking,
 };
+
+impl PendingRecord {
+    /// A task this node sent that is still open or accepted: the only task a cancel may
+    /// name.
+    pub(crate) fn is_open_task(&self) -> bool {
+        self.kind == CorrelationKind::Task
+            && matches!(self.state, PendingState::Open | PendingState::Accepted)
+    }
+}
 
 impl StoreRecord for PendingRecord {
     // Spelled with its path because the schema scan takes every `: Store =` for a
@@ -398,19 +427,9 @@ pub(crate) fn sibling_owner(
     identity: &str,
     now: SystemTime,
 ) -> Option<String> {
-    let askers: Vec<String> = pending_instances(cache_dir)
-        .into_iter()
-        .filter(|instance_id| {
-            PendingStore::new(cache_dir, instance_id)
-                .list(now)
-                .is_ok_and(|records| {
-                    records.iter().any(|record| {
-                        record.id == in_reply_to
-                            && record.peer_identity.eq_ignore_ascii_case(identity)
-                    })
-                })
-        })
-        .collect();
+    let askers = instances_listing(cache_dir, now, |record| {
+        record.id == in_reply_to && record.peer_identity.eq_ignore_ascii_case(identity)
+    });
     let holders = if askers.is_empty() {
         thread.map_or_else(Vec::new, |thread| {
             instances_holding_thread(cache_dir, thread)
@@ -418,6 +437,47 @@ pub(crate) fn sibling_owner(
     } else {
         askers
     };
+    other_than_own(holders, own_instance_id)
+}
+
+/// The other session of this identity on `cache_dir` whose task `task_id`, sent to
+/// `identity`, is still awaiting its result, when it is not this one's. Unlike
+/// `sibling_owner` there is no thread fallback: only a task record names the owner of a
+/// progress notice, so a message that names nothing else is delivered here as before.
+pub(crate) fn sibling_task_owner(
+    cache_dir: &Path,
+    own_instance_id: &str,
+    task_id: &str,
+    identity: &str,
+    now: SystemTime,
+) -> Option<String> {
+    let senders = instances_listing(cache_dir, now, |record| {
+        record.kind == CorrelationKind::Task
+            && record.state.awaits_reply()
+            && record.id == task_id
+            && record.peer_identity.eq_ignore_ascii_case(identity)
+    });
+    other_than_own(senders, own_instance_id)
+}
+
+/// The instances whose pending store lists a record `names` accepts, sorted; a store that
+/// cannot be read lists nothing.
+fn instances_listing(
+    cache_dir: &Path,
+    now: SystemTime,
+    names: impl Fn(&PendingRecord) -> bool,
+) -> Vec<String> {
+    pending_instances(cache_dir)
+        .into_iter()
+        .filter(|instance_id| {
+            PendingStore::new(cache_dir, instance_id)
+                .list(now)
+                .is_ok_and(|records| records.iter().any(&names))
+        })
+        .collect()
+}
+
+fn other_than_own(holders: Vec<String>, own_instance_id: &str) -> Option<String> {
     if holders
         .iter()
         .any(|instance_id| instance_id == own_instance_id)
@@ -1278,6 +1338,8 @@ pub(crate) enum WaitOutcome {
     Pending,
     /// Still unanswered when the wait ran out, and the peer's human has been asked.
     Escalated,
+    /// A task the peer accepted, its result not in when the wait ran out.
+    Accepted,
     /// No question with that id is open or awaiting collection.
     Unknown,
 }
@@ -1312,10 +1374,14 @@ pub(crate) fn wait_any_settled(readiness: &[(String, Readiness)]) -> bool {
 pub(crate) enum Answered {
     /// A question's answer, filed until `take_answer` collects it.
     Collectable,
+    /// A task's result, filed until `take_answer` collects it like an answer.
+    TaskResult,
     /// A message's reply: nothing collects one, so the correlation is gone.
     ClosedMessage,
     /// The peer's human has been asked; the correlation still waits.
     Escalated,
+    /// The peer took the task on; the correlation still waits for its result.
+    Accepted,
 }
 
 #[derive(Default)]
@@ -1437,34 +1503,41 @@ impl Correlations {
         disposition: Disposition,
     ) -> bool {
         self.state.lock().entries.get(id).is_some_and(|entry| {
-            entry.record.state.accepts(disposition)
+            entry.record.state.accepts(entry.record.kind, disposition)
                 && entry.record.peer_identity.eq_ignore_ascii_case(identity)
         })
     }
 
     /// `Some` when `in_reply_to` named a correlation still awaiting a reply, opened with
     /// `reply`'s identity. An `Escalated` reply moves an `Open` one to `Escalated` and
-    /// keeps waiting; any other closes it. A question keeps `reply` as its answer, on
+    /// keeps waiting, and an `Accepted` reply to a task moves it to `Accepted` the same
+    /// way; any other closes it. A question or task keeps `reply` as its answer, on
     /// disk too so it survives to the next process uncollected; a message is forgotten,
     /// in memory and on disk, since its reply is filed in the inbox and nothing
-    /// collects it. A reply from any other identity, one to a question already
-    /// answered, or a second `Escalated` reply to one already escalated does not match:
-    /// it is an ordinary message.
-    pub(crate) fn answer(&self, in_reply_to: &str, reply: PeerMessage) -> Option<Answered> {
+    /// collects it. A reply from any other identity, one to a correlation already
+    /// answered, or a second `Escalated` or `Accepted` reply to one already in that
+    /// state, or one that would move a task between the two, does not match: it is an
+    /// ordinary message. A `Refused` reply to a task is kept without its `retry_after`,
+    /// since waiting does not change how the same task is answered.
+    pub(crate) fn answer(&self, in_reply_to: &str, mut reply: PeerMessage) -> Option<Answered> {
         let _order = self.store_order.lock();
         let mut state = self.state.lock();
         let CorrelationState { store, entries } = &mut *state;
         let entry = entries.get_mut(in_reply_to)?;
-        if !entry.record.state.accepts(reply.disposition()) {
+        if !entry
+            .record
+            .state
+            .accepts(entry.record.kind, reply.disposition())
+        {
             debug!(
                 "Mesh reply {} from {} names {} {in_reply_to}, which is already {}; treating it as a message",
                 reply.message_id,
                 short(&reply.source_identity),
                 entry.record.kind.noun(),
-                if entry.record.state == PendingState::Escalated {
-                    "escalated"
-                } else {
-                    "answered"
+                match entry.record.state {
+                    PendingState::Escalated => "escalated",
+                    PendingState::Accepted => "accepted",
+                    _ => "answered",
                 }
             );
             return None;
@@ -1486,13 +1559,27 @@ impl Correlations {
         let answered = if reply.disposition() == Disposition::Escalated {
             entry.record.state = PendingState::Escalated;
             Answered::Escalated
+        } else if entry.record.kind == CorrelationKind::Task
+            && reply.disposition() == Disposition::Accepted
+        {
+            entry.record.state = PendingState::Accepted;
+            Answered::Accepted
         } else if entry.record.kind == CorrelationKind::Message {
             Answered::ClosedMessage
         } else {
+            if entry.record.kind == CorrelationKind::Task
+                && reply.disposition() == Disposition::Refused
+            {
+                reply.retry_after = None;
+            }
             entry.record.state = PendingState::Answered;
             entry.record.reply = Some(reply.clone());
             entry.reply = Some(reply);
-            Answered::Collectable
+            if entry.record.kind == CorrelationKind::Task {
+                Answered::TaskResult
+            } else {
+                Answered::Collectable
+            }
         };
         let kept = (answered != Answered::ClosedMessage).then(|| entry.record.clone());
         if kept.is_none() {
@@ -1526,7 +1613,8 @@ impl Correlations {
 
     /// Waits up to `timeout` for the reply to `id`. Nothing is removed: the reply is
     /// collected with `take_answer`, so a wait that is cancelled or times out loses
-    /// nothing. A timeout says whether the peer's human has been asked meanwhile.
+    /// nothing. A timeout says whether the peer's human has been asked meanwhile, or the
+    /// peer accepted the task.
     pub(crate) async fn wait(&self, id: &str, timeout: Duration) -> WaitOutcome {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
@@ -1552,6 +1640,9 @@ impl Correlations {
                 return match self.get(id) {
                     Some(correlation) if correlation.record.state == PendingState::Escalated => {
                         WaitOutcome::Escalated
+                    }
+                    Some(correlation) if correlation.record.state == PendingState::Accepted => {
+                        WaitOutcome::Accepted
                     }
                     _ => WaitOutcome::Pending,
                 };
@@ -1668,6 +1759,26 @@ impl Correlations {
             .map(|entry| entry.record.thread.clone())
     }
 
+    /// Whether `id` is a task sent to `identity` and still running, open or accepted, so
+    /// a message from that identity naming it is a progress notice. Nothing changes.
+    pub(crate) fn awaits_task_progress_from(&self, id: &str, identity: &str) -> bool {
+        self.state.lock().entries.get(id).is_some_and(|entry| {
+            entry.record.kind == CorrelationKind::Task
+                && matches!(
+                    entry.record.state,
+                    PendingState::Open | PendingState::Accepted
+                )
+                && entry.record.peer_identity.eq_ignore_ascii_case(identity)
+        })
+    }
+
+    /// Correlation `id` when it is a task this node sent that is still open or accepted:
+    /// the only task a cancel may name, sent only to its `peer_destination`.
+    pub(crate) fn open_task(&self, id: &str) -> Option<Correlation> {
+        self.get(id)
+            .filter(|correlation| correlation.record.is_open_task())
+    }
+
     /// Whether any correlation in flight was opened in `thread`, which makes it a thread
     /// this node may continue.
     pub(crate) fn knows_thread(&self, thread: &str) -> bool {
@@ -1708,6 +1819,7 @@ mod tests {
             state,
             reply: None,
             kind: CorrelationKind::Ask,
+            profile: None,
             sent_by: SentBy::Human,
         }
     }
@@ -2083,6 +2195,112 @@ mod tests {
                 path.display()
             );
         }
+    }
+
+    /// A cache dir where sibling `inst-a` sent tasks `t-open`, `t-accepted` and
+    /// `t-answered`, asked question `q-ask`, and sent task `t-other` in thread `t-shared`,
+    /// which its sent-threads list also holds; this session, `inst-c`, sent task `t-own`.
+    /// Every record is addressed to the 0xcd identity.
+    fn task_owner_fixture(name: &str) -> (TempDir, SystemTime) {
+        use crate::mesh::sent_threads::SentThreads;
+
+        let tmp = TempDir::new(name);
+        let now = t_epoch(3_000_000);
+        let a = PendingStore::new(&tmp.path, "inst-a");
+        for (id, state) in [
+            ("t-open", PendingState::Open),
+            ("t-accepted", PendingState::Accepted),
+            ("t-answered", PendingState::Answered),
+        ] {
+            a.upsert(
+                PendingRecord {
+                    state,
+                    ..task(id, now)
+                },
+                now,
+            )
+            .unwrap();
+        }
+        a.upsert(record("q-ask", now, PendingState::Open), now)
+            .unwrap();
+        a.upsert(
+            PendingRecord {
+                thread: "t-shared".to_string(),
+                ..task("t-other", now)
+            },
+            now,
+        )
+        .unwrap();
+        SentThreads::open(&tmp.path, "inst-a")
+            .unwrap()
+            .record_sent("t-shared")
+            .unwrap();
+        PendingStore::new(&tmp.path, "inst-c")
+            .upsert(task("t-own", now), now)
+            .unwrap();
+        (tmp, now)
+    }
+
+    fn task_owner(tmp: &TempDir, task_id: &str, identity: &str, now: SystemTime) -> Option<String> {
+        sibling_task_owner(&tmp.path, "inst-c", task_id, identity, now)
+    }
+
+    #[test]
+    fn sibling_task_owner_names_the_sibling_whose_task_awaits_its_result() {
+        let (tmp, now) = task_owner_fixture("pending-task-owner-awaiting");
+        let signer = hex_lower(&[0xcd; 16]);
+        for id in ["t-open", "t-accepted"] {
+            assert_eq!(
+                task_owner(&tmp, id, &signer, now).as_deref(),
+                Some("inst-a"),
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn sibling_task_owner_names_nobody_for_an_answered_task() {
+        let (tmp, now) = task_owner_fixture("pending-task-owner-answered");
+        assert_eq!(
+            task_owner(&tmp, "t-answered", &hex_lower(&[0xcd; 16]), now),
+            None
+        );
+    }
+
+    #[test]
+    fn sibling_task_owner_names_nobody_for_a_task_sent_to_another_identity() {
+        let (tmp, now) = task_owner_fixture("pending-task-owner-stranger");
+        assert_eq!(
+            task_owner(&tmp, "t-open", &hex_lower(&[0xee; 16]), now),
+            None
+        );
+    }
+
+    #[test]
+    fn sibling_task_owner_names_nobody_for_a_task_this_session_sent() {
+        let (tmp, now) = task_owner_fixture("pending-task-owner-own");
+        assert_eq!(
+            task_owner(&tmp, "t-own", &hex_lower(&[0xcd; 16]), now),
+            None
+        );
+    }
+
+    #[test]
+    fn sibling_task_owner_names_nobody_for_a_question_with_that_id() {
+        let (tmp, now) = task_owner_fixture("pending-task-owner-ask");
+        assert_eq!(
+            task_owner(&tmp, "q-ask", &hex_lower(&[0xcd; 16]), now),
+            None
+        );
+    }
+
+    #[test]
+    fn sibling_task_owner_names_nobody_when_only_a_thread_matches() {
+        let (tmp, now) = task_owner_fixture("pending-task-owner-thread");
+        assert_eq!(
+            task_owner(&tmp, "t-shared", &hex_lower(&[0xcd; 16]), now),
+            None
+        );
     }
 
     #[test]
@@ -4512,6 +4730,474 @@ mod tests {
         assert!(store_file.is_file(), "the answer is recorded");
     }
 
+    fn task(id: &str, sent_at: SystemTime) -> PendingRecord {
+        PendingRecord {
+            kind: CorrelationKind::Task,
+            ..record(id, sent_at, PendingState::Open)
+        }
+    }
+
+    #[tokio::test]
+    async fn an_accepted_task_stays_open_across_a_reopen_until_its_answer() {
+        let tmp = TempDir::new("pending-task-accepted");
+        let now = SystemTime::now();
+        let identity = hex_lower(&[0xcd; 16]);
+        let first = Correlations::new();
+        first
+            .attach_store(PendingStore::new(&tmp.path, "inst"), now)
+            .unwrap();
+        first.open(task("t1", now)).unwrap();
+
+        assert_eq!(
+            first.answer("t1", reply_with("t1", Disposition::Accepted, None)),
+            Some(Answered::Accepted)
+        );
+        let listed = first.list();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].record.state, PendingState::Accepted);
+        assert!(listed[0].reply.is_none());
+        assert!(first.is_open("t1"));
+        assert_eq!(
+            first.wait("t1", Duration::from_millis(10)).await,
+            WaitOutcome::Accepted
+        );
+        assert_eq!(first.take_answer("t1"), None, "nothing to collect yet");
+        let on_disk = PendingStore::new(&tmp.path, "inst").list(now).unwrap();
+        assert_eq!(on_disk[0].state, PendingState::Accepted);
+        assert_eq!(on_disk[0].kind, CorrelationKind::Task);
+        drop(first);
+
+        let second = Correlations::new();
+        assert_eq!(
+            second
+                .attach_store(PendingStore::new(&tmp.path, "inst"), now)
+                .unwrap(),
+            1
+        );
+        let listed = second.list();
+        assert_eq!(listed[0].record.state, PendingState::Accepted);
+        assert_eq!(listed[0].record.kind, CorrelationKind::Task);
+        assert_eq!(
+            second.wait("t1", Duration::from_millis(10)).await,
+            WaitOutcome::Accepted
+        );
+        assert!(second.accepts_reply_from("t1", &identity, Disposition::Answered));
+
+        let answer = reply_with("t1", Disposition::Answered, None);
+        assert_eq!(
+            second.answer("t1", answer.clone()),
+            Some(Answered::TaskResult)
+        );
+        assert_eq!(
+            second.wait("t1", Duration::from_millis(10)).await,
+            WaitOutcome::Replied(Box::new(answer.clone()))
+        );
+        assert_eq!(second.take_answer("t1"), Some(answer));
+        assert_eq!(second.take_answer("t1"), None);
+    }
+
+    #[test]
+    fn a_failed_reply_closes_an_accepted_task_and_is_collected_once() {
+        let correlations = Correlations::new();
+        correlations.open(task("t1", SystemTime::now())).unwrap();
+        assert_eq!(
+            correlations.answer("t1", reply_with("t1", Disposition::Accepted, None)),
+            Some(Answered::Accepted)
+        );
+
+        let failed = reply_with("t1", Disposition::Failed, None);
+        assert_eq!(
+            correlations.answer("t1", failed.clone()),
+            Some(Answered::TaskResult)
+        );
+        assert_eq!(
+            correlations.get("t1").unwrap().record.state,
+            PendingState::Answered
+        );
+        assert!(!correlations.is_open("t1"));
+        assert_eq!(correlations.take_answer("t1"), Some(failed));
+        assert_eq!(correlations.take_answer("t1"), None);
+    }
+
+    /// A cancel the requester sends is a message naming the task: it opens and closes no
+    /// correlation, so the task stays open for a cancel and a late answer is still its
+    /// result.
+    #[test]
+    fn a_task_stays_open_after_its_cancel_and_a_late_answer_closes_it_as_the_result() {
+        let correlations = Correlations::new();
+        correlations.open(task("t1", SystemTime::now())).unwrap();
+        correlations.answer("t1", reply_with("t1", Disposition::Accepted, None));
+        assert!(correlations.open_task("t1").is_some());
+        assert!(correlations.is_open("t1"));
+
+        let late = reply_with("t1", Disposition::Answered, None);
+        assert_eq!(
+            correlations.answer("t1", late.clone()),
+            Some(Answered::TaskResult)
+        );
+        assert!(!correlations.is_open("t1"));
+        assert!(correlations.open_task("t1").is_none());
+        assert_eq!(correlations.take_answer("t1"), Some(late));
+    }
+
+    #[test]
+    fn an_answered_or_failed_task_result_survives_a_reopen_until_it_is_collected() {
+        for disposition in [Disposition::Answered, Disposition::Failed] {
+            let tmp = TempDir::new("pending-task-result-reopen");
+            let now = SystemTime::now();
+            let first = Correlations::new();
+            first
+                .attach_store(PendingStore::new(&tmp.path, "inst"), now)
+                .unwrap();
+            first.open(task("t1", now)).unwrap();
+            let result = reply_with("t1", disposition, None);
+            assert_eq!(
+                first.answer("t1", result.clone()),
+                Some(Answered::TaskResult)
+            );
+            drop(first);
+
+            let second = Correlations::new();
+            second
+                .attach_store(PendingStore::new(&tmp.path, "inst"), now)
+                .unwrap();
+            assert_eq!(
+                second.get("t1").map(|correlation| correlation.record.state),
+                Some(PendingState::Answered),
+                "{disposition:?}"
+            );
+            assert_eq!(second.take_answer("t1"), Some(result), "{disposition:?}");
+            drop(second);
+
+            let third = Correlations::new();
+            third
+                .attach_store(PendingStore::new(&tmp.path, "inst"), now)
+                .unwrap();
+            assert_eq!(third.take_answer("t1"), None, "{disposition:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_running_task_awaits_progress_and_only_from_its_worker() {
+        let correlations = Correlations::new();
+        let now = SystemTime::now();
+        let worker = hex_lower(&[0xcd; 16]);
+        correlations.open(task("t1", now)).unwrap();
+        correlations
+            .open(record("q1", now, PendingState::Open))
+            .unwrap();
+
+        assert!(correlations.awaits_task_progress_from("t1", &worker));
+        assert!(correlations.awaits_task_progress_from("t1", &worker.to_uppercase()));
+        assert!(!correlations.awaits_task_progress_from("t1", &hex_lower(&[0xee; 16])));
+        assert!(!correlations.awaits_task_progress_from("q1", &worker));
+        assert!(!correlations.awaits_task_progress_from("t2", &worker));
+
+        correlations.answer("t1", reply_with("t1", Disposition::Accepted, None));
+        assert!(correlations.awaits_task_progress_from("t1", &worker));
+        assert_eq!(
+            correlations.get("t1").unwrap().record.state,
+            PendingState::Accepted,
+            "asking changes nothing"
+        );
+
+        correlations.answer("t1", reply_with("t1", Disposition::Answered, None));
+        assert!(!correlations.awaits_task_progress_from("t1", &worker));
+    }
+
+    #[test]
+    fn only_a_task_still_open_or_accepted_is_open_for_a_cancel() {
+        let correlations = Correlations::new();
+        let now = SystemTime::now();
+        correlations.open(task("t1", now)).unwrap();
+        correlations
+            .open(record("q1", now, PendingState::Open))
+            .unwrap();
+
+        assert!(correlations.open_task("t1").is_some());
+        assert!(correlations.open_task("q1").is_none());
+        assert!(correlations.open_task("t2").is_none());
+
+        correlations.answer("t1", reply_with("t1", Disposition::Accepted, None));
+        assert!(correlations.open_task("t1").is_some());
+
+        correlations.answer("t1", reply_with("t1", Disposition::Failed, None));
+        assert!(correlations.open_task("t1").is_none());
+    }
+
+    #[test]
+    fn a_failed_reply_closes_an_open_task_and_is_collected_once() {
+        let tmp = TempDir::new("pending-task-failed");
+        let now = SystemTime::now();
+        let correlations = Correlations::new();
+        correlations
+            .attach_store(PendingStore::new(&tmp.path, "inst"), now)
+            .unwrap();
+        correlations.open(task("t1", now)).unwrap();
+
+        let failed = reply_with("t1", Disposition::Failed, None);
+        assert_eq!(
+            correlations.answer("t1", failed.clone()),
+            Some(Answered::TaskResult)
+        );
+        let on_disk = PendingStore::new(&tmp.path, "inst").list(now).unwrap();
+        assert_eq!(on_disk[0].state, PendingState::Answered);
+        assert_eq!(on_disk[0].reply, Some(failed.clone()));
+        assert_eq!(correlations.take_answer("t1"), Some(failed));
+        assert_eq!(correlations.take_answer("t1"), None);
+        assert_eq!(
+            correlations.answer("t1", reply_with("t1", Disposition::Failed, None)),
+            None,
+            "a second terminal reply answers nothing"
+        );
+    }
+
+    #[test]
+    fn a_second_accepted_reply_to_an_accepted_task_is_not_an_answer() {
+        let identity = hex_lower(&[0xcd; 16]);
+        let correlations = Correlations::new();
+        correlations.open(task("t1", SystemTime::now())).unwrap();
+        assert_eq!(
+            correlations.answer("t1", reply_with("t1", Disposition::Accepted, None)),
+            Some(Answered::Accepted)
+        );
+
+        assert!(!correlations.accepts_reply_from("t1", &identity, Disposition::Accepted));
+        assert_eq!(
+            correlations.answer("t1", reply_with("t1", Disposition::Accepted, None)),
+            None,
+            "acceptance is one-shot"
+        );
+        assert_eq!(
+            correlations.get("t1").unwrap().record.state,
+            PendingState::Accepted
+        );
+        for disposition in [
+            Disposition::Answered,
+            Disposition::Failed,
+            Disposition::Refused,
+            Disposition::BudgetExhausted,
+        ] {
+            assert!(
+                correlations.accepts_reply_from("t1", &identity, disposition),
+                "{disposition:?} still closes an accepted task"
+            );
+        }
+    }
+
+    #[test]
+    fn an_accepted_reply_from_another_identity_leaves_the_task_open() {
+        let correlations = Correlations::new();
+        correlations.open(task("t1", SystemTime::now())).unwrap();
+        let mut impostor = reply_with("t1", Disposition::Accepted, None);
+        impostor.source_identity = hex_lower(&[0xee; 16]);
+
+        assert!(!correlations.accepts_reply_from(
+            "t1",
+            &impostor.source_identity,
+            Disposition::Accepted
+        ));
+        assert_eq!(correlations.answer("t1", impostor), None);
+        assert_eq!(
+            correlations.get("t1").unwrap().record.state,
+            PendingState::Open
+        );
+    }
+
+    #[test]
+    fn an_accepted_reply_to_a_question_still_closes_it() {
+        let correlations = Correlations::new();
+        correlations
+            .open(record("q1", SystemTime::now(), PendingState::Open))
+            .unwrap();
+
+        let accepted = reply_with("q1", Disposition::Accepted, None);
+        assert_eq!(
+            correlations.answer("q1", accepted.clone()),
+            Some(Answered::Collectable)
+        );
+        assert_eq!(correlations.take_answer("q1"), Some(accepted));
+    }
+
+    #[test]
+    fn an_escalated_reply_to_an_accepted_task_is_not_an_answer() {
+        let identity = hex_lower(&[0xcd; 16]);
+        let correlations = Correlations::new();
+        correlations.open(task("t1", SystemTime::now())).unwrap();
+        assert_eq!(
+            correlations.answer("t1", reply_with("t1", Disposition::Accepted, None)),
+            Some(Answered::Accepted)
+        );
+
+        assert!(!correlations.accepts_reply_from("t1", &identity, Disposition::Escalated));
+        assert_eq!(
+            correlations.answer("t1", reply_with("t1", Disposition::Escalated, None)),
+            None,
+            "an accepted task never moves to escalated"
+        );
+        assert_eq!(
+            correlations.get("t1").unwrap().record.state,
+            PendingState::Accepted
+        );
+        let answered = reply_with("t1", Disposition::Answered, None);
+        assert_eq!(
+            correlations.answer("t1", answered.clone()),
+            Some(Answered::TaskResult)
+        );
+        assert_eq!(correlations.take_answer("t1"), Some(answered));
+    }
+
+    #[test]
+    fn an_accepted_reply_to_an_escalated_task_is_not_an_answer() {
+        let identity = hex_lower(&[0xcd; 16]);
+        let correlations = Correlations::new();
+        correlations.open(task("t1", SystemTime::now())).unwrap();
+        assert_eq!(
+            correlations.answer("t1", reply_with("t1", Disposition::Escalated, None)),
+            Some(Answered::Escalated)
+        );
+
+        assert!(!correlations.accepts_reply_from("t1", &identity, Disposition::Accepted));
+        assert_eq!(
+            correlations.answer("t1", reply_with("t1", Disposition::Accepted, None)),
+            None,
+            "an escalated task never moves to accepted"
+        );
+        assert_eq!(
+            correlations.get("t1").unwrap().record.state,
+            PendingState::Escalated
+        );
+        assert!(correlations.accepts_reply_from("t1", &identity, Disposition::Failed));
+    }
+
+    #[test]
+    fn an_accepted_reply_still_closes_an_escalated_question() {
+        let correlations = Correlations::new();
+        correlations
+            .open(record("q1", SystemTime::now(), PendingState::Open))
+            .unwrap();
+        assert_eq!(
+            correlations.answer("q1", reply_with("q1", Disposition::Escalated, None)),
+            Some(Answered::Escalated)
+        );
+
+        let accepted = reply_with("q1", Disposition::Accepted, None);
+        assert_eq!(
+            correlations.answer("q1", accepted.clone()),
+            Some(Answered::Collectable)
+        );
+        assert_eq!(correlations.take_answer("q1"), Some(accepted));
+    }
+
+    #[test]
+    fn pending_lines_written_without_a_kind_load_as_questions() {
+        let tmp = TempDir::new("pending-no-kind");
+        let store = PendingStore::new(&tmp.path, "inst");
+        let line = |id: &str, state: &str| {
+            format!(
+                concat!(
+                    r#"{{"version":2,"id":"{id}","#,
+                    r#""peer_destination":"abababababababababababababababab","#,
+                    r#""peer_identity":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd","#,
+                    r#""thread":"{id}","question":"still pending?","#,
+                    r#""sent_at":"1970-01-01T00:16:40Z","timeout_at":"1970-01-01T00:17:10Z","#,
+                    r#""state":"{state}"}}"#,
+                    "\n"
+                ),
+                id = id,
+                state = state
+            )
+        };
+        fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        fs::write(
+            store.path(),
+            [
+                line("q-open", "open"),
+                line("q-escalated", "escalated"),
+                line("q-answered", "answered"),
+            ]
+            .concat(),
+        )
+        .unwrap();
+
+        let mut listed = store.list(t_epoch(1_100)).unwrap();
+        listed.sort_by(|a, b| a.id.cmp(&b.id));
+
+        let loaded: Vec<(&str, PendingState, CorrelationKind)> = listed
+            .iter()
+            .map(|record| (record.id.as_str(), record.state, record.kind))
+            .collect();
+        assert_eq!(
+            loaded,
+            vec![
+                ("q-answered", PendingState::Answered, CorrelationKind::Ask),
+                ("q-escalated", PendingState::Escalated, CorrelationKind::Ask),
+                ("q-open", PendingState::Open, CorrelationKind::Ask),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_task_profile_is_written_only_when_named_and_an_old_line_loads_without_one() {
+        let tmp = TempDir::new("pending-no-profile");
+        let store = PendingStore::new(&tmp.path, "inst");
+        fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        fs::write(
+            store.path(),
+            concat!(
+                r#"{"version":2,"id":"t-old","#,
+                r#""peer_destination":"abababababababababababababababab","#,
+                r#""peer_identity":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd","#,
+                r#""thread":"t-old","question":"fix the build","#,
+                r#""sent_at":"1970-01-01T00:16:40Z","timeout_at":"1970-01-01T00:17:10Z","#,
+                r#""state":"open","kind":"task"}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let listed = store.list(t_epoch(1_100)).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].kind, CorrelationKind::Task);
+        assert_eq!(listed[0].profile, None);
+
+        let unnamed = serde_json::to_value(&listed[0]).unwrap();
+        assert!(unnamed.get("profile").is_none(), "{unnamed}");
+
+        let named = PendingRecord {
+            profile: Some("notes".to_string()),
+            ..listed[0].clone()
+        };
+        let line = serde_json::to_string(&named).unwrap();
+        assert!(line.contains(r#""profile":"notes""#), "{line}");
+        assert_eq!(serde_json::from_str::<PendingRecord>(&line).unwrap(), named);
+    }
+
+    #[test]
+    fn a_task_profile_survives_a_reopen() {
+        let tmp = TempDir::new("pending-task-profile-reopen");
+        let now = SystemTime::now();
+        let first = Correlations::new();
+        first
+            .attach_store(PendingStore::new(&tmp.path, "inst"), now)
+            .unwrap();
+        first
+            .open(PendingRecord {
+                profile: Some("notes".to_string()),
+                ..task("t1", now)
+            })
+            .unwrap();
+        first.open(task("t2", now)).unwrap();
+        drop(first);
+
+        let second = Correlations::new();
+        second
+            .attach_store(PendingStore::new(&tmp.path, "inst"), now)
+            .unwrap();
+        let profile_of = |id: &str| second.get(id).unwrap().record.profile;
+        assert_eq!(profile_of("t1").as_deref(), Some("notes"));
+        assert_eq!(profile_of("t2"), None);
+    }
+
     fn a_closing_disposition_ends_the_question(disposition: Disposition, retry_after: u32) {
         let correlations = Correlations::new();
         correlations
@@ -4548,6 +5234,43 @@ mod tests {
     #[test]
     fn a_budget_exhausted_reply_closes_the_question_like_a_refusal() {
         a_closing_disposition_ends_the_question(Disposition::BudgetExhausted, 3600);
+    }
+
+    #[test]
+    fn a_refused_task_reply_is_kept_as_if_it_named_no_wait() {
+        let tmp = TempDir::new("pending-task-refused-wait");
+        let now = SystemTime::now();
+        let correlations = Correlations::new();
+        correlations
+            .attach_store(PendingStore::new(&tmp.path, "inst"), now)
+            .unwrap();
+        correlations.open(task("t1", now)).unwrap();
+
+        assert_eq!(
+            correlations.answer("t1", reply_with("t1", Disposition::Refused, Some(3600))),
+            Some(Answered::TaskResult)
+        );
+
+        let without_wait = reply_with("t1", Disposition::Refused, None);
+        let listed = correlations.list();
+        assert_eq!(listed[0].record.reply.as_ref(), Some(&without_wait));
+        assert_eq!(listed[0].reply.as_ref(), Some(&without_wait));
+        let on_disk = PendingStore::new(&tmp.path, "inst").list(now).unwrap();
+        assert_eq!(on_disk[0].reply.as_ref(), Some(&without_wait));
+        assert_eq!(correlations.take_answer("t1"), Some(without_wait));
+    }
+
+    #[test]
+    fn a_budget_exhausted_task_reply_keeps_its_wait() {
+        let correlations = Correlations::new();
+        correlations.open(task("t1", SystemTime::now())).unwrap();
+        let reply = reply_with("t1", Disposition::BudgetExhausted, Some(3600));
+
+        assert_eq!(
+            correlations.answer("t1", reply.clone()),
+            Some(Answered::TaskResult)
+        );
+        assert_eq!(correlations.take_answer("t1"), Some(reply));
     }
 
     #[test]

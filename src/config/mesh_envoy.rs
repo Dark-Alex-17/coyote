@@ -426,7 +426,7 @@ impl EnvoyOutcome {
                 (UNAVAILABLE_REPLY_TEXT.to_string(), Some(err.clone()))
             }
             Self::Refused(refusal) => (
-                refusal.reason.peer_text().to_string(),
+                refusal.reason.peer_text(refusal.window).to_string(),
                 Some(format!("refused: {}", refusal.reason.as_str())),
             ),
             Self::ProviderRefused { category } => (
@@ -1495,6 +1495,7 @@ impl EnvoyRunner {
                 origin: NoticeOrigin::Peer(short(&message.source_identity).to_string()),
                 text: line,
                 model_note: None,
+                progress: false,
             },
             answer_command(&message.message_id),
         );
@@ -1504,6 +1505,7 @@ impl EnvoyRunner {
                 origin: NoticeOrigin::Peer(short(&message.source_identity).to_string()),
                 text: over_steer_bound_line(&who, &message.source_identity, max),
                 model_note: None,
+                progress: false,
             });
             app.mesh.hooks().fire(MeshEvent::SteerOverBound {
                 identity: message.source_identity.clone(),
@@ -1577,6 +1579,7 @@ impl EnvoyRunner {
         );
         app.mesh.push_idle(IdleNotify {
             source: Source::Message,
+            progress: false,
             origin: NoticeOrigin::Peer(short(&message.source_identity).to_string()),
             text: NoticeText::default()
                 .frame("the envoy could not tell ")
@@ -1638,10 +1641,14 @@ impl EnvoyRunner {
             human_answer.is_some() || (escalated && outcome.own_words().is_some());
         let (reply_text, error) = outcome.peer_text_and_error(&id);
         let owed = match outcome.refusal() {
-            Some(refusal) if message.via == PeerVia::StoreAndForward => app
-                .mesh
-                .limits()
-                .claim_peer_reply(&message.source_identity, refusal.reason, Instant::now()),
+            Some(refusal) if message.via == PeerVia::StoreAndForward => {
+                app.mesh.limits().claim_peer_reply(
+                    &message.source_identity,
+                    refusal.reason,
+                    refusal.window,
+                    Instant::now(),
+                )
+            }
             _ => true,
         };
         // A close handed over with an answer that is not sent is dropped here, which
@@ -1735,6 +1742,7 @@ impl EnvoyRunner {
             };
             let line = IdleNotify {
                 source: Source::Message,
+                progress: false,
                 origin: NoticeOrigin::Peer(short(&message.source_identity).to_string()),
                 text: NoticeText::default()
                     .frame("the envoy's reply to ")
@@ -2506,7 +2514,7 @@ mod tests {
     use crate::mesh::envoy::{peer_fence_begin, peer_fence_end};
     use crate::mesh::envoy_sessions::session_key;
     use crate::mesh::idle::IdleSink;
-    use crate::mesh::limits::{PEER_RETRY_AFTER_CAPACITY, PeerLimitConfig};
+    use crate::mesh::limits::{PEER_RETRY_AFTER_CAPACITY, PeerLimitConfig, RefusalWindow};
     #[cfg(unix)]
     use crate::mesh::message::{PEER_REQUEST_TIMEOUT, PeerBody};
     use crate::mesh::message::{
@@ -3032,6 +3040,7 @@ mod tests {
                 EnvoyOutcome::Refused(PeerRefusal {
                     reason: RefusalReason::RateLimited,
                     retry_after: Duration::from_secs(30),
+                    window: RefusalWindow::Hour,
                 }),
             ),
             (
@@ -3086,7 +3095,11 @@ mod tests {
                                     "{case}"
                                 );
                                 assert_eq!(out.fields, Some(refusal.fields()), "{case}");
-                                (PeerKind::Reply, Some(expected), refusal.reason.peer_text())
+                                (
+                                    PeerKind::Reply,
+                                    Some(expected),
+                                    refusal.reason.peer_text(refusal.window),
+                                )
                             }
                         };
                     if !matches!((outcome, human_answer), (EnvoyOutcome::Refused(_), None)) {
@@ -7877,6 +7890,7 @@ mod tests {
             app.mesh.limits().claim_peer_reply(
                 &sender.hex,
                 RefusalReason::PeerConcurrency,
+                RefusalWindow::Hour,
                 Instant::now()
             ),
             "no throttle reply was spent on the sender"
@@ -8040,6 +8054,7 @@ mod tests {
             !app.mesh.limits().claim_peer_reply(
                 &sender.hex,
                 RefusalReason::PeerConcurrency,
+                RefusalWindow::Hour,
                 Instant::now()
             ),
             "the overflow spent the hour's throttle reply"
@@ -8142,6 +8157,7 @@ mod tests {
             app.mesh.limits().claim_peer_reply(
                 &sender.hex,
                 RefusalReason::EnvoyBusy,
+                RefusalWindow::Hour,
                 Instant::now()
             ),
             "no busy refusal was spent on the sender"
@@ -8795,7 +8811,10 @@ mod tests {
         let seen = stub.seen();
         let refusal = seen.iter().find(|body| refused(body)).unwrap();
         assert_eq!(refusal.kind, PeerKind::Reply);
-        assert_eq!(refusal.content, RefusalReason::TokenCeiling.peer_text());
+        assert_eq!(
+            refusal.content,
+            RefusalReason::TokenCeiling.peer_text(RefusalWindow::Hour)
+        );
         let fields = refusal.fields.as_ref().expect("a refusal carries fields");
         assert_eq!(fields["refusal"], "token_ceiling");
         assert!(
@@ -9211,7 +9230,10 @@ mod tests {
         let seen = stub.seen();
         let refusal = seen.iter().find(|body| refused(body)).unwrap();
         assert_eq!(refusal.kind, PeerKind::Reply);
-        assert_eq!(refusal.content, RefusalReason::PeerConcurrency.peer_text());
+        assert_eq!(
+            refusal.content,
+            RefusalReason::PeerConcurrency.peer_text(RefusalWindow::Hour)
+        );
         let fields = refusal.fields.as_ref().expect("a refusal carries fields");
         assert_eq!(fields["refusal"], "peer_concurrency");
         assert_eq!(
@@ -9839,7 +9861,10 @@ mod tests {
         assert_eq!(replies.len(), 1, "{seen:?}");
         assert_eq!(replies[0].kind, PeerKind::Reply);
         assert_eq!(replies[0].in_reply_to.as_deref(), Some("stored-1"));
-        assert_eq!(replies[0].content, RefusalReason::RateLimited.peer_text());
+        assert_eq!(
+            replies[0].content,
+            RefusalReason::RateLimited.peer_text(RefusalWindow::Hour)
+        );
         assert!(
             replies[0].fields.as_ref().unwrap()["retry_after_secs"]
                 .as_u64()
@@ -12902,6 +12927,7 @@ mod tests {
                 state: PendingState::Open,
                 reply: None,
                 kind: CorrelationKind::Ask,
+                profile: None,
                 sent_by: SentBy::Human,
             })
             .unwrap();
@@ -13018,6 +13044,7 @@ mod tests {
                 state: PendingState::Open,
                 reply: None,
                 kind: CorrelationKind::Ask,
+                profile: None,
                 sent_by: SentBy::Human,
             })
             .unwrap();
@@ -15695,7 +15722,10 @@ mod tests {
         assert_eq!(turns[1].text, "answer");
         assert!(turns[2].text.contains("Message id: q-2"));
         assert_eq!(turns[3].role, EnvoyRole::Assistant);
-        assert_eq!(turns[3].text, RefusalReason::TokenCeiling.peer_text());
+        assert_eq!(
+            turns[3].text,
+            RefusalReason::TokenCeiling.peer_text(RefusalWindow::Hour)
+        );
         source.remove_dir();
     }
 
@@ -15768,7 +15798,10 @@ mod tests {
         assert_eq!(turns[1].text, "answer");
         assert!(turns[2].text.contains("Message id: q-2"), "{turns:?}");
         assert_eq!(turns[3].role, EnvoyRole::Assistant);
-        assert_eq!(turns[3].text, RefusalReason::TokenCeiling.peer_text());
+        assert_eq!(
+            turns[3].text,
+            RefusalReason::TokenCeiling.peer_text(RefusalWindow::Hour)
+        );
         assert!(
             !turns
                 .iter()

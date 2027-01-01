@@ -416,6 +416,17 @@ impl Engine {
             .map(|&id| task_id(&state, id).ok_or_else(|| EngineError::NoRun(id).into()))
             .collect()
     }
+
+    #[cfg(test)]
+    pub(crate) async fn task_envs(&mut self, id: RunId) -> Result<HashMap<String, String>> {
+        let mut state = self.state().await?;
+        let task = task_id(&state, id).ok_or(EngineError::NoRun(id))?;
+        Ok(state
+            .tasks
+            .remove(&task)
+            .map(|task| task.envs)
+            .unwrap_or_default())
+    }
 }
 
 fn task_id(state: &State, id: RunId) -> Option<usize> {

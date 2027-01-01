@@ -1,6 +1,7 @@
 use super::HelpVerb;
 use crate::cli::Cli;
 use crate::cli::completer::{run_group_completer, run_id_completer, unfinished_run_id_completer};
+use crate::worker_run::is_worker_flag;
 use clap::error::ErrorKind;
 use clap::{Args, Command, Subcommand, ValueHint};
 use clap_complete::ArgValueCompleter;
@@ -10,6 +11,8 @@ use std::path::Path;
 
 const SANDBOX_REFUSAL: &str = "a queued run cannot launch a sandbox; to queue the run inside one, \
      put --sandbox first: coyote --sandbox runs submit ... or coyote --sandbox --run ...";
+const WORKER_RUN_REFUSAL: &str = "a queued run cannot carry --worker-run or the other --worker-* arguments; only coyote \
+     itself starts a worker run";
 
 #[derive(Args, Debug)]
 #[command(
@@ -35,13 +38,34 @@ pub(in crate::cli) fn refuse_queued_sandbox(cli: &Cli, program: &OsStr) -> Resul
     if !(cli.sandbox || cli.sandbox_name.is_some() || cli.fresh) {
         return Ok(());
     }
+    Err(submit_usage_error(program, SANDBOX_REFUSAL))
+}
+
+/// Refuses a queued invocation typed with a worker-run argument. Main claims those only
+/// as the first argument, so behind `--run` or `runs submit` they land in the prompt.
+/// The runs side queues a worker run from a request built in code, never through here.
+pub(in crate::cli) fn refuse_queued_worker_run(
+    cli: &Cli,
+    program: &OsStr,
+) -> Result<(), clap::Error> {
+    let typed = cli
+        .prompt_args()
+        .iter()
+        .any(|arg| is_worker_flag(OsStr::new(arg)));
+    if !(cli.run && typed) {
+        return Ok(());
+    }
+    Err(submit_usage_error(program, WORKER_RUN_REFUSAL))
+}
+
+fn submit_usage_error(program: &OsStr, message: &str) -> clap::Error {
     let bin = Path::new(program)
         .file_name()
         .and_then(OsStr::to_str)
         .unwrap_or("coyote");
     let mut submit =
         SubmitArgs::augment_args(Command::new("submit").bin_name(format!("{bin} runs submit")));
-    Err(submit.error(ErrorKind::ArgumentConflict, SANDBOX_REFUSAL))
+    submit.error(ErrorKind::ArgumentConflict, message)
 }
 
 #[derive(Subcommand, Debug)]
@@ -832,6 +856,65 @@ mod tests {
 
         assert!(!desugared.sandbox);
         assert_eq!(desugared.prompt_args(), ["mention --sandbox here"]);
+    }
+
+    #[test]
+    fn a_worker_run_inside_a_queued_invocation_is_refused() {
+        for args in [
+            &[
+                "runs",
+                "submit",
+                "--",
+                "--worker-run=launch",
+                "--worker-task",
+                "t1",
+            ][..],
+            &["runs", "submit", "--label", "x", "--", "--worker-run=probe"],
+            &["runs", "submit", "--worker-run=exec"],
+            &[
+                "runs",
+                "submit",
+                "--",
+                "-a",
+                "r",
+                "--worker-task",
+                "t1",
+                "p",
+            ],
+            &["--run", "--worker-run=launch", "--worker-task", "t1"],
+            &["--run", "p", "--worker-box", "b"],
+        ] {
+            let err = parse(args).desugar_command().unwrap_err();
+
+            assert_eq!(err.kind(), ErrorKind::ArgumentConflict, "{args:?}");
+            assert_eq!(err.exit_code(), 2, "{args:?}");
+            let rendered = err.render().to_string();
+            assert!(
+                rendered.contains("a queued run cannot carry --worker-run"),
+                "{args:?}: {rendered}"
+            );
+            assert!(
+                rendered.contains("Usage: coyote runs submit"),
+                "{args:?}: {rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn worker_run_words_in_a_queued_prompt_or_an_unqueued_one_are_not_refused() {
+        for args in [
+            &[
+                "runs",
+                "submit",
+                "--",
+                "-a",
+                "r",
+                "mention --worker-run here",
+            ][..],
+            &["hi", "--worker-run=probe"],
+        ] {
+            parse(args).desugar_command().unwrap();
+        }
     }
 
     #[test]

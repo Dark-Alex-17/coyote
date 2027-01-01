@@ -7,6 +7,7 @@
 
 mod common;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
@@ -166,6 +167,33 @@ fn read_usage(sandbox: &RunsSandbox) -> Option<Value> {
     Some(serde_json::from_str(&text).unwrap())
 }
 
+/// Variables `/bin/sh` sets on its own, whatever environment it starts in.
+const SHELL_SET_VARS: [&str; 4] = ["PWD", "SHLVL", "_", "OLDPWD"];
+
+/// Runs the wrapper over `meta` with a child that dumps its environment,
+/// and returns the child's variables minus `SHELL_SET_VARS`.
+fn child_env_of(sandbox: &RunsSandbox, meta: &Value) -> BTreeMap<String, String> {
+    // The child of an empty-base run has no PATH, so env is named in full.
+    let child = child_script(sandbox, "dump-env.sh", "/usr/bin/env");
+    write_run_meta(&sandbox.runs_dir(), RUN_ID, meta);
+
+    let output = finish(
+        runs_exec(sandbox)
+            .env("COYOTE_RUNS_CHILD_EXE", &child)
+            .env("MODE", "fast")
+            .env("SENTINEL", "leaked"),
+    );
+
+    let text = transcript(&output);
+    assert!(output.status.success(), "{text}");
+    stdout_lines(&output)
+        .iter()
+        .filter_map(|line| unstamped(line)?.split_once('='))
+        .filter(|(name, _)| !SHELL_SET_VARS.contains(name))
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect()
+}
+
 fn confirm_then_text(text: &str) -> FakeLlm {
     FakeLlm::start(vec![
         Reply::ToolCall {
@@ -306,6 +334,63 @@ fn a_cmd_spec_sets_the_variable_for_the_child() {
         Some("hi"),
         "{text}"
     );
+}
+
+#[test]
+fn an_empty_base_child_gets_only_its_literals_deferred_values_and_the_run_locators() {
+    let sandbox = RunsSandbox::new("cache");
+    let mut meta = run_meta(&["hello"], &work_dir(&sandbox));
+    meta["env_base"] = json!("empty");
+    meta["env"]["literal_names"] = json!(["MODE"]);
+    meta["env"]["deferred"] = json!(["TOKEN=cmd:echo resolved"]);
+
+    let env = child_env_of(&sandbox, &meta);
+
+    let names: BTreeSet<&str> = env.keys().map(String::as_str).collect();
+    assert_eq!(
+        names,
+        BTreeSet::from([
+            "COYOTE_CACHE_DIR",
+            "COYOTE_CONFIG_DIR",
+            "COYOTE_RUN_ID",
+            "MODE",
+            "TOKEN",
+        ]),
+        "{env:?}"
+    );
+    assert_eq!(env["MODE"], "fast");
+    assert_eq!(env["TOKEN"], "resolved");
+    assert_eq!(env["COYOTE_RUN_ID"], RUN_ID.to_string());
+    assert_eq!(
+        env["COYOTE_CACHE_DIR"],
+        sandbox.cache_dir().to_str().unwrap()
+    );
+    assert_eq!(
+        env["COYOTE_CONFIG_DIR"],
+        sandbox.config_dir().to_str().unwrap()
+    );
+}
+
+#[test]
+fn a_submitter_base_child_inherits_the_wrapper_environment() {
+    let sandbox = RunsSandbox::new("cache");
+    let mut meta = run_meta(&["hello"], &work_dir(&sandbox));
+    meta["env"]["deferred"] = json!(["TOKEN=cmd:echo resolved"]);
+
+    let env = child_env_of(&sandbox, &meta);
+
+    assert_eq!(
+        env.get("SENTINEL").map(String::as_str),
+        Some("leaked"),
+        "{env:?}"
+    );
+    assert_eq!(env.get("MODE").map(String::as_str), Some("fast"), "{env:?}");
+    assert_eq!(
+        env.get("TOKEN").map(String::as_str),
+        Some("resolved"),
+        "{env:?}"
+    );
+    assert!(env.contains_key("HOME"), "{env:?}");
 }
 
 /// The fixture `write_run_meta` writes is the shape the wrapper reads: the

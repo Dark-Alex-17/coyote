@@ -366,6 +366,7 @@ mod tests {
             reply: None,
             kind: CorrelationKind::Ask,
             sent_by: SentBy::Human,
+            profile: None,
         }
     }
 

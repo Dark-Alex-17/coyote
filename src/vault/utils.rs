@@ -17,6 +17,7 @@ use gman::providers::local::LocalProvider;
 use gman::providers::one_password::OnePasswordProvider;
 use indoc::formatdoc;
 use log::debug;
+use std::collections::HashSet;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -448,6 +449,23 @@ where
     })
 }
 
+/// `interpolate_secrets_marking_missing`, except that a placeholder naming a
+/// secret in `leave` stays as `{{name}}` without a vault or sandbox env
+/// lookup, so it is never reported missing.
+pub fn interpolate_secrets_leaving<M>(
+    content: &str,
+    vault: &Vault,
+    leave: &HashSet<String>,
+    on_missing: M,
+) -> Result<(String, Vec<String>)>
+where
+    M: FnMut(&str, &str, usize) -> String,
+{
+    interpolate_from_vault_or_sandbox(vault, |auth_hint, get_secret| {
+        interpolate_leaving_with(content, auth_hint, leave, get_secret, on_missing)
+    })
+}
+
 type SecretGetter<'a> = &'a mut dyn FnMut(&str) -> Result<String>;
 
 /// Inside a sandbox the vault is unreachable, so secrets come from the
@@ -499,6 +517,31 @@ where
     F: FnMut(&str) -> Result<String>,
 {
     interpolate_secrets_with_hook(content, auth_hint, get_secret, |_, _, _| String::new())
+}
+
+fn interpolate_leaving_with<F, M>(
+    content: &str,
+    auth_hint: Option<&'static str>,
+    leave: &HashSet<String>,
+    mut get_secret: F,
+    on_missing: M,
+) -> Result<(String, Vec<String>)>
+where
+    F: FnMut(&str) -> Result<String>,
+    M: FnMut(&str, &str, usize) -> String,
+{
+    interpolate_secrets_with_hook(
+        content,
+        auth_hint,
+        |name| {
+            if leave.contains(name) {
+                Ok(format!("{{{{{name}}}}}"))
+            } else {
+                get_secret(name)
+            }
+        },
+        on_missing,
+    )
 }
 
 fn interpolate_secrets_with_hook<F, M>(
@@ -956,6 +999,49 @@ mod tests {
             sentinels.names_in(&out).collect::<Vec<_>>(),
             ["MARK_ABSENT"]
         );
+    }
+
+    #[test]
+    fn a_left_name_never_reaches_the_getter() {
+        let calls = Calls::new();
+        let leave = HashSet::from(["prompt".to_string()]);
+
+        let (out, missing) = interpolate_leaving_with(
+            "{{ prompt }} {{KEY}}",
+            None,
+            &leave,
+            |name| {
+                calls.record(name);
+                match name {
+                    "KEY" => Ok("v".to_string()),
+                    _ => Err(anyhow!("provider down")),
+                }
+            },
+            |_, _, _| "unused".to_string(),
+        )
+        .unwrap();
+
+        assert_eq!(out, "{{prompt}} v");
+        assert!(missing.is_empty(), "{missing:?}");
+        assert_eq!(calls.snapshot(), ["KEY"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn leaving_inside_a_sandbox_skips_the_env_lookup() {
+        let store = crate::testing::TempLocalVault::new("leaving-sandbox");
+        let _flag = crate::testing::EnvVarGuard::set(SANDBOX_ENV_FLAG, "1");
+        let _absent = crate::testing::EnvVarGuard::unset(sandbox_secret_env_var("LEAVE_PARAM"));
+        let leave = HashSet::from(["LEAVE_PARAM".to_string()]);
+
+        let (out, missing) =
+            interpolate_secrets_leaving("say {{LEAVE_PARAM}}", &store.vault, &leave, |_, _, _| {
+                "unused".to_string()
+            })
+            .unwrap();
+
+        assert_eq!(out, "say {{LEAVE_PARAM}}");
+        assert!(missing.is_empty(), "{missing:?}");
     }
 
     fn text(value: &str) -> PromptAnswer {

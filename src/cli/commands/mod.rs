@@ -7,7 +7,7 @@ use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::{Args, Subcommand};
 use mcp::McpCommand;
 use runs::RunsCommand;
-pub(super) use runs::refuse_queued_sandbox;
+pub(super) use runs::{refuse_queued_sandbox, refuse_queued_worker_run};
 use std::ffi::OsStr;
 use vault::VaultCommand;
 

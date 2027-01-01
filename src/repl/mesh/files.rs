@@ -2770,8 +2770,10 @@ pub(super) fn share_locations(ctx: &RequestContext) -> Option<(PathBuf, ShareLoc
 
 /// `share_locations` read from the app's state, for a core.
 pub(super) fn share_locations_of(app: &AppState) -> Option<(PathBuf, ShareLocations)> {
-    app.mesh
-        .share_locations(|| app.config.mesh.fetch.inbox_dir())
+    app.mesh.share_locations(
+        || app.config.mesh.fetch.inbox_dir(),
+        |cache_dir| app.config.mesh.worker.work_root_in(cache_dir),
+    )
 }
 
 /// The share root and the two share files, loaded; the verbs' one way in. Each verb

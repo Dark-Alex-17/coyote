@@ -87,6 +87,17 @@ impl WirePath {
         }
     }
 
+    /// A path of exactly one segment, safe to join onto a directory as one child.
+    pub(crate) fn parse_segment(text: &str) -> Option<Self> {
+        Self::parse(text)
+            .ok()
+            .filter(|path| path.segments().count() == 1)
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+
     pub(crate) fn segments(&self) -> impl Iterator<Item = &str> {
         self.0.split('/')
     }
@@ -227,10 +238,24 @@ mod tests {
     }
 
     #[test]
+    fn parse_segment_takes_one_valid_segment_only() {
+        for text in ["t1", "a.b", ".hidden", "h\u{e9}llo"] {
+            assert_eq!(
+                WirePath::parse_segment(text).map(|path| path.to_relative_path()),
+                Some(PathBuf::from(text)),
+                "{text:?}"
+            );
+        }
+        for text in ["a/b", "", ".", "..", "a.", "CON", "a\\b", "C:"] {
+            assert_eq!(WirePath::parse_segment(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
     fn a_composed_non_ascii_path_parses_and_round_trips() {
         let text = "docs/h\u{e9}llo/na\u{ef}ve.md";
         let path = WirePath::parse(text).unwrap();
-        assert_eq!(path.0, text);
+        assert_eq!(path.as_str(), text);
         assert_eq!(
             path.segments().collect::<Vec<_>>(),
             ["docs", "h\u{e9}llo", "na\u{ef}ve.md"]
