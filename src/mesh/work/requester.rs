@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 use std::fmt;
 
 /// The capability a worker's card lists when it takes tasks from this identity.
-const WORK_CAP: &str = "work";
+pub(crate) const WORK_CAP: &str = "work";
 
 /// A cancel notice's text when the caller gives none.
 pub(crate) const CANCEL_TEXT: &str = "cancel";

@@ -361,23 +361,28 @@ impl LiveLimit {
     }
 }
 
-/// The limit `identity`'s run group holds now; Unknown when it has no group or the limit
-/// cannot be read.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "TASK-1997: the mesh screen view reads it")
-)]
-pub(crate) async fn person_live_limit(runs: &RunsPaths, identity: &str) -> LiveLimit {
-    let Ok(hash) = address(identity) else {
-        return LiveLimit::Unknown;
-    };
-    match runs_bridge::requester_group_limit(runs, &hash).await {
-        Ok(limit) => LiveLimit::of(limit),
-        Err(error) => {
-            debug!("The run group limit could not be read: {error:#}");
-            LiveLimit::Unknown
-        }
+/// The limit each identity's run group holds now, in `identities` order, from one runs
+/// snapshot; Unknown when it has no group or the limit cannot be read.
+pub(crate) async fn person_live_limits(runs: &RunsPaths, identities: &[&str]) -> Vec<LiveLimit> {
+    let mut limits = vec![LiveLimit::Unknown; identities.len()];
+    let known: Vec<(usize, AddressHash)> = identities
+        .iter()
+        .enumerate()
+        .filter_map(|(at, identity)| Some((at, address(identity).ok()?)))
+        .collect();
+    if known.is_empty() {
+        return limits;
     }
+    let hashes: Vec<AddressHash> = known.iter().map(|(_, hash)| *hash).collect();
+    match runs_bridge::requester_group_limits(runs, &hashes).await {
+        Ok(read) => {
+            for ((at, _), limit) in known.into_iter().zip(read) {
+                limits[at] = LiveLimit::of(limit);
+            }
+        }
+        Err(error) => debug!("The run group limits could not be read: {error:#}"),
+    }
+    limits
 }
 
 #[cfg(test)]
@@ -951,13 +956,16 @@ mod tests {
 
     #[tokio::test]
     #[serial]
-    async fn person_live_limit_reads_no_group_a_number_and_unlimited() {
+    async fn person_live_limits_reads_no_group_a_number_and_unlimited() {
         let _config = TestConfigDirGuard::new("owner-live-limit");
         let daemon = runs_bridge::test_daemon().await;
         let runs = daemon.paths();
         let (alice, bob) = (fake_hash(0x11), fake_hash(0x22));
 
-        assert_eq!(person_live_limit(runs, &alice).await, LiveLimit::Unknown);
+        assert_eq!(
+            person_live_limits(runs, &[&alice]).await,
+            [LiveLimit::Unknown]
+        );
 
         runs_bridge::ensure_group(runs, &parse_hash(&alice).unwrap(), 3)
             .await
@@ -965,21 +973,51 @@ mod tests {
         runs_bridge::ensure_group(runs, &parse_hash(&bob).unwrap(), UNLIMITED_GROUP_LIMIT)
             .await
             .unwrap();
-        assert_eq!(person_live_limit(runs, &alice).await, LiveLimit::Number(3));
-        assert_eq!(person_live_limit(runs, &bob).await, LiveLimit::Unlimited);
+        assert_eq!(
+            person_live_limits(runs, &[&alice]).await,
+            [LiveLimit::Number(3)]
+        );
+        assert_eq!(
+            person_live_limits(runs, &[&bob]).await,
+            [LiveLimit::Unlimited]
+        );
     }
 
     #[tokio::test]
-    async fn person_live_limit_is_unknown_for_an_unparseable_identity_or_no_runs_queue() {
+    #[serial]
+    async fn person_live_limits_reads_every_holder_from_one_call() {
+        let _config = TestConfigDirGuard::new("owner-live-limits");
+        let daemon = runs_bridge::test_daemon().await;
+        let runs = daemon.paths();
+        let (alice, bob) = (fake_hash(0x11), fake_hash(0x22));
+        runs_bridge::ensure_group(runs, &parse_hash(&alice).unwrap(), 3)
+            .await
+            .unwrap();
+        runs_bridge::ensure_group(runs, &parse_hash(&bob).unwrap(), 5)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            person_live_limits(runs, &[&bob, "not-a-user", &alice]).await,
+            [
+                LiveLimit::Number(5),
+                LiveLimit::Unknown,
+                LiveLimit::Number(3)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn person_live_limits_is_unknown_for_an_unparseable_identity_or_no_runs_queue() {
         let tmp = TempDir::new("owner-live-limit-unknown");
 
         assert_eq!(
-            person_live_limit(&no_runs(&tmp), "not-a-user").await,
-            LiveLimit::Unknown
+            person_live_limits(&no_runs(&tmp), &["not-a-user"]).await,
+            [LiveLimit::Unknown]
         );
         assert_eq!(
-            person_live_limit(&no_runs(&tmp), &fake_hash(0x11)).await,
-            LiveLimit::Unknown
+            person_live_limits(&no_runs(&tmp), &[&fake_hash(0x11), &fake_hash(0x22)]).await,
+            [LiveLimit::Unknown, LiveLimit::Unknown]
         );
     }
 }

@@ -18,6 +18,7 @@ use self::boxes::Boxes;
 use self::intake::WorkIntake;
 use self::notices::TaskReports;
 use self::runs_bridge::RunsPaths;
+pub(crate) use self::runs_bridge::requester_group;
 use self::scheduler::{Scheduler, SchedulerSetup, WORK_PUBLISH_TIMEOUT};
 use crate::config::mesh_config::WorkerConfig;
 use crate::config::{MeshConfig, RequestContext, Session};

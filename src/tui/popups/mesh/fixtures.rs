@@ -1,14 +1,20 @@
 //! Made-up mesh states for the area's screen tests.
 
 use super::view::{
-    Activity, AnsweredBy, Card, Disposition, DownloadId, Downloaded, Envoy, EnvoyMemory,
-    GrantFacts, KeptOut, Me, MeshView, MessageId, MessageKind, Person, Presence, Received, Repo,
+    Activity, AnsweredBy, BudgetOverrides, Card, Disposition, DownloadId, Downloaded, Envoy,
+    EnvoyMemory, GrantFacts, KeptOut, Me, MeshView, MessageId, MessageKind, ParamDescriptor,
+    ParamType, Person, PersonWork, Presence, ProfileDescriptor, ProfileScope, Received, Repo,
     Request, RequestKey, RequestKind, Sent, SentBy, SentKind, SentState, Session, SessionId,
     ShareKind, ShareLayer, ShareRule, ShareWith, Shares, Standing, SteerProgress, SteerReview,
-    Steering, SteeringView, ThisSession, Todo, UserId, builtin_denies, settings_of,
+    Steering, SteeringView, ThisSession, Todo, UserId, Why, WorkGrant, WorkOffer, WorkView, Worker,
+    builtin_denies, parse_hash, settings_of,
 };
 use crate::config::SteeringSource;
 use crate::config::mesh_config::{MeshBrief, MeshConfig};
+use crate::repl::mesh::WorkFacts;
+use crate::worker::owner::{CardListing, GrantRow, LiveLimit, ProfileRow};
+use crate::worker::requester_group;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -180,6 +186,173 @@ pub(crate) fn off() -> MeshView {
     }
 }
 
+fn param(name: &str, kind: ParamType, required: bool) -> ParamDescriptor {
+    ParamDescriptor {
+        name: name.to_string(),
+        kind,
+        required,
+        max_chars: None,
+        values: None,
+        pattern: false,
+    }
+}
+
+fn review_pr_params() -> Vec<ParamDescriptor> {
+    vec![
+        param("pr", ParamType::Uint, true),
+        param("repo", ParamType::Str, true),
+        param("model", ParamType::Str, false),
+    ]
+}
+
+fn run_tests_params() -> Vec<ParamDescriptor> {
+    vec![param("suite", ParamType::Str, true)]
+}
+
+fn named(names: &[&str]) -> ProfileScope {
+    ProfileScope::Named(names.iter().map(|name| name.to_string()).collect())
+}
+
+/// Maki's grant in `work_view()`.
+pub(crate) fn maki_work_grant() -> WorkGrant {
+    WorkGrant::new(
+        named(&["review-pr", "run-tests"]),
+        BudgetOverrides {
+            concurrency: Some(2),
+            max_tokens_per_day: Some(50_000),
+            run_timeout_secs: Some(1200),
+            ..BudgetOverrides::default()
+        },
+        None,
+        None,
+        ago(3 * 24 * 60),
+    )
+}
+
+/// Jo's grant in `work_view()`.
+pub(crate) fn jo_work_grant() -> WorkGrant {
+    WorkGrant::new(
+        named(&["review-pr"]),
+        BudgetOverrides::default(),
+        None,
+        None,
+        ago(24 * 60),
+    )
+}
+
+/// What ephemeris's card offers in `work_view()`.
+pub(crate) fn work_offer() -> WorkOffer {
+    WorkOffer {
+        profiles: vec![
+            ProfileDescriptor {
+                name: "review-pr".to_string(),
+                default: true,
+                params: Some(review_pr_params()),
+            },
+            ProfileDescriptor {
+                name: "run-tests".to_string(),
+                default: false,
+                params: Some(run_tests_params()),
+            },
+        ],
+    }
+}
+
+/// `view()` with this node taking work: three profiles, review-pr the default. Maki
+/// holds a grant for review-pr and run-tests whose run group allows 3 at once, and
+/// ephemeris's card offers Maki both; Jo holds a grant for review-pr that is inert
+/// because Jo's session is not trusted; nobody else holds one. Maki's review session
+/// answered with a card that offers no work.
+pub(crate) fn work_view() -> MeshView {
+    view_with(|view| {
+        let maki_grant = maki_work_grant();
+        let jo_grant = jo_work_grant();
+        let inert = Why::DestinationNotTrusted;
+
+        let mut people: HashMap<UserId, PersonWork> = view
+            .people
+            .iter()
+            .filter(|person| person.id != user_id("you"))
+            .map(|person| {
+                let work = PersonWork {
+                    facts: WorkFacts {
+                        line: "work: none".to_string(),
+                        grant: None,
+                        inert: None,
+                    },
+                    live: LiveLimit::Unknown,
+                    group: requester_group(&parse_hash(person.id.as_str()).unwrap()),
+                };
+                (person.id.clone(), work)
+            })
+            .collect();
+        let maki = people.get_mut(&user_id("Maki")).unwrap();
+        maki.facts = WorkFacts {
+            line: "work: granted (review-pr, run-tests)".to_string(),
+            grant: Some(maki_grant.clone()),
+            inert: None,
+        };
+        maki.live = LiveLimit::Number(3);
+        people.get_mut(&user_id("Jo")).unwrap().facts = WorkFacts {
+            line: format!("work: granted, inert: {}", inert.text()),
+            grant: Some(jo_grant.clone()),
+            inert: Some(inert),
+        };
+
+        let row = |name: &str, default, params| ProfileRow {
+            name: name.to_string(),
+            default,
+            params: Some(params),
+            card: CardListing::WithParams,
+        };
+        let grant_row = |name: &str, grant: WorkGrant, inert| GrantRow {
+            identity: user_id(name).as_str().to_string(),
+            holder: name.to_string(),
+            grant,
+            inert,
+        };
+        view.work = WorkView {
+            worker: Worker {
+                enabled: true,
+                default_profile: Some("review-pr".to_string()),
+            },
+            profiles: Ok(vec![
+                row("review-pr", true, review_pr_params()),
+                row("run-tests", false, run_tests_params()),
+                row("docs-build", false, Vec::new()),
+            ]),
+            grants: vec![
+                grant_row("Maki", maki_grant, None),
+                grant_row("Jo", jo_grant, Some(inert)),
+            ],
+            people,
+        };
+
+        let offer = work_offer();
+        for session in view
+            .people
+            .iter_mut()
+            .flat_map(|person| &mut person.sessions)
+        {
+            if session.id == session_id("ephemeris") {
+                let card = session.card.as_mut().unwrap();
+                card.work = Some(offer.clone());
+            } else if session.id == session_id("review") {
+                session.card = Some(Card {
+                    activity: Activity::Idle,
+                    since: None,
+                    objective: None,
+                    repo: None,
+                    todo: None,
+                    about: None,
+                    served_at: Some(ago(180)),
+                    work: None,
+                });
+            }
+        }
+    })
+}
+
 fn own_card() -> Card {
     Card {
         activity: Activity::Working,
@@ -196,6 +369,7 @@ fn own_card() -> Card {
         }),
         about: None,
         served_at: Some(now()),
+        work: None,
     }
 }
 
@@ -265,6 +439,7 @@ fn people() -> Vec<Person> {
         }),
         about: Some("Maki's main dev session".to_string()),
         served_at: Some(now() - Duration::from_secs(40)),
+        work: None,
     };
     vec![
         person(
@@ -737,6 +912,99 @@ mod tests {
         assert!(steer.steering.enabled && session.switch_on && !session.autonomous);
         assert_eq!(session.autonomous_source, SteeringSource::Config);
         assert!(session.model_can_steer);
+    }
+
+    #[test]
+    fn the_plain_fixture_takes_no_work() {
+        let view = view();
+        assert_eq!(view.work, WorkView::default());
+        let cards = view.people.iter().flat_map(|person| &person.sessions);
+        assert!(
+            cards
+                .filter_map(|session| session.card.as_ref())
+                .all(|card| card.work.is_none())
+        );
+    }
+
+    #[test]
+    fn the_work_fixture_adds_only_work_and_a_card_to_the_plain_one() {
+        let work = work_view();
+        let plain = view();
+        assert_eq!(
+            (&work.received, &work.requests, &work.sent, &work.steering),
+            (
+                &plain.received,
+                &plain.requests,
+                &plain.sent,
+                &plain.steering
+            )
+        );
+        assert!(work.work.worker.enabled);
+        assert_eq!(
+            work.work.worker.default_profile.as_deref(),
+            Some("review-pr")
+        );
+        let profiles: Vec<_> = (work.work.profiles.as_ref().unwrap().iter())
+            .map(|row| {
+                (
+                    row.name.as_str(),
+                    row.default,
+                    row.params.as_ref().unwrap().len(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            profiles,
+            [
+                ("review-pr", true, 3),
+                ("run-tests", false, 1),
+                ("docs-build", false, 0)
+            ]
+        );
+
+        let (maki, ephemeris) = work.session(&session_id("ephemeris")).unwrap();
+        let maki_work = work.work(maki).unwrap();
+        assert_eq!(maki_work.facts.line, "work: granted (review-pr, run-tests)");
+        let grant = maki_work.facts.grant.as_ref().unwrap();
+        assert_eq!(grant.overrides.concurrency, Some(2));
+        assert_eq!(grant.overrides.max_tokens_per_day, Some(50_000));
+        assert_eq!(grant.overrides.run_timeout_secs, Some(1200));
+        assert_eq!(maki_work.facts.inert, None);
+        assert_eq!(maki_work.live, LiveLimit::Number(3));
+        assert_eq!(maki_work.group, "work-3f9a1c2e");
+        let offered: Vec<_> = (ephemeris.card.as_ref().unwrap().work.as_ref().unwrap())
+            .profiles
+            .iter()
+            .map(|profile| (profile.name.as_str(), profile.default))
+            .collect();
+        assert_eq!(offered, [("review-pr", true), ("run-tests", false)]);
+        let (_, review) = work.session(&session_id("review")).unwrap();
+        assert_eq!(review.card.as_ref().unwrap().work, None);
+
+        let (bea, _) = work.session(&session_id("laptop")).unwrap();
+        let bea_work = work.work(bea).unwrap();
+        assert_eq!(bea_work.facts.line, "work: none");
+        assert_eq!((&bea_work.facts.grant, bea_work.facts.inert), (&None, None));
+        assert_eq!(bea_work.live, LiveLimit::Unknown);
+
+        let (jo, _) = work.session(&session_id("build-bot")).unwrap();
+        let jo_work = work.work(jo).unwrap();
+        assert_eq!(jo_work.facts.inert, Some(Why::DestinationNotTrusted));
+        assert_eq!(
+            jo_work.facts.line,
+            "work: granted, inert: the session is not trusted"
+        );
+        assert_eq!(jo_work.live, LiveLimit::Unknown);
+
+        let (you, _) = work.session(&session_id("parser-fix")).unwrap();
+        assert_eq!(work.work(you), None);
+        let holders: Vec<_> = (work.work.grants.iter())
+            .map(|row| (row.holder.as_str(), row.inert))
+            .collect();
+        assert_eq!(
+            holders,
+            [("Maki", None), ("Jo", Some(Why::DestinationNotTrusted))]
+        );
     }
 
     #[test]
