@@ -57,6 +57,10 @@ within the library's frame nesting budget is a violation, not a skip.
 | `0x0e` | `read_access_reply`, the `/access` reply | msgpack reply map |
 | `0x0f` | `decode_access_message`, LXMF access custom fields | msgpack fields map keyed `0xFB`, `0xFC` |
 | `0x10` | `decode_access`, the `/access` request body | msgpack body map |
+| `0x11` | `ArtifactRequest::from_value`, the `/artifact` request body | msgpack body map |
+| `0x12` | `ArtifactPage::from_value`, the `/artifact` list reply | msgpack page map |
+| `0x13` | `read_manifest_reply`, the `/artifact` manifest reply | msgpack reply map |
+| `0x14` | `FileReply::from_value`, the `/artifact` file reply | msgpack reply map |
 
 ## Replay
 
@@ -93,6 +97,10 @@ The `codecs/list-*`, `fetch-unknown-status`, `fetch-corrupt-digest`, `fetch-unkn
 `access-*` files are checked against the live page, cursor, path and reply constants by
 `fuzz_codec_corpus_share_and_access_seeds_reach_the_outcome_their_name_claims`;
 `COYOTE_MESH_FUZZ_WRITE_CORPUS=1 cargo test --all fuzz_codec_corpus_share_and_access` rewrites them.
+The `codecs/artifact-*` files, one per `/artifact` codec plus a `/message` body holding an
+artifact part, are built with the artifact wire encoders and checked by
+`fuzz_codec_corpus_artifact_seeds_reach_the_outcome_their_name_claims`;
+`COYOTE_MESH_FUZZ_WRITE_CORPUS=1 cargo test --all fuzz_codec_corpus_artifact` rewrites them.
 
 `.gitattributes` marks `src/mesh/fuzz/corpus/**/*.bin` as `binary`. Without it Git's text
 heuristic can take a small msgpack file for text and rewrite a `0x0a` byte (`c4 0a`, the

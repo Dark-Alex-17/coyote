@@ -20,6 +20,9 @@ use super::access::{
     AccessOutcome, AccessRefusal, access_body, access_message, access_reply, decision_reply,
     validate_access,
 };
+use super::artifact_wire::{
+    ArtifactPage, ArtifactRequest, ArtifactSummary, FileReply, ListedArtifact, Via, manifest_reply,
+};
 use super::card::build_card;
 use super::events::{AccessDecision, MeshHooks};
 use super::file_share::{FetchHandler, FetchServing, ListHandler, ShareSource};
@@ -40,6 +43,8 @@ use super::shares::SHARES_FILE_VERSION;
 use super::snapshot::{BriefState, MeshSnapshot, RepoInfo, SteeringView, TurnState};
 use super::test_support::TempDir;
 use super::{decode_hex, hex_lower, mesh_config_dir};
+use crate::artifacts::manifest::{CheckedManifest, Origin, RawFile, RawManifest};
+use crate::artifacts::{ArtifactId, Kind};
 use crate::config::mesh_config::MeshBrief;
 use crate::config::todo::{TodoItem, TodoList};
 
@@ -281,6 +286,7 @@ fn encoder_records() -> Vec<(String, Vec<u8>)> {
         dispatch_error_records(),
         propagation_sync_records(),
         share_records(),
+        artifact_records(),
     ]
     .into_iter()
     .flatten()
@@ -319,6 +325,21 @@ fn peer_samples() -> Vec<(&'static str, OutboundPeer)> {
         .with_thread(Some("t-2".into()))
         .unwrap();
     let bulletin = OutboundPeer::new(PeerKind::Bulletin, "news", None, None, None).unwrap();
+    let artifact_part = OutboundPeer::with_parts(
+        PeerKind::Message,
+        "shared artifact \"Release notes\"",
+        None,
+        None,
+        None,
+        vec![RawPart::Artifact {
+            id: artifact_id(),
+            title: "Release notes".to_string(),
+            kind: Kind::Html,
+            version: 3,
+        }],
+        &PartLimits::default(),
+    )
+    .unwrap();
     let disposed = |disposition| {
         OutboundPeer::new(PeerKind::Reply, "handed on", None, Some("q-2"), None)
             .unwrap()
@@ -341,6 +362,7 @@ fn peer_samples() -> Vec<(&'static str, OutboundPeer)> {
         ("every-optional-key", with_id(every_optional_key, "m-2")),
         ("ask", with_id(ask, "m-3")),
         ("bulletin", with_id(bulletin, "m-4")),
+        ("artifact-part", with_id(artifact_part, "m-10")),
         (
             "disposition-escalated",
             with_id(disposed(Disposition::Escalated), "m-8"),
@@ -753,11 +775,141 @@ fn reply_value(reply: Reply) -> Value {
     }
 }
 
+fn artifact_id() -> ArtifactId {
+    ArtifactId::parse("0123456789abcdef").unwrap()
+}
+
+/// The `/artifact` requests and replies over fixed ids, titles, times and bytes. The
+/// replies are built with the wire encoders directly, since no handler serves the path
+/// yet.
+fn artifact_records() -> Vec<(String, Vec<u8>)> {
+    let readme_sha256: [u8; 32] = Sha256::digest(README).into();
+    let requests = [
+        ("list", ArtifactRequest::List { cursor: None }),
+        (
+            "list-cursor",
+            ArtifactRequest::List {
+                cursor: Some("c-1".to_string()),
+            },
+        ),
+        ("manifest", ArtifactRequest::Manifest { id: artifact_id() }),
+        (
+            "file",
+            ArtifactRequest::File {
+                id: artifact_id(),
+                version: 3,
+                name: "index.html".to_string(),
+                if_sha256: None,
+            },
+        ),
+        (
+            "file-if-sha256",
+            ArtifactRequest::File {
+                id: artifact_id(),
+                version: 3,
+                name: "index.html".to_string(),
+                if_sha256: Some(readme_sha256),
+            },
+        ),
+    ]
+    .map(|(sample, request)| {
+        (
+            format!("artifact_request/{sample}"),
+            packed(&request.to_value()),
+        )
+    });
+    let listed = |title: &str, kind, via| ListedArtifact {
+        artifact: ArtifactSummary {
+            id: artifact_id(),
+            title: title.to_string(),
+            kind,
+            version: 3,
+        },
+        updated: "2026-09-21T14:13:20Z".to_string(),
+        via,
+    };
+    let pages = [
+        (
+            "empty",
+            ArtifactPage {
+                artifacts: Vec::new(),
+                next: None,
+            },
+        ),
+        (
+            "published-and-lent",
+            ArtifactPage {
+                artifacts: vec![
+                    listed("Release notes", Kind::Html, Via::Published),
+                    listed("Chart", Kind::Svg, Via::Lent),
+                ],
+                next: Some("c-2".to_string()),
+            },
+        ),
+    ]
+    .map(|(sample, page)| {
+        (
+            format!("artifact_list_page/{sample}"),
+            packed(&page.to_value()),
+        )
+    });
+    let manifest = CheckedManifest::check(
+        RawManifest {
+            format: 1,
+            id: artifact_id().to_string(),
+            version: 3,
+            title: "Release notes".to_string(),
+            kind: "code".to_string(),
+            language: Some("rust".to_string()),
+            entry: "main.rs".to_string(),
+            files: vec![RawFile {
+                name: "main.rs".to_string(),
+                size: README.len() as u64,
+                sha256: hex_lower(&readme_sha256),
+            }],
+            created: "2026-09-21T14:13:20Z".to_string(),
+            updated: "2026-09-21T14:13:20Z".to_string(),
+        },
+        &Origin::Local,
+    )
+    .unwrap();
+    let manifests = [(
+        "artifact_manifest/code".to_string(),
+        packed(&manifest_reply(&manifest)),
+    )];
+    let files = [
+        (
+            "bytes",
+            FileReply::Bytes {
+                name: "main.rs".to_string(),
+                bytes: README.to_vec(),
+                sha256: readme_sha256,
+            },
+        ),
+        ("not-modified", FileReply::NotModified),
+        ("gone", FileReply::Gone { latest: 4 }),
+        ("not-shared", FileReply::NotShared),
+    ]
+    .map(|(sample, reply)| {
+        (
+            format!("artifact_file_reply/{sample}"),
+            packed(&reply.to_value()),
+        )
+    });
+    requests
+        .into_iter()
+        .chain(pages)
+        .chain(manifests)
+        .chain(files)
+        .collect()
+}
+
 // Redundant under a test-only module, but `request/tests.rs` splits production code from tests
 // at exactly this marker when it counts the sites that name a refusal code.
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mesh::message::from_request_body;
     use crate::mesh::request::RefusalCode;
     use std::sync::{Mutex, PoisonError};
 
@@ -887,6 +1039,62 @@ mod tests {
                 "{name} is left unrecorded ({reason}) but no table has that row"
             );
         }
+    }
+
+    fn committed(file: &str, name: &str) -> Vec<u8> {
+        committed_records(file)
+            .into_iter()
+            .find(|(recorded, _)| recorded == name)
+            .unwrap_or_else(|| panic!("{file} has no record {name}"))
+            .1
+    }
+
+    fn unpacked(bytes: &[u8]) -> Value {
+        rmpv::decode::read_value(&mut &bytes[..]).unwrap()
+    }
+
+    /// An older receiver relies on this: a part type it does not know is skipped without
+    /// counting, and the rest of the message still lands.
+    #[test]
+    fn the_unknown_part_type_record_still_decodes_with_the_part_skipped() {
+        let bytes = committed(
+            "inputs.hex",
+            "vectors/part-of-unknown-type-is-skipped-without-counting",
+        );
+        let body = from_request_body(&unpacked(&bytes)).unwrap();
+        assert_eq!(
+            body.parts,
+            vec![RawPart::Text {
+                text: "kept".to_string()
+            }]
+        );
+        assert_eq!(body.dropped_parts, 0);
+    }
+
+    #[test]
+    fn the_artifact_part_record_decodes_to_the_part_it_was_built_from() {
+        let bytes = committed("encoders.hex", "to_request_body/artifact-part");
+        let body = from_request_body(&unpacked(&bytes)).unwrap();
+        assert_eq!(
+            body.parts,
+            vec![RawPart::Artifact {
+                id: artifact_id(),
+                title: "Release notes".to_string(),
+                kind: Kind::Html,
+                version: 3,
+            }]
+        );
+        assert_eq!(body.dropped_parts, 0);
+    }
+
+    /// A missing artifact and one the requester may not read get the same bytes as a
+    /// `/fetch` of an unshared file, so neither path tells a prober which ids exist.
+    #[test]
+    fn the_artifact_not_shared_record_is_the_fetch_not_shared_record() {
+        assert_eq!(
+            hex_lower(&committed("encoders.hex", "artifact_file_reply/not-shared")),
+            hex_lower(&committed("encoders.hex", "fetch_reply/not-shared"))
+        );
     }
 
     #[test]

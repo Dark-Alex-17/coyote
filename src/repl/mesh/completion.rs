@@ -1,6 +1,6 @@
 use crate::config::rns_block::{self, RnsConfig};
 use crate::config::{RequestContext, map_completion_values, paths};
-use crate::mesh::card::DISPLAY_NAME_MAX_CHARS;
+use crate::mesh::card::{DISPLAY_NAME_MAX_CHARS, has_cap};
 use crate::mesh::envoy_sessions::EnvoySessions;
 use crate::mesh::idle::plural;
 use crate::mesh::knocks::KnockRecord;
@@ -1443,7 +1443,7 @@ impl RequestContext {
                 .map(|(value, description)| {
                     let fetches = runtime
                         .last_card(&typed_destination(&names, &value))
-                        .is_some_and(|card| card.caps.iter().any(|cap| cap == "fetch"));
+                        .is_some_and(|card| has_cap(&card, "fetch"));
                     let description = description.map(|description| {
                         if fetches {
                             format!("{description} . fetch")

@@ -1,4 +1,5 @@
 use super::*;
+use crate::artifacts::limits::TITLE_MAX;
 use crate::config::AppState;
 use crate::mesh::decline::DeclineKind;
 use crate::mesh::doctor::{reply_code_refused_tail, reply_code_waiting_tail};
@@ -2513,6 +2514,19 @@ fn render_inbox(
                     let name = shown(name);
                     let row = format!("{name} ({size} B) {location}");
                     lines.extend(indented_rows(INBOX_FILE_LABEL, &row, width));
+                }
+                Part::Artifact {
+                    id,
+                    title,
+                    kind,
+                    version,
+                } => {
+                    let title = peer_line(Some(title), TITLE_MAX).unwrap_or_default();
+                    let row = format!(
+                        "shared artifact \"{title}\" ({}, v{version}) id {id}",
+                        kind.label()
+                    );
+                    lines.extend(indented_rows("", &row, width));
                 }
             }
         }

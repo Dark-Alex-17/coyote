@@ -1,4 +1,5 @@
 use super::*;
+use crate::artifacts::{ArtifactId, Kind};
 use crate::mesh::decline::PeerDecline;
 use crate::mesh::message::RawPeerMessage;
 use crate::mesh::pending::{CorrelationKind, InboundKind};
@@ -304,6 +305,28 @@ fn inbox_block_with_parts_lists_each_part_indented() {
             "file: docs/plan.md (9 B) fetchable as ref-1",
             "file: docs/gone.md (10 B) not kept",
             "(2 parts dropped)",
+        ],
+        "{text}"
+    );
+}
+
+#[test]
+fn inbox_block_shows_an_artifact_part_as_one_line() {
+    let mut lent = message(PeerKind::Message, "have a look", None);
+    lent.parts = vec![Part::Artifact {
+        id: ArtifactId::parse("0123456789abcdef").unwrap(),
+        title: "Release notes".into(),
+        kind: Kind::Html,
+        version: 3,
+    }];
+
+    let text = render_inbox(&[inbox_row(lent)], &[], 200, false);
+
+    assert_eq!(
+        indented_lines(&text),
+        [
+            "have a look",
+            "shared artifact \"Release notes\" (HTML, v3) id 0123456789abcdef",
         ],
         "{text}"
     );

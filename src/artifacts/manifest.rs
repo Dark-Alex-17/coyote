@@ -162,7 +162,7 @@ pub(crate) struct CheckedManifest {
     updated: String,
 }
 
-fn is_name(name: &str) -> bool {
+pub(crate) fn is_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     let Some(first) = bytes.first() else {
         return false;
