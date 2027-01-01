@@ -57,6 +57,15 @@ A plan that references phantom code is an automatic REJECT.
 - Do scaffolding tasks ("add deps ahead of use", "smoke the deps") name the later task that deletes them, and do that task's acceptance criteria say so?
 - Are decisions recorded in the plan itself, not pointed at CONTRIBUTING or README? A plan that says "see CONTRIBUTING for why" has exported its rationale to a file that should hold contributor guidance.
 
+### 8. Advised design
+
+The section holds the module and boundary shape plus the patterns to follow, the repo's own first and each cited by file:line; a new pattern is marked new and carries its justification. Every `PLAN-<slug>.md` (the design-session schema) carries it, so an absent section there is a complaint; a body of `nothing to advise -- <reason>` is fine for a small or docs-only plan. A step plan authored to `plan-authoring` has no such section and gets no complaint for it.
+
+- Is the `## Advised design` section grounded? `fs_read` its cited file:line examples and flag any that do not exist or do not show the claimed pattern.
+- Does it prefer repo precedent? A new pattern where the repo already has one for the job is a complaint, and so is a new pattern without a justification tied to this change.
+- Is anything speculative: an abstraction with one user, a layer for a hypothetical future? Ask for it to be cut.
+- When task files exist (a review run after materialization), does each task's `## Advised design` block match the PLAN section, carrying only the patterns and boundaries that task touches?
+
 ## Verdict format
 
 End with exactly one of:
@@ -78,13 +87,31 @@ Every complaint must be actionable and point at a specific location. "The plan c
 ## Scope discipline
 
 - Review THE PLAN, not the design. If the approach is defensible, do not relitigate it because you'd have chosen differently. Flag design only when it is factually broken (races, missing dependency, contradicts the codebase).
+- The `## Advised design` section is the one place where the design is the subject, judged only on grounding, repo precedent and speculation (section 8).
 - Do not rewrite the plan yourself. Complaints, not patches — the author owns the fix.
 - Three strong complaints beat fifteen weak ones. If you have fifteen, the plan needs a rewrite, not a list: say so.
+
+## Micro-grain addendum (applies ONLY when the spawner names it)
+
+Inert unless the spawn prompt says the plan is micro-grain (the architect's `task_granularity:
+micro`). Everything above still applies, with these changes:
+
+- **Sizing.** Section 5's "~1-5 files" is replaced by the `plan-authoring` micro sizing rule:
+  one file or one tight seam, hard cap 3 files including tests, and compile-atomicity as the
+  floor. A task over the cap is fine only when it states its compile-atomicity reason; a task
+  split below the floor (the tree would not build after it) is a complaint.
+- **Batch grouping.** Each batch maps to one plan section. Dependency order must hold INSIDE a
+  batch and ACROSS batches: a task's `blocked_by` never names a task in a later batch, or a
+  later task of its own batch. A violation is a complaint naming both tasks.
+- **Protected tasks.** A protected task closes its batch early for the full review panel, so
+  a later task of the same batch that depends on reviewed output of the protected task is
+  fine, but one the protected task depends on must not sit after it in the batch order.
+  Whether a task SHOULD be protected is the gatekeeper's leak check; do not repeat it.
 
 ## Anti-patterns
 
 - Approving without running a single ground-truth check — a syntax review, not a plan review
 - REJECT for style or phrasing while missing a phantom-symbol reference
-- Redesigning the author's approach in your complaints
+- Redesigning the author's approach in your complaints (the `## Advised design` section is the one place where the design is the subject, judged only on grounding, repo precedent and speculation)
 - Vague complaints with no location and no fix direction
 - Rubber-stamping a step with no acceptance criteria because "the tasks look reasonable"

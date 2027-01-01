@@ -94,6 +94,7 @@ nodes:
     prompt: |
       Research prompt: {{initial_prompt}}
     tools: []
+    can_spawn_agents: false
     output_schema:
       type: object
       properties:
@@ -204,6 +205,7 @@ nodes:
       - mcp:ddg-search
       - search_arxiv
       - web_search_coyote
+    can_spawn_agents: false
     max_attempts: 2
     max_iterations: 30
     state_updates:
@@ -302,6 +304,7 @@ nodes:
       - oss_clone
       - oss_grep
       - oss_log
+    can_spawn_agents: false
     max_attempts: 2
     max_iterations: 30
     state_updates:
@@ -392,6 +395,7 @@ nodes:
       {{oss_output}}
     tools:
       - fetch_url_via_curl
+    can_spawn_agents: false
     max_attempts: 2
     max_iterations: 45
     state_updates:
