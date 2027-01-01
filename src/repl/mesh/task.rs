@@ -951,6 +951,53 @@ mod tests {
         assert_eq!(notice_of("t8"), "-");
     }
 
+    /// The correlation keeps no accepted reply, so an accepted task has nothing to read a
+    /// notice from until its own worker says something about it.
+    #[test]
+    fn an_accepted_task_with_no_word_from_its_worker_shows_a_dash() {
+        let app = AppState::test_with(|_| {});
+        for id in ["t1", "t2", "t3"] {
+            app.mesh
+                .correlations()
+                .open(task(id, PendingState::Accepted, None).record)
+                .unwrap();
+        }
+        app.mesh.peer_inbox().deliver(
+            from_worker(
+                "r1",
+                PeerKind::Message,
+                "t2",
+                None,
+                json!({"work": {"percent": 40}}),
+            )
+            .with_source_identity("ef".repeat(16)),
+        );
+        app.mesh.peer_inbox().deliver(from_worker(
+            "r2",
+            PeerKind::Message,
+            "t3",
+            None,
+            json!({"work": {"percent": 40}}),
+        ));
+
+        let tasks = sent_tasks(&app);
+
+        let notice_of = |id: &str| {
+            let task = tasks
+                .iter()
+                .find(|task| task.id == id)
+                .unwrap_or_else(|| panic!("{id}"));
+            assert_eq!(task.state, TaskState::Accepted, "{id}");
+            task.last_notice.clone()
+        };
+        assert_eq!(notice_of("t1"), "-");
+        assert_eq!(notice_of("t2"), "-");
+        assert_eq!(
+            notice_of("t3"),
+            "cdcdcdcd / abababab is running task t3: 40% done"
+        );
+    }
+
     #[test]
     fn a_sent_task_keeps_the_record_as_it_was_sent() {
         let app = AppState::test_with(|_| {});
