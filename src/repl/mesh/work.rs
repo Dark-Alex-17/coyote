@@ -2,11 +2,11 @@ use super::*;
 use crate::mesh::is_control_or_invisible;
 use crate::mesh::trust::TRUST_TEXT_MAX_CHARS;
 use crate::mesh::work::fields::{ParamDescriptor, ParamType};
-use crate::mesh::work::grant::{BudgetOverrides, ProfileScope, WORK_GRANT_WARNING, WorkGrant};
+use crate::mesh::work::grant::{BudgetOverrides, ProfileScope, WORK_GRANT_WARNING, Why, WorkGrant};
 use crate::runs::paths::RunsPaths;
 use crate::utils::create_abort_signal;
 use crate::worker::owner::{
-    self, CardListing, GrantRow, LimitNotChanged, ProfileRow, QueueView, UNLIMITED_GROUP_LIMIT,
+    self, CardListing, GrantRow, LimitNotChanged, LiveLimit, ProfileRow, QueueView,
 };
 use std::time::UNIX_EPOCH;
 
@@ -524,16 +524,11 @@ fn render_queue(namer: &Namer, view: &QueueView, only: Option<&str>) -> NoticeTe
     }
     let mut loads = mesh_table(&LOAD_TABLE_HEADER);
     for load in &view.requesters {
-        let limit = match load.limit {
-            None => "unknown".to_string(),
-            Some(UNLIMITED_GROUP_LIMIT) => "unlimited".to_string(),
-            Some(limit) => limit.to_string(),
-        };
         loads.add_row([
             namer.user(Some(&load.identity)),
             load.queued.to_string(),
             load.running.to_string(),
-            limit,
+            LiveLimit::of(load.limit).text(),
         ]);
     }
     joined_text(
@@ -595,25 +590,57 @@ pub(super) fn work_cancel(ctx: &RequestContext, rest: Option<&str>) -> Result<()
     Ok(())
 }
 
+/// What one person's work grant amounts to here, read once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WorkFacts {
+    /// The `work:` line of `.mesh people info <user>`.
+    pub(crate) line: String,
+    pub(crate) grant: Option<WorkGrant>,
+    /// Why the grant cannot take tasks now; `None` when it can or there is none.
+    pub(crate) inert: Option<Why>,
+}
+
+pub(crate) fn work_facts(runtime: &MeshRuntime, worker_enabled: bool, identity: &str) -> WorkFacts {
+    facts_of(
+        &runtime.trust(),
+        worker_enabled,
+        &runtime.known_sessions(),
+        identity,
+    )
+}
+
+fn facts_of(
+    store: &TrustStore,
+    worker_enabled: bool,
+    known_sessions: &[(String, String)],
+    identity: &str,
+) -> WorkFacts {
+    let rows = owner::grant_rows(store, worker_enabled, known_sessions, Some(identity));
+    let Some(row) = rows.into_iter().next() else {
+        return WorkFacts {
+            line: "work: none".to_string(),
+            grant: None,
+            inert: None,
+        };
+    };
+    let line = match row.inert {
+        Some(why) => format!("work: granted, inert: {}", why.text()),
+        None => format!("work: granted ({})", profiles_text(&row.grant.profiles)),
+    };
+    WorkFacts {
+        line,
+        grant: Some(row.grant),
+        inert: row.inert,
+    }
+}
+
 /// The `work:` line of `.mesh people info <user>`.
 pub(super) fn work_status_line(
     runtime: &MeshRuntime,
     worker_enabled: bool,
     identity: &str,
 ) -> String {
-    let rows = owner::grant_rows(
-        &runtime.trust(),
-        worker_enabled,
-        &runtime.known_sessions(),
-        Some(identity),
-    );
-    match rows.first() {
-        None => "work: none".to_string(),
-        Some(GrantRow {
-            inert: Some(why), ..
-        }) => format!("work: granted, inert: {}", why.text()),
-        Some(row) => format!("work: granted ({})", profiles_text(&row.grant.profiles)),
-    }
+    work_facts(runtime, worker_enabled, identity).line
 }
 
 /// The line under `.mesh people list` saying whether this config takes work and how many
@@ -642,8 +669,11 @@ pub(super) fn work_footer(store: &TrustStore, worker_enabled: bool) -> Option<St
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mesh::test_support::{TempDir, fake_hash};
+    use crate::mesh::trust::TRUST_FILE_VERSION;
     use crate::mesh::work::grant::{UsdAmount, Why};
-    use crate::worker::owner::{QueueRow, RequesterLoad};
+    use crate::worker::owner::{QueueRow, RequesterLoad, UNLIMITED_GROUP_LIMIT};
+    use std::fs;
     use std::time::Duration;
 
     fn held(label: Option<&str>, note: Option<&str>, inert: Option<Why>) -> GrantRow {
@@ -951,6 +981,55 @@ mod tests {
         for shown in ["abc", "ing", "admitted", "unlimited", "unknown", "2 tasks."] {
             assert!(text.contains(shown), "{shown}: {text}");
         }
+    }
+
+    fn store_knowing(tmp: &TempDir, identity: &str) -> TrustStore {
+        let ts = "2023-11-14T22:13:20Z";
+        fs::create_dir_all(tmp.path.join("mesh")).unwrap();
+        fs::write(
+            tmp.path.join("mesh").join("trust.yaml"),
+            format!(
+                "version: {TRUST_FILE_VERSION}\nidentities:\n  {identity}:\n    added_at: {ts}\n    last_seen_at: {ts}\n    note: null\n    all_destinations: true\n"
+            ),
+        )
+        .unwrap();
+        TrustStore::open(&tmp.path).unwrap()
+    }
+
+    #[test]
+    fn work_facts_say_none_granted_or_inert_with_the_grant_and_why() {
+        let tmp = TempDir::new("work-facts");
+        let alice = fake_hash(0x11);
+        let store = store_knowing(&tmp, &alice);
+        let sessions = vec![(alice.clone(), fake_hash(0x33))];
+
+        assert_eq!(
+            facts_of(&store, true, &sessions, &alice),
+            WorkFacts {
+                line: "work: none".to_string(),
+                grant: None,
+                inert: None,
+            }
+        );
+
+        let grant = held(None, None, None).grant;
+        store.set_work_grant(&alice, grant.clone()).unwrap();
+        assert_eq!(
+            facts_of(&store, true, &sessions, &alice),
+            WorkFacts {
+                line: "work: granted (coding, review)".to_string(),
+                grant: Some(grant.clone()),
+                inert: None,
+            }
+        );
+        assert_eq!(
+            facts_of(&store, false, &sessions, &alice),
+            WorkFacts {
+                line: "work: granted, inert: work is turned off here".to_string(),
+                grant: Some(grant),
+                inert: Some(Why::WorkOff),
+            }
+        );
     }
 }
 

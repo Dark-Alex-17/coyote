@@ -319,6 +319,53 @@ async fn fill_group_limits(runs: &RunsPaths, loads: &mut [RequesterLoad]) {
     }
 }
 
+/// The limit a person's run group holds now, as the queue listing words it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LiveLimit {
+    Number(usize),
+    Unlimited,
+    Unknown,
+}
+
+impl LiveLimit {
+    /// `None` (no group, or unreadable) is Unknown; `UNLIMITED_GROUP_LIMIT` is Unlimited.
+    pub(crate) fn of(limit: Option<usize>) -> Self {
+        match limit {
+            None => Self::Unknown,
+            Some(UNLIMITED_GROUP_LIMIT) => Self::Unlimited,
+            Some(limit) => Self::Number(limit),
+        }
+    }
+
+    /// "unknown", "unlimited", or the number.
+    pub(crate) fn text(&self) -> String {
+        match self {
+            Self::Number(limit) => limit.to_string(),
+            Self::Unlimited => "unlimited".to_string(),
+            Self::Unknown => "unknown".to_string(),
+        }
+    }
+}
+
+/// The limit `identity`'s run group holds now; Unknown when it has no group or the limit
+/// cannot be read.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "TASK-1997: the mesh screen view reads it")
+)]
+pub(crate) async fn person_live_limit(runs: &RunsPaths, identity: &str) -> LiveLimit {
+    let Ok(hash) = address(identity) else {
+        return LiveLimit::Unknown;
+    };
+    match runs_bridge::requester_group_limit(runs, &hash).await {
+        Ok(limit) => LiveLimit::of(limit),
+        Err(error) => {
+            debug!("The run group limit could not be read: {error:#}");
+            LiveLimit::Unknown
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -820,5 +867,55 @@ mod tests {
 
         assert!(view.tasks.is_empty() && view.requesters.is_empty());
         assert!(!tmp.path.join("no-runs").exists());
+    }
+
+    #[test]
+    fn a_live_limit_words_no_group_unlimited_and_a_number() {
+        let words: Vec<(LiveLimit, String)> = [None, Some(UNLIMITED_GROUP_LIMIT), Some(3)]
+            .into_iter()
+            .map(|limit| (LiveLimit::of(limit), LiveLimit::of(limit).text()))
+            .collect();
+        assert_eq!(
+            words,
+            [
+                (LiveLimit::Unknown, "unknown".to_string()),
+                (LiveLimit::Unlimited, "unlimited".to_string()),
+                (LiveLimit::Number(3), "3".to_string()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn person_live_limit_reads_no_group_a_number_and_unlimited() {
+        let _config = TestConfigDirGuard::new("owner-live-limit");
+        let daemon = runs_bridge::test_daemon().await;
+        let runs = daemon.paths();
+        let (alice, bob) = (fake_hash(0x11), fake_hash(0x22));
+
+        assert_eq!(person_live_limit(runs, &alice).await, LiveLimit::Unknown);
+
+        runs_bridge::ensure_group(runs, &parse_hash(&alice).unwrap(), 3)
+            .await
+            .unwrap();
+        runs_bridge::ensure_group(runs, &parse_hash(&bob).unwrap(), UNLIMITED_GROUP_LIMIT)
+            .await
+            .unwrap();
+        assert_eq!(person_live_limit(runs, &alice).await, LiveLimit::Number(3));
+        assert_eq!(person_live_limit(runs, &bob).await, LiveLimit::Unlimited);
+    }
+
+    #[tokio::test]
+    async fn person_live_limit_is_unknown_for_an_unparseable_identity_or_no_runs_queue() {
+        let tmp = TempDir::new("owner-live-limit-unknown");
+
+        assert_eq!(
+            person_live_limit(&no_runs(&tmp), "not-a-user").await,
+            LiveLimit::Unknown
+        );
+        assert_eq!(
+            person_live_limit(&no_runs(&tmp), &fake_hash(0x11)).await,
+            LiveLimit::Unknown
+        );
     }
 }
