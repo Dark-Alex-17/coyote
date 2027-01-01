@@ -1235,12 +1235,17 @@ impl MarkdownRender {
     }
 
     fn find_syntax(&self, lang: &str) -> Option<&SyntaxReference> {
+        Self::syntax_in(&self.syntax_set, lang)
+    }
+
+    /// The syntax in `set` for a fence language or file extension, honouring the
+    /// `LANG_MAPS` aliases.
+    pub(crate) fn syntax_in<'a>(set: &'a SyntaxSet, lang: &str) -> Option<&'a SyntaxReference> {
         if let Some(new_lang) = LANG_MAPS.get(&lang.to_ascii_lowercase()) {
-            self.syntax_set.find_syntax_by_name(new_lang)
+            set.find_syntax_by_name(new_lang)
         } else {
-            self.syntax_set
-                .find_syntax_by_token(lang)
-                .or_else(|| self.syntax_set.find_syntax_by_extension(lang))
+            set.find_syntax_by_token(lang)
+                .or_else(|| set.find_syntax_by_extension(lang))
         }
     }
 }

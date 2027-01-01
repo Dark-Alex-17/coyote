@@ -248,6 +248,10 @@ fn validate_no_template_in_secrets_provider(content: &str) -> Result<()> {
 const DARK_THEME: &[u8] = include_bytes!("../../assets/monokai-extended.theme.bin");
 const LIGHT_THEME: &[u8] = include_bytes!("../../assets/monokai-extended-light.theme.bin");
 
+pub(crate) fn dark_theme() -> Result<syntect::highlighting::Theme> {
+    decode_bin(DARK_THEME).context("invalid dark theme binary")
+}
+
 /// Fully documented config skeleton the first-run wizard splices dynamic values into.
 const CONFIG_TEMPLATE: &str = include_str!("../../assets/config-template.yaml");
 
