@@ -90,8 +90,7 @@ fn finished(slot: &Slot, report: Result<DoctorReport, String>) {
 }
 
 /// A check that ended without storing a report, cancelled or failed, stops
-/// showing as running. The pane that ran `local_job` calls it with the
-/// job's result, as the person check does.
+/// showing as running.
 pub(in crate::tui::popups::mesh) fn settled(slot: &Slot) {
     lock(slot).running = false;
 }
