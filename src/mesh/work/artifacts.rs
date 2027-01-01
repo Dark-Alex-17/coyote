@@ -25,7 +25,7 @@ use crate::worker_run::protocol::WorkerTaskId;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -716,6 +716,69 @@ impl ArtifactIndex {
     pub(crate) fn evict_over_cap(&self, grants: &GrantStore, now: SystemTime) -> Result<usize> {
         let evicted = self.commit(|doc| Ok(doc.evict(unix_secs(now), self.byte_cap, None)))?;
         Ok(self.retire(evicted, grants))
+    }
+
+    /// The requester identities the rows belong to, as their paths spell them.
+    pub(crate) fn identities(&self) -> Result<BTreeSet<String>> {
+        Ok(self
+            .load()?
+            .artifacts
+            .iter()
+            .map(|row| row.identity().to_string())
+            .collect())
+    }
+
+    /// Revokes the grants of every requester in `identities`, compared ignoring case,
+    /// and drops their rows. A row goes only once its grant is revoked, so a grant that
+    /// could not be revoked keeps its row for the next try and the call fails after the
+    /// rest are done. Their files stay for the requester's work dir removal to take.
+    /// Returns how many rows went; with none to drop the index is not written.
+    pub(crate) fn end_grants_of(
+        &self,
+        identities: &BTreeSet<String>,
+        grants: &GrantStore,
+    ) -> Result<usize> {
+        let owned = |row: &ArtifactRow| {
+            identities
+                .iter()
+                .any(|identity| identity.eq_ignore_ascii_case(row.identity()))
+        };
+        if !self.load()?.artifacts.iter().any(owned) {
+            return Ok(0);
+        }
+        let (ended, failed, first_failure) = self.commit(|doc| {
+            let (mut ended, mut failed, mut first_failure) = (0, 0, None);
+            doc.artifacts.retain(|row| {
+                if !owned(row) {
+                    return true;
+                }
+                let Some(id) = &row.grant_id else {
+                    ended += 1;
+                    return false;
+                };
+                match grants.revoke(id, &row.destination) {
+                    Ok(_) => {
+                        ended += 1;
+                        false
+                    }
+                    Err(err) => {
+                        failed += 1;
+                        first_failure.get_or_insert(err);
+                        true
+                    }
+                }
+            });
+            Ok((ended, failed, first_failure))
+        })?;
+        debug!(
+            "Removed {ended} work artifacts whose requester's work grant ended; {failed} kept for another try"
+        );
+        match first_failure {
+            Some(err) => Err(err.context(format!(
+                "{failed} work artifact grants could not be revoked"
+            ))),
+            None => Ok(ended),
+        }
     }
 
     /// Notes each grant and the manifest on `made` as soon as it is made, so a later
@@ -1915,6 +1978,78 @@ mod tests {
         assert_eq!(fx.grant_ids().len(), 2);
         assert!(other_area.session_dir().join("theirs.txt").exists());
         assert!(!fx.session_file("first.txt").exists());
+    }
+
+    #[test]
+    fn ending_a_requesters_grants_leaves_another_requesters_rows() {
+        let mut fx = Fixture::new("artifacts-end-grants");
+        fx.limits = NO_INLINE;
+        let other = parse_hash(&fake_hash(0x5e)).unwrap();
+        let session =
+            WorkSessionKey::new(&other, &parse_hash(&fx.destination).unwrap(), "thread-one");
+        let other_area = WorkArea::new(&fx.work_root(), &other, &session);
+        fs::create_dir_all(other_area.session_dir()).unwrap();
+        fs::write(other_area.session_dir().join("theirs.txt"), b"theirs").unwrap();
+        let other_offer = [Offered {
+            name: WirePath::parse("theirs.txt").unwrap(),
+            bytes: 6,
+            held: None,
+        }];
+        let other_publication = Publication {
+            area: &other_area,
+            ..fx.publication("theirs")
+        };
+        fx.index
+            .publish(&other_publication, &other_offer, &fx.grants)
+            .unwrap();
+        fx.write("first.txt", b"first");
+        fx.write("second.txt", b"second");
+        fx.publish("t1", &fx.offer(&["first.txt"])).unwrap();
+        fx.publish("t2", &fx.offer(&["second.txt"])).unwrap();
+        assert_eq!(fx.grant_ids().len(), 3);
+        let ended = BTreeSet::from([fx.identity.to_ascii_uppercase()]);
+
+        assert_eq!(fx.index.end_grants_of(&ended, &fx.grants).unwrap(), 2);
+
+        let rows = fx.rows();
+        let tasks: Vec<&str> = rows.iter().map(|row| row.task.as_str()).collect();
+        assert_eq!(tasks, ["theirs"]);
+        assert_eq!(fx.grant_ids(), [rows[0].grant_id.clone().unwrap()]);
+        assert!(fx.session_file("first.txt").exists());
+        assert!(fx.session_file("second.txt").exists());
+        assert_eq!(
+            fx.index.identities().unwrap(),
+            BTreeSet::from([other.to_hex_string()])
+        );
+
+        fs::remove_file(fx.index.lock_path()).unwrap();
+        assert_eq!(fx.index.end_grants_of(&ended, &fx.grants).unwrap(), 0);
+        assert!(!fx.index.lock_path().exists());
+
+        fx.publish("t1", &fx.offer(&["first.txt"])).unwrap();
+        assert_eq!(fx.grant_ids().len(), 2);
+        assert!(fx.index.holds("t1").unwrap());
+    }
+
+    #[test]
+    fn a_grant_that_cannot_be_revoked_keeps_its_row_until_a_later_call_revokes_it() {
+        let mut fx = Fixture::new("artifacts-end-grants-unrevokable");
+        fx.limits = NO_INLINE;
+        fx.write("first.txt", b"first");
+        fx.write("second.txt", b"second");
+        fx.publish("t1", &fx.offer(&["first.txt"])).unwrap();
+        fx.publish("t2", &fx.offer(&["second.txt"])).unwrap();
+        let held = fs::read(fx.grants.path()).unwrap();
+        fs::write(fx.grants.path(), b"not a grant\n").unwrap();
+        let ended = BTreeSet::from([fx.identity.clone()]);
+
+        assert!(fx.index.end_grants_of(&ended, &fx.grants).is_err());
+        assert_eq!(fx.rows().len(), 2);
+
+        fs::write(fx.grants.path(), held).unwrap();
+        assert_eq!(fx.index.end_grants_of(&ended, &fx.grants).unwrap(), 2);
+        assert!(fx.rows().is_empty());
+        assert!(fx.grant_ids().is_empty());
     }
 
     #[test]

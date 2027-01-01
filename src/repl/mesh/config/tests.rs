@@ -656,3 +656,59 @@ async fn a_worker_run_refuses_to_join_the_mesh_before_starting_a_node() {
     assert_eq!(err.to_string(), MESH_OFF_IN_WORKER_RUN);
     assert!(ctx.app.mesh.get().is_none());
 }
+
+fn autostart_ctx() -> RequestContext {
+    let app = AppState::test_with(|config| config.mesh.enabled = true);
+    RequestContext::new(app, crate::config::WorkingMode::Cmd)
+}
+
+#[test]
+fn autostart_is_wanted_by_any_top_level_session_and_no_other() {
+    assert!(autostart_wanted(&autostart_ctx()), "a one-shot run joins");
+
+    type Change = fn(&mut RequestContext);
+    let cases: [(&str, Change); 5] = [
+        ("an envoy run", |ctx| {
+            ctx.current_depth = 1;
+            ctx.self_agent_id = Some("envoy-1".into());
+        }),
+        ("a spawned child", |ctx| {
+            ctx.current_depth = 2;
+            ctx.self_agent_id = Some("child-1".into());
+        }),
+        ("an isolated macro", |ctx| ctx.macro_flag = true),
+        ("a non-isolated macro", |ctx| {
+            ctx.macro_flag = true;
+            ctx.macro_non_isolated = true;
+        }),
+        ("mesh off in config.yaml", |ctx| {
+            ctx.mesh_enabled_in_config = false
+        }),
+    ];
+    for (case, change) in cases {
+        let mut ctx = autostart_ctx();
+        change(&mut ctx);
+        assert!(!autostart_wanted(&ctx), "{case}");
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn a_one_shot_worker_run_does_not_want_an_autostart() {
+    let ctx = autostart_ctx();
+    let _worker = crate::function::user_interaction::WorkerRunGuard::set(true);
+    assert!(!autostart_wanted(&ctx));
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn autostart_is_not_wanted_while_a_node_runs() {
+    let started = crate::mesh::test_support::started_runtime("autostart-node-running").await;
+    let ctx = autostart_ctx();
+    ctx.app.mesh.install(started.runtime.clone()).unwrap();
+
+    assert!(!autostart_wanted(&ctx));
+
+    ctx.app.mesh.stop().await.unwrap();
+    started.relay_handle.abort();
+}

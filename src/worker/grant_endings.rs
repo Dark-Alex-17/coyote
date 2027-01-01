@@ -3,8 +3,9 @@
 //! left to do about each one; the scheduler methods below carry it out. An identity the
 //! trust list still knows, as after a revoke or an untrust, has its tasks cancelled and
 //! answered; a blocked or forgotten one has its runs killed and its tasks dropped with no
-//! reply. Either way, once none of its tasks is left, its sessions go through the
-//! scheduler's session removal sweep, then its work dir and its runs group go.
+//! reply. Either way the grants of the files published to it are revoked at once, and
+//! once none of its tasks is left, its sessions go through the scheduler's session
+//! removal sweep, then its work dir and its runs group go.
 
 use super::boxes::BoxRuntime;
 use super::runs_bridge::{self, RunId, RunsSnapshot};
@@ -69,6 +70,7 @@ pub(crate) enum EndingAction {
 pub(crate) enum Step {
     Kill,
     DropTasks,
+    Artifacts,
     Sessions,
     WorkDir,
     RunsGroup,
@@ -187,6 +189,10 @@ impl GrantEndings {
         self.done.retain(|(done, _)| done != identity);
     }
 
+    fn ending_identities(&self) -> BTreeSet<String> {
+        self.ending.keys().cloned().collect()
+    }
+
     /// True while the identity's tasks are to be dropped unanswered, so no reply goes
     /// out for one of them even when the purge is held up.
     pub(crate) fn is_purging(&self, identity: &str) -> bool {
@@ -293,6 +299,7 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
             endings.leftover_scan_failing = false;
         }
         self.grant_endings = endings;
+        let artifacts_ended = self.end_artifact_grants().await;
         for action in actions {
             match action {
                 EndingAction::Cancel { task } => self.cancel_ungranted(&task, now),
@@ -300,7 +307,7 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
                     self.purge(&identity, snapshot.records(), runs, now).await;
                 }
                 EndingAction::CleanUp { identity } => {
-                    if self.clean_up(&identity, runs).await {
+                    if self.clean_up(&identity, runs).await && artifacts_ended {
                         debug!("Work of {identity} is all removed now that its grant is gone");
                         self.grant_endings.cleaned_up(&identity);
                     }
@@ -308,6 +315,46 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
             }
         }
         Ok(())
+    }
+
+    /// Revokes the grants of the files published to every ending identity. Tried each
+    /// tick while it is ending, so a reply published after the grant went loses its
+    /// grants too. False when the revoking failed.
+    async fn end_artifact_grants(&mut self) -> bool {
+        let identities = self.grant_endings.ending_identities();
+        if identities.is_empty() {
+            return true;
+        }
+        let index = Arc::clone(&self.setup.index);
+        let grants = Arc::clone(&self.setup.grants);
+        let ended = identities.clone();
+        let ending = async {
+            tokio::task::spawn_blocking(move || index.end_grants_of(&ended, &grants))
+                .await
+                .context("The artifact grant removal did not finish")?
+        };
+        match bounded("end the artifact grants", ending).await {
+            Ok(_) => {
+                for identity in &identities {
+                    self.grant_endings.step_ok(identity, Step::Artifacts);
+                }
+                true
+            }
+            Err(err) => {
+                let level = identities
+                    .iter()
+                    .map(|identity| self.grant_endings.note_failure(identity, Step::Artifacts))
+                    .min()
+                    .unwrap_or(Level::Debug);
+                log!(
+                    level,
+                    "Work artifact grants of {} requesters whose grant ended could not be revoked: {}",
+                    identities.len(),
+                    redact_hashes(&format!("{err:#}"))
+                );
+                false
+            }
+        }
     }
 
     fn cancel_ungranted(&mut self, task: &str, now: u64) {
@@ -460,20 +507,29 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
     }
 
     /// The identities a worker that stopped may have left work behind for: each with a
-    /// work dir and each with a session, live or pending removal.
+    /// work dir, each with a session, live or pending removal, and each with a published
+    /// file.
     async fn leftover_identities(&self) -> Result<BTreeSet<String>> {
         let work_root = self.setup.work_root.clone();
+        let index = Arc::clone(&self.setup.index);
         let listing = async {
-            tokio::task::spawn_blocking(move || WorkArea::identity_dirs(&work_root))
-                .await
-                .context("The work dir listing did not finish")?
+            tokio::task::spawn_blocking(move || {
+                Ok::<_, anyhow::Error>((WorkArea::identity_dirs(&work_root)?, index.identities()?))
+            })
+            .await
+            .context("The work dir listing did not finish")?
         };
-        let dirs = bounded("list the work dirs", listing).await?;
+        let (dirs, published) = bounded("list the work dirs", listing).await?;
         let sessions = self.with_sessions(|sessions| (sessions.identities(), false))?;
         Ok(dirs
             .into_iter()
             .chain(sessions)
             .map(|identity| identity.to_hex_string())
+            .chain(
+                published
+                    .iter()
+                    .map(|identity| identity.to_ascii_lowercase()),
+            )
             .collect())
     }
 

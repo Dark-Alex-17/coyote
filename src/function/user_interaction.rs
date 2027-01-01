@@ -11,6 +11,7 @@ use anyhow::{Result, anyhow, bail};
 use indexmap::IndexMap;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -63,6 +64,9 @@ pub(crate) fn deny_in_worker_run(question: &str) -> Result<()> {
     record_worker_denied_question(question);
     stop_if_worker_question_denied()
 }
+
+/// The agent ids of the mesh envoy runs in flight; see [`EnvoyRunRoute`].
+static ENVOY_RUNS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 pub fn user_interaction_function_declarations() -> Vec<FunctionDeclaration> {
     vec![
@@ -188,7 +192,7 @@ pub async fn handle_user_tool(
             .unwrap_or(cmd_name),
     )?;
 
-    match UserInteractionRoute::at_depth(ctx.current_depth) {
+    match UserInteractionRoute::for_run(ctx.current_depth, ctx.self_agent_id.as_deref()) {
         UserInteractionRoute::WorkerDeny => {
             let question = args
                 .get("question")
@@ -238,10 +242,24 @@ pub(crate) enum UserInteractionRoute {
 impl UserInteractionRoute {
     pub(crate) const ENV: &'static str = "COYOTE_USER_INTERACTION_ROUTE";
 
+    /// A worker run is denied before the envoy lookup so a registered envoy id cannot
+    /// escape it. A registered envoy run goes to its runner's queue even with no human
+    /// present, since the runner decides what reaches the human; every other run falls
+    /// back to [`Self::at_depth`].
+    pub(crate) fn for_run(depth: usize, agent_id: Option<&str>) -> Self {
+        if worker_run_exec() {
+            Self::WorkerDeny
+        } else if agent_id.is_some_and(|id| ENVOY_RUNS.lock().contains(id)) {
+            Self::Parent
+        } else {
+            Self::at_depth(depth)
+        }
+    }
+
     /// A worker run is checked first because no one can answer inside it, not even
     /// with a default. ACP is checked before `HEADLESS` because an ACP server sets
     /// both and relays questions to its client instead of answering with defaults.
-    pub(crate) fn at_depth(depth: usize) -> Self {
+    fn at_depth(depth: usize) -> Self {
         if worker_run_exec() {
             Self::WorkerDeny
         } else if ACP_SERVER.load(Ordering::SeqCst) {
@@ -263,6 +281,23 @@ impl UserInteractionRoute {
             Self::Human => "human",
             Self::Parent => "parent",
         }
+    }
+}
+
+/// Marks one mesh envoy run, by its agent id, as answered through the envoy
+/// runner's escalation queue for as long as the guard lives.
+pub(crate) struct EnvoyRunRoute(String);
+
+impl EnvoyRunRoute {
+    pub(crate) fn register(agent_id: &str) -> Self {
+        ENVOY_RUNS.lock().insert(agent_id.to_string());
+        Self(agent_id.to_string())
+    }
+}
+
+impl Drop for EnvoyRunRoute {
+    fn drop(&mut self) {
+        ENVOY_RUNS.lock().remove(&self.0);
     }
 }
 
@@ -1383,6 +1418,104 @@ mod tests {
     #[test]
     fn escalation_timeout_defaults_to_unlimited() {
         assert_eq!(DEFAULT_ESCALATION_TIMEOUT_SECS, 0);
+    }
+
+    /// Only a registered envoy run skips the headless and ACP routes, and only while
+    /// its guard lives; any other subagent keeps them.
+    #[test]
+    #[serial]
+    fn with_no_human_only_a_registered_envoy_run_routes_to_its_parent() {
+        for (acp, fallback) in [
+            (false, UserInteractionRoute::Headless),
+            (true, UserInteractionRoute::Acp),
+        ] {
+            let _headless = AtomicFlagGuard::set(&HEADLESS, true);
+            let _acp = AtomicFlagGuard::set(&ACP_SERVER, acp);
+            let route = |id| UserInteractionRoute::for_run(1, id);
+            assert_eq!(route(Some("envoy-route-a1")), fallback);
+            let registered = EnvoyRunRoute::register("envoy-route-a1");
+            assert_eq!(route(Some("envoy-route-a1")), UserInteractionRoute::Parent);
+            assert_eq!(route(Some("subagent-route-a1")), fallback);
+            assert_eq!(route(None), fallback);
+            drop(registered);
+            assert_eq!(route(Some("envoy-route-a1")), fallback);
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn a_worker_run_denies_a_registered_envoy_run() {
+        let _worker = WorkerRunGuard::set(true);
+        for (headless, acp) in [(false, false), (true, false), (true, true)] {
+            let _mode = HeadlessModeGuard::set(headless, acp);
+            let _registered = EnvoyRunRoute::register("envoy-route-w7k");
+            for depth in [0, 1] {
+                assert_eq!(
+                    UserInteractionRoute::for_run(depth, Some("envoy-route-w7k")),
+                    UserInteractionRoute::WorkerDeny,
+                    "headless={headless} acp={acp} depth={depth}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn dispatch_with_no_human_sends_an_envoy_run_to_its_queue_and_a_subagent_to_defaults() {
+        for acp in [false, true] {
+            let _headless = AtomicFlagGuard::set(&HEADLESS, true);
+            let _acp = AtomicFlagGuard::set(&ACP_SERVER, acp);
+            take_captured_headless_lines();
+            drain_acp_permissions();
+            let args = json!({ "question": "dispatch envoy-k8q", "options": ["a", "b"] });
+
+            let mut subagent = cmd_ctx();
+            let subagent_queue = attach_escalation_queue(&mut subagent, 1);
+            subagent.self_agent_id = Some("subagent-k8q".to_string());
+            let result = handle_user_tool(&mut subagent, "user__select", &args)
+                .await
+                .unwrap();
+            assert_eq!(
+                result,
+                headless_json("select", "dispatch envoy-k8q", json!(["a", "b"]))
+            );
+            assert!(subagent_queue.pending_summary().is_empty());
+            assert_eq!(
+                (
+                    take_captured_headless_lines().len(),
+                    drain_acp_permissions().len()
+                ),
+                if acp { (0, 1) } else { (1, 0) },
+                "acp={acp}"
+            );
+
+            let mut envoy = cmd_ctx();
+            let queue = attach_escalation_queue(&mut envoy, 1);
+            envoy.self_agent_id = Some("envoy-k8q".to_string());
+            let _route = EnvoyRunRoute::register("envoy-k8q");
+            let raise = handle_user_tool(&mut envoy, "user__select", &args);
+            let reply = async {
+                let mut request = None;
+                for _ in 0..1000 {
+                    if let Some(entry) = queue.pending_summary().first() {
+                        let id = entry["escalation_id"].as_str().unwrap().to_string();
+                        request = queue.take(&id);
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                let request = request.expect("escalation must reach the queue");
+                let asked = request.question.clone();
+                request.reply_tx.send("a".to_string()).unwrap();
+                asked
+            };
+            let (result, asked) = tokio::join!(raise, reply);
+
+            assert_eq!(result.unwrap(), json!({ "answer": "a" }), "acp={acp}");
+            assert_eq!(asked, "[select] dispatch envoy-k8q");
+            assert!(take_captured_headless_lines().is_empty(), "acp={acp}");
+            assert!(drain_acp_permissions().is_empty(), "acp={acp}");
+        }
     }
 
     fn ctx_with_escalation_hooks(marker: &str) -> RequestContext {

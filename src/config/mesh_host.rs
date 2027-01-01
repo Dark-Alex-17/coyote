@@ -1,20 +1,41 @@
-//! The UI-free mesh host the REPL and the full-screen UI share.
+//! The UI-free mesh host the REPL, the full-screen UI and the headless runs share.
 //!
-//! It owns what both front ends run around their turns: the hook bridge, the digest
+//! It owns what every front end runs around its turns: the hook bridge, the digest
 //! driver behind the slot's progress hook, the idle-time driver and the envoy. Each front
 //! end keeps its own notifier and its digest boundary, since the REPL refreshes the
-//! digest through its shared context lock and the full-screen UI through the context it
-//! owns between lines.
+//! digest through its shared context lock while the full-screen UI and the headless
+//! hosts refresh it through the context they own between turns (`after_turn`).
 
 use super::mesh_digest::MeshDigestHook;
-use super::{AppState, EnvoyRunner, MeshDigestDriver, MeshHookBridge, install_live_prefix};
-use crate::mesh::MeshSlot;
+use super::mesh_envoy::ENVOY_STOP_GRACE;
+use super::{
+    AppState, CommandPrefix, EnvoyRunner, LivePrefix, MeshDigestDriver, MeshHookBridge,
+    RequestContext, install_live_prefix,
+};
 use crate::mesh::events::MeshHookSink;
+use crate::mesh::message::FAREWELL_BUDGET;
 use crate::mesh::notify::MeshVerbError;
+use crate::mesh::{MeshSlot, POST_STOP_GRACE, SHUTDOWN_GRACE};
 use crate::render::render_command_error;
-use crate::repl::idle::{IdleDriver, ModelNoteTarget, SteerWatch};
+use crate::repl::idle::{IDLE_STOP_TIMEOUT, IdleDriver, ModelNoteTarget, SteerWatch};
+use crate::supervisor::notification::NotificationQueue;
 
+use arc_swap::ArcSwap;
 use std::sync::Arc;
+use std::time::Duration;
+
+/// The most the full-screen UI's shutdown waits: the idle driver's propagation fetch, the
+/// envoy's worker, then the node's farewell to its peers and its runtime's stop. That stop
+/// opens two `SHUTDOWN_GRACE` windows, one for the task joins and a second for the
+/// transport's stop, the client joins and the handler drain, and the second can run up to
+/// `POST_STOP_GRACE` past its deadline when the transport's stop uses it all. Aborting a
+/// digest generation joins at once.
+pub(crate) const MESH_SHUTDOWN_BUDGET: Duration = IDLE_STOP_TIMEOUT
+    .saturating_add(ENVOY_STOP_GRACE)
+    .saturating_add(FAREWELL_BUDGET)
+    .saturating_add(SHUTDOWN_GRACE)
+    .saturating_add(SHUTDOWN_GRACE)
+    .saturating_add(POST_STOP_GRACE);
 
 /// The slot's hooks, installed before the front end builds its screen. Nothing runs on a
 /// task yet, so a front end that fails to come up leaves no worker behind.
@@ -29,6 +50,38 @@ pub(crate) struct MeshHost {
     pub(crate) digest: Arc<parking_lot::Mutex<MeshDigestDriver>>,
     pub(crate) envoy: Arc<EnvoyRunner>,
     idle: parking_lot::Mutex<Option<IdleDriver>>,
+}
+
+/// The notification queue the session holds, followed across session switches, for a
+/// host that owns its context between turns. A full-screen UI line runs on a task that
+/// owns the context, so the queue is re-read from the context the turn hands back; a
+/// note delivered while a turn runs goes to the queue the session held when that turn
+/// started.
+#[derive(Clone)]
+pub(crate) struct SessionQueue {
+    queue: Arc<ArcSwap<NotificationQueue>>,
+    prefix: LivePrefix,
+}
+
+impl SessionQueue {
+    pub(crate) fn new(ctx: &RequestContext) -> Self {
+        Self {
+            queue: Arc::new(ArcSwap::new(Arc::clone(&ctx.notification_queue))),
+            prefix: ctx.app.mesh.command_prefix().clone(),
+        }
+    }
+
+    pub(crate) fn follow(&self, ctx: &RequestContext) {
+        if !Arc::ptr_eq(&self.queue.load(), &ctx.notification_queue) {
+            self.queue.store(Arc::clone(&ctx.notification_queue));
+        }
+    }
+}
+
+impl ModelNoteTarget for SessionQueue {
+    fn try_deliver(&self, deliver: &mut dyn FnMut(&NotificationQueue, CommandPrefix)) {
+        deliver(&self.queue.load(), self.prefix.load());
+    }
 }
 
 impl MeshHost {
@@ -54,6 +107,51 @@ impl MeshHost {
     pub(crate) fn refresh(&self, app: &Arc<AppState>) {
         self.envoy.refresh(app);
         self.hooks.refresh(app);
+    }
+
+    /// Runs on the context every turn hands back. The envoy and the hook bridge follow an
+    /// app state the turn replaced, and idle notes `notes`, the queue of a session it
+    /// switched to, before the digest observes the session. A turn that exits, or one a
+    /// quit cut short, gets no boundary refresh: the shutdown would only abort what it
+    /// spawned.
+    pub(crate) fn after_turn(&self, ctx: &RequestContext, notes: &SessionQueue, exiting: bool) {
+        self.after_turn_then(ctx, notes, exiting, |digest| {
+            digest.maybe_refresh_at_boundary(ctx);
+        });
+    }
+
+    /// `after_turn` with the boundary's model call and clock injectable.
+    #[cfg(test)]
+    pub(crate) fn after_turn_with<F, Fut>(
+        &self,
+        ctx: &RequestContext,
+        notes: &SessionQueue,
+        exiting: bool,
+        now: std::time::Instant,
+        fetch: F,
+    ) where
+        F: Fn(super::Input) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = anyhow::Result<super::ChatText>> + Send,
+    {
+        self.after_turn_then(ctx, notes, exiting, |digest| {
+            digest.maybe_refresh_at_boundary_with(ctx, now, fetch);
+        });
+    }
+
+    fn after_turn_then(
+        &self,
+        ctx: &RequestContext,
+        notes: &SessionQueue,
+        exiting: bool,
+        boundary: impl FnOnce(&mut MeshDigestDriver),
+    ) {
+        self.refresh(&ctx.app);
+        notes.follow(ctx);
+        let mut digest = self.digest.lock();
+        digest.observe_session(ctx);
+        if !exiting {
+            boundary(&mut digest);
+        }
     }
 
     /// The idle driver, once: whoever takes it stops it, or drops it to detach it from

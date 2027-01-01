@@ -14,6 +14,9 @@ pub(crate) mod envoy;
 mod envoy_note;
 #[cfg(test)]
 mod envoy_tools_tests;
+pub(crate) mod headless_mesh;
+#[cfg(test)]
+mod headless_mesh_tests;
 mod input;
 mod install_remote;
 pub(crate) mod instructions;
@@ -31,6 +34,9 @@ pub(crate) mod mesh_digest;
 pub(crate) mod mesh_envoy;
 pub(crate) mod mesh_hooks;
 pub(crate) mod mesh_host;
+mod mesh_join;
+#[cfg(test)]
+mod mesh_join_tests;
 pub(crate) mod mesh_pins;
 pub(crate) mod mesh_snapshot;
 pub(crate) mod notices;

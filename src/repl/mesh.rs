@@ -7680,7 +7680,7 @@ mod tests {
         }
 
         /// The gate behind every automatic join: the loaded config asks, nothing in this
-        /// run said otherwise, no node runs, and it is the REPL itself asking.
+        /// run said otherwise, no node runs, and a top-level session is asking.
         #[test]
         #[serial]
         fn autostart_is_wanted_until_mesh_off_is_typed_and_again_after_mesh_on() {
@@ -7708,12 +7708,12 @@ mod tests {
             ctx.set_mesh_enabled_for_session(true);
             assert!(autostart_wanted(&ctx));
 
-            // Not from a macro step, and not outside the REPL.
+            // Not from a macro step; a top-level session outside the REPL joins too.
             ctx.macro_flag = true;
             assert!(!autostart_wanted(&ctx));
             ctx.macro_flag = false;
             ctx.working_mode = WorkingMode::Cmd;
-            assert!(!autostart_wanted(&ctx));
+            assert!(autostart_wanted(&ctx));
             ctx.working_mode = WorkingMode::Repl;
             assert!(autostart_wanted(&ctx));
 
