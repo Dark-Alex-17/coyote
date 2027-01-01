@@ -568,9 +568,10 @@ fn sbx_job<'a>(ci: &'a Value, name: &str) -> &'a [Value] {
     steps
 }
 
-/// The kit step builds the dev kit from the debug binary the tests start, so the box and
-/// the host speak the same run protocol, and builds its image once through a throwaway
-/// box, so a test's box does not wait out a cold image build inside the test's own wait.
+/// The kit step builds the dev kit from a debug build of the tree the tests start, so the
+/// box and the host speak the same run protocol, with its assets embedded, since the box
+/// lacks the checkout a plain debug build reads them from, and builds its image once
+/// through a throwaway box, so a test's box does not wait out a cold image build.
 fn kit_step(steps: &[Value], name: &str) -> usize {
     let kit = only_position(steps, "building the dev kit", |step| {
         run(step).contains("sbx-dev-kit/kit/coyote")
@@ -578,6 +579,11 @@ fn kit_step(steps: &[Value], name: &str) -> usize {
     assert!(
         needs_sbx_secrets(&steps[kit]),
         "the `{name}` job builds the dev kit only with the secrets"
+    );
+    assert_runs(
+        &steps[kit],
+        "cargo build --locked --bin coyote --features rust-embed/debug-embed",
+        "the box binary embeds its assets instead of reading the host's checkout",
     );
     assert_runs(
         &steps[kit],
