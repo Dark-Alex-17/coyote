@@ -2,7 +2,7 @@ mod access;
 mod args;
 mod completion;
 mod config;
-mod doctor;
+pub(crate) mod doctor;
 mod envoy;
 mod files;
 mod help;

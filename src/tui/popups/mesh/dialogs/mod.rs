@@ -4,6 +4,8 @@ pub(super) mod answer;
 pub(super) mod compose;
 pub(super) mod confirm;
 pub(super) mod grant;
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1953/1983/1982 open it"))]
+pub(super) mod health;
 pub(super) mod steer;
 
 use super::DIALOG_HINTS;
