@@ -1019,6 +1019,15 @@ mod tests {
         assert_eq!(tag_text(row), "waiting for them to accept 3m");
     }
 
+    #[test]
+    fn the_awaiting_tag_is_the_start_of_the_commands_wording() {
+        assert!(
+            super::super::view::AWAITING_REPLY.starts_with(AWAITING),
+            "{}",
+            super::super::view::AWAITING_REPLY
+        );
+    }
+
     /// The area open on `view` with the Contacts tab shown.
     fn on_contacts(width: u16, height: u16, view: MeshView) -> Harness {
         let mut harness = open_on(width, height, view);

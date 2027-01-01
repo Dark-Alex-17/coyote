@@ -162,6 +162,7 @@ pub(crate) struct Detail {
 
 pub(crate) async fn load(ctx: &RequestContext) -> anyhow::Result<Data> {
     let mut view = view::load(&ctx.app).await?;
+    // The context's value wins because `.mesh off` rewrites the in-memory config.
     view.enabled_in_config = ctx.mesh_enabled_in_config;
     if view.on {
         let abort = create_abort_signal();

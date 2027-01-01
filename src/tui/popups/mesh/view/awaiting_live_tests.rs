@@ -1,6 +1,7 @@
 #![cfg(unix)]
 
 use super::*;
+use crate::config::{RequestContext, WorkingMode};
 use crate::mesh::Rfc3339;
 use crate::mesh::connects::{CONNECT_RECORD_VERSION, ConnectRecord, ConnectStore};
 use crate::mesh::invites::InviteScope;
@@ -69,6 +70,56 @@ async fn an_unseen_session_awaiting_your_reply_code_is_filed_under_its_user() {
         Some(2)
     );
     assert!(view.enabled_in_config);
+    assert!(app.mesh.stop().await.unwrap());
+    started.relay_handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_awaiting_session_with_no_identity_is_neither_filed_nor_awaited() {
+    let started = started_runtime("view-awaiting-anonymous").await;
+    let runtime = &started.runtime;
+    let app = AppState::test_with(|config| config.mesh.enabled = true);
+    app.mesh.install(runtime.clone()).unwrap();
+    let unseen = fake_hash(0x61);
+    ConnectStore::new(runtime.cache_dir())
+        .record(ConnectRecord {
+            version: CONNECT_RECORD_VERSION,
+            destination: unseen.clone(),
+            identity: None,
+            scope: InviteScope::Session,
+            created: Rfc3339::at(SystemTime::now()),
+        })
+        .unwrap();
+
+    let rows = listing(runtime, runtime.listed_peers(), &HashMap::new());
+    assert!(
+        rows.iter()
+            .any(|row| matches!(&row.row, PeerRow::AwaitingOnly { identity: None, .. }))
+    );
+    let view = on_view(&app.mesh, runtime, &app.config, rows, SystemTime::now()).unwrap();
+
+    assert!(view.session(&SessionId::new(&unseen)).is_none());
+    assert!(view.awaiting.is_empty(), "{:?}", view.awaiting);
+    assert!(app.mesh.stop().await.unwrap());
+    started.relay_handle.abort();
+}
+
+/// With the mesh on, the area asks for the public entries; a test names no mesh
+/// service config, so the read is refused and the entries stay empty.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_the_mesh_on_the_area_reads_the_network_and_the_contexts_config_flag() {
+    let started = started_runtime("view-load-mesh-on").await;
+    let app = AppState::test_with(|config| config.mesh.enabled = true);
+    app.mesh.install(started.runtime.clone()).unwrap();
+    let mut ctx = RequestContext::new(Arc::clone(&app), WorkingMode::Repl);
+    ctx.mesh_enabled_in_config = false;
+
+    let data = super::super::load(&ctx).await.unwrap();
+
+    assert!(data.view.on);
+    assert!(!data.view.enabled_in_config);
+    assert!(data.view.network_refusal.is_some());
+    assert_eq!(data.view.network, Network::default());
     assert!(app.mesh.stop().await.unwrap());
     started.relay_handle.abort();
 }

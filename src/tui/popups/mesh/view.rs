@@ -34,6 +34,8 @@ use crate::repl::mesh::{InviteRow, NetworkList, ShareMatches, invite_list_rows};
 use crate::supervisor::mailbox::EnvelopePayload;
 
 #[cfg(test)]
+pub(crate) use crate::mesh::doctor::AWAITING_REPLY;
+#[cfg(test)]
 pub(crate) use crate::mesh::notify::MeshVerbError;
 #[cfg(all(test, unix))]
 pub(crate) use crate::mesh::notify::command_error_text;
@@ -1005,14 +1007,13 @@ fn read_people(
                 peer.destination_hash
             }
             PeerRow::DenyOnly(record, _) | PeerRow::MarkedOnly(record, ..) => record.hash,
+            PeerRow::AwaitingOnly { identity: None, .. } => continue,
             PeerRow::AwaitingOnly {
                 destination,
-                identity,
+                identity: Some(identity),
                 ..
             } => {
-                if let Some(identity) = identity {
-                    unseen.push((identity, destination.clone()));
-                }
+                unseen.push((identity, destination.clone()));
                 destination
             }
         };
