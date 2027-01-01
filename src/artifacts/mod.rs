@@ -15,10 +15,11 @@ pub(crate) mod view;
 
 use crate::mesh::text::display_text;
 use limits::TITLE_MAX;
-use manifest::ManifestRule;
+use manifest::{CheckedManifest, ManifestRule};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::time::SystemTime;
 
 const ID_BYTES: usize = 8;
 
@@ -101,6 +102,16 @@ const HTML_EXTENSIONS: &[&str] = &[
 ];
 const HTML_ENTRY_EXTENSIONS: &[&str] = &[".html", ".htm"];
 
+/// Why an entry file's bytes do not suit its kind. No kind inspects its content yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ContentRule {}
+
+impl fmt::Display for ContentRule {
+    fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {}
+    }
+}
+
 fn ends_with_any(name: &str, extensions: &[&str]) -> bool {
     let lower = name.to_ascii_lowercase();
     extensions
@@ -160,6 +171,13 @@ impl Kind {
         }
     }
 
+    /// Refuses entry bytes this kind could not render.
+    pub(crate) fn check_content(self, _entry: &[u8]) -> Result<(), ContentRule> {
+        match self {
+            Kind::Markdown | Kind::Code | Kind::Html | Kind::Svg => Ok(()),
+        }
+    }
+
     /// One ASCII character marking the kind in a terminal list.
     pub(crate) fn glyph(self) -> char {
         match self {
@@ -213,15 +231,133 @@ pub(crate) struct OwnMeta {
     pub(crate) updated: String,
 }
 
+/// The id, title, kind and version naming one version of an artifact. Its fields are
+/// private so it holds only what `new` accepts, however it was made.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawSummary")]
+pub(crate) struct Summary {
+    id: ArtifactId,
+    title: String,
+    kind: Kind,
+    version: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSummary {
+    id: ArtifactId,
+    title: String,
+    kind: Kind,
+    version: u32,
+}
+
+impl Summary {
+    pub(crate) fn new(
+        id: ArtifactId,
+        title: &str,
+        kind: Kind,
+        version: u32,
+    ) -> Result<Self, ManifestRule> {
+        if version == 0 {
+            return Err(ManifestRule::Version);
+        }
+        let title = clean_title(title)?;
+        Ok(Self {
+            id,
+            title,
+            kind,
+            version,
+        })
+    }
+
+    pub(crate) fn id(&self) -> &ArtifactId {
+        &self.id
+    }
+
+    pub(crate) fn title(&self) -> &str {
+        &self.title
+    }
+
+    pub(crate) fn kind(&self) -> Kind {
+        self.kind
+    }
+
+    pub(crate) fn version(&self) -> u32 {
+        self.version
+    }
+}
+
+impl TryFrom<RawSummary> for Summary {
+    type Error = ManifestRule;
+
+    fn try_from(raw: RawSummary) -> Result<Self, Self::Error> {
+        Self::new(raw.id, &raw.title, raw.kind, raw.version)
+    }
+}
+
+impl From<&CheckedManifest> for Summary {
+    fn from(manifest: &CheckedManifest) -> Self {
+        Self {
+            id: manifest.id().clone(),
+            title: manifest.title().to_string(),
+            kind: manifest.kind(),
+            version: manifest.version(),
+        }
+    }
+}
+
 /// A peer's announcement that an artifact is available to fetch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "RawOffer")]
 pub(crate) struct Offer {
-    pub(crate) id: ArtifactId,
-    pub(crate) title: String,
-    pub(crate) kind: Kind,
-    pub(crate) version: u32,
-    pub(crate) offered_at: String,
+    #[serde(flatten)]
+    summary: Summary,
+    offered_at: String,
+}
+
+/// Flat rather than flattening `RawSummary`, because serde cannot refuse unknown fields
+/// through a flattened struct.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawOffer {
+    id: ArtifactId,
+    title: String,
+    kind: Kind,
+    version: u32,
+    offered_at: String,
+}
+
+impl Offer {
+    /// `offered_at` is RFC 3339 text; the store refuses an offer whose time does not parse.
+    pub(crate) fn new(summary: Summary, offered_at: String) -> Self {
+        Self {
+            summary,
+            offered_at,
+        }
+    }
+
+    pub(crate) fn from_manifest(manifest: &CheckedManifest, offered_at: SystemTime) -> Self {
+        let offered_at = chrono::DateTime::<chrono::Utc>::from(offered_at)
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        Self::new(Summary::from(manifest), offered_at)
+    }
+
+    pub(crate) fn summary(&self) -> &Summary {
+        &self.summary
+    }
+
+    pub(crate) fn offered_at(&self) -> &str {
+        &self.offered_at
+    }
+}
+
+impl TryFrom<RawOffer> for Offer {
+    type Error = ManifestRule;
+
+    fn try_from(raw: RawOffer) -> Result<Self, Self::Error> {
+        let summary = Summary::new(raw.id, &raw.title, raw.kind, raw.version)?;
+        Ok(Self::new(summary, raw.offered_at))
+    }
 }
 
 fn hex_lower(bytes: &[u8]) -> String {
@@ -360,17 +496,77 @@ mod tests {
         let json = serde_json::to_string(&meta).unwrap();
         assert_eq!(serde_json::from_str::<OwnMeta>(&json).unwrap(), meta);
 
-        let offer = Offer {
-            id: ArtifactId::generate(),
-            title: "Notes".to_string(),
-            kind: Kind::Html,
-            version: 3,
-            offered_at: "2025-01-02T03:04:05Z".to_string(),
-        };
+        let summary = Summary::new(ArtifactId::generate(), "Notes", Kind::Html, 3).unwrap();
+        let offer = Offer::new(summary, "2025-01-02T03:04:05Z".to_string());
         let json = serde_json::to_string(&offer).unwrap();
         assert!(json.contains("\"kind\":\"html\""), "{json}");
         assert_eq!(serde_json::from_str::<Offer>(&json).unwrap(), offer);
         let mermaid = json.replace("\"html\"", "\"mermaid\"");
         assert!(serde_json::from_str::<Offer>(&mermaid).is_err());
+    }
+
+    #[test]
+    fn every_kind_accepts_any_content() {
+        for kind in Kind::ALL {
+            assert_eq!(kind.check_content(b"\0\xff anything"), Ok(()), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_summary_refuses_what_a_manifest_refuses() {
+        assert_eq!(ArtifactId::parse("../x"), Err(ManifestRule::Id));
+        let id = ArtifactId::generate();
+        let summary =
+            |title: &str, version: u32| Summary::new(id.clone(), title, Kind::Code, version);
+        assert_eq!(summary("a\u{1b}[2Jb", 1), Err(ManifestRule::Title));
+        assert_eq!(summary(" padded", 1), Err(ManifestRule::Title));
+        assert_eq!(summary("Notes", 0), Err(ManifestRule::Version));
+        let made = summary("Notes", 2).unwrap();
+        assert_eq!(
+            (made.id(), made.title(), made.kind(), made.version()),
+            (&id, "Notes", Kind::Code, 2)
+        );
+    }
+
+    #[test]
+    fn a_summary_deserializes_only_through_new() {
+        let good = r#"{"id":"0123456789abcdef","title":"Notes","kind":"markdown","version":1}"#;
+        let summary: Summary = serde_json::from_str(good).unwrap();
+        assert_eq!(serde_json::to_string(&summary).unwrap(), good);
+        for bad in [
+            good.replace("0123456789abcdef", "../x"),
+            good.replace("\"Notes\"", "\" padded\""),
+            good.replace("\"Notes\"", "\"a\\u001b[2Jb\""),
+            good.replace("\"version\":1", "\"version\":0"),
+            good.replace("\"version\":1", "\"version\":1,\"extra\":1"),
+        ] {
+            assert!(serde_json::from_str::<Summary>(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_summary_from_a_manifest_carries_its_fields() {
+        let raw = manifest::RawManifest {
+            format: manifest::MANIFEST_FORMAT,
+            id: "0123456789abcdef".to_string(),
+            version: 4,
+            title: "Notes".to_string(),
+            kind: "markdown".to_string(),
+            language: None,
+            entry: "notes.md".to_string(),
+            files: vec![manifest::RawFile {
+                name: "notes.md".to_string(),
+                size: 1,
+                sha256: "0".repeat(64),
+            }],
+            created: "2025-01-02T03:04:05Z".to_string(),
+            updated: "2025-01-02T03:04:05Z".to_string(),
+        };
+        let checked = CheckedManifest::check(raw, &manifest::Origin::Local).unwrap();
+        let summary = Summary::from(&checked);
+        assert_eq!(summary.id(), checked.id());
+        assert_eq!(summary.title(), checked.title());
+        assert_eq!(summary.kind(), checked.kind());
+        assert_eq!(summary.version(), checked.version());
     }
 }

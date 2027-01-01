@@ -4,7 +4,7 @@
 //! how a refusal reads.
 
 use super::limits::{BUNDLE_MAX, FILE_MAX, LANGUAGE_MAX, MAX_FILES, NAME_MAX, TITLE_MAX};
-use super::{ArtifactId, Kind, clean_title, hex_lower};
+use super::{ArtifactId, ContentRule, Kind, clean_title, hex_lower};
 use crate::utils::is_windows_reserved_name;
 use anyhow::{Result, bail};
 use log::debug;
@@ -76,6 +76,7 @@ pub(crate) enum ManifestRule {
     Extension,
     Entry,
     EntryPage,
+    Content(ContentRule),
 }
 
 impl fmt::Display for ManifestRule {
@@ -118,11 +119,18 @@ impl fmt::Display for ManifestRule {
             ),
             Self::Entry => write!(f, "the entry must be one of the listed files"),
             Self::EntryPage => write!(f, "an html artifact's entry must be an .html or .htm file"),
+            Self::Content(rule) => write!(f, "{rule}"),
         }
     }
 }
 
 impl std::error::Error for ManifestRule {}
+
+impl ManifestRule {
+    pub(crate) fn with_origin(self, origin: Origin) -> ManifestError {
+        ManifestError { rule: self, origin }
+    }
+}
 
 /// A refused manifest: the rule it broke, worded for where it came from. This is the
 /// only place refusal wording is built, so callers reporting a `ManifestRule` wrap it here.
@@ -352,20 +360,7 @@ impl VerifiedArtifact {
             );
         }
         for (listed, bytes) in manifest.files.iter().zip(&files) {
-            if bytes.len() as u64 != listed.size {
-                bail!(
-                    "The artifact file '{}' is {} bytes, not the {} its manifest lists.",
-                    listed.name,
-                    bytes.len(),
-                    listed.size
-                );
-            }
-            if hex_lower(&Sha256::digest(bytes)) != listed.sha256 {
-                bail!(
-                    "The artifact file '{}' does not match its manifest's sha256.",
-                    listed.name
-                );
-            }
+            verify_bytes(listed, bytes)?;
         }
         Ok(Self { manifest, files })
     }
@@ -393,6 +388,62 @@ impl VerifiedArtifact {
             .files
             .iter()
             .zip(self.files.iter().map(Vec::as_slice))
+    }
+}
+
+fn verify_bytes(listed: &RawFile, bytes: &[u8]) -> Result<()> {
+    if bytes.len() as u64 != listed.size {
+        bail!(
+            "The artifact file '{}' is {} bytes, not the {} its manifest lists.",
+            listed.name,
+            bytes.len(),
+            listed.size
+        );
+    }
+    if hex_lower(&Sha256::digest(bytes)) != listed.sha256 {
+        bail!(
+            "The artifact file '{}' does not match its manifest's sha256.",
+            listed.name
+        );
+    }
+    Ok(())
+}
+
+/// One file of a checked manifest together with bytes whose size and hash match it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VerifiedFile {
+    manifest: CheckedManifest,
+    index: usize,
+    bytes: Vec<u8>,
+}
+
+impl VerifiedFile {
+    pub(crate) fn verify(manifest: CheckedManifest, name: &str, bytes: Vec<u8>) -> Result<Self> {
+        let Some(index) = manifest.files.iter().position(|file| file.name == name) else {
+            bail!("The artifact lists no file named '{name}'.");
+        };
+        verify_bytes(&manifest.files[index], &bytes)?;
+        Ok(Self {
+            manifest,
+            index,
+            bytes,
+        })
+    }
+
+    pub(crate) fn manifest(&self) -> &CheckedManifest {
+        &self.manifest
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        &self.manifest.files[self.index].name
+    }
+
+    pub(crate) fn sha256(&self) -> &str {
+        &self.manifest.files[self.index].sha256
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes
     }
 }
 
@@ -784,5 +835,24 @@ mod tests {
     #[test]
     fn a_missing_file_is_refused() {
         assert!(VerifiedArtifact::verify(checked_with(b"# Hi"), Vec::new()).is_err());
+    }
+
+    #[test]
+    fn a_single_file_verifies_against_its_listing() {
+        let checked = checked_with(b"# Hi");
+        let file = VerifiedFile::verify(checked.clone(), "notes.md", b"# Hi".to_vec()).unwrap();
+        assert_eq!(file.manifest(), &checked);
+        assert_eq!((file.name(), file.bytes()), ("notes.md", &b"# Hi"[..]));
+        assert_eq!(file.sha256(), checked.files()[0].sha256);
+        for (name, bytes) in [
+            ("notes.md", &b"# Ho"[..]),
+            ("notes.md", b"# Hi!"),
+            ("other.md", b"# Hi"),
+        ] {
+            assert!(
+                VerifiedFile::verify(checked.clone(), name, bytes.to_vec()).is_err(),
+                "{name}"
+            );
+        }
     }
 }

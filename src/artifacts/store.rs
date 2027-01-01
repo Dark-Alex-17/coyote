@@ -12,15 +12,16 @@
 //! Every name on disk is generated: a logical file name lives only inside manifest.json,
 //! so a manifest cannot choose a path. A symlink at any component from the root down is
 //! refused, and every existing path must resolve to exactly its own segments under the
-//! canonical root. `write_version` is the one way versions get in and `load` the one way
-//! content gets out, and both verify each file against its manifest.
+//! canonical root. `write_version` is the one way versions get in and `load` and
+//! `load_file` the only ways content gets out, and all verify each file against its
+//! manifest.
 
 use super::local::LocalCopy;
 use super::manifest::{
-    CheckedManifest, MANIFEST_FORMAT, ManifestError, ManifestRule, Origin, RawFile, RawManifest,
-    VerifiedArtifact,
+    CheckedManifest, MANIFEST_FORMAT, ManifestRule, Origin, RawFile, RawManifest, VerifiedArtifact,
+    VerifiedFile,
 };
-use super::{ArtifactId, Kind, Offer, OwnMeta, clean_title, hex_lower};
+use super::{ArtifactId, Kind, Offer, OwnMeta, hex_lower};
 use crate::mesh::fsio::{canonicalize, refuse_symlink, write_atomically};
 use crate::mesh::identity::create_private_dir;
 use crate::mesh::text::canonical_hash;
@@ -132,24 +133,14 @@ fn split_files(files: Vec<(String, Vec<u8>)>) -> (Vec<RawFile>, Vec<Vec<u8>>) {
 }
 
 fn check_local(raw: RawManifest) -> Result<CheckedManifest> {
-    CheckedManifest::check(raw, &Origin::Local).map_err(|rule| {
-        anyhow!(ManifestError {
-            rule,
-            origin: Origin::Local,
-        })
-    })
+    CheckedManifest::check(raw, &Origin::Local)
+        .map_err(|rule| anyhow!(rule.with_origin(Origin::Local)))
 }
 
-/// The rules an offer is held to both when it arrives and when it is read back. Serde
-/// already parsed `id` and `kind`; they are parsed again so this check stands alone.
+/// The rule an offer is held to both when it arrives and when it is read back, on top
+/// of the ones its `Summary` already passed.
 fn check_offer(offer: &Offer) -> Result<(), ManifestRule> {
-    ArtifactId::parse(offer.id.as_str())?;
-    if offer.version == 0 {
-        return Err(ManifestRule::Version);
-    }
-    Kind::parse(offer.kind.as_str()).ok_or(ManifestRule::UnknownKind)?;
-    clean_title(&offer.title)?;
-    if chrono::DateTime::parse_from_rfc3339(&offer.offered_at).is_err() {
+    if chrono::DateTime::parse_from_rfc3339(offer.offered_at()).is_err() {
         return Err(ManifestRule::Timestamp);
     }
     Ok(())
@@ -362,10 +353,11 @@ impl Store {
     }
 
     /// The one way a version gets into the store. The files are verified against the
-    /// manifest before anything is written, the version is written under a temp name and
-    /// renamed into place, and then only the newest `dir.keep` versions stay. Pruning is
-    /// best-effort: once the new version is in place a version that cannot be removed is
-    /// logged and the write still succeeds, so callers record the version they wrote.
+    /// manifest and the entry against its kind before anything is written, the version
+    /// is written under a temp name and renamed into place, and then only the newest
+    /// `dir.keep` versions stay. Pruning is best-effort: once the new version is in place
+    /// a version that cannot be removed is logged and the write still succeeds, so
+    /// callers record the version they wrote.
     fn write_version(
         &self,
         dir: &ArtifactDir,
@@ -373,6 +365,13 @@ impl Store {
         files: Vec<Vec<u8>>,
     ) -> Result<()> {
         let artifact = VerifiedArtifact::verify(checked, files)?;
+        let entry = artifact
+            .file(artifact.manifest().entry())
+            .context("The artifact's entry file is not among its files.")?;
+        artifact
+            .kind()
+            .check_content(entry)
+            .map_err(|rule| anyhow!(ManifestRule::Content(rule).with_origin(dir.origin.clone())))?;
         let version = artifact.manifest().version();
         let existing = self.versions(dir)?;
         if existing.contains(&version) {
@@ -432,12 +431,8 @@ impl Store {
             )
         };
         let raw: RawManifest = serde_json::from_slice(&bytes).with_context(invalid)?;
-        let manifest = CheckedManifest::check(raw, &dir.origin).map_err(|rule| {
-            anyhow!(ManifestError {
-                rule,
-                origin: dir.origin.clone(),
-            })
-        })?;
+        let manifest = CheckedManifest::check(raw, &dir.origin)
+            .map_err(|rule| anyhow!(rule.with_origin(dir.origin.clone())))?;
         if manifest.id() != &dir.id || manifest.version() != version {
             bail!(
                 "The manifest stored as version {version} of artifact {} names version {} of artifact {}. Delete the artifact and try again.",
@@ -449,8 +444,7 @@ impl Store {
         Ok(manifest)
     }
 
-    /// The one way content leaves the store: every file is read back and verified
-    /// against its re-checked manifest.
+    /// Every file read back and verified against its re-checked manifest.
     fn load_dir(&self, dir: &ArtifactDir, version: Option<u32>) -> Result<VerifiedArtifact> {
         let manifest = self.read_manifest(dir, version)?;
         let name = version_name(manifest.version());
@@ -463,6 +457,25 @@ impl Store {
             })
             .collect::<Result<Vec<_>>>()?;
         VerifiedArtifact::verify(manifest, files)
+    }
+
+    /// The file `name` alone, read back and verified against its re-checked manifest;
+    /// no other file of the version is opened.
+    fn load_file_dir(
+        &self,
+        dir: &ArtifactDir,
+        version: Option<u32>,
+        name: &str,
+    ) -> Result<VerifiedFile> {
+        let manifest = self.read_manifest(dir, version)?;
+        let index = manifest
+            .files()
+            .iter()
+            .position(|listed| listed.name == name)
+            .with_context(|| format!("Artifact {} has no file named '{name}'.", dir.id))?;
+        let segments = dir.child(&[&version_name(manifest.version()), &format!("f{index}")]);
+        let bytes = self.read_file(&segments, manifest.files()[index].size)?;
+        VerifiedFile::verify(manifest, name, bytes)
     }
 
     fn remove_dir(&self, dir: &ArtifactDir) -> Result<()> {
@@ -595,6 +608,12 @@ impl Store {
         Ok(artifacts)
     }
 
+    /// The newest manifest of `id` with its settings. No content file is read.
+    pub(crate) fn own(&self, id: &ArtifactId) -> Result<(CheckedManifest, OwnMeta)> {
+        let manifest = self.read_manifest(&ArtifactDir::own(id), None)?;
+        Ok((manifest, self.read_meta(id)?))
+    }
+
     /// The verified manifest of `version` (the newest when `None`) and the bytes of the
     /// file `name`, or of the entry file when `None`.
     pub(crate) fn read(
@@ -628,6 +647,17 @@ impl Store {
         self.load_dir(&ArtifactDir::own(id), version)
     }
 
+    /// The file `name` of `version` of an own artifact, or of its newest when `None`,
+    /// verified.
+    pub(crate) fn load_file(
+        &self,
+        id: &ArtifactId,
+        version: Option<u32>,
+        name: &str,
+    ) -> Result<VerifiedFile> {
+        self.load_file_dir(&ArtifactDir::own(id), version, name)
+    }
+
     /// The offers and fetched copies from `peer`, a 32-hex-digit destination.
     pub(crate) fn received(&self, peer: &str) -> Result<Received<'_>> {
         let peer = canonical_hash(peer)
@@ -658,7 +688,7 @@ impl Received<'_> {
     pub(crate) fn commit(&self, checked: CheckedManifest, files: Vec<Vec<u8>>) -> Result<()> {
         let id = checked.id().clone();
         let version = checked.version();
-        let offered = self.offer(&id).map(|offer| offer.version);
+        let offered = self.offer(&id).map(|offer| offer.summary().version());
         if offered.is_none_or(|offered| offered < version) {
             bail!(
                 "Peer {} has not offered version {version} of artifact {id}. Fetch an offered version instead.",
@@ -684,17 +714,19 @@ impl Received<'_> {
     /// and is never dropped to make room.
     pub(crate) fn record_offer(&self, offer: Offer) -> Result<bool> {
         check_offer(&offer).map_err(|rule| {
-            anyhow!(
-                "The artifact offer from peer {} is invalid: {rule}.",
-                self.peer
-            )
+            rule.with_origin(Origin::Peer {
+                dest: self.peer.clone(),
+            })
         })?;
-        match self.offer(&offer.id) {
-            Some(held) if held.version >= offer.version => return Ok(false),
+        let id = offer.summary().id();
+        match self.offer(id) {
+            Some(held) if held.summary().version() >= offer.summary().version() => {
+                return Ok(false);
+            }
             Some(_) => {}
             None => self.make_room()?,
         }
-        let dir = self.store.prepare_dir(&self.dir(&offer.id).segments)?;
+        let dir = self.store.prepare_dir(&self.dir(id).segments)?;
         write_atomically(&dir.join(OFFER_FILE), &serde_json::to_vec_pretty(&offer)?)?;
         Ok(true)
     }
@@ -738,12 +770,12 @@ impl Received<'_> {
         }
         evictable.sort_by_cached_key(|offer| {
             (
-                chrono::DateTime::parse_from_rfc3339(&offer.offered_at).ok(),
-                offer.id.to_string(),
+                chrono::DateTime::parse_from_rfc3339(offer.offered_at()).ok(),
+                offer.summary().id().to_string(),
             )
         });
         for offer in &evictable[..excess] {
-            self.delete(&offer.id)?;
+            self.delete(offer.summary().id())?;
         }
         Ok(())
     }
@@ -754,7 +786,7 @@ impl Received<'_> {
         let segments = self.dir(id).child(&[OFFER_FILE]);
         let bytes = self.store.read_file(&segments, JSON_MAX_BYTES).ok()?;
         let offer: Offer = serde_json::from_slice(&bytes).ok()?;
-        (check_offer(&offer).is_ok() && offer.id == *id).then_some(offer)
+        (check_offer(&offer).is_ok() && offer.summary().id() == id).then_some(offer)
     }
 
     pub(crate) fn local_copy(&self, id: &ArtifactId) -> Option<(Offer, LocalCopy)> {
@@ -764,7 +796,7 @@ impl Received<'_> {
             .versions(&self.dir(id))
             .ok()
             .and_then(|versions| versions.last().copied());
-        let copy = LocalCopy::derive(offer.version, have);
+        let copy = LocalCopy::derive(offer.summary().version(), have);
         Some((offer, copy))
     }
 
@@ -782,6 +814,11 @@ impl Received<'_> {
         self.store.load_dir(&self.dir(id), None)
     }
 
+    /// The file `name` of the fetched copy of `id`, verified.
+    pub(crate) fn load_file(&self, id: &ArtifactId, name: &str) -> Result<VerifiedFile> {
+        self.store.load_file_dir(&self.dir(id), None, name)
+    }
+
     /// Removes the offer for `id` and any fetched copy.
     pub(crate) fn delete(&self, id: &ArtifactId) -> Result<()> {
         self.store.remove_dir(&self.dir(id))
@@ -797,10 +834,13 @@ impl Received<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::artifacts::Summary;
     use crate::mesh::test_support::TempDir;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     const PEER: &str = "ab0123456789abcdef0123456789abcd";
     const TIME: &str = "2025-01-02T03:04:05Z";
+    const OFFER_FIXTURE: &str = "{\n  \"id\": \"0123456789abcdef\",\n  \"title\": \"Notes\",\n  \"kind\": \"markdown\",\n  \"version\": 1,\n  \"offered_at\": \"2025-01-02T03:04:05Z\"\n}";
 
     fn store(tmp: &TempDir) -> Store {
         Store::new(tmp.path.join("artifacts"))
@@ -838,13 +878,25 @@ mod tests {
     }
 
     fn offer(id: &ArtifactId, version: u32, offered_at: &str) -> Offer {
-        Offer {
-            id: id.clone(),
-            title: "Notes".to_string(),
-            kind: Kind::Markdown,
-            version,
-            offered_at: offered_at.to_string(),
-        }
+        let summary = Summary::new(id.clone(), "Notes", Kind::Markdown, version).unwrap();
+        Offer::new(summary, offered_at.to_string())
+    }
+
+    fn peer_bundle(id: &ArtifactId) -> (CheckedManifest, Vec<Vec<u8>>) {
+        let (files, bytes) = split_files(bundle());
+        let raw = RawManifest {
+            format: MANIFEST_FORMAT,
+            id: id.to_string(),
+            version: 1,
+            title: "Site".to_string(),
+            kind: "html".to_string(),
+            language: None,
+            entry: "index.html".to_string(),
+            files,
+            created: TIME.to_string(),
+            updated: TIME.to_string(),
+        };
+        (CheckedManifest::check(raw, &Origin::Local).unwrap(), bytes)
     }
 
     fn version_dirs(dir: &Path) -> Vec<String> {
@@ -873,25 +925,181 @@ mod tests {
         let store = store(&tmp);
         let received = store.received(PEER).unwrap();
         let id = ArtifactId::generate();
-        let bad_id = ArtifactId("../etc".to_string());
-        let cases = [
-            Offer {
-                title: "a\u{1b}[2Jb".to_string(),
-                ..offer(&id, 1, TIME)
-            },
-            Offer {
-                title: " padded".to_string(),
-                ..offer(&id, 1, TIME)
-            },
-            offer(&id, 1, "yesterday"),
-            offer(&bad_id, 1, TIME),
-            offer(&id, 0, TIME),
-        ];
-        for case in cases {
+        for case in [offer(&id, 1, "yesterday"), offer(&id, 1, "")] {
             assert!(received.record_offer(case.clone()).is_err(), "{case:?}");
         }
         assert!(!store.root.join(RECEIVED).exists());
         assert!(received.list().is_empty());
+    }
+
+    #[test]
+    fn a_refused_offer_names_the_peer_and_the_rule() {
+        let tmp = TempDir::new("artifacts-offer-wording");
+        let store = store(&tmp);
+        let received = store.received(PEER).unwrap();
+        let error = received
+            .record_offer(offer(&ArtifactId::generate(), 1, "yesterday"))
+            .unwrap_err()
+            .to_string();
+        let expected = ManifestRule::Timestamp.with_origin(Origin::Peer {
+            dest: PEER.to_string(),
+        });
+        assert_eq!(error, expected.to_string());
+        assert!(error.contains(PEER), "{error}");
+        assert!(
+            error.contains(&ManifestRule::Timestamp.to_string()),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_refused_local_manifest_names_the_rule() {
+        let tmp = TempDir::new("artifacts-local-wording");
+        let store = store(&tmp);
+        let error = store
+            .create(" padded", Kind::Html, None, "index.html", bundle())
+            .unwrap_err()
+            .to_string();
+        let expected = ManifestRule::Title.with_origin(Origin::Local);
+        assert_eq!(error, expected.to_string());
+        assert!(error.contains(&ManifestRule::Title.to_string()), "{error}");
+    }
+
+    #[test]
+    fn an_offer_file_written_before_summary_still_loads_and_serializes_the_same() {
+        let tmp = TempDir::new("artifacts-offer-fixture");
+        let store = store(&tmp);
+        let received = store.received(PEER).unwrap();
+        let id = ArtifactId::parse("0123456789abcdef").unwrap();
+        let dir = store.root.join(RECEIVED).join(PEER).join(id.as_str());
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(OFFER_FILE), OFFER_FIXTURE).unwrap();
+
+        let (held, copy) = received.local_copy(&id).unwrap();
+        assert_eq!(held, offer(&id, 1, TIME));
+        assert_eq!(copy, LocalCopy::None);
+        assert_eq!(
+            serde_json::to_vec_pretty(&held).unwrap(),
+            OFFER_FIXTURE.as_bytes()
+        );
+    }
+
+    #[test]
+    fn an_offer_with_an_unknown_field_is_refused() {
+        assert!(serde_json::from_str::<Offer>(OFFER_FIXTURE).is_ok());
+        let extra = OFFER_FIXTURE.replace("\"version\": 1,", "\"version\": 1,\n  \"extra\": 1,");
+        assert_ne!(extra, OFFER_FIXTURE);
+        assert!(serde_json::from_str::<Offer>(&extra).is_err());
+    }
+
+    #[test]
+    fn an_offer_made_from_a_manifest_lets_its_copy_commit() {
+        let tmp = TempDir::new("artifacts-offer-from-manifest");
+        let store = store(&tmp);
+        let received = store.received(PEER).unwrap();
+        let id = ArtifactId::generate();
+        let checked = peer_manifest(&id, 1, b"# Hi");
+        let at = UNIX_EPOCH + Duration::from_secs(1_735_787_045);
+        let made = Offer::from_manifest(&checked, at);
+        assert_eq!(made.summary(), &Summary::from(&checked));
+        assert_eq!(made.offered_at(), "2025-01-02T03:04:05.000Z");
+
+        assert!(
+            received
+                .record_offer(Offer::from_manifest(&checked, SystemTime::now()))
+                .unwrap()
+        );
+        received.commit(checked, vec![b"# Hi".to_vec()]).unwrap();
+        assert_eq!(
+            received.local_copy(&id).map(|(_, copy)| copy),
+            Some(LocalCopy::Current(1))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn own_reads_the_newest_manifest_and_settings_without_content() {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let tmp = TempDir::new("artifacts-own");
+        let store = store(&tmp);
+        let id = create_bundle(&store).id().clone();
+        let updated = store.update(&id, bundle(), Some("Renamed"), None).unwrap();
+        let f0 = store.root.join(OWN).join(id.as_str()).join("v2").join("f0");
+        set_mode(&f0, 0o000);
+        let owned = store.own(&id);
+        set_mode(&f0, 0o600);
+        let (manifest, meta) = owned.unwrap();
+        assert_eq!(manifest, updated);
+        assert_eq!(meta.updated, updated.updated());
+        assert!(!meta.published);
+    }
+
+    #[test]
+    fn own_of_an_unknown_id_reads_as_not_found() {
+        let tmp = TempDir::new("artifacts-own-unknown");
+        let store = store(&tmp);
+        create_bundle(&store);
+        let unknown = ArtifactId::generate();
+        let error = store.own(&unknown).unwrap_err().to_string();
+        assert!(error.contains("No artifact"), "{error}");
+        assert_eq!(
+            error,
+            store.read(&unknown, None, None).unwrap_err().to_string()
+        );
+    }
+
+    fn assert_loads_one_file(version_dir: &Path, load: impl Fn(&str) -> Result<VerifiedFile>) {
+        let file = load("style.css").unwrap();
+        assert_eq!(
+            (file.name(), file.bytes()),
+            ("style.css", &b"h1 { color: red }"[..])
+        );
+        assert_eq!(file.sha256(), file.manifest().files()[1].sha256);
+        let error = load("missing.js").unwrap_err().to_string();
+        assert!(error.contains("has no file named 'missing.js'"), "{error}");
+
+        for other in [&b"console.log(2)"[..], b"console.log(22)"] {
+            fs::write(version_dir.join("f2"), other).unwrap();
+            assert!(load("style.css").is_ok());
+            assert!(load("app.js").is_err());
+        }
+        for altered in [&b"h1 { color: blue }"[..], b"h1 { color: red }!"] {
+            fs::write(version_dir.join("f1"), altered).unwrap();
+            assert!(load("style.css").is_err());
+        }
+    }
+
+    #[test]
+    fn one_own_file_loads_verified_on_its_own() {
+        let tmp = TempDir::new("artifacts-load-file");
+        let store = store(&tmp);
+        let id = create_bundle(&store).id().clone();
+        let v1 = store.root.join(OWN).join(id.as_str()).join("v1");
+        assert_loads_one_file(&v1, |name| store.load_file(&id, None, name));
+        assert!(store.load_file(&id, Some(2), "index.html").is_err());
+    }
+
+    #[test]
+    fn one_received_file_loads_verified_on_its_own() {
+        let tmp = TempDir::new("artifacts-load-received-file");
+        let store = store(&tmp);
+        let received = store.received(PEER).unwrap();
+        let id = ArtifactId::generate();
+        let (checked, files) = peer_bundle(&id);
+        received
+            .record_offer(Offer::from_manifest(&checked, SystemTime::now()))
+            .unwrap();
+        received.commit(checked, files).unwrap();
+        let v1 = store
+            .root
+            .join(RECEIVED)
+            .join(PEER)
+            .join(id.as_str())
+            .join("v1");
+        assert_loads_one_file(&v1, |name| received.load_file(&id, name));
     }
 
     #[test]
@@ -1154,7 +1362,7 @@ mod tests {
         assert!(!received.record_offer(offer(&id, 1, TIME)).unwrap());
         assert!(!received.record_offer(offer(&id, 3, TIME)).unwrap());
         let (held, _) = received.local_copy(&id).unwrap();
-        assert_eq!(held.version, 3);
+        assert_eq!(held.summary().version(), 3);
         assert_eq!(received.list().len(), 1);
 
         received.delete(&id).unwrap();
