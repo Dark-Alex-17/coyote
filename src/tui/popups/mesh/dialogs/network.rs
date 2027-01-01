@@ -1086,7 +1086,8 @@ mod tests {
     use super::*;
     use crate::config::AppState;
     use crate::prompt::ScriptedPrompter;
-    use crate::repl::mesh::{CoreCx, Hidden, Kind, Network, capture, capture_core};
+    use crate::repl::mesh::{COMMANDS, CoreCx, Hidden, Kind, Network, capture, capture_core};
+    use crate::testing::EnvVarGuard;
     use crate::tui::tests::Harness;
     use crate::tui::tests::grid::{dark_truecolor_theme, token_grid};
     use crossterm::event::KeyCode;
@@ -1120,6 +1121,22 @@ mod tests {
     const DECLINED: &str = "The mesh service was not restarted, so the change waits until it restarts. To restart it yourself, run:\n  systemctl --user restart coyote-rnsd";
     const RESTARTED: &str = "The mesh service restarted and loaded the change.";
     const DISCOVERY: &str = "'Arborisis Belgium' is the last public entry Coyote added. Turn discovery off too, so the mesh service stops finding others?";
+    /// Peer text carrying an escape sequence, a tab and a line break, and
+    /// how it reads once made printable.
+    const HOSTILE: &str = "Evil\u{1b}[31m\tName\nTail";
+    const CLEANED: &str = "Evil[31m Name";
+    /// The sizes a resize test draws at, in turn.
+    const RESIZES: [(u16, u16); 4] = [(80, 24), (160, 48), (80, 24), (120, 36)];
+    const TEMPLATE: &str = include_str!("../../../../../scripts/reticulum.config.tmpl");
+    const RNSD_CONFIG_DIR_ENV: &str = "COYOTE_TEST_RNSD_CONFIG_DIR";
+    const PROXY_ENVS: [&str; 6] = [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ];
 
     static FAKE: Cores = Cores {
         list: fake_list,
@@ -1530,6 +1547,21 @@ mod tests {
         rows.iter().any(|row| row.contains(text))
     }
 
+    /// `HOSTILE` shows on the screen made printable, and no control
+    /// character is drawn anywhere.
+    fn assert_printable(screen: &str, stage: &str) {
+        assert!(screen.contains(CLEANED), "{stage}: {screen}");
+        for row in screen.lines() {
+            assert!(!row.chars().any(char::is_control), "{stage}: {row:?}");
+        }
+    }
+
+    /// A proxy URL nothing listens on.
+    fn closed_url() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}", listener.local_addr().unwrap())
+    }
+
     #[test]
     fn the_choice_of_entries_snapshots_at_every_size() {
         for (width, height) in SIZES {
@@ -1867,6 +1899,18 @@ mod tests {
             _ => panic!("c sent nothing to the composer"),
         }
         assert_eq!(modal_kind(&mut harness), None);
+    }
+
+    #[test]
+    fn the_command_lines_are_mesh_verbs() {
+        for line in [FIND_LINE, REMOVE_LINE] {
+            assert!(
+                COMMANDS
+                    .iter()
+                    .any(|verb| line == format!(".mesh {} {}", verb.group, verb.verb)),
+                "no verb runs {line}"
+            );
+        }
     }
 
     #[test]
@@ -2297,5 +2341,170 @@ mod tests {
             "{banner:?}"
         );
         assert!(capture::stdout_lines().is_empty());
+    }
+
+    /// The real lookup, the config found in a directory of the test's own
+    /// and the directory unreachable through a proxy nothing listens on, so
+    /// the list shipped with Coyote answers without the network.
+    #[tokio::test]
+    #[serial]
+    async fn the_lookup_line_goes_to_the_job_output_not_the_terminal() {
+        let _capture = capture::install();
+        let dir = std::env::temp_dir().join(format!(
+            "coyote-network-find-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config"), TEMPLATE).unwrap();
+        let closed = closed_url();
+        let _env: Vec<EnvVarGuard> = PROXY_ENVS
+            .iter()
+            .map(|name| EnvVarGuard::set(*name, &closed))
+            .chain([
+                EnvVarGuard::set(RNSD_CONFIG_DIR_ENV, &dir),
+                EnvVarGuard::set("NO_PROXY", "127.0.0.1,localhost"),
+                EnvVarGuard::set("no_proxy", "127.0.0.1,localhost"),
+            ])
+            .collect();
+        let mut harness = on_me(120, 36);
+        let (open, job) = open_find();
+        state_of(&mut harness).show_modal(open, &CX);
+        let result = run(job).await;
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(result.error, None, "{}", result.output);
+        assert!(result.output.contains(LOOKING_UP), "{}", result.output);
+        assert!(capture::stdout_lines().is_empty());
+        state_of(&mut harness).on_result(result);
+        let screen = harness.draw();
+        assert!(screen.contains(CHOOSE_QUESTION), "{screen}");
+        assert!(!screen.contains(LOOKING_UP), "{screen}");
+        assert!(screen.contains("did not answer"), "{screen}");
+    }
+
+    #[test]
+    fn control_characters_in_peer_text_reach_no_stage() {
+        let (mut harness, reply) = finding_at(120, 36);
+        let mut named = list();
+        named.source = format!("Source {HOSTILE}");
+        named.entries[0].name = HOSTILE.to_string();
+        answer(&mut harness, &reply, Reply::List(named));
+        key(&mut harness, PopupKey::Space);
+        let screen = harness.draw();
+        assert_printable(&screen, "choose");
+        assert!(screen.contains("Source Evil[31m Name Tail"), "{screen}");
+        assert!(
+            screen.contains("Evil[31m Name Tail -- airbarcelona"),
+            "{screen}"
+        );
+
+        let text = format!("Coyote will change the config:\n  add  {HOSTILE}");
+        answer(&mut harness, &reply, Reply::Preview(preview(&text, "t")));
+        assert_printable(&harness.draw(), "write");
+
+        let written = Written {
+            outcome: vec![format!("Wrote {HOSTILE}")],
+            after: After::Offer(Offer {
+                preview: format!("Restart for {HOSTILE}"),
+                declined: format!("Declined {HOSTILE}"),
+                run: None,
+            }),
+        };
+        answer(&mut harness, &reply, Reply::Written(written));
+        assert_printable(&harness.draw(), "restart");
+        key(&mut harness, PopupKey::Act('n'));
+        assert_eq!(modal_kind(&mut harness), None);
+        let banner = banner_of(&mut harness).unwrap();
+        assert!(
+            banner.paragraphs.iter().any(|line| line.contains(CLEANED)),
+            "{banner:?}"
+        );
+        for line in &banner.paragraphs {
+            assert!(!line.chars().any(char::is_control), "{line:?}");
+        }
+        for row in harness.draw().lines() {
+            assert!(!row.chars().any(char::is_control), "banner: {row:?}");
+        }
+
+        let (mut harness, reply) = removing_at(120, 36, HOSTILE);
+        let screen = harness.draw();
+        assert_printable(&screen, "opening");
+        assert!(
+            screen.contains(".mesh network remove Evil[31m Name Tail"),
+            "{screen}"
+        );
+        let question = format!("'{HOSTILE}' is the last public entry Coyote added.");
+        answer(&mut harness, &reply, Reply::Discovery(question));
+        assert_printable(&harness.draw(), "discovery");
+    }
+
+    #[tokio::test]
+    async fn a_resize_keeps_the_picks_the_way_and_the_focus_of_the_choice() {
+        let (mut harness, reply) = picked_two_at(80, 24);
+        key(&mut harness, PopupKey::Up);
+        key(&mut harness, PopupKey::Up);
+        key(&mut harness, PopupKey::Right);
+        for _ in 0..7 {
+            key(&mut harness, PopupKey::Down);
+        }
+        let title = Modal::NetworkFind.title();
+        for (width, height) in RESIZES {
+            let screen = screen_at(&mut harness, width, height);
+            let rows = box_rows(&screen, title);
+            assert!(
+                shown(&rows, "▸ □  I2P Node"), // debris-exempt: the drawn cursor and check mark
+                "{width}x{height}: {rows:#?}"
+            );
+            assert!(
+                screen.contains("Pick public entry 3 of up to 3"),
+                "{width}x{height}: {screen}"
+            );
+            if height > 24 {
+                for marked in [
+                    "  ●  Let me pick from all", // debris-exempt: the drawn radio mark
+                    "  ■  Air Barcelona Node",   // debris-exempt: the drawn check mark
+                    "  ■  Arborisis Belgium",    // debris-exempt: the drawn check mark
+                ] {
+                    assert!(shown(&rows, marked), "{width}x{height}: {rows:#?}");
+                }
+            }
+        }
+        key(&mut harness, PopupKey::Up);
+        let rows = box_rows(&harness.draw(), title);
+        assert!(shown(&rows, "▸ □  noDNS1"), "{rows:#?}"); // debris-exempt: the drawn cursor and check mark
+        let result = run(key(&mut harness, PopupKey::Enter)).await;
+        let Some(Reply::Preview(confirm)) = reply.lock().take() else {
+            panic!("the picks reached no preview: {:?}", result.error);
+        };
+        assert_eq!(
+            confirm.text().plain(),
+            "  add  Air Barcelona Node + Arborisis Belgium kept false"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_resize_keeps_the_discovery_answer() {
+        let (mut harness, reply) = removing_at(80, 24, "Arborisis Belgium");
+        answer(
+            &mut harness,
+            &reply,
+            Reply::Discovery(DISCOVERY.to_string()),
+        );
+        key(&mut harness, PopupKey::Down);
+        let title = Modal::NetworkRemove.title();
+        for (width, height) in RESIZES {
+            let rows = box_rows(&screen_at(&mut harness, width, height), title);
+            assert!(shown(&rows, "▸ ●  No"), "{width}x{height}: {rows:#?}"); // debris-exempt: the drawn marks
+            assert!(shown(&rows, "  ○  Yes"), "{width}x{height}: {rows:#?}"); // debris-exempt: the drawn mark
+        }
+        let result = run(key(&mut harness, PopupKey::Enter)).await;
+        state_of(&mut harness).on_result(result);
+        let screen = harness.draw();
+        assert!(
+            screen.contains("Arborisis Belgium discovery off Some(false)"),
+            "{screen}"
+        );
     }
 }
