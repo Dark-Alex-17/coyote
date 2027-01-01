@@ -141,9 +141,9 @@ pub(crate) struct JoinedNode {
 }
 
 impl JoinPlan {
-    /// Everything a join needs from the context, without asking anyone: refuses while a
-    /// inside a worker run, while a node runs, when the config would be invalid with the
-    /// mesh on, and without a session; then takes the session's name, a trial copy of the
+    /// Everything a join needs from the context, without asking anyone: refuses inside a
+    /// worker run, while a node runs, when the config would be invalid with the mesh on,
+    /// and without a session; then takes the session's name, a trial copy of the
     /// session, the running agent and the slot's hooks. The working directory warning is
     /// kept for `start` to report rather than printed.
     pub(crate) fn prepare(ctx: &RequestContext, fresh: bool) -> Result<Self> {

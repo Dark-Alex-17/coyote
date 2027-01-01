@@ -692,6 +692,14 @@ fn autostart_is_wanted_by_any_top_level_session_and_no_other() {
     }
 }
 
+#[test]
+#[serial_test::serial]
+fn a_one_shot_worker_run_does_not_want_an_autostart() {
+    let ctx = autostart_ctx();
+    let _worker = crate::function::user_interaction::WorkerRunGuard::set(true);
+    assert!(!autostart_wanted(&ctx));
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn autostart_is_not_wanted_while_a_node_runs() {
