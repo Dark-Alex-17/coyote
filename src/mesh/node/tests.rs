@@ -21638,3 +21638,142 @@ async fn a_filed_steer_opens_when_its_filing_returns_early_or_panics() {
     assert!(slot.stop().await.unwrap());
     relay_handle.abort();
 }
+
+/// Lends `artifact` to `peer_destination` under `instance`, with the artifact's own
+/// record on disk so the store's open does not prune the lend as one for a deleted
+/// artifact.
+#[cfg(unix)]
+fn lend_own_artifact(
+    cache_dir: &Path,
+    instance: &str,
+    artifact: &crate::artifacts::ArtifactId,
+    peer_destination: &str,
+    now: SystemTime,
+) {
+    let own = cache_dir
+        .join("artifacts")
+        .join("own")
+        .join(artifact.as_str());
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::write(own.join("meta.json"), "{}").unwrap();
+    crate::mesh::artifact_grants::ArtifactGrants::new(cache_dir, instance)
+        .lend(
+            artifact,
+            peer_destination,
+            "msg-1",
+            Duration::from_secs(3600),
+            now,
+        )
+        .unwrap();
+}
+
+/// A fork answers artifact requests from its own lends: an artifact lent by the fork's
+/// instance is readable after the re-key, one lent by the original is not.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rekey_rebinds_the_artifact_grant_store_to_the_fork_instance() {
+    use crate::artifacts::ArtifactId;
+    use crate::mesh::shares::PeerRef;
+
+    let started = started_runtime("node-rekey-artifact-grants").await;
+    let cache_dir = started.runtime.cache_dir().to_path_buf();
+    let original_id = started.runtime.current_instance_id();
+    let fork_id = fresh_instance_id();
+    let slot = Arc::new(MeshSlot::default());
+    slot.install(started.runtime.clone()).unwrap();
+    let now = SystemTime::now();
+    let peer_destination = hex_lower(&[0x3e; 16]);
+    let peer = PeerRef {
+        identity: "ignored-by-lends",
+        destination: &peer_destination,
+    };
+    let original_artifact = ArtifactId::parse("0123456789abcdef").unwrap();
+    let fork_artifact = ArtifactId::parse("fedcba9876543210").unwrap();
+    lend_own_artifact(
+        &cache_dir,
+        &original_id,
+        &original_artifact,
+        &peer_destination,
+        now,
+    );
+    lend_own_artifact(&cache_dir, &fork_id, &fork_artifact, &peer_destination, now);
+    let artifacts = &started.runtime.artifacts;
+    assert!(
+        artifacts
+            .grants()
+            .allows(&original_artifact, &peer, now)
+            .unwrap()
+    );
+
+    slot.rekey(ForkRekey {
+        original_instance_id: Some(original_id.clone()),
+        fork_instance_id: fork_id.clone(),
+    })
+    .await
+    .unwrap();
+
+    let grants = artifacts.grants();
+    assert!(grants.allows(&fork_artifact, &peer, now).unwrap());
+    assert!(
+        !grants.allows(&original_artifact, &peer, now).unwrap(),
+        "the fork does not honour the original instance's lends"
+    );
+    assert!(slot.stop().await.unwrap());
+    started.relay_handle.abort();
+}
+
+/// The artifact grant store is rebound with the grant store before the runtime re-keys;
+/// when the runtime then refuses, it rolls back too, so the node keeps honouring the
+/// original's lends and never the fork's.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_rekey_rolls_the_artifact_grant_store_back_to_the_original() {
+    use crate::artifacts::ArtifactId;
+    use crate::mesh::shares::PeerRef;
+
+    let started = started_runtime("node-rekey-artifact-grants-rollback").await;
+    let cache_dir = started.runtime.cache_dir().to_path_buf();
+    let original_id = started.runtime.current_instance_id();
+    let fork_id = fresh_instance_id();
+    let slot = Arc::new(MeshSlot::default());
+    slot.install(started.runtime.clone()).unwrap();
+    let now = SystemTime::now();
+    let peer_destination = hex_lower(&[0x3f; 16]);
+    let peer = PeerRef {
+        identity: "ignored-by-lends",
+        destination: &peer_destination,
+    };
+    let original_artifact = ArtifactId::parse("0123456789abcdef").unwrap();
+    let fork_artifact = ArtifactId::parse("fedcba9876543210").unwrap();
+    lend_own_artifact(
+        &cache_dir,
+        &original_id,
+        &original_artifact,
+        &peer_destination,
+        now,
+    );
+    lend_own_artifact(&cache_dir, &fork_id, &fork_artifact, &peer_destination, now);
+
+    let err = slot
+        .rekey(ForkRekey {
+            original_instance_id: Some(fresh_instance_id()),
+            fork_instance_id: fork_id.clone(),
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+
+    assert!(err.contains(".mesh off"), "{err}");
+    assert_eq!(started.runtime.current_instance_id(), original_id);
+    let grants = started.runtime.artifacts.grants();
+    assert!(
+        grants.allows(&original_artifact, &peer, now).unwrap(),
+        "the original's lends are back in force"
+    );
+    assert!(
+        !grants.allows(&fork_artifact, &peer, now).unwrap(),
+        "the fork's lends are not honoured by a node that never re-keyed"
+    );
+    assert!(slot.stop().await.unwrap());
+    started.relay_handle.abort();
+}

@@ -469,6 +469,9 @@ mesh:
     inbox_dir: null              # Absolute directory where files other sessions send inline, and files this session fetches, are staged, under
                                  # <inbox_dir>/<instance id>; keep it outside any workspace you share, or other sessions could fetch each other's staged files
                                  # (default: null = <cache dir>/mesh/inbox/<instance id>)
+  artifacts:                     # Artifacts this session made, shared with trusted sessions
+    share: false                 # Publish: every trusted session may list and fetch artifacts you mark published (default: false)
+    lend_days: 30                # How long an artifact lent to one session stays readable (default: 30; must be 1 to 365)
   envoy_memory:                  # What the envoy remembers of a trusted session's thread between messages; on by default, so a follow-up in the same thread
                                  # is answered with the earlier turns (the inbox files every message and reply either way)
     enabled: true                # Keep the other session's turns and the envoy's answers per (sending user, sending session address, thread) so a follow-up in

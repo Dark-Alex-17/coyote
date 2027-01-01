@@ -1,4 +1,5 @@
 use super::*;
+use crate::mesh::artifact_grants::{ArtifactGrants, ArtifactServing, own_artifact_exists};
 
 pub(super) struct DestinationState {
     dest: Arc<Mutex<SingleInputDestination>>,
@@ -22,6 +23,7 @@ pub(super) struct InstanceScope {
 
 struct InstanceStores {
     grants: GrantStore,
+    artifact_grants: ArtifactGrants,
     sent_threads: SentThreads,
     card_cadence: CardCadence,
     envoy_memory: Option<Arc<EnvoySessions>>,
@@ -39,6 +41,7 @@ pub(super) struct Rebinding<'a> {
     scope: &'a InstanceScope,
     runtime: &'a MeshRuntime,
     grants: Option<Arc<GrantStore>>,
+    artifact_grants: Option<Arc<ArtifactGrants>>,
     sent_threads: Option<Arc<SentThreads>>,
     card_cadence: Option<BoundRefusals>,
     /// The outer `None` means the envoy memory was not rebound; the inner one is the
@@ -47,14 +50,28 @@ pub(super) struct Rebinding<'a> {
 }
 
 impl Rebinding<'_> {
-    /// Serves the runtime's file shares from the scope's grant store, so a fork honours
-    /// its own grants; a store that cannot be opened leaves the current one in place.
+    /// Serves the runtime's file shares and artifacts from the scope's grant stores, so a
+    /// fork honours its own grants and lends; either store failing to open leaves both
+    /// current ones in place.
     pub(super) fn rebind_grants(&mut self, now: SystemTime) -> Result<()> {
         let grants = GrantStore::open(&self.scope.cache_dir, &self.scope.instance_id, now)
             .context(
                 "The fork's grant store could not be opened, so the session still serves the original instance",
             )?;
+        let cache_dir = &self.scope.cache_dir;
+        let artifact_grants =
+            ArtifactGrants::open(cache_dir, &self.scope.instance_id, now, |id| {
+                own_artifact_exists(cache_dir, id)
+            })
+            .context(
+                "The fork's artifact grant store could not be opened, so the session still serves the original instance",
+            )?;
         self.grants = Some(self.runtime.serving().swap_grants(Arc::new(grants)));
+        self.artifact_grants = Some(
+            self.runtime
+                .artifacts
+                .swap_grants(Arc::new(artifact_grants)),
+        );
         Ok(())
     }
 
@@ -121,6 +138,9 @@ impl Rebinding<'_> {
         if let Some(grants) = self.grants.take() {
             self.runtime.serving().swap_grants(grants);
         }
+        if let Some(grants) = self.artifact_grants.take() {
+            self.runtime.artifacts.swap_grants(grants);
+        }
         if let Some(threads) = self.sent_threads.take() {
             self.runtime.sent_threads.store(threads);
         }
@@ -156,6 +176,12 @@ impl InstanceScope {
         #[cfg(all(test, unix))] pending_grants: PendingGrants,
     ) -> Result<InstanceStores> {
         let grants = GrantStore::open(&self.cache_dir, &self.instance_id, SystemTime::now())?;
+        let artifact_grants = ArtifactGrants::open(
+            &self.cache_dir,
+            &self.instance_id,
+            SystemTime::now(),
+            |id| own_artifact_exists(&self.cache_dir, id),
+        )?;
         let sent_threads = SentThreads::open(&self.cache_dir, &self.instance_id)?;
         let card_cadence =
             CardCadence::persisted(card_refusals_path(&self.cache_dir, &self.instance_id))?;
@@ -170,6 +196,7 @@ impl InstanceScope {
         }
         Ok(InstanceStores {
             grants,
+            artifact_grants,
             sent_threads,
             card_cadence,
             envoy_memory,
@@ -195,6 +222,7 @@ impl InstanceScope {
             scope: self,
             runtime,
             grants: None,
+            artifact_grants: None,
             sent_threads: None,
             card_cadence: None,
             envoy_memory: None,
@@ -324,6 +352,10 @@ pub(crate) struct MeshRuntime {
     inbox_dir: Option<PathBuf>,
     pub(super) cache_dir: PathBuf,
     serving: Arc<FetchServing>,
+    /// The lends artifact requests are answered from, bound to the instance the node
+    /// currently serves like the grants: a re-key's `Rebinding` re-points it at the
+    /// fork's file.
+    pub(super) artifacts: ArtifactServing,
     /// What the envoy remembers of each peer thread; `None` while `mesh.envoy_memory`
     /// is off. Bound to the instance the node currently serves: a re-key's `Rebinding`
     /// re-points it at the fork's store.
@@ -464,6 +496,7 @@ impl MeshRuntime {
         )?);
         let InstanceStores {
             grants,
+            artifact_grants,
             sent_threads,
             card_cadence,
             envoy_memory,
@@ -624,6 +657,7 @@ impl MeshRuntime {
             inbox_dir,
             cache_dir: paths.cache_dir,
             serving,
+            artifacts: ArtifactServing::new(artifact_grants),
             envoy_memory: ArcSwapOption::new(envoy_memory),
             envoy_memory_config: config.envoy_memory.clone(),
             sent_threads: ArcSwap::from_pointee(sent_threads),
