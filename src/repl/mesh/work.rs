@@ -4,8 +4,9 @@ use crate::mesh::trust::TRUST_TEXT_MAX_CHARS;
 use crate::mesh::work::fields::{ParamDescriptor, ParamType};
 use crate::mesh::work::grant::{BudgetOverrides, ProfileScope, WORK_GRANT_WARNING, WorkGrant};
 use crate::runs::paths::RunsPaths;
+use crate::utils::create_abort_signal;
 use crate::worker::owner::{
-    self, CardListing, GrantRow, ProfileRow, QueueView, UNLIMITED_GROUP_LIMIT,
+    self, CardListing, GrantRow, LimitNotChanged, ProfileRow, QueueView, UNLIMITED_GROUP_LIMIT,
 };
 use std::time::UNIX_EPOCH;
 
@@ -48,7 +49,6 @@ pub(super) async fn work_grant(ctx: &RequestContext, rest: Option<&str>) -> Resu
     let runtime = live(ctx)?;
     let (identity, _) = user_target(ctx, who)?;
     let store = runtime.trust();
-    let worker = &ctx.app.config.mesh.worker;
     let scope = match args.profiles {
         Some(names) => ProfileScope::Named(names),
         None => ProfileScope::All,
@@ -61,10 +61,8 @@ pub(super) async fn work_grant(ctx: &RequestContext, rest: Option<&str>) -> Resu
         run_timeout_secs: args.run_timeout_secs,
     };
     let grant = WorkGrant::new(scope, overrides, args.label, args.note, SystemTime::now());
-    let user = runtime.namer().user(Some(&identity));
-    let existed = store.work_grant(&identity).is_some();
-    let disclosure = out_text_shown(&grant_disclosure(&grant, &user, existed));
-    let question = format!("Grant {user} work on this machine?");
+    let Ask { confirm, question } = work_grant_confirm(&ctx.app, &store, &identity, &grant)?;
+    let disclosure = out_text_shown(&confirm.text().plain());
     if !confirm_preview_or_flag(
         ctx.prompter.as_ref(),
         &disclosure,
@@ -75,9 +73,86 @@ pub(super) async fn work_grant(ctx: &RequestContext, rest: Option<&str>) -> Resu
         out_text(NOTHING_CHANGED);
         return Ok(());
     }
+    let abort = create_abort_signal();
+    let cx = CoreCx {
+        app: &ctx.app,
+        abort: &abort,
+        prompter: ctx.prompter.as_ref(),
+    };
+    match work_grant_core(&cx, &identity, grant, Consent::Yes).await? {
+        GrantOutcome::Done(outcome) => {
+            say_outcome_always(outcome);
+            Ok(())
+        }
+        GrantOutcome::SavedLimitFailed { saved, cause } => {
+            Err(anyhow::Error::msg(cause).context(saved.text.plain()))
+        }
+    }
+}
+
+/// The disclosure and question put before a grant is stored. Label and note are refused
+/// here as the verb refuses them, since the disclosure shows them.
+pub(crate) fn work_grant_confirm(
+    app: &AppState,
+    store: &TrustStore,
+    identity: &str,
+    grant: &WorkGrant,
+) -> Result<Ask> {
+    check_private_text("--label", grant.label.as_deref())?;
+    check_private_text("--note", grant.note.as_deref())?;
+    let runtime = live_runtime(app)?;
+    let existed = store.work_grant(identity).is_some();
+    let user = runtime.namer().user(Some(identity));
+    Ok(Ask {
+        confirm: Confirm::YesNo(grant_disclosure(grant, &user, existed).into()),
+        question: format!("Grant {user} work on this machine?"),
+    })
+}
+
+/// What storing a grant came to. The grant is stored before the run group limit is set,
+/// so a failed limit step still leaves the grant in place: `saved` says so and `cause`
+/// is why the limit was not set.
+pub(crate) enum GrantOutcome {
+    Done(CoreOutcome),
+    SavedLimitFailed { saved: CoreOutcome, cause: String },
+}
+
+fn said(text: String) -> CoreOutcome {
+    CoreOutcome {
+        text: text.into(),
+        warnings: Vec::new(),
+    }
+}
+
+pub(crate) async fn work_grant_core(
+    cx: &CoreCx<'_>,
+    identity: &str,
+    grant: WorkGrant,
+    _consent: Consent,
+) -> Result<GrantOutcome> {
+    let runtime = live_runtime(cx.app)?;
+    let store = runtime.trust();
+    let user = runtime.namer().user(Some(identity));
+    let existed = store.work_grant(identity).is_some();
     let concurrency = grant.overrides.concurrency;
     let profiles = profiles_text(&grant.profiles);
-    let applied = owner::apply_grant(&store, &RunsPaths::resolve(), &identity, grant).await?;
+    let applied = match owner::apply_grant(&store, &RunsPaths::resolve(), identity, grant).await {
+        Ok(applied) => applied,
+        Err(err) if err.downcast_ref::<LimitNotChanged>().is_some() => {
+            // `apply_grant` puts the marker on last, so it is the first link.
+            let cause = err
+                .chain()
+                .skip(1)
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(": ");
+            return Ok(GrantOutcome::SavedLimitFailed {
+                saved: said(LimitNotChanged.to_string()),
+                cause,
+            });
+        }
+        Err(err) => return Err(err),
+    };
     let lead = if existed {
         format!("Updated the work grant of {user}")
     } else {
@@ -92,13 +167,12 @@ pub(super) async fn work_grant(ctx: &RequestContext, rest: Option<&str>) -> Resu
             running_at_once(concurrency)
         ));
     }
-    if !worker.enabled {
+    if !cx.app.config.mesh.worker.enabled {
         text.push_str(
             " Work is turned off here, so the grant takes no tasks until mesh.worker.enabled is true in config.yaml.",
         );
     }
-    out_text(&text);
-    Ok(())
+    Ok(GrantOutcome::Done(said(text)))
 }
 
 /// The trust list refuses the same text at write; refusing it here keeps it out of the
@@ -126,11 +200,7 @@ fn check_private_text(flag: &str, text: Option<&str>) -> Result<()> {
 /// then the whole grant, since a re-grant replaces every stored limit the old one set.
 fn grant_disclosure(grant: &WorkGrant, user: &str, existed: bool) -> String {
     let mut lines = vec![WORK_GRANT_WARNING.to_string()];
-    lines.push(format!(
-        "The grant covers {} with {}.",
-        profiles_text(&grant.profiles),
-        limits_text(&grant.overrides)
-    ));
+    lines.push(grant_covers_line(grant));
     if let Some(label) = &grant.label {
         lines.push(format!("Label: {label}"));
     }
@@ -145,21 +215,67 @@ fn grant_disclosure(grant: &WorkGrant, user: &str, existed: bool) -> String {
     lines.join("\n")
 }
 
-fn profiles_text(scope: &ProfileScope) -> String {
+pub(crate) fn grant_covers_line(grant: &WorkGrant) -> String {
+    format!(
+        "The grant covers {} with {}.",
+        profiles_text(&grant.profiles),
+        limits_text(&grant.overrides)
+    )
+}
+
+/// The `.mesh work grant` line that gives `user` this grant, with only the flags the
+/// grant sets, in the order the usage lists them. A label or note the parser cannot read
+/// back (one holding a double quote or starting with `--`) is quoted as it stands.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "TASK-2004: the work grant dialog draws it")
+)]
+pub(crate) fn grant_command_line(user: &str, grant: &WorkGrant) -> String {
+    let mut line = format!(".mesh work grant {user}");
+    match &grant.profiles {
+        ProfileScope::All => line.push_str(" --all-profiles"),
+        ProfileScope::Named(names) => line.push_str(&format!(" --profiles {}", names.join(","))),
+    }
+    let overrides = &grant.overrides;
+    if let Some(concurrency) = overrides.concurrency {
+        line.push_str(&format!(" --concurrency {concurrency}"));
+    }
+    if let Some(queued) = overrides.max_queued {
+        line.push_str(&format!(" --max-queued {queued}"));
+    }
+    if let Some(tokens) = overrides.max_tokens_per_day {
+        line.push_str(&format!(" --max-tokens-per-day {tokens}"));
+    }
+    if let Some(cost) = overrides.max_cost_usd_per_day {
+        line.push_str(&format!(" --max-cost-usd-per-day {}", cost.dollars()));
+    }
+    if let Some(secs) = overrides.run_timeout_secs {
+        line.push_str(&format!(" --run-timeout-secs {secs}"));
+    }
+    for (flag, text) in [("--label", &grant.label), ("--note", &grant.note)] {
+        if let Some(text) = text {
+            let quoted = quoted_pattern(text).unwrap_or_else(|| format!("\"{text}\""));
+            line.push_str(&format!(" {flag} {quoted}"));
+        }
+    }
+    line
+}
+
+pub(crate) fn profiles_text(scope: &ProfileScope) -> String {
     match scope {
         ProfileScope::All => "all profiles".to_string(),
         ProfileScope::Named(names) => names.join(", "),
     }
 }
 
-fn running_at_once(concurrency: u32) -> String {
+pub(crate) fn running_at_once(concurrency: u32) -> String {
     match concurrency {
         0 => "with no limit on how many run at once".to_string(),
         limit => format!("{limit} at a time"),
     }
 }
 
-fn limits_text(overrides: &BudgetOverrides) -> String {
+pub(crate) fn limits_text(overrides: &BudgetOverrides) -> String {
     let mut parts = Vec::new();
     if let Some(concurrency) = overrides.concurrency {
         parts.push(match concurrency {
@@ -196,16 +312,8 @@ pub(super) fn work_revoke(ctx: &RequestContext, rest: Option<&str>) -> Result<()
     let runtime = live(ctx)?;
     let (identity, _) = user_target(ctx, who)?;
     let store = runtime.trust();
-    let user = runtime.namer().user(Some(&identity));
-    if store.work_grant(&identity).is_none() {
-        bail!(
-            "{user} holds no work grant, so there is nothing to take back; `.mesh work grants` lists the grants."
-        );
-    }
-    let disclosure = out_text_shown(&format!(
-        "This takes back the work grant of {user}: their sessions can no longer send this machine tasks."
-    ));
-    let question = format!("Take back the work grant of {user}?");
+    let Ask { confirm, question } = work_revoke_confirm(&ctx.app, &store, &identity)?;
+    let disclosure = out_text_shown(&confirm.text().plain());
     if !confirm_preview_or_flag(
         ctx.prompter.as_ref(),
         &disclosure,
@@ -216,11 +324,51 @@ pub(super) fn work_revoke(ctx: &RequestContext, rest: Option<&str>) -> Result<()
         out_text(NOTHING_CHANGED);
         return Ok(());
     }
-    owner::revoke(&store, &identity)?;
-    out_text(&format!(
-        "Took back the work grant of {user}; `.mesh work grant` gives one again."
-    ));
+    let abort = create_abort_signal();
+    let cx = CoreCx {
+        app: &ctx.app,
+        abort: &abort,
+        prompter: ctx.prompter.as_ref(),
+    };
+    say_outcome_always(work_revoke_core(&cx, &identity, Consent::Yes)?);
     Ok(())
+}
+
+/// The preview and question put before a grant is taken back; refused when `identity`
+/// holds none.
+pub(crate) fn work_revoke_confirm(
+    app: &AppState,
+    store: &TrustStore,
+    identity: &str,
+) -> Result<Ask> {
+    let user = live_runtime(app)?.namer().user(Some(identity));
+    if store.work_grant(identity).is_none() {
+        bail!(
+            "{user} holds no work grant, so there is nothing to take back; `.mesh work grants` lists the grants."
+        );
+    }
+    Ok(Ask {
+        confirm: Confirm::YesNo(
+            format!(
+                "This takes back the work grant of {user}: their sessions can no longer send this machine tasks."
+            )
+            .into(),
+        ),
+        question: format!("Take back the work grant of {user}?"),
+    })
+}
+
+pub(crate) fn work_revoke_core(
+    cx: &CoreCx<'_>,
+    identity: &str,
+    _consent: Consent,
+) -> Result<CoreOutcome> {
+    let runtime = live_runtime(cx.app)?;
+    let user = runtime.namer().user(Some(identity));
+    owner::revoke(&runtime.trust(), identity)?;
+    Ok(said(format!(
+        "Took back the work grant of {user}; `.mesh work grant` gives one again."
+    )))
 }
 
 pub(super) fn work_grants(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
@@ -494,7 +642,7 @@ pub(super) fn work_footer(store: &TrustStore, worker_enabled: bool) -> Option<St
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mesh::work::grant::Why;
+    use crate::mesh::work::grant::{UsdAmount, Why};
     use crate::worker::owner::{QueueRow, RequesterLoad};
     use std::time::Duration;
 
@@ -542,6 +690,119 @@ mod tests {
             assert!(text.contains(shown), "{shown}: {text}");
         }
         assert_eq!(text.matches("inert:").count(), 1, "{text}");
+    }
+
+    fn named(names: &[&str]) -> ProfileScope {
+        ProfileScope::Named(names.iter().map(|name| name.to_string()).collect())
+    }
+
+    #[test]
+    fn the_covers_line_names_the_profiles_and_the_limits() {
+        let grant = held(None, None, None).grant;
+
+        assert_eq!(
+            grant_covers_line(&grant),
+            "The grant covers coding, review with no limit on tasks at once, 2 queued."
+        );
+    }
+
+    #[test]
+    fn the_command_line_spells_only_the_flags_the_grant_sets() {
+        let bea = WorkGrant::new(
+            named(&["review-pr"]),
+            BudgetOverrides::default(),
+            Some("Bea's reviews".to_string()),
+            None,
+            UNIX_EPOCH,
+        );
+        let maki = WorkGrant::new(
+            named(&["review-pr", "run-tests"]),
+            BudgetOverrides {
+                concurrency: Some(2),
+                max_tokens_per_day: Some(50_000),
+                run_timeout_secs: Some(1200),
+                ..BudgetOverrides::default()
+            },
+            None,
+            None,
+            UNIX_EPOCH,
+        );
+        let everyone = WorkGrant::new(
+            ProfileScope::All,
+            BudgetOverrides::default(),
+            None,
+            None,
+            UNIX_EPOCH,
+        );
+
+        assert_eq!(
+            grant_command_line("bea", &bea),
+            ".mesh work grant bea --profiles review-pr --label \"Bea's reviews\""
+        );
+        assert_eq!(
+            grant_command_line("maki", &maki),
+            ".mesh work grant maki --profiles review-pr,run-tests --concurrency 2 --max-tokens-per-day 50000 --run-timeout-secs 1200"
+        );
+        assert_eq!(
+            grant_command_line("tia", &everyone),
+            ".mesh work grant tia --all-profiles"
+        );
+    }
+
+    #[test]
+    fn the_command_line_parses_back_to_the_same_grant() {
+        let grant = WorkGrant::new(
+            named(&["coding", "review"]),
+            BudgetOverrides {
+                concurrency: Some(0),
+                max_queued: Some(4),
+                max_tokens_per_day: Some(50_000),
+                max_cost_usd_per_day: UsdAmount::new(2.75),
+                run_timeout_secs: Some(600),
+            },
+            Some("Bea's laptop, at home".to_string()),
+            Some("for the release week".to_string()),
+            UNIX_EPOCH,
+        );
+
+        let line = grant_command_line("bea", &grant);
+        let rest = line.strip_prefix(".mesh work grant ").unwrap();
+        let args = parse_mutation_args(rest, "work", "grant").unwrap();
+
+        assert_eq!(args.positional, ["bea"]);
+        assert_eq!(
+            args.profiles,
+            Some(vec!["coding".to_string(), "review".to_string()])
+        );
+        assert!(!args.all_profiles);
+        assert_eq!(args.concurrency, grant.overrides.concurrency);
+        assert_eq!(args.max_queued, grant.overrides.max_queued);
+        assert_eq!(args.max_tokens_per_day, grant.overrides.max_tokens_per_day);
+        assert_eq!(
+            args.max_cost_usd_per_day,
+            grant.overrides.max_cost_usd_per_day
+        );
+        assert_eq!(args.run_timeout_secs, grant.overrides.run_timeout_secs);
+        assert_eq!(args.label, grant.label);
+        assert_eq!(args.note, grant.note);
+        assert!(!args.yes);
+
+        let all = WorkGrant::new(
+            ProfileScope::All,
+            BudgetOverrides::default(),
+            None,
+            None,
+            UNIX_EPOCH,
+        );
+        let line = grant_command_line("bea", &all);
+        let args = parse_mutation_args(
+            line.strip_prefix(".mesh work grant ").unwrap(),
+            "work",
+            "grant",
+        )
+        .unwrap();
+        assert!(args.all_profiles);
+        assert_eq!(args.profiles, None);
     }
 
     #[test]
@@ -692,3 +953,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, unix))]
+mod core_tests;

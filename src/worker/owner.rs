@@ -20,12 +20,24 @@ pub(crate) use super::runs_bridge::UNLIMITED_GROUP_LIMIT;
 use anyhow::{Context, Result, anyhow};
 use log::debug;
 use rns_transport::hash::AddressHash;
+use std::fmt;
 use std::path::Path;
 
 #[derive(Debug)]
 pub(crate) struct GrantApplied {
     /// Whether the grant's `concurrency` was handed to a run group that already existed.
     pub(crate) group_limit_changed: bool,
+}
+
+/// The context `apply_grant` puts on an error from the run group limit step, which ran
+/// after the grant was stored; a caller finds it with `downcast_ref`.
+#[derive(Debug)]
+pub(crate) struct LimitNotChanged;
+
+impl fmt::Display for LimitNotChanged {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("The work grant was saved; the run group limit was not changed")
+    }
 }
 
 /// Stores `grant` for `identity`, replacing the whole grant it held. A grant that names
@@ -42,7 +54,7 @@ pub(crate) async fn apply_grant(
     let group_limit_changed = match concurrency {
         Some(concurrency) => set_live_group_limit(runs, identity, concurrency)
             .await
-            .context("The work grant was saved; the run group limit was not changed")?,
+            .context(LimitNotChanged)?,
         None => false,
     };
     Ok(GrantApplied {
@@ -493,6 +505,29 @@ mod tests {
                 .unwrap(),
             Some(4)
         );
+    }
+
+    /// A runs dir that cannot be read fails the limit step after the grant is stored, and
+    /// the error says so in a form a caller can recognise.
+    #[tokio::test]
+    async fn a_failed_limit_step_keeps_the_grant_and_marks_the_error() {
+        let tmp = TempDir::new("owner-limit-failed");
+        let alice = fake_hash(0x11);
+        let store = store_knowing(&tmp, &[&alice]);
+        fs::write(tmp.path.join("runs"), "not a dir").unwrap();
+        let held = grant(ProfileScope::All, Some(2));
+
+        let err = apply_grant(&store, &RunsPaths::under(&tmp.path), &alice, held.clone())
+            .await
+            .unwrap_err();
+
+        assert!(err.downcast_ref::<LimitNotChanged>().is_some(), "{err:#}");
+        let shown = format!("{err:#}");
+        assert!(
+            shown.starts_with("The work grant was saved; the run group limit was not changed: "),
+            "{shown}"
+        );
+        assert_eq!(store.work_grant(&alice), Some(held));
     }
 
     #[tokio::test]
