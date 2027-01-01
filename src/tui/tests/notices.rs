@@ -1,7 +1,7 @@
 use super::mesh_host::pass_through;
 use super::*;
 use crate::config::CommandPrefix;
-use crate::config::mesh_envoy::{answer_command, escalation_line};
+use crate::config::mesh_envoy::{EscalatedTo, answer_command, escalation_line};
 use crate::config::notices::{
     BODY_MAX_BYTES, ELLIPSIS, NOTICES_MAX, Notice, NoticeChange, NoticeStore,
 };
@@ -82,7 +82,7 @@ fn escalate_through_the_slot(harness: &mut Harness, who: &str, question: &str) {
         },
         answer_command("q-1"),
     );
-    slot.record_envoy_escalated(peer_message(PeerKind::Ask, question));
+    slot.record_envoy_escalated(peer_message(PeerKind::Ask, question), EscalatedTo::Human);
     while let Ok(msg) = rx.try_recv() {
         harness.app.handle_msg(msg);
     }

@@ -291,7 +291,9 @@ impl MeshTool {
                     "send = nothing to collect; the reply, if any, lands in the inbox in the message's thread. \
                      Send a message to a trusted session. Delivered over a connection when the session is \
                      reachable, otherwise held by a mailbox server until it next fetches (`via` says which). \
-                     Nothing waits on its reply; use mesh__ask when you need one to collect. To answer a question another session asked \
+                     Nothing waits on its reply; use mesh__ask when you need one to collect. A message informs or \
+                     consults the other session; it acts on one only when its envoy files it as a steer from a \
+                     session its user lets steer it. To answer a question another session asked \
                      (an inbox message with `kind: \"ask\"`), pass its `message_id` as `in_reply_to` and send \
                      to its `from`. A send with in_reply_to and kind: \"note\" is an interim note on an open \
                      question, not an answer, and is never envoy-handled. Only sessions trusted for messaging \

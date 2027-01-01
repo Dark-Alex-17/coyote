@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::mesh_envoy::EscalatedTo;
 use crate::mesh::file_share::{FetchReply, InputFetcher};
 use crate::mesh::message::{Filing, Followup, ReplySender, WorkInbox, WorkRequester};
 use crate::mesh::notify::{
@@ -1556,16 +1557,16 @@ impl MeshSlot {
     /// `answer_inbound`. The original is filed for the person at the keyboard alone:
     /// an escalated message may be written to steer whoever reads it, so the model
     /// neither reads it nor gets a note. The log gets one line saying the envoy
-    /// escalated to the human, or, with no human present, that it filed the question
-    /// for this session.
-    pub(crate) fn record_envoy_escalated(&self, original: PeerMessage) {
+    /// escalated to the human, filed it as a steer for this session's model, or filed
+    /// it for this session, as `to` says.
+    pub(crate) fn record_envoy_escalated(&self, original: PeerMessage, to: EscalatedTo) {
         let summary = original.summary_line(self.who_of(&original).as_deref());
         let id8 = short(&original.source_identity).to_string();
         self.peer_inbox.deliver_owner_only(original);
-        let frame = if crate::prompt::human_present() {
-            "envoy escalated to the human; "
-        } else {
-            "envoy filed it for this session; "
+        let frame = match to {
+            EscalatedTo::Human => "envoy escalated to the human; ",
+            EscalatedTo::SessionModel => "envoy filed it for this session's model as a steer; ",
+            EscalatedTo::AbsentOwner => "envoy filed it for this session; ",
         };
         // With a human present, the envoy's own escalation line already asked them.
         self.push_idle_log_only(IdleNotify::from_peer(
