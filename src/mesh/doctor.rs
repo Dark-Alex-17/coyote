@@ -269,7 +269,7 @@ fn service_report(reading: Option<RnsdReading>) -> Check {
     ok(SERVICE_REPORT, format!("{network}{relay}"))
 }
 
-const WIDER_NETWORK: &str = "wider network";
+pub(crate) const WIDER_NETWORK: &str = "wider network";
 
 fn wider_network(wider: &WiderNetwork) -> Check {
     match wider {

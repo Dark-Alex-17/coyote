@@ -4,8 +4,10 @@ use crate::config::mesh_config::{MeshBrief, MeshConfig, mesh_settings_rows};
 use crate::config::mesh_pins::MeshPinStore;
 use crate::config::{AppConfig, AppState};
 use crate::mesh::card::{CardSource, STATE_IDLE, STATE_WORKING, StatusCard, StatusHandler};
+pub(crate) use crate::mesh::doctor::WIDER_NETWORK;
 pub(crate) use crate::mesh::human_size;
 use crate::mesh::inbox::{StagedFile, StagedFiles};
+pub(crate) use crate::mesh::invites::InviteScope;
 use crate::mesh::knocks::KnockRecord;
 use crate::mesh::message::{PeekedEntry, PeerKind, PeerMessage, PeerVia};
 pub(crate) use crate::mesh::notify::NoticeText;
@@ -15,6 +17,7 @@ use crate::mesh::pending::{
 };
 use crate::mesh::people::Namer;
 use crate::mesh::people::listing::{PeerRow, PeopleRow, listing};
+pub(crate) use crate::mesh::public_nodes::{AddedEntry, EntryState, WiderNetwork, wider_network};
 pub(crate) use crate::mesh::shares::WriteScope;
 use crate::mesh::shares::{Layer, RawEntry, RawKind, ShareSet, builtin_deny_list};
 pub(crate) use crate::mesh::snapshot::SteeringView;
@@ -27,7 +30,7 @@ use crate::mesh::steering::review::{ReviewRecord, ReviewStore};
 pub(crate) use crate::mesh::trust::TrustStore;
 use crate::mesh::trust::{IdentityStanding, TRUST_LABELS, Tier, trust_label};
 use crate::mesh::{MeshRuntime, MeshSlot, PeerRecord, listed_destination, parse_rfc3339, short};
-use crate::repl::mesh::ShareMatches;
+use crate::repl::mesh::{InviteRow, NetworkList, ShareMatches, invite_list_rows};
 use crate::supervisor::mailbox::EnvelopePayload;
 
 #[cfg(test)]
@@ -152,6 +155,14 @@ pub(crate) struct MeshView {
     /// Whether the config starts the mesh, as the request context read it, not
     /// the in-memory config that `.mesh off` rewrites.
     pub(crate) enabled_in_config: bool,
+    /// Read whether the mesh is on or off.
+    pub(crate) invites: Vec<Invite>,
+    /// Why the invite store could not be read, when it could not.
+    pub(crate) invites_refusal: Option<String>,
+    /// Read only while the mesh is on, and only by the area's own load.
+    pub(crate) network: Network,
+    /// Why the public entries could not be read, when they could not.
+    pub(crate) network_refusal: Option<String>,
 }
 
 impl MeshView {
@@ -504,22 +515,97 @@ pub(crate) struct Downloaded {
     pub(crate) modified: SystemTime,
 }
 
+/// An open invite, as `.mesh invite list` shows it; the label is raw.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Invite {
+    pub(crate) label: Option<String>,
+    pub(crate) trusts: InviteScope,
+    pub(crate) uses_left: u32,
+    pub(crate) expires_in: Option<Duration>,
+    pub(crate) made_ago: Option<Duration>,
+    pub(crate) id: String,
+}
+
+/// The public entries Coyote added to the mesh service config, as `.mesh network
+/// list` shows them; names and hosts are raw.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Network {
+    pub(crate) path: PathBuf,
+    /// In file order.
+    pub(crate) entries: Vec<NetworkEntry>,
+    /// Whether the config has the mesh service discover other entries.
+    pub(crate) discovery: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct NetworkEntry {
+    pub(crate) entry: AddedEntry,
+    pub(crate) state: EntryState,
+}
+
 /// Reads the mesh as it stands without changing it: no read mark moves and no
-/// store is pruned. The file reads run off the async runtime.
+/// store is pruned. The file reads run off the async runtime. The public entries
+/// are left at their default; `mesh::load` reads them.
 pub(crate) async fn load(app: &AppState) -> anyhow::Result<MeshView> {
-    let config = Arc::clone(&app.config);
+    let app = app.clone();
     let Some(runtime) = app.mesh.get() else {
-        return Ok(off_view(&config));
+        return tokio::task::spawn_blocking(move || Ok(with_invites(&app, off_view(&app.config))))
+            .await?;
     };
     let peers = runtime.listed_peers();
     let wanted: Vec<_> = peers.iter().filter_map(listed_destination).collect();
     let routed = runtime.routed(&wanted).await;
-    let slot = Arc::clone(&app.mesh);
     tokio::task::spawn_blocking(move || {
         let rows = listing(&runtime, peers, &routed);
-        on_view(&slot, &runtime, &config, rows, SystemTime::now())
+        let view = on_view(&app.mesh, &runtime, &app.config, rows, SystemTime::now())?;
+        Ok(with_invites(&app, view))
     })
     .await?
+}
+
+fn with_invites(app: &AppState, mut view: MeshView) -> MeshView {
+    (view.invites, view.invites_refusal) = invites_of(invite_list_rows(app, SystemTime::now()));
+    view
+}
+
+fn invites_of(rows: anyhow::Result<Vec<InviteRow>>) -> (Vec<Invite>, Option<String>) {
+    match rows {
+        Ok(rows) => (
+            rows.into_iter()
+                .map(|row| Invite {
+                    label: row.label,
+                    trusts: row.trusts,
+                    uses_left: row.uses_left,
+                    expires_in: row.expires_in,
+                    made_ago: row.made_ago,
+                    id: row.id,
+                })
+                .collect(),
+            None,
+        ),
+        Err(err) => (Vec::new(), Some(format!("{err:#}"))),
+    }
+}
+
+pub(crate) fn network_of(list: anyhow::Result<NetworkList>) -> (Network, Option<String>) {
+    match list {
+        Ok(list) => (
+            Network {
+                path: list.path,
+                entries: list
+                    .rows
+                    .into_iter()
+                    .map(|row| NetworkEntry {
+                        entry: row.entry,
+                        state: row.state,
+                    })
+                    .collect(),
+                discovery: list.discovery,
+            },
+            None,
+        ),
+        Err(err) => (Network::default(), Some(format!("{err:#}"))),
+    }
 }
 
 /// The sessions online now, by the same rule as `MeshView::online`, read without
@@ -746,6 +832,10 @@ fn on_view(
         steering,
         awaiting,
         enabled_in_config: config.mesh.enabled,
+        invites: Vec::new(),
+        invites_refusal: None,
+        network: Network::default(),
+        network_refusal: None,
     })
 }
 
@@ -1239,6 +1329,9 @@ mod steering_live_tests;
 mod awaiting_live_tests;
 
 #[cfg(test)]
+mod invites_live_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::mesh::PEER_STALE_AFTER;
@@ -1367,6 +1460,61 @@ mod tests {
         ctx.mesh_enabled_in_config = true;
         let data = super::super::load(&ctx).await.unwrap();
         assert_eq!(*data.view, super::super::fixtures::off_enabled());
+    }
+
+    #[test]
+    fn invites_of_carries_each_row_or_the_reason_the_store_could_not_be_read() {
+        let row = InviteRow {
+            label: Some("Sam".to_string()),
+            trusts: InviteScope::Session,
+            uses_left: 1,
+            expires_in: Some(Duration::from_secs(60)),
+            made_ago: None,
+            id: "3fa9c1".to_string(),
+        };
+        let want = Invite {
+            label: Some("Sam".to_string()),
+            trusts: InviteScope::Session,
+            uses_left: 1,
+            expires_in: Some(Duration::from_secs(60)),
+            made_ago: None,
+            id: "3fa9c1".to_string(),
+        };
+        assert_eq!(invites_of(Ok(vec![row])), (vec![want], None));
+        let refused = invites_of(Err(anyhow::anyhow!("unreadable").context("invites.jsonl")));
+        let want = Some("invites.jsonl: unreadable".to_string());
+        assert_eq!(refused, (Vec::new(), want));
+    }
+
+    #[test]
+    fn network_of_carries_each_entry_or_the_reason_it_could_not_be_read() {
+        use crate::repl::mesh::NetworkRow;
+
+        let entry = AddedEntry {
+            name: "Arborisis Belgium".to_string(),
+            host: "rns.arborisis.com".to_string(),
+            port: Some(4242),
+            keep: true,
+        };
+        let list = NetworkList {
+            path: PathBuf::from("/etc/rns/config"),
+            rows: vec![NetworkRow {
+                entry: entry.clone(),
+                state: EntryState::NotConnected,
+            }],
+            discovery: true,
+        };
+        let want = Network {
+            path: PathBuf::from("/etc/rns/config"),
+            entries: vec![NetworkEntry {
+                entry,
+                state: EntryState::NotConnected,
+            }],
+            discovery: true,
+        };
+        assert_eq!(network_of(Ok(list)), (want, None));
+        let refused = network_of(Err(anyhow::anyhow!("no config")));
+        assert_eq!(refused, (Network::default(), Some("no config".to_string())));
     }
 
     fn delivered(id: &str, kind: PeerKind) -> PeerMessage {

@@ -1,11 +1,12 @@
 //! Made-up mesh states for the area's screen tests.
 
 use super::view::{
-    Activity, AnsweredBy, Card, Disposition, DownloadId, Downloaded, Envoy, EnvoyMemory,
-    GrantFacts, KeptOut, Me, MeshView, MessageId, MessageKind, Person, Presence, Received, Repo,
-    Request, RequestKey, RequestKind, Sent, SentBy, SentKind, SentState, Session, SessionId,
-    ShareKind, ShareLayer, ShareRule, ShareWith, Shares, Standing, SteerProgress, SteerReview,
-    Steering, SteeringView, ThisSession, Todo, UserId, builtin_denies, settings_of,
+    Activity, AddedEntry, AnsweredBy, Card, Disposition, DownloadId, Downloaded, EntryState, Envoy,
+    EnvoyMemory, GrantFacts, Invite, InviteScope, KeptOut, Me, MeshView, MessageId, MessageKind,
+    Network, NetworkEntry, Person, Presence, Received, Repo, Request, RequestKey, RequestKind,
+    Sent, SentBy, SentKind, SentState, Session, SessionId, ShareKind, ShareLayer, ShareRule,
+    ShareWith, Shares, Standing, SteerProgress, SteerReview, Steering, SteeringView, ThisSession,
+    Todo, UserId, builtin_denies, settings_of,
 };
 use crate::config::SteeringSource;
 use crate::config::mesh_config::{MeshBrief, MeshConfig};
@@ -204,6 +205,75 @@ pub(crate) fn awaiting_view() -> MeshView {
             ..session("review", Standing::Trusted, Presence::Unheard, None)
         });
         view.awaiting = [(main, ago(3))].into();
+        view.enabled_in_config = true;
+    })
+}
+
+/// An invite labelled for Sam and one with no label.
+pub(crate) fn invites_view() -> MeshView {
+    view_with(|view| {
+        let hours = |n: u64| Some(Duration::from_secs(n * 3_600));
+        view.invites = vec![
+            Invite {
+                label: Some("Sam".to_string()),
+                trusts: InviteScope::Session,
+                uses_left: 1,
+                expires_in: hours(23),
+                made_ago: hours(1),
+                id: "3fa9c1".to_string(),
+            },
+            Invite {
+                label: None,
+                trusts: InviteScope::User,
+                uses_left: 3,
+                expires_in: hours(6 * 24),
+                made_ago: hours(24),
+                id: "b27e04".to_string(),
+            },
+        ];
+        view.enabled_in_config = true;
+    })
+}
+
+/// Two added public entries, one connected, with discovery on.
+pub(crate) fn network_view() -> MeshView {
+    view_with(|view| {
+        let added = |name: &str, host: &str, keep, state| NetworkEntry {
+            entry: AddedEntry {
+                name: name.to_string(),
+                host: host.to_string(),
+                port: Some(4242),
+                keep,
+            },
+            state,
+        };
+        view.network = Network {
+            path: PathBuf::from("~/.reticulum/config"),
+            entries: vec![
+                added(
+                    "Air Barcelona Node",
+                    "airbarcelona.strangled.net",
+                    false,
+                    EntryState::Connected,
+                ),
+                added(
+                    "Arborisis Belgium",
+                    "rns.arborisis.com",
+                    true,
+                    EntryState::NotConnected,
+                ),
+            ],
+            discovery: true,
+        };
+        view.enabled_in_config = true;
+    })
+}
+
+/// Neither the invite store nor the public entries could be read.
+pub(crate) fn refused_view() -> MeshView {
+    view_with(|view| {
+        view.invites_refusal = Some("invites.jsonl: permission denied".to_string());
+        view.network_refusal = Some("~/.reticulum/config: permission denied".to_string());
         view.enabled_in_config = true;
     })
 }

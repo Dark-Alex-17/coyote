@@ -23,7 +23,13 @@ pub(crate) use config::*;
 pub(crate) use envoy::*;
 pub(crate) use files::*;
 pub(crate) use help::*;
+pub(crate) use invite::InviteRow;
+pub(crate) use invite::invite_list_rows;
 pub(crate) use messaging::*;
+pub(crate) use network::NetworkList;
+#[cfg(test)]
+pub(crate) use network::NetworkRow;
+pub(crate) use network::network_list_core;
 pub(crate) use output::*;
 pub(crate) use overview::*;
 pub(crate) use people::*;

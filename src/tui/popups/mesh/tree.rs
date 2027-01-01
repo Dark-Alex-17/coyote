@@ -4,7 +4,7 @@ use super::glyphs;
 use super::tabs::{Rows, TabSpec};
 use super::view::{
     DownloadId, MeshView, MessageId, Person, Presence, RequestKey, RequestKind, Session, SessionId,
-    Standing, UserId,
+    Standing, UserId, WIDER_NETWORK, WiderNetwork, wider_network,
 };
 use crate::tui::fold::FoldTree;
 use std::collections::HashSet;
@@ -444,6 +444,39 @@ fn session_tag(view: &MeshView, session: &Session, now: SystemTime) -> Vec<Segme
                 .collect(),
         ),
         None => seen,
+    }
+}
+
+/// How many invites are open; nothing when there are none or the store could not
+/// be read.
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1949: the Invites row"))]
+pub(super) fn invites_tag(view: &MeshView) -> Vec<Segment> {
+    if view.invites.is_empty() || view.invites_refusal.is_some() {
+        return Vec::new();
+    }
+    vec![(format!("{} open", view.invites.len()), Tone::Faded)]
+}
+
+/// Says the wider network is reached while an added public entry is connected;
+/// nothing otherwise, or when the entries could not be read.
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1952: the Network row"))]
+pub(super) fn network_tag(view: &MeshView) -> Vec<Segment> {
+    if view.network_refusal.is_some() {
+        return Vec::new();
+    }
+    let (entries, states): (Vec<_>, Vec<_>) = view
+        .network
+        .entries
+        .iter()
+        .map(|added| (added.entry.clone(), added.state))
+        .unzip();
+    match wider_network(&entries, &states) {
+        WiderNetwork::Connected(_) => {
+            vec![(WIDER_NETWORK.to_string(), Tone::Presence(Presence::Online))]
+        }
+        WiderNetwork::OnlyThis | WiderNetwork::NoneConnected { .. } | WiderNetwork::NotKnown => {
+            Vec::new()
+        }
     }
 }
 
@@ -978,6 +1011,39 @@ mod tests {
         assert_eq!(row.tag[0], (AWAITING.to_string(), Tone::Attention));
         assert_eq!(row.tag.last(), Some(&("3m".to_string(), Tone::Faded)));
         assert_eq!(tag_text(row), "waiting for them to accept 3m");
+    }
+
+    #[test]
+    fn the_invites_tag_counts_the_open_invites_and_is_empty_without_any() {
+        assert!(invites_tag(&fixtures::view()).is_empty());
+        let open = vec![("2 open".to_string(), Tone::Faded)];
+        assert_eq!(invites_tag(&fixtures::invites_view()), open);
+        let mut refused = fixtures::invites_view();
+        refused.invites_refusal = fixtures::refused_view().invites_refusal;
+        assert!(invites_tag(&refused).is_empty());
+    }
+
+    #[test]
+    fn the_network_tag_shows_only_while_an_added_entry_is_connected() {
+        use super::super::view::EntryState;
+
+        let connected = fixtures::network_view();
+        let want = vec![(
+            "wider network".to_string(),
+            Tone::Presence(Presence::Online),
+        )];
+        assert_eq!(network_tag(&connected), want);
+        assert!(network_tag(&fixtures::view()).is_empty());
+        for state in [EntryState::NotConnected, EntryState::NotKnown] {
+            let mut view = connected.clone();
+            for added in &mut view.network.entries {
+                added.state = state;
+            }
+            assert!(network_tag(&view).is_empty(), "{state:?}");
+        }
+        let mut refused = connected;
+        refused.network_refusal = fixtures::refused_view().network_refusal;
+        assert!(network_tag(&refused).is_empty());
     }
 
     #[test]
