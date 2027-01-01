@@ -2,6 +2,10 @@
 
 pub(crate) mod access;
 mod announce;
+mod artifact_client;
+mod artifact_grants;
+mod artifact_serve;
+mod artifact_wire;
 mod bounded_fifo;
 pub(crate) mod brief;
 pub(crate) mod card;
@@ -18,7 +22,7 @@ pub(crate) mod envoy_sessions;
 pub(crate) mod events;
 pub(crate) mod file_share;
 mod format;
-mod fsio;
+pub(crate) mod fsio;
 #[cfg(test)]
 mod fuzz;
 pub(crate) mod grants;
@@ -70,7 +74,7 @@ pub(crate) mod snapshot;
 pub(crate) mod steering;
 #[cfg(all(test, unix))]
 mod tcp_client_state;
-mod text;
+pub(crate) mod text;
 mod token_bucket;
 pub(crate) mod trust;
 mod upstream;

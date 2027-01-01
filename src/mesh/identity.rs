@@ -391,7 +391,7 @@ pub(crate) fn load_or_mint_identity(path: &Path) -> Result<PrivateIdentity> {
 
 /// On Windows the directory inherits its parent's DACL and the key inside protects itself
 /// with a protected DACL of its own, so the unix 0700 has no counterpart there.
-pub(super) fn create_private_dir(dir: &Path) -> Result<()> {
+pub(crate) fn create_private_dir(dir: &Path) -> Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
