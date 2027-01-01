@@ -13,7 +13,7 @@ use crate::config::SteeringSource;
 use crate::config::mesh_config::{MeshBrief, MeshConfig};
 use crate::repl::mesh::WorkFacts;
 use crate::worker::owner::{CardListing, GrantRow, LiveLimit, ProfileRow};
-use crate::worker::runs_bridge::requester_group;
+use crate::worker::requester_group;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -213,6 +213,51 @@ fn named(names: &[&str]) -> ProfileScope {
     ProfileScope::Named(names.iter().map(|name| name.to_string()).collect())
 }
 
+/// Maki's grant in `work_view()`.
+pub(crate) fn maki_work_grant() -> WorkGrant {
+    WorkGrant::new(
+        named(&["review-pr", "run-tests"]),
+        BudgetOverrides {
+            concurrency: Some(2),
+            max_tokens_per_day: Some(50_000),
+            run_timeout_secs: Some(1200),
+            ..BudgetOverrides::default()
+        },
+        None,
+        None,
+        ago(3 * 24 * 60),
+    )
+}
+
+/// Jo's grant in `work_view()`.
+pub(crate) fn jo_work_grant() -> WorkGrant {
+    WorkGrant::new(
+        named(&["review-pr"]),
+        BudgetOverrides::default(),
+        None,
+        None,
+        ago(24 * 60),
+    )
+}
+
+/// What ephemeris's card offers in `work_view()`.
+pub(crate) fn work_offer() -> WorkOffer {
+    WorkOffer {
+        profiles: vec![
+            ProfileDescriptor {
+                name: "review-pr".to_string(),
+                default: true,
+                params: Some(review_pr_params()),
+            },
+            ProfileDescriptor {
+                name: "run-tests".to_string(),
+                default: false,
+                params: Some(run_tests_params()),
+            },
+        ],
+    }
+}
+
 /// `view()` with this node taking work: three profiles, review-pr the default. Maki
 /// holds a grant for review-pr and run-tests whose run group allows 3 at once, and
 /// ephemeris's card offers Maki both; Jo holds a grant for review-pr that is inert
@@ -220,25 +265,8 @@ fn named(names: &[&str]) -> ProfileScope {
 /// answered with a card that offers no work.
 pub(crate) fn work_view() -> MeshView {
     view_with(|view| {
-        let maki_grant = WorkGrant::new(
-            named(&["review-pr", "run-tests"]),
-            BudgetOverrides {
-                concurrency: Some(2),
-                max_tokens_per_day: Some(50_000),
-                run_timeout_secs: Some(1200),
-                ..BudgetOverrides::default()
-            },
-            None,
-            None,
-            ago(3 * 24 * 60),
-        );
-        let jo_grant = WorkGrant::new(
-            named(&["review-pr"]),
-            BudgetOverrides::default(),
-            None,
-            None,
-            ago(24 * 60),
-        );
+        let maki_grant = maki_work_grant();
+        let jo_grant = jo_work_grant();
         let inert = Why::DestinationNotTrusted;
 
         let mut people: HashMap<UserId, PersonWork> = view
@@ -300,20 +328,7 @@ pub(crate) fn work_view() -> MeshView {
             people,
         };
 
-        let offer = WorkOffer {
-            profiles: vec![
-                ProfileDescriptor {
-                    name: "review-pr".to_string(),
-                    default: true,
-                    params: Some(review_pr_params()),
-                },
-                ProfileDescriptor {
-                    name: "run-tests".to_string(),
-                    default: false,
-                    params: Some(run_tests_params()),
-                },
-            ],
-        };
+        let offer = work_offer();
         for session in view
             .people
             .iter_mut()

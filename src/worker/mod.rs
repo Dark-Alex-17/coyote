@@ -10,7 +10,7 @@ pub(crate) mod notices;
 pub(crate) mod owner;
 mod publish;
 mod replies;
-pub(crate) mod runs_bridge;
+mod runs_bridge;
 mod scheduler;
 
 use self::artifact_sweep::sweeping;
@@ -18,6 +18,7 @@ use self::boxes::Boxes;
 use self::intake::WorkIntake;
 use self::notices::TaskReports;
 use self::runs_bridge::RunsPaths;
+pub(crate) use self::runs_bridge::requester_group;
 use self::scheduler::{Scheduler, SchedulerSetup, WORK_PUBLISH_TIMEOUT};
 use crate::config::mesh_config::WorkerConfig;
 use crate::config::{MeshConfig, RequestContext, Session};

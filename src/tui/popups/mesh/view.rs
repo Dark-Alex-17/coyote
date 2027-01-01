@@ -34,9 +34,9 @@ use crate::repl::mesh::{WorkFacts, work_facts};
 use crate::runs::paths::RunsPaths;
 use crate::supervisor::mailbox::EnvelopePayload;
 use crate::worker::owner::{
-    GrantRow, LiveLimit, ProfileRow, grant_rows, person_live_limit, profile_rows,
+    GrantRow, LiveLimit, ProfileRow, grant_rows, person_live_limits, profile_rows,
 };
-use crate::worker::runs_bridge::requester_group;
+use crate::worker::requester_group;
 
 #[cfg(test)]
 pub(crate) use crate::mesh::notify::MeshVerbError;
@@ -585,10 +585,21 @@ pub(crate) async fn load(app: &AppState) -> anyhow::Result<MeshView> {
 }
 
 async fn fill_live_limits(view: &mut MeshView, runs: &RunsPaths) {
-    for (id, work) in &mut view.work.people {
-        if work.facts.grant.is_some() {
-            work.live = person_live_limit(runs, id.as_str()).await;
-        }
+    let holders: Vec<&str> = view
+        .work
+        .people
+        .iter()
+        .filter(|(_, work)| work.facts.grant.is_some())
+        .map(|(id, _)| id.as_str())
+        .collect();
+    let limits = person_live_limits(runs, &holders).await;
+    let granted = view
+        .work
+        .people
+        .iter_mut()
+        .filter(|(_, work)| work.facts.grant.is_some());
+    for ((_, work), live) in granted.zip(limits) {
+        work.live = live;
     }
 }
 

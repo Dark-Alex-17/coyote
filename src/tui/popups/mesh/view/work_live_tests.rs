@@ -11,6 +11,7 @@ use crate::mesh::work::grant::{BudgetOverrides, ProfileScope, Why, WorkGrant};
 use crate::runs::actions::groups::ensure_group;
 use crate::runs::engine::test_daemon::TestDaemon;
 use crate::testing::{EnvVarGuard, TestConfigDirGuard};
+use crate::tui::popups::mesh::fixtures;
 use crate::utils::get_env_name;
 use crate::worker::owner::CardListing;
 use serial_test::serial;
@@ -254,6 +255,54 @@ async fn a_grant_holders_offered_profile_name_keeps_its_bidi_and_zero_width_char
         .unwrap();
     let offer = session.card.as_ref().unwrap().work.as_ref().unwrap();
     assert_eq!(offer.profiles[0].name, raw);
+    mesh.stop().await;
+}
+
+/// The fixture's grants and cards, stored in a live node, read back as `work_view()`
+/// shows them; hashes, group names and `granted_at` depend on the identity and are
+/// left out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_live_load_of_the_fixture_scenario_matches_the_work_fixture() {
+    let mesh = Working::start("view-work-fixture").await;
+    let trust = mesh.node.runtime.trust();
+    trust
+        .set_work_grant(&fake_hash(MAKI), fixtures::maki_work_grant())
+        .unwrap();
+    trust
+        .set_work_grant(&fake_hash(JO), fixtures::jo_work_grant())
+        .unwrap();
+    let offering = |caps: &[&str]| StatusCard {
+        work: Some(fixtures::work_offer()),
+        ..card(caps)
+    };
+    let cards = mesh.node.runtime.card_memory();
+    cards.remember_card(&fake_hash(MAKI_EPHEMERIS), offering(&["message", WORK_CAP]));
+    cards.remember_card(&fake_hash(MAKI_REVIEW), offering(&["message"]));
+
+    let view = mesh.view();
+
+    let fixture = fixtures::work_view();
+    for (name, identity) in [("Maki", MAKI), ("Bea", BEA), ("Jo", JO)] {
+        let live = &view.work(person(&view, identity)).unwrap().facts;
+        let want = &fixture.work.people[&fixtures::user_id(name)].facts;
+        assert_eq!((&live.line, live.inert), (&want.line, want.inert), "{name}");
+        let scope = |facts: &WorkFacts| {
+            (facts.grant.as_ref()).map(|grant| (grant.profiles.clone(), grant.overrides.clone()))
+        };
+        assert_eq!(scope(live), scope(want), "{name}");
+    }
+    let work = |view: &MeshView, session: SessionId| {
+        let (_, row) = view.session(&session).unwrap();
+        row.card.as_ref().unwrap().work.clone()
+    };
+    assert_eq!(
+        work(&view, SessionId::new(&fake_hash(MAKI_EPHEMERIS))),
+        work(&fixture, fixtures::session_id("ephemeris"))
+    );
+    assert_eq!(
+        work(&view, SessionId::new(&fake_hash(MAKI_REVIEW))),
+        work(&fixture, fixtures::session_id("review"))
+    );
     mesh.stop().await;
 }
 
