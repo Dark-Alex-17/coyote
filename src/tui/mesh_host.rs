@@ -4,26 +4,24 @@
 //! bursts and runs the automatic propagation sync, as between REPL turns.
 
 use super::control::{late_output, spawn_work};
-use super::idle_target::SessionQueue;
 use super::redirect::FdRedirect;
 use super::render;
 use super::sink::UiMsg;
-use crate::config::mesh_envoy::ENVOY_STOP_GRACE;
+use crate::config::mesh_host::SessionQueue;
 use crate::config::{MeshDigestDriver, RequestContext, publish_mesh_snapshot};
 use crate::events::NoticeKind;
-use crate::mesh::message::FAREWELL_BUDGET;
+use crate::mesh::MeshSlot;
 use crate::mesh::notify::{MeshVerbError, command_error_text};
 use crate::mesh::snapshot::TurnState;
-use crate::mesh::{MeshSlot, POST_STOP_GRACE, SHUTDOWN_GRACE};
-use crate::repl::idle::IDLE_STOP_TIMEOUT;
 use crate::repl::mesh::{self, MESH_NEEDS_SESSION};
 use crate::worker::notices::WorkWatch;
 use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::JoinHandle;
+
+pub(super) use crate::config::mesh_host::MESH_SHUTDOWN_BUDGET;
 
 /// What the join at start-up leaves for the transcript: what it printed, then the error
 /// it failed with.
@@ -32,19 +30,6 @@ pub(super) type JoinNotices = Vec<(NoticeKind, String)>;
 /// Shown once in place of the start-up refusal of a join that had no session to
 /// join with, so that refusal does not replace the splash.
 const SESSION_NOTE: &str = "The mesh starts with a session; start or resume one with .session to join. (mesh.enabled is on in your config.)";
-
-/// The most `shutdown` waits: the idle driver's propagation fetch, the envoy's worker,
-/// then the node's farewell to its peers and its runtime's stop. That stop opens two
-/// `SHUTDOWN_GRACE` windows, one for the task joins and a second for the transport's
-/// stop, the client joins and the handler drain, and the second can run up to
-/// `POST_STOP_GRACE` past its deadline when the transport's stop uses it all. Aborting a
-/// digest generation joins at once.
-pub(super) const MESH_SHUTDOWN_BUDGET: Duration = IDLE_STOP_TIMEOUT
-    .saturating_add(ENVOY_STOP_GRACE)
-    .saturating_add(FAREWELL_BUDGET)
-    .saturating_add(SHUTDOWN_GRACE)
-    .saturating_add(SHUTDOWN_GRACE)
-    .saturating_add(POST_STOP_GRACE);
 
 /// The shared host with what only the full-screen UI needs on top. It derefs to the
 /// shared host so the steps below read the parts they order directly.
@@ -145,14 +130,10 @@ impl MeshHost {
         self.digest.lock().observe_session(ctx);
     }
 
-    /// Runs on the context every line hands back. The envoy and the hook bridge follow an
-    /// app state the line replaced, and idle notes the queue of a session it switched to,
-    /// before the digest observes the session. A line that exits, or one a quit cut
-    /// short, gets no boundary refresh: the shutdown would only abort what it spawned.
+    /// The shared host's `after_turn` on the context every line hands back, with the
+    /// session's queue this host delivers idle notes into.
     pub(super) fn after_line(&self, ctx: &RequestContext, exiting: bool) {
-        self.after_line_then(ctx, exiting, |digest| {
-            digest.maybe_refresh_at_boundary(ctx);
-        });
+        self.after_turn(ctx, &self.notes, exiting);
     }
 
     /// `after_line` with the boundary's model call and clock injectable.
@@ -167,24 +148,7 @@ impl MeshHost {
         F: Fn(crate::config::Input) -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = anyhow::Result<crate::config::ChatText>> + Send,
     {
-        self.after_line_then(ctx, exiting, |digest| {
-            digest.maybe_refresh_at_boundary_with(ctx, now, fetch);
-        });
-    }
-
-    fn after_line_then(
-        &self,
-        ctx: &RequestContext,
-        exiting: bool,
-        boundary: impl FnOnce(&mut MeshDigestDriver),
-    ) {
-        self.refresh(&ctx.app);
-        self.notes.follow(ctx);
-        let mut digest = self.digest.lock();
-        digest.observe_session(ctx);
-        if !exiting {
-            boundary(&mut digest);
-        }
+        self.after_turn_with(ctx, &self.notes, exiting, now, fetch);
     }
 
     /// Stops the mesh ahead of the background tasks and the session exit. A refused stop

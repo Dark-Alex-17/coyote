@@ -1,4 +1,6 @@
 use super::*;
+use crate::config::Session;
+use crate::mesh::MeshSlot;
 
 pub(crate) const MESH_NEEDS_SESSION: &str = "Mesh needs a session: your address on the mesh comes from an id kept in the session file. Run `.session <name>` first.";
 pub(super) const ROTATE_NEEDS_OFF: &str = "Mesh is on. Run `.mesh off` first; your user ID is replaced only while no session on this config dir is on the mesh, then `.mesh on` goes online under the new one.";
@@ -18,14 +20,13 @@ pub(super) async fn turn_on(ctx: &mut RequestContext, rest: Option<&str>) -> Res
     .await
 }
 
-/// Whether the REPL should join on its own right now: config.yaml asked for it, nothing
-/// in this run said otherwise (`.mesh off` rewrites the in-memory `mesh.enabled`, and
-/// `.mesh on` restores it), no node is running, and this is the REPL itself rather than a
-/// macro step or a one-shot run. `Repl::run` asks at start and `after_session_entered`
-/// asks behind every path that enters a session; the join itself then refuses without a
-/// session. A worker run never joins.
+/// Whether this session should join on its own right now: config.yaml asked for it,
+/// nothing in this run said otherwise (`.mesh off` rewrites the in-memory `mesh.enabled`,
+/// and `.mesh on` restores it), no node is running, and this is a top-level session of
+/// any mode rather than an envoy run, a child, or a macro. The join itself refuses
+/// without a session. A worker run never joins.
 pub(crate) fn autostart_wanted(ctx: &RequestContext) -> bool {
-    ctx.working_mode.is_repl()
+    ctx.owns_mesh_session()
         && !ctx.macro_flag
         && ctx.mesh_enabled_in_config
         && ctx.app.config.mesh.enabled
@@ -82,32 +83,16 @@ async fn join(ctx: &mut RequestContext, options: JoinOptions) -> Result<()> {
         fresh,
         preview,
     } = options;
-    if crate::utils::worker_run_exec() {
-        bail!(MESH_OFF_IN_WORKER_RUN);
-    }
-    if ctx.app.mesh.get().is_some() {
-        bail!(MESH_ALREADY_ON);
-    }
+    let mut plan = JoinPlan::prepare(ctx, fresh)?;
     let config = ctx.app.config.mesh.clone();
-    let function_calling_support = ctx.app.config.function_calling_support;
-    let mut enabled_view = config.clone();
-    enabled_view.enabled = true;
-    enabled_view.validate(function_calling_support)?;
-    let Some(session_name) = ctx
-        .session
-        .as_ref()
-        .map(|session| session.name().to_string())
-    else {
-        bail!(MESH_NEEDS_SESSION);
-    };
-    let cwd = env::current_dir()?;
     let mut shown = Vec::new();
     if preview {
         let open_invites = fresh.then(|| open_invite_count(ctx));
-        let text = render_on_preview(&config, &session_name, open_invites, shared_count(ctx));
+        let text = render_on_preview(&config, &plan.session_name, open_invites, shared_count(ctx));
         shown.push(out_text_shown(&text));
     }
-    if let Some(warning) = cwd_warning(&cwd, dirs::home_dir().as_deref()) {
+    // Taken so the join's report does not repeat it.
+    if let Some(warning) = plan.cwd_warning.take() {
         let warning = live_prefix().render_hints(&warning).into_owned();
         err_path_text(&warning);
         shown.push(warning);
@@ -123,62 +108,155 @@ async fn join(ctx: &mut RequestContext, options: JoinOptions) -> Result<()> {
         out_text("Mesh stays off.");
         return Ok(());
     }
-    say_outcome_always(turn_on_core(ctx, &session_name, fresh, Consent::Yes).await?);
+    say_outcome_always(turn_on_core(ctx, plan, Consent::Yes).await?);
     Ok(())
+}
+
+/// A join read from the context and ready to run away from it: `prepare` needs the
+/// context, `start` does not, so a host that must not wait can run `start` on a task
+/// and settle the result at a later request boundary (`MeshSlot::begin_join`,
+/// `RequestContext::settle_mesh_join`).
+pub(crate) struct JoinPlan {
+    config: MeshConfig,
+    function_calling_support: bool,
+    session_name: String,
+    fresh: bool,
+    /// The start runs against a copy so a refused start leaves the live session's id, and
+    /// the on-disk state keyed by it, exactly as it was. Only `mesh_instance_id` is copied
+    /// back, which relies on `MeshRuntime::start` touching nothing else on the trial.
+    trial: Session,
+    paths: MeshPaths,
+    options: NodeOptions,
+    cwd_warning: Option<String>,
+}
+
+/// What a started join reports. `lines` are the joined line and, on the first start
+/// that seeded the self-trust grant, the notice about it; `warnings` are the working
+/// directory warning and the interfaces the node came up without. `instance_id` is the
+/// id the node runs under, for the caller to copy into the live session.
+pub(crate) struct JoinedNode {
+    pub(crate) instance_id: Option<String>,
+    pub(crate) lines: Vec<String>,
+    pub(crate) warnings: Vec<String>,
+}
+
+impl JoinPlan {
+    /// Everything a join needs from the context, without asking anyone: refuses while a
+    /// inside a worker run, while a node runs, when the config would be invalid with the
+    /// mesh on, and without a session; then takes the session's name, a trial copy of the
+    /// session, the running agent and the slot's hooks. The working directory warning is
+    /// kept for `start` to report rather than printed.
+    pub(crate) fn prepare(ctx: &RequestContext, fresh: bool) -> Result<Self> {
+        if crate::utils::worker_run_exec() {
+            bail!(MESH_OFF_IN_WORKER_RUN);
+        }
+        if ctx.app.mesh.get().is_some() {
+            bail!(MESH_ALREADY_ON);
+        }
+        let config = ctx.app.config.mesh.clone();
+        let function_calling_support = ctx.app.config.function_calling_support;
+        let mut enabled_view = config.clone();
+        enabled_view.enabled = true;
+        enabled_view.validate(function_calling_support)?;
+        let Some(session) = ctx.session.as_ref() else {
+            bail!(MESH_NEEDS_SESSION);
+        };
+        let cwd_warning = cwd_warning(&env::current_dir()?, dirs::home_dir().as_deref());
+        let mut trial = session.clone();
+        if fresh {
+            trial.remint_mesh_instance_id();
+        }
+        Ok(Self {
+            config,
+            function_calling_support,
+            session_name: session.name().to_string(),
+            fresh,
+            trial,
+            paths: MeshPaths::from_env(),
+            options: NodeOptions {
+                hooks: ctx.app.mesh.hooks(),
+                agent: running_agent(ctx),
+                ..NodeOptions::default()
+            },
+            cwd_warning,
+        })
+    }
+
+    /// Starts the node under `paths` instead of the config and cache dirs of the
+    /// environment.
+    #[cfg(all(test, unix))]
+    pub(crate) fn with_paths(mut self, paths: MeshPaths) -> Self {
+        self.paths = paths;
+        self
+    }
+
+    /// Starts the node and installs it in `slot`. Prints nothing: what a join tells the
+    /// human comes back in the `JoinedNode`. The session's id, the in-memory
+    /// `mesh.enabled` and the tool catalogs are the caller's to update, since they live
+    /// on the context.
+    pub(crate) async fn start(self, slot: Arc<MeshSlot>) -> Result<JoinedNode> {
+        let Self {
+            config,
+            function_calling_support,
+            session_name,
+            fresh,
+            mut trial,
+            paths,
+            options,
+            cwd_warning,
+        } = self;
+        let runtime = MeshRuntime::start(
+            &config,
+            function_calling_support,
+            &mut trial,
+            paths,
+            options,
+        )
+        .await?;
+        slot.install(Arc::clone(&runtime))?;
+        let mut lines = vec![joined_line(
+            &session_name,
+            &runtime.current_destination_hash(),
+            fresh,
+        )];
+        if runtime.self_trust_seeded_on_upgrade() {
+            lines.push(self_trust_notice(runtime.fingerprint()));
+        }
+        let warnings = cwd_warning
+            .into_iter()
+            .chain(interface_warnings(&runtime.interface_states()))
+            .collect();
+        Ok(JoinedNode {
+            instance_id: trial.mesh_instance_id().map(str::to_string),
+            lines,
+            warnings,
+        })
+    }
 }
 
 /// Starts the node for the session and puts the mesh__* tools in the catalogs. It writes
 /// the session's instance id and the in-memory `mesh.enabled`, so it needs the context.
+/// Every line but the last is printed as it comes; the last is the outcome's text.
 pub(crate) async fn turn_on_core(
     ctx: &mut RequestContext,
-    session_name: &str,
-    fresh: bool,
+    plan: JoinPlan,
     _consent: Consent,
 ) -> Result<CoreOutcome> {
-    let config = ctx.app.config.mesh.clone();
-    let function_calling_support = ctx.app.config.function_calling_support;
-    let agent = running_agent(ctx);
-    let Some(session) = ctx.session.as_mut() else {
-        bail!("The session went away before the mesh could start. Run `.mesh on` again.");
-    };
-    // The start runs against a copy so a refused start leaves the live session's id, and
-    // the on-disk state keyed by it, exactly as it was. Only `mesh_instance_id` is copied
-    // back, which relies on `MeshRuntime::start` touching nothing else on the trial.
-    let mut trial = session.clone();
-    if fresh {
-        trial.remint_mesh_instance_id();
-    }
-    let runtime = MeshRuntime::start(
-        &config,
-        function_calling_support,
-        &mut trial,
-        MeshPaths::from_env(),
-        NodeOptions {
-            hooks: ctx.app.mesh.hooks(),
-            agent,
-            ..NodeOptions::default()
-        },
-    )
-    .await?;
-    if let Some(id) = trial.mesh_instance_id() {
-        session.set_mesh_instance_id(id.to_string());
-    }
+    let node = plan.start(Arc::clone(&ctx.app.mesh)).await?;
+    ctx.adopt_joined_node(&node);
     ctx.save_session_for_mesh_id();
-    ctx.app.mesh.install(Arc::clone(&runtime))?;
-    ctx.set_mesh_enabled_for_session(true);
-    let app = Arc::clone(&ctx.app.config);
-    ctx.refresh_mesh_tools(&app);
-    let mut text = joined_line(session_name, &runtime.current_destination_hash(), fresh);
-    if runtime.self_trust_seeded_on_upgrade() {
-        out_text(&text);
-        text = self_trust_notice(runtime.fingerprint());
+    let JoinedNode {
+        mut lines,
+        warnings,
+        ..
+    } = node;
+    let text = lines.pop().unwrap_or_default();
+    for line in &lines {
+        out_text(line);
     }
     Ok(CoreOutcome {
         text: text.into(),
-        warnings: interface_warnings(&runtime.interface_states())
-            .into_iter()
-            .map(NoticeText::from)
-            .collect(),
+        warnings: warnings.into_iter().map(NoticeText::from).collect(),
     })
 }
 
@@ -1121,3 +1199,7 @@ mod core_fit_tests;
 
 #[cfg(test)]
 mod core_outcome_tests;
+
+// Starts a node on the loopback fixtures under `test_support`, which only run on unix.
+#[cfg(all(test, unix))]
+mod join_tests;

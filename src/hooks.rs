@@ -897,7 +897,7 @@ fn tool_extras(name: &str, call_id: &str, origin: &Origin) -> Vec<(&'static str,
     if name.starts_with(USER_FUNCTION_PREFIX) {
         extras.push((
             UserInteractionRoute::ENV,
-            UserInteractionRoute::at_depth(origin.depth)
+            UserInteractionRoute::for_run(origin.depth, origin.agent_id.as_deref())
                 .as_str()
                 .to_string(),
         ));
@@ -3758,6 +3758,46 @@ mod tests {
         assert_eq!(routes(&ctx, "user__select"), every("acp"));
         drop(headless_on);
         assert_eq!(routes(&ctx, "user__select"), every("acp"));
+    }
+
+    /// A registered envoy run's hooks name the parent route with no human present,
+    /// as its dispatch does, while another subagent's hooks keep the headless or ACP one.
+    #[test]
+    #[serial]
+    fn user_tool_hooks_name_the_parent_route_for_a_registered_envoy_run() {
+        let _sink = test_sink::install();
+        let mut ctx =
+            ctx_with_global_hooks(hooks_map("tool.started", &[("envoy-route-q3j", "true")]));
+        ctx.current_depth = 1;
+        let route = |ctx: &RequestContext| -> Option<String> {
+            test_sink::drain();
+            emit(
+                ctx,
+                Event::ToolStarted {
+                    origin: Origin::from(ctx),
+                    name: "user__select".to_string(),
+                    call_id: "envoy-route-call-q3j".to_string(),
+                    args: "{}".to_string(),
+                },
+            );
+            let [capture] = test_sink::drain()
+                .into_iter()
+                .filter(|capture| capture.hook_name == "envoy-route-q3j")
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
+            capture.envs.get(UserInteractionRoute::ENV).cloned()
+        };
+        let _headless = testing::AtomicFlagGuard::set(&utils::HEADLESS, true);
+        for (acp, fallback) in [(false, "headless"), (true, "acp")] {
+            let _acp = testing::AtomicFlagGuard::set(&utils::ACP_SERVER, acp);
+            ctx.self_agent_id = Some("subagent-q3j".to_string());
+            assert_eq!(route(&ctx).as_deref(), Some(fallback));
+            ctx.self_agent_id = Some("envoy-q3j".to_string());
+            assert_eq!(route(&ctx).as_deref(), Some(fallback));
+            let _envoy = crate::function::user_interaction::EnvoyRunRoute::register("envoy-q3j");
+            assert_eq!(route(&ctx).as_deref(), Some("parent"));
+        }
     }
 
     #[test]

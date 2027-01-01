@@ -199,7 +199,7 @@ pub struct Cli {
             "dangerously_skip_permissions", "agent_variable", "git_host", "filter",
             "install_force", "yes", "force", "transport", "url", "scope", "env", "header", "cwd",
             "client_id", "client_secret", "callback_port", "redirect_host", "mcp_force",
-            "disable_log_colors", "mcp_command", "tui", "repl", "worker", "json",
+            "disable_log_colors", "mcp_command", "tui", "repl", "worker", "no_mesh", "json",
             "add_client", "runs_daemon", "runs_exec", "runs_child_of",
             "run", "run_group", "run_label", "run_after", "run_delay", "run_stashed",
             "run_immediate", "run_env", "run_cwd", "run_priority", "list_runs", "run_all",
@@ -689,10 +689,14 @@ pub struct Cli {
             "header", "cwd", "client_id", "client_secret", "callback_port", "redirect_host",
             "mcp_force", "sandbox", "sandbox_name", "fresh", "headless", "acp_server", "info",
             "build_tools", "tail_logs", "disable_log_colors", "completions", "mcp_command",
+            "no_mesh",
         ],
         help_heading = "Mesh"
     )]
     pub worker: bool,
+    /// Do not start the mesh node automatically for this run; `.mesh on` still joins
+    #[arg(long, help_heading = "Shell")]
+    pub no_mesh: bool,
 
     /// Stdio command for --mcp-add: everything after `--` is passed to the server verbatim
     #[arg(
@@ -1960,6 +1964,7 @@ mod tests {
             (&["--tail-logs"], "--tail-logs"),
             (&["--disable-log-colors"], "--disable-log-colors"),
             (&["--completions", "bash"], "--completions"),
+            (&["--no-mesh"], "--no-mesh"),
             (&["--", "cmd"], "[CMD]"),
         ] {
             let mut args = vec!["coyote", "--worker"];
@@ -2037,5 +2042,30 @@ mod tests {
             "{help}"
         );
         assert!(words.contains("Example: `coyote --worker`"), "{help}");
+    }
+
+    #[test]
+    fn no_mesh_parses_with_every_mode_flag() {
+        assert!(!parse(&[]).no_mesh);
+        for mode in [
+            &[][..],
+            &["--tui"],
+            &["--repl"],
+            &["--headless", "hi"],
+            &["--acp-server"],
+            &["hi"],
+            &["-f", "x"],
+            &["--macro", "m"],
+            &["-e", "hi"],
+            &["--json", "hi"],
+            &["--session", "s", "hi"],
+            &["--agent", "a"],
+        ] {
+            let mut args = vec!["coyote", "--no-mesh"];
+            args.extend_from_slice(mode);
+            let cli =
+                Cli::try_parse_from(&args).unwrap_or_else(|err| panic!("{args:?}: {}", err.kind()));
+            assert!(cli.no_mesh, "{args:?}");
+        }
     }
 }

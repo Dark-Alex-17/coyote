@@ -20,9 +20,7 @@ use super::{
     App, CONTROL_TASK_WAIT, Command, FooterInfo, Overlay, events, queued, redirect, render,
 };
 use crate::client::Model;
-use crate::config::{
-    AppState, CommandPrefix, ExitedSession, RequestContext, SteerTurn, autonomous_candidates,
-};
+use crate::config::{AppState, CommandPrefix, ExitedSession, RequestContext, SteerTurn};
 use crate::events::{EventSink, NoticeKind, SubscriptionId};
 use crate::prompt::Prompter;
 use crate::repl::{
@@ -30,6 +28,8 @@ use crate::repl::{
 };
 use crate::runs::paths::RunsPaths;
 use crate::supervisor::notification::{NotificationQueue, SystemNotification};
+use crate::turn::steer::SteerWatch;
+use crate::utils::termination::Termination;
 use crate::utils::{AbortSignal, ClipboardContent, create_abort_signal};
 use anyhow::{Result, bail};
 use crossterm::event::EventStream;
@@ -76,8 +76,6 @@ const TYPEAHEAD_GRACE: Duration = Duration::from_millis(5);
 pub(super) const TYPEAHEAD_LIMIT: usize = 50;
 /// The command the resume hint on the way out tells the user to run.
 const BINARY_NAME: &str = "coyote";
-/// How often an idle loop looks at the steer epoch, which has no notifier.
-const STEER_POLL: Duration = Duration::from_secs(1);
 
 struct BusSubscription(SubscriptionId);
 
@@ -405,64 +403,6 @@ fn start_popup_run(
     }
 }
 
-/// When the idle loop asks whether a steer can open a turn: the store's
-/// steer epoch moved since the last look, a turn ended, or a steer found
-/// ready waits for the composer to empty.
-#[derive(Default)]
-pub(super) struct SteerWatch {
-    /// `None` before the first look and after a turn, so the next idle pass
-    /// checks readiness again: turning autonomous turns on during a turn
-    /// moves no epoch.
-    seen: Option<u64>,
-    waiting: bool,
-}
-
-impl SteerWatch {
-    pub(super) fn turn_ended(&mut self) {
-        self.seen = None;
-    }
-
-    /// The claimed steer to open a turn with now; `None` while nothing
-    /// changed, no steer is ready or the composer holds a draft. A look that
-    /// asks the slot anything derives the candidates once for both questions.
-    fn take_ready(
-        &mut self,
-        ctx: &RequestContext,
-        composer_empty: bool,
-        now: SystemTime,
-    ) -> Option<SteerTurn> {
-        let epoch = ctx.app.mesh.steer_epoch();
-        let changed = self.seen != Some(epoch);
-        if !(changed || (self.waiting && composer_empty)) {
-            return None;
-        }
-        let candidates = autonomous_candidates(ctx, now);
-        if changed {
-            self.seen = Some(epoch);
-            self.waiting = ctx.app.mesh.steer_turn_ready(candidates.clone());
-        }
-        if !self.waiting || !composer_empty {
-            return None;
-        }
-        self.waiting = false;
-        ctx.app.mesh.begin_steer_turn(candidates)
-    }
-
-    /// Resolves once the steer epoch differs from the one last looked at;
-    /// never while the context is away.
-    pub(super) async fn moved(&self, ctx: Option<&RequestContext>) {
-        let Some(ctx) = ctx else {
-            return std::future::pending().await;
-        };
-        loop {
-            tokio::time::sleep(STEER_POLL).await;
-            if self.seen != Some(ctx.app.mesh.steer_epoch()) {
-                return;
-            }
-        }
-    }
-}
-
 /// Starts a turn on a ready steer while the context is in hand and the
 /// composer is empty; the context stays in `ctx` when none starts. The
 /// caller checks that no turn runs and the session is not ending.
@@ -475,7 +415,13 @@ pub(super) fn start_idle_steer(
     tx: &UnboundedSender<UiMsg>,
     now: SystemTime,
 ) -> Option<Task> {
-    let turn = watch.take_ready(ctx.as_ref()?, app.composer.is_empty(), now)?;
+    let in_hand = ctx.as_ref()?;
+    let composer_empty = app.composer.is_empty();
+    let look = watch.look(in_hand, composer_empty, now)?;
+    if !composer_empty {
+        return None;
+    }
+    let turn = watch.claim(in_hand, look)?;
     let idle = ctx.take().expect("the context was in hand for the claim");
     Some(start_turn(
         app,
@@ -619,62 +565,6 @@ pub(super) fn close_sign_in(app: &mut App) {
     }
     app.overlay_stack
         .retain(|overlay| !matches!(overlay, Overlay::SignIn(_)));
-}
-
-#[cfg(unix)]
-pub(super) struct Termination {
-    term: tokio::signal::unix::Signal,
-    hup: tokio::signal::unix::Signal,
-    /// Raw mode turns Ctrl+C into a key, so SIGINT here is always a
-    /// `kill -INT` and gets the same orderly leave as SIGTERM.
-    int: tokio::signal::unix::Signal,
-}
-
-#[cfg(unix)]
-impl Termination {
-    pub(super) fn arm() -> std::io::Result<Self> {
-        use tokio::signal::unix::{SignalKind, signal};
-        Ok(Self {
-            term: signal(SignalKind::terminate())?,
-            hup: signal(SignalKind::hangup())?,
-            int: signal(SignalKind::interrupt())?,
-        })
-    }
-
-    pub(super) async fn recv(&mut self) {
-        tokio::select! {
-            _ = self.term.recv() => {}
-            _ = self.hup.recv() => {}
-            _ = self.int.recv() => {}
-        }
-    }
-
-    /// Forgets a SIGINT that landed while the terminal was released. The
-    /// editor and coyote share the foreground process group, so a Ctrl+C
-    /// meant for the editor also reaches coyote, where it would otherwise
-    /// sit latched and end the session at the next select. SIGTERM and
-    /// SIGHUP are addressed to coyote itself and stay latched, so a kill
-    /// or a lost terminal during the shell-out still quits afterwards.
-    pub(super) fn discard_pending(&mut self) {
-        use futures_util::FutureExt;
-        while self.int.recv().now_or_never().flatten().is_some() {}
-    }
-}
-
-#[cfg(windows)]
-pub(super) struct Termination;
-
-#[cfg(windows)]
-impl Termination {
-    pub(super) fn arm() -> std::io::Result<Self> {
-        Ok(Self)
-    }
-
-    pub(super) async fn recv(&mut self) {
-        std::future::pending().await
-    }
-
-    pub(super) fn discard_pending(&mut self) {}
 }
 
 enum Step {
@@ -1032,7 +922,7 @@ pub async fn run(mut ctx: RequestContext) -> Result<()> {
     // process would be left at full CPU. Under the default disposition it
     // dies the ordinary way, and `Screen`'s Drop still restores the
     // terminal if arming fails.
-    let termination = Termination::arm()?;
+    let termination = Termination::arm_for_tui()?;
     #[cfg(debug_assertions)]
     if std::env::var(PANIC_AT_START_ENV).as_deref() == Ok("1") {
         panic!("{PANIC_AT_START_ENV} requested a panic after entering the alternate screen");

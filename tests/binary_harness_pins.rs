@@ -115,7 +115,8 @@ const GRAPH_SESSION_HARNESSES: [&str; 2] = [
 // variables itself rather than through coyote_command. Sorted, since the
 // census compares it to the sorted scan. The harness path is split like the
 // needles so this file does not count as naming the harness.
-const OWN_HARNESS_SPAWNERS: [&str; 5] = [
+const OWN_HARNESS_SPAWNERS: [&str; 6] = [
+    "tests/acp_prompt_stdout.rs",
     concat!("tests/common/tui_", "harness.rs"),
     "tests/headless_prompts_and_hooks_binary.rs",
     "tests/prompt_protocol.rs",
