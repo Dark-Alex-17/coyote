@@ -1056,6 +1056,8 @@ mod tests {
         for (width, height) in [(120, 36), (80, 24), (160, 48)] {
             let mut harness = on_contacts(width, height, view.clone());
             let state = state_of(&mut harness);
+            state.folds.insert(user(Standing::Trusted, "Maki"));
+            state.folds.insert(user(Standing::Trusted, "Bea"));
             state.folds.insert(RowKey::Group(Standing::Known));
             state.folds.insert(RowKey::Group(Standing::Untrusted));
             select(state, &main);

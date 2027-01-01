@@ -18,17 +18,18 @@ pub(crate) const NOW_SECS: u64 = 1_797_948_000;
 
 /// Each user's identity hash; one shown in full on a screen is used whole, the rest
 /// repeat the eight characters the screens show.
-const USERS: [(&str, &str); 6] = [
+const USERS: [(&str, &str); 7] = [
     ("you", "6d3e8a14"),
     ("Maki", "3f9a1c2e"),
     ("Bea", "c41d77a0e9b3f21c6d08a5b7e4c19d32"),
     ("Jo", "7d20e5a1c0ffee12ab34cd56ef7890a1"),
     ("9e04b1f7", "9e04b1f7"),
     ("b10c4ed0", "b10c4ed0"),
+    ("Alex", "7d1a08e3"),
 ];
 
 /// Each session's destination hash, padded the same way.
-const SESSIONS: [(&str, &str); 8] = [
+const SESSIONS: [(&str, &str); 9] = [
     ("parser-fix", "f0c3b7a2"),
     ("docs-rewrite", "d0c5e7b1"),
     ("ephemeris", "a71c04d2"),
@@ -37,6 +38,7 @@ const SESSIONS: [(&str, &str); 8] = [
     ("build-bot", "e2c9f3105a7c19be04d27f33aa01c9d8"),
     ("2d6c88e1", "2d6c88e1"),
     ("0bad5e55", "0bad5e55"),
+    ("main", "9c2e51a7"),
 ];
 
 pub(crate) fn now() -> SystemTime {
@@ -189,22 +191,33 @@ pub(crate) fn off_enabled() -> MeshView {
     }
 }
 
-/// `view()` with Maki's `main` session, not yet seen, sent your reply code to its
-/// invite three minutes ago.
+/// The friend's side of an invite: Alex's `main` session, online and named by
+/// Alex's display name, was sent your reply code three minutes ago. Maki and Bea
+/// keep one session each, and neither your own sessions nor anyone blocked is
+/// listed, so Contacts shows no ME or BLOCKED group.
 pub(crate) fn awaiting_view() -> MeshView {
     view_with(|view| {
-        let main = SessionId::new(&full("9c2e51a7"));
-        let maki = view
-            .people
-            .iter_mut()
-            .find(|person| person.id == user_id("Maki"))
-            .unwrap();
-        maki.sessions.push(Session {
-            id: main.clone(),
-            name: "main".to_string(),
-            ..session("review", Standing::Trusted, Presence::Unheard, None)
-        });
-        view.awaiting = [(main, ago(3))].into();
+        let shown = [
+            user_id("Maki"),
+            user_id("Bea"),
+            user_id("Jo"),
+            user_id("9e04b1f7"),
+        ];
+        view.people.retain(|person| shown.contains(&person.id));
+        for person in &mut view.people {
+            person.sessions.truncate(1);
+        }
+        let alex = Person {
+            id: user_id("Alex"),
+            name: "\"Alex\"".to_string(),
+            every_session: false,
+            sessions: vec![Session {
+                last_heard: Some(now() - Duration::from_secs(40)),
+                ..session("main", Standing::Trusted, Presence::Online, None)
+            }],
+        };
+        view.people.insert(0, alex);
+        view.awaiting = [(session_id("main"), ago(3))].into();
         view.enabled_in_config = true;
     })
 }
