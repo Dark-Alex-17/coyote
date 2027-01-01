@@ -325,7 +325,6 @@ impl FlowBody for InviteFlow {
 }
 
 /// The form for what `.mesh invite` takes, on its defaults.
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1949: Me tab opens it"))]
 pub(in crate::tui::popups::mesh) fn invite_form() -> OpenModal {
     InviteFlow::open(
         Modal::InviteCreate,
@@ -565,7 +564,6 @@ fn inked_verdict(verdict: String) -> Field {
 }
 
 /// The field that takes a reply code back, checking it as it is typed.
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1949: Me tab opens it"))]
 pub(in crate::tui::popups::mesh) fn accept_form() -> OpenModal {
     let state = FormState::new(vec![Field::text(REPLY, "")])
         .well_label_gap(ACCEPT_LABEL_GAP)

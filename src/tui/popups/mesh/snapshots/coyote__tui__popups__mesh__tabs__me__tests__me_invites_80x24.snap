@@ -1,0 +1,28 @@
+---
+source: src/tui/popups/mesh/tabs/me.rs
+expression: harness.draw()
+---
+"> make the parser tests deterministic                                           "
+" ┌ Mesh ─────────────────────────────────────────── on the mesh as parser-fix ┐ "
+"I│  Inbox ●4   Requests ●3   Contacts   Files   Me                            │ "
+" │────────────────────────────────────────────────────────────────────────────│ "
+"P│ Invites                                                            2 open  │ "
+"•│────────────────────────────────────────────────────────────────────────────│ "
+"•│ • Sam · one session · 1 use left · expires in 23h · made 1h ago · 3fa9c1   │ "
+" │ • (no label) · every session of their user · 3 uses left · expires in 6d   │ "
+" │   · made 1d ago · b27e04                                                   │ "
+" │                                                                            │ "
+"R│   Accepting a reply code trusts them and uses up one use. To undo it,      │ "
+" │   revoke their trust from Contacts.                                        │ "
+" │ ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄  │ "
+" │ a accept a reply code…   n new invite…   x cancel…   c command             │ "
+" └ ↑↓ scroll  Esc back to the list ───────────────────────────────────────────┘ "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"Alt+M = close mesh  ? = keys  Alt+A = notifications                             "
+"───────────────────────────────────────────────────────────────────── your turn "
+" Type a prompt or a .command; Enter sends                                       "
+"                                                                                "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"openai:test-model . no session . agents 0 . jobs 0                              "

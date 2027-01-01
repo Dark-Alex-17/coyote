@@ -74,6 +74,7 @@ pub(crate) enum MeRow {
     Card,
     Envoy,
     Steering,
+    Invites,
     Settings,
     Key,
 }
@@ -449,7 +450,6 @@ fn session_tag(view: &MeshView, session: &Session, now: SystemTime) -> Vec<Segme
 
 /// How many invites are open; nothing when there are none or the store could not
 /// be read.
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1949: the Invites row"))]
 pub(super) fn invites_tag(view: &MeshView) -> Vec<Segment> {
     if view.invites.is_empty() || view.invites_refusal.is_some() {
         return Vec::new();

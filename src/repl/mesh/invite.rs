@@ -19,10 +19,11 @@ pub(crate) const INVITE_EXCHANGE: &str =
 pub(crate) const ADDRESS_UNREADABLE: &str =
     "This session's address could not be read; run `.mesh off` and `.mesh on`, then try again.";
 
-pub(super) const INVITE_NOT_FOUND: &str =
+pub(crate) const INVITE_NOT_FOUND: &str =
     "That code does not match an open invite. Invites expire, get used up and can be cancelled.";
-pub(super) const INVITE_CANCELLED: &str = "Invite cancelled; its code no longer works.";
-pub(super) const NO_OPEN_INVITES: &str = "No open invites; make one with `.mesh invite`.";
+pub(crate) const INVITE_CANCELLED: &str = "Invite cancelled; its code no longer works.";
+pub(crate) const NO_OPEN_INVITES: &str = "No open invites; make one with `.mesh invite`.";
+pub(crate) const INVITE_NO_LABEL: &str = "(no label)";
 const INVITE_LIST_FOOTER: &str = "Codes are never kept: cancel an invite with `.mesh invite cancel <label or id>`, or with its code; the rest expire on their own.";
 
 /// The refusal of `.mesh invite cancel` when `word` names several open invites, which
@@ -202,32 +203,40 @@ pub(super) fn list_text(rows: &[InviteRow]) -> NoticeText {
     }
     let mut table = mesh_table(&["label", "trusts", "uses left", "expires", "made", "id"]);
     for row in rows {
-        let expires = row
-            .expires_in
-            .map(|left| format!("in {}", span_text_nearest(left)))
-            .unwrap_or_else(|| "unknown".to_string());
-        let made = row
-            .made_ago
-            .map(|ago| format!("{} ago", span_text(ago)))
-            .unwrap_or_else(|| "unknown".to_string());
-        let trusts = match row.trusts {
-            InviteScope::Session => "one session",
-            InviteScope::User => "every session of their user",
-        };
         table.add_row([
             row.label
                 .clone()
-                .unwrap_or_else(|| "(no label)".to_string()),
-            trusts.to_string(),
+                .unwrap_or_else(|| INVITE_NO_LABEL.to_string()),
+            invite_trusts_text(row.trusts).to_string(),
             row.uses_left.to_string(),
-            expires,
-            made,
+            invite_expires_text(row.expires_in),
+            invite_made_text(row.made_ago),
             row.id.clone(),
         ]);
     }
     NoticeText::default()
         .peer(table.to_string())
         .frame(format!("\n{INVITE_LIST_FOOTER}"))
+}
+
+/// Whom accepting a reply to an invite of `scope` trusts, as the list's column says it.
+pub(crate) fn invite_trusts_text(scope: InviteScope) -> &'static str {
+    match scope {
+        InviteScope::Session => "one session",
+        InviteScope::User => "every session of their user",
+    }
+}
+
+pub(crate) fn invite_expires_text(expires_in: Option<Duration>) -> String {
+    expires_in
+        .map(|left| format!("in {}", span_text_nearest(left)))
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+pub(crate) fn invite_made_text(made_ago: Option<Duration>) -> String {
+    made_ago
+        .map(|ago| format!("{} ago", span_text(ago)))
+        .unwrap_or_else(|| "unknown".to_string())
 }
 
 /// Works with the mesh off. The whole of `rest` is the code, label or id, since a

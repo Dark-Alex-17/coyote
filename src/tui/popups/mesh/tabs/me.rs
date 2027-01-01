@@ -3,30 +3,42 @@
 //! user ID.
 
 use super::super::actions::{ActionSpec, Target};
+use super::super::dialogs::invite::{accept_form, invite_form};
+use super::super::dialogs::{Body, FlowBody, FlowStep, Modal, OpenModal};
 use super::super::tree::{self, MeRow, RowKey, Tone, Tree, printable};
 use super::super::view::{
-    Activity, Card, EnvoyMemory, KeptOut, MeshView, Presence, SessionId, ThisSession, UserId,
+    Activity, Card, EnvoyMemory, Invite, KeptOut, MeshView, Presence, SessionId, ThisSession,
+    UserId,
 };
 use super::super::{MOVE, Tab, glyphs};
 use super::{Enter, MenuSpec, Rows, TabSpec};
 use crate::config::mesh_config::MeshBrief;
 use crate::config::{RequestContext, SteeringSource};
 use crate::repl::mesh::{
-    Consent, CoreOutcome, ForgetReach, ForgetScope, Verb, asked_text, brief_core, brief_mode_apply,
-    brief_note_core, confirmed, memory_forget_confirm, memory_forget_core,
-    model_steering_hint_text, rotate_identity_confirm, rotate_identity_core, show_config_core,
-    status_objective_core, steering_autonomous_apply, steering_switch_apply,
+    Consent, CoreOutcome, ForgetReach, ForgetScope, INVITE_NO_LABEL, NO_OPEN_INVITES, Verb,
+    asked_text, brief_core, brief_mode_apply, brief_note_core, confirmed, invite_cancel_core,
+    invite_expires_text, invite_made_text, invite_trusts_text, memory_forget_confirm,
+    memory_forget_core, model_steering_hint_text, rotate_identity_confirm, rotate_identity_core,
+    show_config_core, status_objective_core, steering_autonomous_apply, steering_switch_apply,
 };
 use crate::tui::cells::age_text;
+use crate::tui::popups::kit::actions::command_line;
 use crate::tui::popups::kit::detail::{DetailPane, Section};
+use crate::tui::popups::kit::dialog::{Dialog, DialogAnswer, DialogOption, DialogView};
+use crate::tui::popups::kit::form::{Field, FormDialog, FormDialogView, FormState, Ink};
 use crate::tui::popups::kit::frame::HintLadder;
-use crate::tui::popups::run::{CoreJob, TypedJob};
+use crate::tui::popups::run::{CoreJob, TypedJob, core_job};
+use crate::tui::popups::{PopupKey, PopupOutcome, RunResult};
+use crate::tui::theme::Theme;
 use anyhow::Result;
 #[cfg(not(test))]
 use chrono::Local;
 use chrono::{DateTime, FixedOffset, Utc};
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
+use ratatui::widgets::Widget;
 use std::time::SystemTime;
 
 const HEADER: &str = "This session";
@@ -34,6 +46,7 @@ const ON_MESH: &str = "On the mesh";
 const CARD: &str = "Your status card";
 const ENVOY: &str = "Envoy";
 const STEERING: &str = "Steering";
+const INVITES: &str = "Invites";
 const SETTINGS: &str = "Settings";
 const KEY: &str = "User ID";
 const TITLE_MARK: &str = "◆"; // debris-exempt: the glyph is drawn
@@ -50,6 +63,12 @@ const ENVOY_FOOTER: &[&str] = &[
 ];
 const LEAVE_FOOTER: &[&str] = &["l leave the mesh…"]; // debris-exempt: the ellipsis is drawn
 const KEY_FOOTER: &[&str] = &["R new user ID…"]; // debris-exempt: the ellipsis is drawn
+const INVITES_FOOTER: &[&str] = &[
+    "a accept a reply code…", // debris-exempt: the ellipsis is drawn
+    "n new invite…",          // debris-exempt: the ellipsis is drawn
+    "x cancel…",              // debris-exempt: the ellipsis is drawn
+    "c command",
+];
 const LOG_KEY: &str = "l full log";
 const THIS_SESSIONS_SETTING: &str = "this session's setting";
 const OPT_IN_KEY: &str = "mesh.steering.enabled in config.yaml (read-only here)";
@@ -63,6 +82,21 @@ const AUTONOMOUS_ON_NOTE: &str =
 /// The REPL's words for a node that has not opted in to steering.
 const NOT_OPTED_IN_NOTE: &str =
     "Steering is off on this Coyote: set mesh.steering.enabled: true in config.yaml.";
+const INVITES_NOTE: &str = "Accepting a reply code trusts them and uses up one use. To undo it, revoke their trust from Contacts.";
+const CANCEL_TITLE: &str = "Cancel this invite?";
+const CANCEL_NOTE: &str =
+    "Its code stops working. Someone who already answered it stays as they are.";
+const CANCEL_LINE: &str = ".mesh invite cancel";
+const SAME_AS: &str = "Same as ";
+/// How every invite code starts; `.mesh invite cancel` reads a word
+/// starting so as a code, never as a label.
+const CODE_HEAD: &str = "mesh-";
+/// The columns the cancel box takes on a 120-column screen, kept as its
+/// share of any other.
+const CANCEL_SHARE: u16 = 76;
+const NOTE_INDENT: u16 = 2;
+/// The most options a menu dialog keys, one digit each.
+const MENU_OPTIONS: usize = 9;
 /// Room for the longest setting's name, wider than a ruled pane's field names.
 const SETTING_NAME_COLUMNS: usize = 15;
 /// Room for `Autonomous` and `Your model` and two blanks before their values,
@@ -79,6 +113,7 @@ const ALREADY_ON: &str = "Steering is on in this session already";
 const ALREADY_OFF: &str = "Steering is off in this session already";
 const NOT_LEAVING: &str = "Highlight On the mesh or Settings";
 const NOT_KEY: &str = "Highlight your user ID";
+const NOT_INVITES: &str = "Highlight Invites";
 const NO_NOTE: &str = "There is no note to clear";
 const BRIEF_MODES: [MeshBrief; 3] = [MeshBrief::Auto, MeshBrief::Manual, MeshBrief::Off];
 /// Narrower than the other tabs' lists: the rows are short and the panes
@@ -141,6 +176,21 @@ const STEERING_HINTS: HintLadder = &[
         "l log",
         "Esc close",
     ],
+];
+
+const CANCEL_HINTS: HintLadder = &[
+    &["y cancel it", "n keep it", "c command to composer"],
+    &["y cancel it", "n keep it"],
+];
+
+const PICK_HINTS: HintLadder = &[
+    &[
+        "↑↓ choose", // debris-exempt: the arrows are the keys
+        "Enter this one",
+        "c command to composer",
+        "Esc keep them",
+    ],
+    &["Enter this one", "Esc keep them"],
 ];
 
 static ACTIONS: &[ActionSpec] = &[
@@ -373,6 +423,55 @@ static ACTIONS: &[ActionSpec] = &[
         call: |_| None,
         opens: None,
     },
+    ActionSpec {
+        verb: Some(Verb::InviteAccept),
+        key: "a",
+        label: "Accept a reply code...",
+        applies: |target, _| invites(target),
+        command: |target| {
+            invites(target).ok()?;
+            Some(".mesh invite accept".to_string())
+        },
+        job: |_| None,
+        danger: false,
+        core_confirms: false,
+        call: |_| None,
+        opens: Some(|_| accept_form()),
+    },
+    ActionSpec {
+        verb: Some(Verb::InviteCreate),
+        key: "n",
+        label: "Make a new invite...",
+        applies: |target, _| invites(target),
+        command: |target| {
+            invites(target).ok()?;
+            Some(".mesh invite create".to_string())
+        },
+        job: |_| None,
+        danger: false,
+        core_confirms: false,
+        call: |_| None,
+        opens: Some(|_| invite_form()),
+    },
+    ActionSpec {
+        verb: Some(Verb::InviteCancel),
+        key: "x",
+        label: "Cancel an invite...",
+        applies: |target, _| cancellable(target),
+        command: |target| {
+            cancellable(target).ok()?;
+            let invites = &target.view.invites;
+            Some(match invites.as_slice() {
+                [only] => format!("{CANCEL_LINE} {}", cancel_word(only, invites)),
+                _ => CANCEL_LINE.to_string(),
+            })
+        },
+        job: |_| None,
+        danger: true,
+        core_confirms: false,
+        call: |_| None,
+        opens: Some(cancel_invite),
+    },
 ];
 
 pub(crate) fn actions() -> &'static [ActionSpec] {
@@ -463,6 +562,18 @@ fn key(target: &Target<'_>) -> Result<(), &'static str> {
     on_row(target, &[MeRow::Key], NOT_KEY)
 }
 
+fn invites(target: &Target<'_>) -> Result<(), &'static str> {
+    on_row(target, &[MeRow::Invites], NOT_INVITES)
+}
+
+fn cancellable(target: &Target<'_>) -> Result<(), &'static str> {
+    invites(target)?;
+    match target.view.invites.is_empty() {
+        true => Err(NO_OPEN_INVITES),
+        false => Ok(()),
+    }
+}
+
 /// The mode `m` switches to, each in turn.
 fn next_mode(mode: MeshBrief) -> MeshBrief {
     match mode {
@@ -513,6 +624,7 @@ fn rows(view: &MeshView, _now: SystemTime) -> Tree {
             vec![(view.me.envoy.brief_mode.to_string(), Tone::Faded)],
         ),
         row(MeRow::Steering, STEERING, steering_tag(view)),
+        row(MeRow::Invites, INVITES, tree::invites_tag(view)),
         row(MeRow::Settings, SETTINGS, Vec::new()),
         row(MeRow::Key, KEY, Vec::new()),
     ])
@@ -542,6 +654,7 @@ fn detail(target: &Target<'_>, tone: &dyn Fn(Tone) -> Style) -> Option<DetailPan
         MeRow::Card => card_pane(this, tone),
         MeRow::Envoy => envoy_pane(view, tone),
         MeRow::Steering => steering_pane(view, target.now, tone),
+        MeRow::Invites => invites_pane(view, tone),
         MeRow::Settings => settings_pane(view, tone),
         MeRow::Key => key_pane(this, tone),
     })
@@ -968,6 +1081,247 @@ fn session_names(view: &MeshView, from: &SessionId, user: &UserId) -> (String, S
     }
 }
 
+/// The open invites as `.mesh invite list` gives them, or why they could
+/// not be read.
+fn invites_pane(view: &MeshView, tone: &dyn Fn(Tone) -> Style) -> DetailPane {
+    let open: String = tree::invites_tag(view)
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect();
+    let listed = Section::new("");
+    let listed = match &view.invites_refusal {
+        Some(refusal) => listed.wrapped(Span::raw(""), printable(refusal), tone(Tone::Faded)),
+        None if view.invites.is_empty() => {
+            listed.wrapped(Span::raw(""), NO_OPEN_INVITES, tone(Tone::Text))
+        }
+        None => view.invites.iter().fold(listed, |section, invite| {
+            let mark = Span::styled(format!("{} ", glyphs::BULLET), tone(Tone::Kind));
+            section.hanging_line(mark, invite_line(invite, tone))
+        }),
+    };
+    let note = Section::new("").line(Line::default()).wrapped(
+        Span::raw("  "),
+        INVITES_NOTE,
+        tone(Tone::Faded),
+    );
+    pane(INVITES.to_string(), &open, tone)
+        .title_style(tone(Tone::Name))
+        .footer(INVITES_FOOTER)
+        .section(listed)
+        .section(note)
+}
+
+/// An invite's row of the list: its label, its terms, when it was made and
+/// the id `.mesh invite cancel` takes.
+fn invite_line(invite: &Invite, tone: &dyn Fn(Tone) -> Style) -> Line<'static> {
+    let made = format!("made {}", invite_made_text(invite.made_ago));
+    Line::from(vec![
+        Span::styled(invite_label(invite), tone(Tone::Name)),
+        Span::styled(
+            format!("{BETWEEN}{}{BETWEEN}{made}{BETWEEN}", invite_terms(invite)),
+            tone(Tone::Text),
+        ),
+        Span::styled(invite.id.clone(), tone(Tone::Kind)),
+    ])
+}
+
+fn invite_label(invite: &Invite) -> String {
+    invite
+        .label
+        .as_deref()
+        .map_or_else(|| INVITE_NO_LABEL.to_string(), printable)
+}
+
+/// Whom the invite trusts, its uses left and when it expires.
+fn invite_terms(invite: &Invite) -> String {
+    [
+        invite_trusts_text(invite.trusts).to_string(),
+        format!("{} left", counted(invite.uses_left as usize, "use")),
+        format!("expires {}", invite_expires_text(invite.expires_in)),
+    ]
+    .join(BETWEEN)
+}
+
+/// The word `.mesh invite cancel` takes for `invite`: its label where that
+/// alone finds it among `all` and reads back as it was typed, else its id.
+fn cancel_word(invite: &Invite, all: &[Invite]) -> String {
+    let named = |label: &str| {
+        all.iter()
+            .filter(|other| other.label.as_deref() == Some(label))
+            .count()
+    };
+    invite
+        .label
+        .as_deref()
+        .filter(|label| {
+            !label.is_empty()
+                && *label == label.trim()
+                && printable(label) == *label
+                && !label
+                    .get(..CODE_HEAD.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(CODE_HEAD))
+                && named(label) == 1
+        })
+        .map_or_else(|| invite.id.clone(), str::to_string)
+}
+
+/// What `x` on Invites opens: the yes/no for the one open invite, or first
+/// which invite when several are open.
+fn cancel_invite(target: &Target<'_>) -> OpenModal {
+    OpenModal {
+        kind: Modal::Confirm,
+        body: Body::Flow(Box::new(CancelInvite::new(&target.view.invites))),
+        on_yes: None,
+        row: None,
+    }
+}
+
+/// An open invite as the cancel box names it.
+struct CancelChoice {
+    label: String,
+    terms: String,
+    word: String,
+}
+
+impl CancelChoice {
+    fn line(&self) -> String {
+        command_line(&format!("{CANCEL_LINE} {}", self.word))
+    }
+}
+
+enum CancelStage {
+    Pick(Dialog),
+    /// The yes/no for the choice at this index.
+    Ask(usize, Box<FormDialog>),
+}
+
+struct CancelInvite {
+    choices: Vec<CancelChoice>,
+    stage: CancelStage,
+}
+
+impl CancelInvite {
+    fn new(invites: &[Invite]) -> Self {
+        let choices: Vec<CancelChoice> = invites
+            .iter()
+            .map(|invite| CancelChoice {
+                label: invite_label(invite),
+                terms: invite_terms(invite),
+                word: cancel_word(invite, invites),
+            })
+            .collect();
+        let stage = match choices.as_slice() {
+            [only] => CancelStage::Ask(0, Box::new(cancel_form(only))),
+            _ => CancelStage::Pick(pick_dialog(&choices)),
+        };
+        Self { choices, stage }
+    }
+
+    fn to_composer(&self, at: usize) -> FlowStep {
+        match self.choices.get(at) {
+            Some(choice) => FlowStep::Close(PopupOutcome::ToComposer(choice.line())),
+            None => FlowStep::Stay,
+        }
+    }
+}
+
+/// The open invites as radio options, each with its terms under it and its
+/// command line under the options while it is highlighted. A menu keys each
+/// option by one digit, so past nine the options carry their terms as a
+/// plain list.
+fn pick_dialog(choices: &[CancelChoice]) -> Dialog {
+    let menu = choices.len() <= MENU_OPTIONS;
+    let options = choices
+        .iter()
+        .map(|choice| DialogOption {
+            label: match menu {
+                true => choice.label.clone(),
+                false => format!("{}{BETWEEN}{}", choice.label, choice.terms),
+            },
+            danger: false,
+        })
+        .collect();
+    let dialog =
+        Dialog::new(CANCEL_TITLE, Vec::new(), options, PICK_HINTS).width_share(CANCEL_SHARE);
+    if !menu {
+        return dialog;
+    }
+    choices.iter().enumerate().fold(
+        dialog.menu().radio().wrap_details(),
+        |dialog, (at, choice)| {
+            dialog
+                .detail(at, choice.terms.clone())
+                .option_note(at, SAME_AS, choice.line())
+        },
+    )
+}
+
+/// The yes/no for cancelling `choice`, under its label and terms.
+fn cancel_form(choice: &CancelChoice) -> FormDialog {
+    let terms = format!("{BETWEEN}{}", choice.terms);
+    let state = FormState::new(vec![
+        Field::inked_note(&[(Ink::Bold, &choice.label), (Ink::Text, &terms)]),
+        Field::note(CANCEL_NOTE).indent(NOTE_INDENT),
+    ]);
+    let mut form = FormDialog::new(CANCEL_TITLE, "", state, CANCEL_HINTS)
+        .width_share(CANCEL_SHARE)
+        .frame_ink(Ink::Accent);
+    form.set_accent_note(SAME_AS, choice.line());
+    form
+}
+
+impl FlowBody for CancelInvite {
+    /// Only `y` cancels: Enter is never taken for a yes.
+    fn on_key(&mut self, key: PopupKey) -> FlowStep {
+        match &mut self.stage {
+            CancelStage::Pick(dialog) => {
+                let highlighted = dialog.highlighted();
+                match dialog.on_key(key) {
+                    Some(DialogAnswer::Chose(at)) => {
+                        if let Some(choice) = self.choices.get(at) {
+                            self.stage = CancelStage::Ask(at, Box::new(cancel_form(choice)));
+                        }
+                        FlowStep::Stay
+                    }
+                    Some(DialogAnswer::Dismissed) => FlowStep::Close(PopupOutcome::None),
+                    None if key == PopupKey::Act('c') => self.to_composer(highlighted),
+                    None => FlowStep::Stay,
+                }
+            }
+            CancelStage::Ask(at, _) => {
+                let at = *at;
+                match key {
+                    PopupKey::Act('y') => {
+                        let word = self.choices[at].word.clone();
+                        FlowStep::Close(PopupOutcome::Run(core_job(move |cx| {
+                            Box::pin(async move { invite_cancel_core(&cx, &word) })
+                        })))
+                    }
+                    PopupKey::Act('n') | PopupKey::Esc => FlowStep::Close(PopupOutcome::None),
+                    PopupKey::Act('c') => self.to_composer(at),
+                    _ => FlowStep::Stay,
+                }
+            }
+        }
+    }
+
+    /// `y` closes the box before its job runs, so no result reaches it.
+    fn on_result(&mut self, _result: &RunResult) -> FlowStep {
+        FlowStep::Close(PopupOutcome::None)
+    }
+
+    fn render(&self, area: Rect, buf: &mut Buffer, theme: &Theme) {
+        match &self.stage {
+            CancelStage::Pick(dialog) => DialogView { dialog, theme }.render(area, buf),
+            CancelStage::Ask(_, form) => FormDialogView {
+                dialog: form,
+                theme,
+            }
+            .render(area, buf),
+        }
+    }
+}
+
 /// The settings the pane reads from the rows `.mesh config show` lists,
 /// each beside the key that sets it.
 fn settings_pane(view: &MeshView, tone: &dyn Fn(Tone) -> Style) -> DetailPane {
@@ -1133,7 +1487,10 @@ mod tests {
     use crate::config::mesh_config::{MeshConfig, MeshFetch};
     use crate::config::{AppState, CommandPrefix, RequestContext, WorkingMode};
     use crate::prompt::{PromptAction, PromptAnswer, ScriptedPrompter};
-    use crate::repl::mesh::{COMMANDS, CoreCx, capture, capture_core};
+    use crate::repl::mesh::{
+        COMMANDS, CoreCx, INVITE_CANCELLED, INVITE_NOT_FOUND, InviteScope, InviteStore, NewInvite,
+        capture, capture_core, invite_list_rows,
+    };
     use crate::tui::Command;
     use crate::tui::keys::{HelpContext, KEY_HELP, OverlayKind, PopupPane};
     use crate::tui::popups::run::{PopupJob, WAIT_FOR_REPLY};
@@ -1145,12 +1502,14 @@ mod tests {
     use ratatui::backend::TestBackend;
     use serial_test::serial;
     use std::path::PathBuf;
+    use std::time::Duration;
 
-    const ROWS: [MeRow; 6] = [
+    const ROWS: [MeRow; 7] = [
         MeRow::OnMesh,
         MeRow::Card,
         MeRow::Envoy,
         MeRow::Steering,
+        MeRow::Invites,
         MeRow::Settings,
         MeRow::Key,
     ];
@@ -1224,11 +1583,12 @@ mod tests {
 
     /// The views the action tests run on: the fixture, and the fixture with
     /// this session's steering switch on, so each of the two `s` actions has
-    /// a view it applies in.
-    fn views() -> [MeshView; 2] {
+    /// a view it applies in, and the fixture with invites open for `x`.
+    fn views() -> [MeshView; 3] {
         [
             fixtures::view(),
             fixtures::view_with(|view| view.steering.session.switch_on = true),
+            fixtures::invites_view(),
         ]
     }
 
@@ -1298,7 +1658,7 @@ mod tests {
     }
 
     #[test]
-    fn the_tree_is_six_leaves_the_first_counting_who_is_online_the_envoy_naming_its_mode() {
+    fn the_tree_is_a_leaf_per_row_the_first_counting_who_is_online_the_envoy_naming_its_mode() {
         let view = fixtures::view();
         let state = me(view.clone());
         let shown: Vec<RowKey> = state
@@ -1472,12 +1832,12 @@ mod tests {
             command
         }
         for chord in chords {
-            let row = actions()
+            let (row, view) = actions()
                 .iter()
                 .find(|spec| spec.key == chord)
-                .map_or(MeRow::Card, |spec| row_of(spec).0);
+                .map_or((MeRow::Card, fixtures::view()), row_of);
             let leaf = me_key(row);
-            let mut harness = me_on(120, 36, fixtures::view(), row);
+            let mut harness = me_on(120, 36, view, row);
             let plain = KeyModifiers::NONE;
             let (code, modifiers, setup) = match chord {
                 "j" => (KeyCode::Char('j'), plain, None),
@@ -1554,11 +1914,19 @@ mod tests {
                     assert!(command.is_none(), "{chord}");
                     assert_eq!(state.tab, Tab::Me, "{chord}");
                 }
-                "l" => {
+                "l" | "x" => {
                     assert!(command.is_none(), "{chord}");
                     assert_eq!(
                         state.modal.as_ref().map(|open| open.kind),
                         Some(Modal::Confirm),
+                        "{chord}"
+                    );
+                }
+                "n" => {
+                    assert!(command.is_none(), "{chord}");
+                    assert_eq!(
+                        state.modal.as_ref().map(|open| open.kind),
+                        Some(Modal::InviteCreate),
                         "{chord}"
                     );
                 }
@@ -1572,28 +1940,39 @@ mod tests {
     #[test]
     fn every_key_a_panes_footer_names_does_what_it_says() {
         let footers = [
-            (MeRow::OnMesh, LEAVE_FOOTER),
-            (MeRow::Card, CARD_FOOTER),
-            (MeRow::Envoy, ENVOY_FOOTER),
-            (MeRow::Steering, steering_footer(false, false)),
-            (MeRow::Settings, LEAVE_FOOTER),
-            (MeRow::Key, KEY_FOOTER),
+            (MeRow::OnMesh, LEAVE_FOOTER, fixtures::view()),
+            (MeRow::Card, CARD_FOOTER, fixtures::view()),
+            (MeRow::Envoy, ENVOY_FOOTER, fixtures::view()),
+            (
+                MeRow::Steering,
+                steering_footer(false, false),
+                fixtures::view(),
+            ),
+            (MeRow::Invites, INVITES_FOOTER, fixtures::invites_view()),
+            (MeRow::Settings, LEAVE_FOOTER, fixtures::view()),
+            (MeRow::Key, KEY_FOOTER, fixtures::view()),
         ];
-        for (row, footer) in footers {
-            let screen = me_on(120, 36, fixtures::view(), row).draw();
+        for (row, footer, view) in footers {
+            let shown = me_key(row);
+            let screen = me_on(120, 36, view.clone(), row).draw();
             assert!(screen.contains(footer[0]), "{row:?}:\n{screen}");
             for entry in footer {
                 let key = entry.split(' ').next().unwrap();
-                let mut harness = me_on(120, 36, fixtures::view(), row);
+                let mut harness = me_on(120, 36, view.clone(), row);
                 if key == "Space" {
                     send(&mut harness, KeyCode::Char(' '));
                     assert!(state_of(&mut harness).menu, "{row:?}");
                     continue;
                 }
                 if key == "c" {
+                    let first = actions()
+                        .iter()
+                        .filter(|spec| (spec.applies)(&target(&view, &shown), &CX).is_ok())
+                        .find_map(|spec| (spec.command)(&target(&view, &shown)))
+                        .unwrap();
                     send(&mut harness, KeyCode::Char('c'));
                     assert_eq!(harness.app.top_popup(), None, "{row:?}");
-                    assert_eq!(harness.app.composer_text(), ".mesh steering on", "{row:?}");
+                    assert_eq!(harness.app.composer_text(), first, "{row:?}");
                     continue;
                 }
                 if row == MeRow::Steering && key == "l" {
@@ -1601,10 +1980,12 @@ mod tests {
                     assert_eq!(state_of(&mut harness).tab, Tab::Steers);
                     continue;
                 }
-                let spec = spec(key);
-                let view = fixtures::view();
-                let shown = me_key(row);
-                assert!((spec.applies)(&target(&view, &shown), &CX).is_ok(), "{key}");
+                let spec = actions()
+                    .iter()
+                    .find(|spec| {
+                        spec.key == key && (spec.applies)(&target(&view, &shown), &CX).is_ok()
+                    })
+                    .unwrap_or_else(|| panic!("{key} does nothing on {row:?}"));
                 let command = send(&mut harness, char_code(key));
                 let line = (spec.command)(&target(&view, &shown));
                 let runs_a_job = (spec.job)(&target(&view, &shown)).is_some()
@@ -1612,6 +1993,10 @@ mod tests {
                 match runs_a_job {
                     true => {
                         assert!(matches!(command, Some(Command::RunPopup(_))), "{key}");
+                    }
+                    false if spec.opens.is_some() => {
+                        assert_eq!(command, None, "{key}");
+                        assert!(state_of(&mut harness).modal.is_some(), "{key}");
                     }
                     false if spec.danger => {
                         assert_eq!(command, None, "{key}");
@@ -1646,6 +2031,10 @@ mod tests {
             select(&mut state, &row);
             let outcome = state.on_key(PopupKey::Act(spec.key.chars().next().unwrap()), &CX);
             match spec.key {
+                _ if spec.opens.is_some() => {
+                    assert!(matches!(outcome, PopupOutcome::None), "{}", spec.key);
+                    assert!(state.modal.is_some(), "{} opens nothing", spec.key);
+                }
                 "l" => {
                     assert!(matches!(outcome, PopupOutcome::None));
                     assert!(state.modal.is_some(), "l asks nothing first");
@@ -1741,10 +2130,13 @@ mod tests {
 
     #[test]
     fn an_action_does_nothing_on_a_row_it_is_not_for() {
-        for spec in actions() {
+        for (spec, view) in actions()
+            .iter()
+            .flat_map(|spec| views().map(|view| (spec, view)))
+        {
             let c = spec.key.chars().next().unwrap();
             for row in ROWS {
-                let view = fixtures::view();
+                let view = view.clone();
                 let key = me_key(row);
                 if (spec.applies)(&target(&view, &key), &CX).is_ok() {
                     continue;
@@ -2330,6 +2722,364 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The invites fixture with Sam's invite alone open, beside the Me list
+    /// as the other panes' snapshots stand.
+    fn one_invite() -> MeshView {
+        let mut view = steering_on(fixtures::invites_view());
+        view.invites.truncate(1);
+        view
+    }
+
+    /// `view` at `width` by `height` with `x` pressed on Invites.
+    fn cancelling(width: u16, height: u16, view: MeshView) -> Harness {
+        let mut harness = me_on(width, height, view, MeRow::Invites);
+        send(&mut harness, KeyCode::Char('x'));
+        harness.draw();
+        harness
+    }
+
+    /// The area on Invites of `view` with the box `x` opens.
+    fn cancel_open(view: MeshView) -> State {
+        let mut state = me(view);
+        select(&mut state, &me_key(MeRow::Invites));
+        let outcome = state.on_key(PopupKey::Act('x'), &CX);
+        assert!(matches!(outcome, PopupOutcome::None));
+        assert_eq!(
+            state.modal.as_ref().map(|open| open.kind),
+            Some(Modal::Confirm)
+        );
+        state
+    }
+
+    fn composed(outcome: PopupOutcome) -> String {
+        match outcome {
+            PopupOutcome::ToComposer(line) => line,
+            _ => panic!("nothing went to the composer"),
+        }
+    }
+
+    /// The mark before each listed invite; the transcript under the pop-up
+    /// draws bare bullets of its own.
+    fn listed_mark() -> String {
+        format!("{} ", glyphs::BULLET)
+    }
+
+    #[test]
+    fn the_invites_row_follows_steering_and_counts_the_open_invites() {
+        let state = me(fixtures::invites_view());
+        let shown: Vec<RowKey> = state
+            .tree
+            .visible(&state.folds)
+            .map(|row| row.key.clone())
+            .collect();
+        let steering = shown
+            .iter()
+            .position(|row| *row == me_key(MeRow::Steering))
+            .unwrap();
+        assert_eq!(shown[steering + 1], me_key(MeRow::Invites));
+        assert_eq!(tag(&state, MeRow::Invites), "2 open");
+        assert_eq!(tag(&me(fixtures::view()), MeRow::Invites), "");
+        let mut refused = fixtures::invites_view();
+        refused.invites_refusal = fixtures::refused_view().invites_refusal;
+        assert_eq!(tag(&me(refused), MeRow::Invites), "");
+    }
+
+    #[test]
+    fn the_invites_snapshots() {
+        let view = steering_on(fixtures::invites_view());
+        snapshot("me_invites", &view, MeRow::Invites);
+        insta::with_settings!({ snapshot_path => "../snapshots" }, {
+            insta::assert_snapshot!(
+                "me_invites_160x48",
+                me_on(160, 48, view, MeRow::Invites).draw()
+            );
+        });
+    }
+
+    #[test]
+    fn the_cancel_box_snapshots() {
+        insta::with_settings!({ snapshot_path => "../snapshots" }, {
+            for (width, height) in [(120, 36), (80, 24), (160, 48)] {
+                let mut harness = cancelling(width, height, one_invite());
+                insta::assert_snapshot!(
+                    format!("me_invites_cancel_{width}x{height}"),
+                    harness.draw()
+                );
+                if width == 120 {
+                    insta::assert_snapshot!(
+                        format!("me_invites_cancel_tokens_{width}x{height}"),
+                        token_screen(&mut harness, width, height)
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn the_pick_box_snapshots() {
+        insta::with_settings!({ snapshot_path => "../snapshots" }, {
+            for (width, height) in [(120, 36), (80, 24)] {
+                let view = steering_on(fixtures::invites_view());
+                insta::assert_snapshot!(
+                    format!("me_invites_pick_{width}x{height}"),
+                    cancelling(width, height, view).draw()
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn the_invites_pane_lists_each_open_invite_and_keeps_its_keys_at_every_size() {
+        for (width, height) in [(120, 36), (80, 24), (160, 48)] {
+            let mut harness = me_on(width, height, fixtures::invites_view(), MeRow::Invites);
+            if width == 80 {
+                send(&mut harness, KeyCode::Enter);
+            }
+            let screen = harness.draw();
+            for shown in [
+                "2 open",
+                "Sam",
+                "3fa9c1",
+                INVITE_NO_LABEL,
+                "b27e04",
+                "a accept a reply code",
+                "x cancel",
+                "c command",
+            ] {
+                assert!(
+                    screen.contains(shown),
+                    "{width}x{height} {shown}:\n{screen}"
+                );
+            }
+            let bullets = screen.matches(&listed_mark()).count();
+            assert_eq!(bullets, 2, "{width}x{height}:\n{screen}");
+        }
+    }
+
+    #[test]
+    fn the_cancel_box_keeps_its_question_note_line_and_keys_at_every_size() {
+        for (width, height) in [(80, 24), (120, 36), (160, 48)] {
+            let screen = cancelling(width, height, one_invite()).draw();
+            let mut shown = vec![
+                CANCEL_TITLE,
+                "Same as",
+                ".mesh invite cancel Sam",
+                "y cancel it",
+                "n keep it",
+            ];
+            shown.extend(CANCEL_NOTE.split_whitespace());
+            for shown in shown {
+                assert!(
+                    screen.contains(shown),
+                    "{width}x{height} {shown}:\n{screen}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn with_no_invites_to_show_the_pane_says_why_and_x_is_refused() {
+        let refused = fixtures::refused_view();
+        let refusal = printable(refused.invites_refusal.as_deref().unwrap());
+        let row = me_key(MeRow::Invites);
+        for (view, said) in [
+            (fixtures::view(), NO_OPEN_INVITES.to_string()),
+            (refused, refusal),
+        ] {
+            let screen = me_on(120, 36, view.clone(), MeRow::Invites).draw();
+            assert!(screen.contains(&said), "{said}:\n{screen}");
+            assert!(!screen.contains(&listed_mark()), "{screen}");
+            let action = spec("x").to_action(&target(&view, &row), &CX);
+            assert_eq!(action.disabled.as_deref(), Some(NO_OPEN_INVITES));
+            let mut state = me(view);
+            select(&mut state, &row);
+            assert!(matches!(
+                state.on_key(PopupKey::Act('x'), &CX),
+                PopupOutcome::None
+            ));
+            assert!(state.modal.is_none());
+        }
+    }
+
+    #[test]
+    fn a_label_is_drawn_printable_and_one_that_is_not_cancels_by_its_id() {
+        let mut view = one_invite();
+        view.invites[0].label = Some(INJECTED.to_string());
+        let row = me_key(MeRow::Invites);
+        let line = (spec("x").command)(&target(&view, &row));
+        assert_eq!(line.as_deref(), Some(".mesh invite cancel 3fa9c1"));
+        let pane = me_on(120, 36, view.clone(), MeRow::Invites).draw();
+        let asked = cancelling(120, 36, view).draw();
+        assert!(asked.contains(".mesh invite cancel 3fa9c1"), "{asked}");
+        for screen in [pane, asked] {
+            for raw in ['\u{1b}', '\u{9b}', '\u{7}'] {
+                assert!(!screen.contains(raw), "{screen:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_cancel_word_is_a_label_that_alone_finds_the_invite_else_its_id() {
+        let invites = fixtures::invites_view().invites;
+        assert_eq!(cancel_word(&invites[0], &invites), "Sam");
+        assert_eq!(cancel_word(&invites[1], &invites), "b27e04");
+        let labelled = |label: &str| {
+            let mut all = invites.clone();
+            all[0].label = Some(label.to_string());
+            all
+        };
+        let mut twice = invites.clone();
+        twice[1].label = Some("Sam".to_string());
+        assert_eq!(cancel_word(&twice[0], &twice), "3fa9c1");
+        for label in ["mesh-laptop", "MESH-laptop", " Sam", "Sam ", "", "Sam\u{7}"] {
+            let all = labelled(label);
+            assert_eq!(cancel_word(&all[0], &all), "3fa9c1", "{label:?}");
+        }
+    }
+
+    #[test]
+    fn a_and_n_on_invites_open_the_accept_and_invite_dialogs_and_a_on_steering_still_switches() {
+        for (key, modal) in [('a', Modal::InviteAccept), ('n', Modal::InviteCreate)] {
+            let mut state = me(fixtures::invites_view());
+            select(&mut state, &me_key(MeRow::Invites));
+            let outcome = state.on_key(PopupKey::Act(key), &CX);
+            assert!(matches!(outcome, PopupOutcome::None), "{key}");
+            assert_eq!(state.modal.as_ref().map(|open| open.kind), Some(modal));
+        }
+        let mut state = me(fixtures::invites_view());
+        select(&mut state, &me_key(MeRow::Steering));
+        assert!(matches!(
+            state.on_key(PopupKey::Act('a'), &CX),
+            PopupOutcome::Run(PopupJob::Call(_))
+        ));
+        assert!(state.modal.is_none());
+    }
+
+    #[test]
+    fn x_on_one_invite_asks_yes_or_no_and_only_y_cancels() {
+        for key in [PopupKey::Act('n'), PopupKey::Esc] {
+            let mut state = cancel_open(one_invite());
+            assert!(matches!(state.on_key(key, &CX), PopupOutcome::None));
+            assert!(state.modal.is_none(), "{key:?}");
+        }
+        let mut state = cancel_open(one_invite());
+        assert!(matches!(
+            state.on_key(PopupKey::Enter, &CX),
+            PopupOutcome::None
+        ));
+        assert!(state.modal.is_some(), "Enter is no yes");
+        let line = composed(state.on_key(PopupKey::Act('c'), &CX));
+        assert_eq!(line, ".mesh invite cancel Sam");
+        let mut state = cancel_open(one_invite());
+        core_of(state.on_key(PopupKey::Act('y'), &CX));
+        assert!(state.modal.is_none());
+    }
+
+    #[test]
+    fn x_on_several_invites_asks_which_first() {
+        let mut state = cancel_open(fixtures::invites_view());
+        assert!(matches!(
+            state.on_key(PopupKey::Act('y'), &CX),
+            PopupOutcome::None
+        ));
+        assert!(state.modal.is_some(), "y chooses no invite");
+        let line = composed(state.on_key(PopupKey::Act('c'), &CX));
+        assert_eq!(line, ".mesh invite cancel Sam");
+
+        let mut state = cancel_open(fixtures::invites_view());
+        state.on_key(PopupKey::Down, &CX);
+        state.on_key(PopupKey::Enter, &CX);
+        let line = composed(state.on_key(PopupKey::Act('c'), &CX));
+        assert!(line.ends_with("b27e04"), "{line}");
+
+        let mut state = cancel_open(fixtures::invites_view());
+        state.on_key(PopupKey::Down, &CX);
+        state.on_key(PopupKey::Enter, &CX);
+        core_of(state.on_key(PopupKey::Act('y'), &CX));
+
+        let mut state = cancel_open(fixtures::invites_view());
+        state.on_key(PopupKey::Esc, &CX);
+        assert!(state.modal.is_none());
+    }
+
+    #[test]
+    fn past_nine_invites_the_pick_lists_each_with_its_terms_and_still_asks() {
+        let view = fixtures::view_with(|view| {
+            let sam = fixtures::invites_view().invites.remove(0);
+            view.invites = (0..MENU_OPTIONS + 1)
+                .map(|at| Invite {
+                    label: Some(format!("guest{at}")),
+                    id: format!("{at:06}"),
+                    ..sam.clone()
+                })
+                .collect();
+        });
+        let screen = cancelling(120, 36, view.clone()).draw();
+        let listed = format!(
+            "guest0{BETWEEN}{}",
+            invite_trusts_text(InviteScope::Session)
+        );
+        assert!(screen.contains(&listed), "{screen}");
+        let mut state = cancel_open(view);
+        state.on_key(PopupKey::Down, &CX);
+        state.on_key(PopupKey::Enter, &CX);
+        let line = composed(state.on_key(PopupKey::Act('c'), &CX));
+        assert_eq!(line, ".mesh invite cancel guest1");
+    }
+
+    #[test]
+    #[serial]
+    fn y_gives_the_cores_refusal_when_no_open_invite_matches() {
+        let _guard = crate::testing::TestConfigDirGuard::new("tui-me-invite-cancel-none");
+        let mut state = cancel_open(one_invite());
+        let job = core_of(state.on_key(PopupKey::Act('y'), &CX));
+        let refused = run_with(job, &ScriptedPrompter::refusing()).map(|said| said.text.plain());
+        assert_eq!(
+            refused.map_err(|err| err.to_string()),
+            Err(INVITE_NOT_FOUND.into())
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn y_cancels_one_of_two_invites_sharing_a_label_by_its_id() {
+        let _guard = crate::testing::TestConfigDirGuard::new("tui-me-invite-cancel-twin");
+        let app = AppState::test_default();
+        let store = InviteStore::new(&crate::config::paths::cache_dir());
+        for _ in 0..2 {
+            let invite = NewInvite {
+                scope: InviteScope::Session,
+                lifetime: Duration::from_secs(3_600),
+                uses: 1,
+                label: Some("Bob".to_string()),
+            };
+            store.create([7; 16], invite, SystemTime::now()).unwrap();
+        }
+        let open = || invite_list_rows(&app, SystemTime::now()).unwrap();
+        let rows = open();
+        let view = fixtures::view_with(|view| {
+            view.invites = rows
+                .iter()
+                .map(|row| Invite {
+                    label: row.label.clone(),
+                    trusts: row.trusts,
+                    uses_left: row.uses_left,
+                    expires_in: row.expires_in,
+                    made_ago: row.made_ago,
+                    id: row.id.clone(),
+                })
+                .collect();
+        });
+        let mut state = cancel_open(view);
+        state.on_key(PopupKey::Down, &CX);
+        state.on_key(PopupKey::Enter, &CX);
+        let job = core_of(state.on_key(PopupKey::Act('y'), &CX));
+        let said = run_with(job, &ScriptedPrompter::refusing()).unwrap();
+        assert_eq!(said.text.plain(), INVITE_CANCELLED);
+        let left: Vec<String> = open().into_iter().map(|row| row.id).collect();
+        assert_eq!(left, [rows[0].id.clone()]);
     }
 
     #[cfg(unix)]
