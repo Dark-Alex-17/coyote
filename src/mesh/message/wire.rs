@@ -1,4 +1,6 @@
+use crate::artifacts::{ArtifactId, Kind, clean_title};
 use crate::config::mesh_config::{DEFAULT_INLINE_MAX_BYTES, MAX_INLINE_FILE_TOTAL};
+use crate::mesh::artifact_wire::ArtifactSummary;
 use crate::mesh::inbox::InboxStaging;
 use crate::mesh::lxmf_typed::{Typed, decode_typed, typed_message};
 use crate::mesh::message::send::SendError;
@@ -169,6 +171,14 @@ pub(crate) enum RawPart {
         bytes: Option<Vec<u8>>,
         reference: Option<String>,
     },
+    /// An artifact the sender lends this receiver, named by id; its files are fetched over
+    /// `/artifact`, never carried here.
+    Artifact {
+        id: ArtifactId,
+        title: String,
+        kind: Kind,
+        version: u32,
+    },
 }
 
 /// A part as the pending store, an inbox envelope and a tool result see it. Never the
@@ -191,6 +201,17 @@ pub(crate) enum Part {
         staged: Option<PathBuf>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reference: Option<String>,
+    },
+    /// No `PENDING_RECORD_VERSION` or `INBOUND_RECORD_VERSION` bump came with this variant:
+    /// every line written before it still loads, and an older reader refuses a line that
+    /// holds one, since unknown variants are rejected, so a downgrade refuses that record
+    /// rather than misreading it. This is the trade-off `PendingRecord::sent_by` makes.
+    Artifact {
+        id: ArtifactId,
+        /// Passed `clean_title` when decoded, so it is shown as it is.
+        title: String,
+        kind: Kind,
+        version: u32,
     },
 }
 
@@ -859,6 +880,18 @@ pub(crate) fn encode_parts(parts: &[RawPart]) -> Value {
                         }
                         entries
                     }
+                    RawPart::Artifact {
+                        id,
+                        title,
+                        kind,
+                        version,
+                    } => vec![
+                        (Value::from("type"), Value::from("artifact")),
+                        (Value::from("id"), Value::from(id.as_str())),
+                        (Value::from("title"), Value::from(title.as_str())),
+                        (Value::from("kind"), Value::from(kind.as_str())),
+                        (Value::from("version"), Value::from(*version)),
+                    ],
                 })
             })
             .collect(),
@@ -919,6 +952,7 @@ fn decode_part(kind: &str, part: MapReader<'_>) -> Option<Option<RawPart>> {
             .and_then(|data| json_from_rmpv(data, 1))
             .map(|data| RawPart::Data { data }),
         "file" => decode_file_part(part),
+        "artifact" => decode_artifact_part(part),
         _ => return None,
     })
 }
@@ -946,6 +980,21 @@ fn decode_file_part(part: MapReader<'_>) -> Option<RawPart> {
         sha256,
         bytes,
         reference,
+    })
+}
+
+fn decode_artifact_part(part: MapReader<'_>) -> Option<RawPart> {
+    let ArtifactSummary {
+        id,
+        title,
+        kind,
+        version,
+    } = ArtifactSummary::read(part)?;
+    Some(RawPart::Artifact {
+        id,
+        title,
+        kind,
+        version,
     })
 }
 
@@ -997,6 +1046,9 @@ pub(super) fn part_violation(
                 return Some(SHA256_MISMATCH);
             }
             None
+        }
+        RawPart::Artifact { version, .. } => {
+            (*version == 0).then_some("artifact part version must be 1 or more")
         }
     }
 }
@@ -1063,6 +1115,19 @@ fn normalise_part(part: RawPart) -> Result<RawPart, &'static str> {
             data: clean_fields(data).map_err(|_| DATA_PART_RULE)?,
         },
         file @ RawPart::File { .. } => file,
+        RawPart::Artifact {
+            id,
+            title,
+            kind,
+            version,
+        } => RawPart::Artifact {
+            id,
+            title: clean_title(&title).map_err(
+                |_| "artifact part title is empty, too long or holds control characters",
+            )?,
+            kind,
+            version,
+        },
     })
 }
 
@@ -1121,6 +1186,17 @@ fn keep_part(
                 }
             }
         }
+        RawPart::Artifact {
+            id,
+            title,
+            kind,
+            version,
+        } => Some(Part::Artifact {
+            id,
+            title,
+            kind,
+            version,
+        }),
     }
 }
 

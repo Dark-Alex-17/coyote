@@ -933,6 +933,186 @@ fn fuzz_codec_corpus_share_and_access_seeds_reach_the_outcome_their_name_claims(
     }
 }
 
+/// Codec seeds for the `/artifact` decoders, plus a `/message` body carrying an artifact
+/// part, each built with the wire encoders and each decoding back to what it was built
+/// from; `WRITE_CORPUS_ENV=1` rewrites the files, as for the wire-identifier seeds.
+#[test]
+fn fuzz_codec_corpus_artifact_seeds_reach_the_outcome_their_name_claims() {
+    use super::artifact_wire::{
+        ArtifactPage, ArtifactRequest, ArtifactSummary, FileReply, ListedArtifact, Via,
+        manifest_reply, read_manifest_reply,
+    };
+    use super::hex_lower;
+    use super::message::{
+        OutboundPeer, PartLimits, PeerKind, RawPart, from_request_body, to_request_body,
+    };
+    use crate::artifacts::manifest::{CheckedManifest, Origin, RawFile, RawManifest};
+    use crate::artifacts::{ArtifactId, Kind};
+    use oracles::{
+        TAG_ARTIFACT_FILE_REPLY, TAG_ARTIFACT_LIST_PAGE, TAG_ARTIFACT_MANIFEST,
+        TAG_ARTIFACT_REQUEST, TAG_BODY, unpack_whole,
+    };
+    use rmpv::Value;
+    use sha2::{Digest, Sha256};
+
+    fn tagged(tag: u8, value: &Value) -> Vec<u8> {
+        let mut bytes = vec![tag];
+        rmpv::encode::write_value(&mut bytes, value).unwrap();
+        bytes
+    }
+
+    enum Outcome {
+        Request(ArtifactRequest),
+        Page(ArtifactPage),
+        Manifest(Box<CheckedManifest>),
+        File(FileReply),
+        Part(RawPart),
+    }
+
+    let id = ArtifactId::parse("0123456789abcdef").unwrap();
+    let time = "2026-09-21T14:13:20Z";
+    let notes = b"# Notes\n".to_vec();
+    let sha256: [u8; 32] = Sha256::digest(&notes).into();
+    let request = ArtifactRequest::File {
+        id: id.clone(),
+        version: 3,
+        name: "notes.md".to_string(),
+        if_sha256: Some(sha256),
+    };
+    let page = ArtifactPage {
+        artifacts: vec![ListedArtifact {
+            artifact: ArtifactSummary {
+                id: id.clone(),
+                title: "Release notes".to_string(),
+                kind: Kind::Markdown,
+                version: 3,
+            },
+            updated: time.to_string(),
+            via: Via::Lent,
+        }],
+        next: Some("c-2".to_string()),
+    };
+    let manifest = CheckedManifest::check(
+        RawManifest {
+            format: 1,
+            id: id.to_string(),
+            version: 3,
+            title: "Release notes".to_string(),
+            kind: "markdown".to_string(),
+            language: None,
+            entry: "notes.md".to_string(),
+            files: vec![RawFile {
+                name: "notes.md".to_string(),
+                size: notes.len() as u64,
+                sha256: hex_lower(&sha256),
+            }],
+            created: time.to_string(),
+            updated: time.to_string(),
+        },
+        &Origin::Local,
+    )
+    .unwrap();
+    let reply = FileReply::Bytes {
+        name: "notes.md".to_string(),
+        bytes: notes,
+        sha256,
+    };
+    let part = RawPart::Artifact {
+        id,
+        title: "Release notes".to_string(),
+        kind: Kind::Markdown,
+        version: 3,
+    };
+    let mut message = OutboundPeer::with_parts(
+        PeerKind::Message,
+        "have a look",
+        None,
+        None,
+        None,
+        vec![part.clone()],
+        &PartLimits::default(),
+    )
+    .unwrap();
+    message.id = "m-1".to_string();
+
+    let expected = [
+        (
+            "artifact-request.bin",
+            tagged(TAG_ARTIFACT_REQUEST, &request.to_value()),
+            Outcome::Request(request),
+        ),
+        (
+            "artifact-list-page.bin",
+            tagged(TAG_ARTIFACT_LIST_PAGE, &page.to_value()),
+            Outcome::Page(page),
+        ),
+        (
+            "artifact-manifest.bin",
+            tagged(TAG_ARTIFACT_MANIFEST, &manifest_reply(&manifest)),
+            Outcome::Manifest(Box::new(manifest)),
+        ),
+        (
+            "artifact-file-reply.bin",
+            tagged(TAG_ARTIFACT_FILE_REPLY, &reply.to_value()),
+            Outcome::File(reply),
+        ),
+        (
+            "artifact-part-body.bin",
+            tagged(TAG_BODY, &to_request_body(&message, 0.0)),
+            Outcome::Part(part),
+        ),
+    ];
+    let fixture = oracles::CodecFixture::new();
+    let write = std::env::var_os(WRITE_CORPUS_ENV).is_some_and(|v| v == "1");
+    for (name, bytes, outcome) in expected {
+        let path = corpus_dir("codecs").join(name);
+        if write {
+            fs::write(&path, &bytes).unwrap();
+        }
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            bytes,
+            "codecs/{name} must be the bytes the artifact wire encoders build; regenerate with {WRITE_CORPUS_ENV}=1"
+        );
+        let value = unpack_whole(&bytes[1..]).unwrap();
+        match outcome {
+            Outcome::Request(request) => {
+                assert_eq!(
+                    ArtifactRequest::from_value(&value),
+                    Ok(request),
+                    "codecs/{name}"
+                );
+            }
+            Outcome::Page(page) => {
+                assert_eq!(
+                    ArtifactPage::from_value(&value, "seed"),
+                    Ok(page),
+                    "codecs/{name}"
+                );
+            }
+            Outcome::Manifest(manifest) => {
+                assert_eq!(
+                    read_manifest_reply(&value, &Origin::Local),
+                    Ok(*manifest),
+                    "codecs/{name}"
+                );
+            }
+            Outcome::File(reply) => {
+                assert_eq!(FileReply::from_value(&value), Ok(reply), "codecs/{name}");
+            }
+            Outcome::Part(part) => {
+                let body = from_request_body(&value)
+                    .unwrap_or_else(|reason| panic!("codecs/{name} must read as a body: {reason}"));
+                assert_eq!(body.parts, vec![part], "codecs/{name}");
+                assert_eq!(body.dropped_parts, 0, "codecs/{name}");
+            }
+        }
+        oracles::check_codec_bytes(&fixture, &bytes).unwrap_or_else(|what| {
+            panic!("codecs/{name} must satisfy its decoder's oracle: {what}")
+        });
+    }
+}
+
 #[test]
 fn fuzz_wire_path_oracle_names_the_grammar_rules_in_the_order_they_are_checked() {
     assert_eq!(

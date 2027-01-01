@@ -1,4 +1,5 @@
 use super::*;
+use crate::artifacts::{ArtifactId, Kind};
 use crate::config::mesh_config::{DEFAULT_INLINE_MAX_BYTES, MAX_INLINE_FILE_TOTAL};
 #[cfg(unix)]
 use crate::mesh::announce::PATH_REQUEST_TIMEOUT;
@@ -5137,6 +5138,175 @@ fn a_known_part_that_does_not_decode_is_dropped_and_counted_on_the_wire() {
     });
     assert_eq!(message.content, "hi");
     assert_eq!(message.dropped_parts, 3);
+}
+
+fn artifact_part() -> RawPart {
+    RawPart::Artifact {
+        id: ArtifactId::parse("0123456789abcdef").unwrap(),
+        title: "Release notes".to_string(),
+        kind: Kind::Html,
+        version: 3,
+    }
+}
+
+fn kept_artifact() -> Part {
+    Part::Artifact {
+        id: ArtifactId::parse("0123456789abcdef").unwrap(),
+        title: "Release notes".to_string(),
+        kind: Kind::Html,
+        version: 3,
+    }
+}
+
+#[test]
+fn an_artifact_part_round_trips_and_is_kept_as_data() {
+    let sent = OutboundPeer::with_parts(
+        PeerKind::Message,
+        "have a look",
+        None,
+        None,
+        None,
+        vec![artifact_part()],
+        &PartLimits::default(),
+    )
+    .unwrap();
+    let decoded = from_request_body(&round_trip(&to_request_body(&sent, 1.0))).unwrap();
+    assert_eq!(decoded.parts, vec![artifact_part()]);
+    assert_eq!(decoded.dropped_parts, 0);
+    let message = PeerMessage::new(RawPeerMessage {
+        parts: decoded.parts,
+        ..raw(&decoded.content)
+    });
+    assert_eq!(message.content, "have a look");
+    assert_eq!(message.parts, vec![kept_artifact()]);
+    assert_eq!(message.dropped_parts, 0);
+}
+
+#[test]
+fn an_artifact_part_with_a_bad_field_is_dropped_and_counted_and_the_text_kept() {
+    let Value::Array(good) = encode_parts(&[artifact_part()]) else {
+        unreachable!()
+    };
+    let Value::Map(good) = good[0].clone() else {
+        unreachable!()
+    };
+    for (key, odd) in [
+        ("id", Value::from("../x")),
+        ("kind", Value::from("exe")),
+        ("title", Value::from("a\u{1b}[2Jb")),
+        ("title", Value::Nil),
+        ("version", Value::from(0u64)),
+        ("version", Value::from("3")),
+    ] {
+        let mut bad = good.clone();
+        set_entry(&mut bad, key, odd.clone());
+        let body = body_entries(PeerKind::Message, |entries| {
+            set_entry(
+                entries,
+                "parts",
+                Value::Array(vec![
+                    Value::Map(bad),
+                    Value::Map(vec![
+                        (Value::from("type"), Value::from("text")),
+                        (Value::from("text"), Value::from("kept")),
+                    ]),
+                ]),
+            );
+        });
+        let decoded = from_request_body(&round_trip(&body)).unwrap();
+        assert_eq!(decoded.parts, vec![text_part("kept")], "{key} = {odd:?}");
+        assert_eq!(decoded.dropped_parts, 1, "{key} = {odd:?}");
+        let message = PeerMessage::new(RawPeerMessage {
+            parts: decoded.parts,
+            dropped_parts: decoded.dropped_parts,
+            ..raw(&decoded.content)
+        });
+        assert_eq!(message.content, "hi");
+        assert_eq!(
+            message.parts,
+            vec![Part::Text {
+                text: "kept".into()
+            }]
+        );
+        assert_eq!(message.dropped_parts, 1, "{key} = {odd:?}");
+    }
+}
+
+#[test]
+fn the_sender_refuses_an_artifact_part_the_receiver_would_drop() {
+    let send = |part| {
+        OutboundPeer::with_parts(
+            PeerKind::Message,
+            "have a look",
+            None,
+            None,
+            None,
+            vec![part],
+            &PartLimits::default(),
+        )
+    };
+    let RawPart::Artifact { id, kind, .. } = artifact_part() else {
+        unreachable!()
+    };
+    for (title, version) in [("a\u{1b}b", 1), ("", 1), ("Notes", 0)] {
+        let refused = send(RawPart::Artifact {
+            id: id.clone(),
+            title: title.to_string(),
+            kind,
+            version,
+        });
+        assert!(
+            matches!(refused, Err(SendError::InvalidParts(_))),
+            "{title:?} v{version}: {refused:?}"
+        );
+    }
+}
+
+/// A pending reply holding an artifact part is written and read back as it was, with no
+/// record version bump; a line naming an id or kind this build refuses does not load.
+#[test]
+fn a_pending_record_holding_an_artifact_part_round_trips_through_the_store() {
+    use crate::mesh::Rfc3339;
+    use crate::mesh::pending::{
+        CorrelationKind, PENDING_RECORD_VERSION, PendingRecord, PendingState, PendingStore, SentBy,
+    };
+
+    let tmp = TempDir::new("message-pending-artifact");
+    let now = SystemTime::now();
+    let reply = PeerMessage::new(RawPeerMessage {
+        parts: vec![artifact_part()],
+        ..raw("have a look")
+    });
+    assert_eq!(reply.parts, vec![kept_artifact()]);
+    let record = PendingRecord {
+        version: PENDING_RECORD_VERSION,
+        id: "q-1".to_string(),
+        peer_destination: hash_of("peer"),
+        peer_identity: hash_of("identity"),
+        thread: "q-1".to_string(),
+        question: "what changed".to_string(),
+        sent_at: Rfc3339::at(now),
+        timeout_at: Rfc3339::at(now + Duration::from_secs(600)),
+        state: PendingState::Answered,
+        reply: Some(reply),
+        kind: CorrelationKind::Ask,
+        sent_by: SentBy::Human,
+    };
+    let store = PendingStore::new(&tmp.path, "inst");
+    store.upsert(record.clone(), now).unwrap();
+    assert_eq!(store.list(now).unwrap(), vec![record.clone()]);
+
+    let line = serde_json::to_string(&record).unwrap();
+    assert!(line.contains(r#""type":"artifact""#), "{line}");
+    for refused in [
+        line.replace("0123456789abcdef", "../x"),
+        line.replace(r#""kind":"html""#, r#""kind":"exe""#),
+    ] {
+        assert!(
+            serde_json::from_str::<PendingRecord>(&refused).is_err(),
+            "{refused}"
+        );
+    }
 }
 
 #[test]

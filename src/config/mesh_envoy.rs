@@ -249,7 +249,7 @@ fn peer_turn(card: &PeerCard, message: &PeerMessage) -> String {
 /// with no parts. A file is only named here, never read: the envoy does not see or
 /// serve file bytes.
 fn envoy_parts_summary(message: &PeerMessage) -> String {
-    use Part::{Data, File, Text};
+    use Part::{Artifact, Data, File, Text};
 
     let quoted = |label: &str, content: &str| -> Option<String> {
         let clean = display_text(content, usize::MAX)?;
@@ -282,6 +282,16 @@ fn envoy_parts_summary(message: &PeerMessage) -> String {
             File { name, size, .. } => Some(format!("listed but not sent: {name} ({size} B)")),
             Text { text } => quoted("text part", text),
             Data { data } => quoted("data part", &data.to_string()),
+            Artifact {
+                id,
+                title,
+                kind,
+                version,
+            } => Some(format!(
+                "shared artifact \"{}\" ({}, v{version}) id {id}",
+                display_text(title, usize::MAX).unwrap_or_default(),
+                kind.label()
+            )),
         })
         .collect();
     match message.dropped_parts {
@@ -2081,7 +2091,7 @@ fn file_as_steer(
 
 /// The peer's message as a steer proposes it, its file parts counted and left out.
 fn steer_proposal(message: &PeerMessage) -> SteerProposal {
-    use Part::{Data, File, Text};
+    use Part::{Artifact, Data, File, Text};
 
     let mut files_withheld = 0;
     let parts = message
@@ -2094,6 +2104,9 @@ fn steer_proposal(message: &PeerMessage) -> SteerProposal {
                 files_withheld += 1;
                 None
             }
+            // A lend is for the reader to open, not an instruction, so a steer carries
+            // only the message's words about it.
+            Artifact { .. } => None,
         })
         .collect();
     SteerProposal {
@@ -10324,6 +10337,67 @@ mod tests {
                     "text part, quoted as data: \"{whole}\"\ntext part, quoted as data: \"{whole}\" (cut)\n1 part did not arrive"
                 )
             );
+        }
+
+        #[test]
+        fn an_artifact_part_is_one_line_naming_its_title_kind_version_and_id() {
+            let message = message_carrying(
+                vec![part(json!({
+                    "type": "artifact",
+                    "id": "0123456789abcdef",
+                    "title": "Release notes",
+                    "kind": "markdown",
+                    "version": 3,
+                }))],
+                0,
+            );
+            assert_eq!(
+                envoy_parts_summary(&message),
+                "shared artifact \"Release notes\" (Markdown, v3) id 0123456789abcdef"
+            );
+        }
+
+        #[test]
+        fn an_artifact_title_is_shown_cleaned() {
+            let message = message_carrying(
+                vec![part(json!({
+                    "type": "artifact",
+                    "id": "0123456789abcdef",
+                    "title": "Release\u{1b}[2J notes\nv2",
+                    "kind": "markdown",
+                    "version": 3,
+                }))],
+                0,
+            );
+            assert_eq!(
+                envoy_parts_summary(&message),
+                "shared artifact \"Release notes v2\" (Markdown, v3) id 0123456789abcdef"
+            );
+        }
+
+        #[test]
+        fn a_steer_leaves_an_artifact_out_without_counting_it_as_a_file() {
+            let message = message_carrying(
+                vec![
+                    part(json!({"type": "text", "text": "have a look"})),
+                    part(json!({
+                        "type": "artifact",
+                        "id": "0123456789abcdef",
+                        "title": "Release notes",
+                        "kind": "markdown",
+                        "version": 3,
+                    })),
+                ],
+                0,
+            );
+            let proposal = steer_proposal(&message);
+            assert_eq!(
+                proposal.parts,
+                [SteerPart::Text {
+                    text: "have a look".into(),
+                }]
+            );
+            assert_eq!(proposal.files_withheld, 0);
         }
 
         #[test]

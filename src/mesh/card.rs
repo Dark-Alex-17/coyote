@@ -476,6 +476,12 @@ fn requester_caps(requester: Option<&Requester>, policy: impl FnOnce() -> Policy
     caps
 }
 
+/// Whether `card` advertises `cap`, the one check a requester makes before using a
+/// feature an older peer may not serve.
+pub(crate) fn has_cap(card: &StatusCard, cap: &str) -> bool {
+    card.caps.iter().any(|advertised| advertised == cap)
+}
+
 pub(crate) struct RequesterCard {
     pub caps: Vec<String>,
     /// Written after `caps` and before `snapshot_age_secs`, in this order.
@@ -1153,6 +1159,14 @@ mod tests {
             }
         );
         assert_eq!(StatusCard::from_value(&minimal.to_value()), Ok(minimal));
+    }
+
+    #[test]
+    fn has_cap_matches_a_whole_advertised_cap_only() {
+        let card = build_card(None, None, None, None, None, &["fetch".to_string()], now());
+        assert!(has_cap(&card, "fetch"));
+        assert!(!has_cap(&card, "fetc"));
+        assert!(!has_cap(&card, STEER_CAP));
     }
 
     #[test]

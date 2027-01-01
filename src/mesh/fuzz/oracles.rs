@@ -5,6 +5,9 @@
 //! text; a check that could only fail on a panic is not an oracle and is not here.
 
 use super::SplitMix;
+use crate::artifacts::limits::{FILE_MAX, LANGUAGE_MAX, NAME_MAX, TITLE_MAX};
+use crate::artifacts::manifest::{CheckedManifest, Origin, RawFile, RawManifest};
+use crate::artifacts::{ArtifactId, Kind, clean_title};
 use crate::config::mesh_config::{MAX_FETCH_FILE_BYTES, MAX_INLINE_FILE_TOTAL};
 use crate::mesh::access::{
     ACCESS_MAX_PATHS, ACCESS_REASON_MAX_CHARS, ACCESS_TYPE, AccessError, AccessMessage,
@@ -14,9 +17,13 @@ use crate::mesh::access::{
 use crate::mesh::announce::{
     ANNOUNCE_MAGIC, AnnounceAppData, MAX_DISPLAY_NAME_BYTES, is_control_or_invisible,
 };
+use crate::mesh::artifact_wire::{
+    ArtifactPage, ArtifactRequest, ArtifactSummary, ArtifactWireError, FileReply, LIST_PAGE_MAX,
+    ListedArtifact, Via, manifest_reply, read_manifest_reply,
+};
 use crate::mesh::card::{STATUS_CARD_VERSION, StatusCard, StatusError};
 use crate::mesh::file_share::{
-    CURSOR_MAX_BYTES, FetchReply, FileShareError, SharesPage, read_fetch_reply,
+    CURSOR_MAX_BYTES, FetchReply, FileShareError, SharesPage, is_cursor_shaped, read_fetch_reply,
 };
 use crate::mesh::knock::{KNOCK_TYPE, KnockMessage, decode_knock_message, intro_from_request_body};
 use crate::mesh::knocks::KNOCK_INTRO_MAX_CHARS;
@@ -40,14 +47,15 @@ use crate::mesh::protocol::{MESH_PROTOCOL_MIN_SUPPORTED, MESH_PROTOCOL_VERSION, 
 use crate::mesh::request::{
     ACCESS_PATH, AdmittedRequest, DispatchError, Dispatcher, Envelope, EnvelopeError, FETCH_PATH,
     Handler, InboundRequest, KNOCK_PATH, KNOWN_PATHS, KnockEvent, KnockSink, LIST_PATH,
-    MESSAGE_PATH, NAME_HASH_LEN, OriginName, PathHash, RefusalCode, Reply, RequestError,
-    RequestHandler, RequestId, STATUS_PATH,
+    MAX_REQUEST_PAYLOAD_BYTES, MESSAGE_PATH, NAME_HASH_LEN, OriginName, PathHash, RefusalCode,
+    Reply, RequestError, RequestHandler, RequestId, STATUS_PATH,
 };
 use crate::mesh::shares::LIST_PAGE_SIZE;
 use crate::mesh::test_support::{TempDir, TrustList};
 use crate::mesh::trust::TrustStore;
 use crate::mesh::wire_path::{WIRE_PATH_MAX_BYTES, WIRE_PATH_MAX_SEGMENTS, WirePath};
-use crate::mesh::{Rfc3339, destination_address, display_text, hex_lower};
+use crate::mesh::{Rfc3339, destination_address, display_text, hex_lower, parse_rfc3339};
+use crate::utils::is_windows_reserved_name;
 
 use arbitrary::{Arbitrary, Unstructured};
 use async_trait::async_trait;
@@ -1880,8 +1888,12 @@ pub(super) const TAG_FETCH_REPLY: u8 = 0x0d;
 pub(super) const TAG_ACCESS_REPLY: u8 = 0x0e;
 pub(super) const TAG_ACCESS_FIELDS: u8 = 0x0f;
 pub(super) const TAG_ACCESS_REQUEST: u8 = 0x10;
+pub(super) const TAG_ARTIFACT_REQUEST: u8 = 0x11;
+pub(super) const TAG_ARTIFACT_LIST_PAGE: u8 = 0x12;
+pub(super) const TAG_ARTIFACT_MANIFEST: u8 = 0x13;
+pub(super) const TAG_ARTIFACT_FILE_REPLY: u8 = 0x14;
 /// Every tag, for the README table check.
-pub(super) const CODEC_TAGS: [u8; 16] = [
+pub(super) const CODEC_TAGS: [u8; 20] = [
     TAG_CARD,
     TAG_BODY,
     TAG_INTRO,
@@ -1898,6 +1910,10 @@ pub(super) const CODEC_TAGS: [u8; 16] = [
     TAG_ACCESS_REPLY,
     TAG_ACCESS_FIELDS,
     TAG_ACCESS_REQUEST,
+    TAG_ARTIFACT_REQUEST,
+    TAG_ARTIFACT_LIST_PAGE,
+    TAG_ARTIFACT_MANIFEST,
+    TAG_ARTIFACT_FILE_REPLY,
 ];
 
 pub(super) struct CodecFixture {
@@ -1940,6 +1956,10 @@ pub(super) struct CodecBundle {
     access_reply: AccessReplyGen,
     access_fields: AccessFieldsGen,
     access_request: AccessRequestGen,
+    artifact_request: ArtifactRequestGen,
+    artifact_list_page: ArtifactListPageGen,
+    artifact_manifest: ManifestReplyGen,
+    artifact_file_reply: ArtifactFileReplyGen,
 }
 
 impl CodecBundle {
@@ -1968,6 +1988,22 @@ impl CodecBundle {
             tagged(
                 TAG_ACCESS_REQUEST,
                 packed(&self.access_request.into_value()),
+            ),
+            tagged(
+                TAG_ARTIFACT_REQUEST,
+                packed(&self.artifact_request.into_value()),
+            ),
+            tagged(
+                TAG_ARTIFACT_LIST_PAGE,
+                packed(&self.artifact_list_page.into_value()),
+            ),
+            tagged(
+                TAG_ARTIFACT_MANIFEST,
+                packed(&self.artifact_manifest.into_value()),
+            ),
+            tagged(
+                TAG_ARTIFACT_FILE_REPLY,
+                packed(&self.artifact_file_reply.into_value()),
             ),
         ];
         if let Some(pending) = self.pending.0 {
@@ -2011,6 +2047,10 @@ pub(super) fn check_codec_bytes(fx: &CodecFixture, bytes: &[u8]) -> Result<(), S
         TAG_ACCESS_REPLY => with_value(payload, check_access_reply),
         TAG_ACCESS_FIELDS => with_value(payload, check_access_fields),
         TAG_ACCESS_REQUEST => with_value(payload, check_access_request),
+        TAG_ARTIFACT_REQUEST => with_value(payload, check_artifact_request),
+        TAG_ARTIFACT_LIST_PAGE => with_value(payload, check_artifact_list_page),
+        TAG_ARTIFACT_MANIFEST => with_value(payload, check_artifact_manifest),
+        TAG_ARTIFACT_FILE_REPLY => with_value(payload, check_artifact_file_reply),
         other => Err(format!("unknown codec tag {other:#04x}")),
     }
 }
@@ -3204,6 +3244,709 @@ fn check_access_fields(fields: &Value) -> Result<(), String> {
     }
 }
 
+// --- /artifact request, list page, manifest and file reply -----------------------------
+
+const ARTIFACT_OPS: [&str; 3] = ["list", "manifest", "file"];
+const ARTIFACT_FILE_STATUSES: [&str; 3] = ["not_modified", "gone", "not_shared"];
+const ARTIFACT_KINDS: [&str; 4] = ["markdown", "code", "html", "svg"];
+const ARTIFACT_VIAS: [&str; 2] = ["published", "lent"];
+
+/// Sixteen lowercase hex digits, any text, or no `str` at all.
+#[derive(Debug, Arbitrary)]
+enum ArtifactIdGen {
+    Hex(u64),
+    Text(String),
+    Odd(Scalar),
+}
+
+impl ArtifactIdGen {
+    fn into_value(self) -> Value {
+        match self {
+            Self::Hex(n) => Value::from(format!("{n:016x}")),
+            Self::Text(text) => Value::from(text),
+            Self::Odd(odd) => odd.into_value(),
+        }
+    }
+}
+
+/// A version, format, size or `latest`: 1, a small count with 0 among them, any `u64`,
+/// or no `uint` at all.
+#[derive(Debug, Arbitrary)]
+enum SmallUintGen {
+    One,
+    Small(u8),
+    Any(u64),
+    Odd(Scalar),
+}
+
+impl SmallUintGen {
+    fn into_value(self) -> Value {
+        match self {
+            Self::One => Value::from(1u64),
+            Self::Small(n) => Value::from(n),
+            Self::Any(n) => Value::from(n),
+            Self::Odd(odd) => odd.into_value(),
+        }
+    }
+}
+
+/// An RFC 3339 time, any text, or no `str` at all.
+#[derive(Debug, Arbitrary)]
+enum Rfc3339Gen {
+    Fixed,
+    Text(String),
+    Odd(Scalar),
+}
+
+impl Rfc3339Gen {
+    fn into_value(self) -> Value {
+        match self {
+            Self::Fixed => Value::from("2026-09-21T14:13:20Z"),
+            Self::Text(text) => Value::from(text),
+            Self::Odd(odd) => odd.into_value(),
+        }
+    }
+}
+
+#[derive(Debug, Arbitrary)]
+struct ArtifactRequestGen {
+    v: Likely<Version1>,
+    op: Likely<WordGen>,
+    cursor: Unlikely<CappedTextGen>,
+    id: Likely<ArtifactIdGen>,
+    version: Likely<SmallUintGen>,
+    name: Likely<CappedTextGen>,
+    if_sha256: Unlikely<Bin32Field>,
+    shape: Shape,
+    replace: Unlikely<ArbValue>,
+}
+
+impl ArtifactRequestGen {
+    fn into_value(self) -> Value {
+        let map = self.shape.map(vec![
+            (key("v"), present(self.v, version1)),
+            (
+                key("op"),
+                present(self.op, |op| op.into_value(&ARTIFACT_OPS)),
+            ),
+            (
+                key("cursor"),
+                rare(self.cursor, |cursor| cursor.into_value(CURSOR_MAX_BYTES)),
+            ),
+            (key("id"), present(self.id, ArtifactIdGen::into_value)),
+            (
+                key("version"),
+                present(self.version, SmallUintGen::into_value),
+            ),
+            (
+                key("name"),
+                present(self.name, |name| name.into_value(NAME_MAX)),
+            ),
+            (key("if_sha256"), rare(self.if_sha256, bin32)),
+        ]);
+        or_replaced(map, self.replace)
+    }
+}
+
+/// A version as every artifact codec reads one: a `uint` from 1 that fits a `u32`.
+fn artifact_version_in(entries: &[(Value, Value)], name: &str) -> Option<u32> {
+    first(entries, name)?
+        .as_u64()
+        .and_then(|version| u32::try_from(version).ok())
+        .filter(|version| *version >= 1)
+}
+
+fn artifact_id_in(entries: &[(Value, Value)]) -> Option<ArtifactId> {
+    ArtifactId::parse(first(entries, "id")?.as_str()?).ok()
+}
+
+/// Absent reads as no cursor; anything but a cursor-shaped `str` is refused by `name`.
+fn optional_cursor(
+    entries: &[(Value, Value)],
+    name: &'static str,
+) -> Result<Option<String>, &'static str> {
+    match first(entries, name) {
+        None => Ok(None),
+        Some(cursor) => cursor
+            .as_str()
+            .filter(|cursor| is_cursor_shaped(cursor))
+            .map(|cursor| Some(cursor.to_string()))
+            .ok_or(name),
+    }
+}
+
+/// A file name is one segment of at most `NAME_MAX` letters, digits, '.', '_' or '-' that
+/// starts with a letter or digit, holds no "..", does not end with '.' and is not a reserved
+/// Windows name.
+fn artifact_file_name_in(entries: &[(Value, Value)]) -> Option<String> {
+    first(entries, "name")?
+        .as_str()
+        .filter(|name| {
+            name.len() <= NAME_MAX
+                && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+                && !name.contains("..")
+                && !name.ends_with('.')
+                && !is_windows_reserved_name(name)
+        })
+        .map(str::to_string)
+}
+
+/// The `/artifact` request table as a predicate: the map, `v` = 1, `op` one of the three;
+/// `list` takes an optional cursor, `manifest` an id, and `file` an id, a version, a name
+/// and an optional 32-byte `if_sha256`, judged in that order.
+fn expect_artifact_request(value: &Value) -> Result<ArtifactRequest, &'static str> {
+    let entries = value.as_map().ok_or("map")?;
+    if first(entries, "v").and_then(Value::as_u64) != Some(PEER_WIRE_VERSION) {
+        return Err("v");
+    }
+    match first(entries, "op").and_then(Value::as_str).ok_or("op")? {
+        "list" => Ok(ArtifactRequest::List {
+            cursor: optional_cursor(entries, "cursor")?,
+        }),
+        "manifest" => Ok(ArtifactRequest::Manifest {
+            id: artifact_id_in(entries).ok_or("id")?,
+        }),
+        "file" => Ok(ArtifactRequest::File {
+            id: artifact_id_in(entries).ok_or("id")?,
+            version: artifact_version_in(entries, "version").ok_or("version")?,
+            name: artifact_file_name_in(entries).ok_or("name")?,
+            if_sha256: match first(entries, "if_sha256") {
+                None => None,
+                Some(hash) => Some(bin32_of(Some(hash)).ok_or("if_sha256")?),
+            },
+        }),
+        _ => Err("op"),
+    }
+}
+
+/// The decoder agrees with the predicate, and whatever it accepts re-encodes to itself.
+fn agree_and_round_trip<T: PartialEq + std::fmt::Debug>(
+    codec: &str,
+    expected: Result<T, ArtifactWireError>,
+    observed: Result<T, ArtifactWireError>,
+    re_read: impl FnOnce(&T) -> Result<T, ArtifactWireError>,
+) -> Result<(), String> {
+    ensure(observed == expected, || {
+        format!("{codec}: the predicate says {expected:?}, the decoder says {observed:?}")
+    })?;
+    let Ok(decoded) = observed else {
+        return Ok(());
+    };
+    let again = re_read(&decoded);
+    ensure(again.as_ref() == Ok(&decoded), || {
+        format!("{codec} round trip: decoding the re-encoded {decoded:?} gave {again:?}")
+    })
+}
+
+fn check_artifact_request(value: &Value) -> Result<(), String> {
+    agree_and_round_trip(
+        "artifact request",
+        expect_artifact_request(value).map_err(ArtifactWireError::Malformed),
+        ArtifactRequest::from_value(value),
+        |request| ArtifactRequest::from_value(&request.to_value()),
+    )
+}
+
+#[derive(Debug, Arbitrary)]
+struct ListedGen {
+    id: Likely<ArtifactIdGen>,
+    title: Likely<CappedTextGen>,
+    kind: Likely<WordGen>,
+    version: Likely<SmallUintGen>,
+    updated: Likely<Rfc3339Gen>,
+    via: Likely<WordGen>,
+    shape: Shape,
+    replace: Unlikely<Scalar>,
+}
+
+impl ListedGen {
+    fn into_value(self) -> Value {
+        let map = self.shape.map(vec![
+            (key("id"), present(self.id, ArtifactIdGen::into_value)),
+            (
+                key("title"),
+                present(self.title, |title| title.into_value(TITLE_MAX)),
+            ),
+            (
+                key("kind"),
+                present(self.kind, |kind| kind.into_value(&ARTIFACT_KINDS)),
+            ),
+            (
+                key("version"),
+                present(self.version, SmallUintGen::into_value),
+            ),
+            (
+                key("updated"),
+                present(self.updated, Rfc3339Gen::into_value),
+            ),
+            (
+                key("via"),
+                present(self.via, |via| via.into_value(&ARTIFACT_VIAS)),
+            ),
+        ]);
+        sub_map(map, self.replace)
+    }
+}
+
+/// The `artifacts` list: a few entries, one repeated to straddle `LIST_PAGE_MAX`, or no
+/// list at all.
+#[derive(Debug, Arbitrary)]
+enum ListedEntriesGen {
+    List(Vec<ListedGen>),
+    Repeated(u8, Box<ListedGen>),
+    NotAList(Scalar),
+}
+
+impl ListedEntriesGen {
+    fn into_value(self) -> Value {
+        match self {
+            Self::List(entries) => Value::Array(
+                entries
+                    .into_iter()
+                    .take(MAX_CHILDREN)
+                    .map(ListedGen::into_value)
+                    .collect(),
+            ),
+            Self::Repeated(n, entry) => Value::Array(vec![
+                entry.into_value();
+                LIST_PAGE_MAX - 2 + usize::from(n) % 4
+            ]),
+            Self::NotAList(odd) => odd.into_value(),
+        }
+    }
+}
+
+#[derive(Debug, Arbitrary)]
+struct ArtifactListPageGen {
+    v: Likely<Version1>,
+    artifacts: Likely<ListedEntriesGen>,
+    next: Unlikely<CappedTextGen>,
+    shape: Shape,
+    replace: Unlikely<ArbValue>,
+    dispatch: Unlikely<DispatchErrorGen>,
+}
+
+impl ArtifactListPageGen {
+    fn into_value(self) -> Value {
+        if let Some(dispatch) = self.dispatch.0 {
+            return dispatch.into_value();
+        }
+        let map = self.shape.map(vec![
+            (key("v"), present(self.v, version1)),
+            (
+                key("artifacts"),
+                present(self.artifacts, ListedEntriesGen::into_value),
+            ),
+            (
+                key("next"),
+                rare(self.next, |next| next.into_value(CURSOR_MAX_BYTES)),
+            ),
+        ]);
+        or_replaced(map, self.replace)
+    }
+}
+
+/// A list or manifest reply is held to the ordinary request bound as encoded, before
+/// anything in it is read.
+fn expect_request_bound(value: &Value) -> Result<(), ArtifactWireError> {
+    let len = packed(value).len();
+    if len > MAX_REQUEST_PAYLOAD_BYTES {
+        return Err(ArtifactWireError::TooLarge { len });
+    }
+    Ok(())
+}
+
+/// The gate every `/artifact` reply passes: a dispatch error is `NotServed`, then the map
+/// and `v` = 1.
+fn expect_artifact_reply(value: &Value) -> Result<&[(Value, Value)], ArtifactWireError> {
+    if expect_dispatch_error(value).is_some() {
+        return Err(ArtifactWireError::NotServed);
+    }
+    let entries = value.as_map().ok_or(ArtifactWireError::Malformed("map"))?;
+    if first(entries, "v").and_then(Value::as_u64) != Some(PEER_WIRE_VERSION) {
+        return Err(ArtifactWireError::Malformed("v"));
+    }
+    Ok(entries)
+}
+
+/// The list entry table: an id, a title `clean_title` passes unchanged, a kind this
+/// build knows, a version, an RFC 3339 `updated` and `via` one of the two.
+fn expect_listed(value: &Value) -> Option<ListedArtifact> {
+    let entries = value.as_map()?;
+    let updated = first(entries, "updated")?
+        .as_str()
+        .filter(|updated| parse_rfc3339(updated).is_some())?;
+    let via = match first(entries, "via")?.as_str()? {
+        "published" => Via::Published,
+        "lent" => Via::Lent,
+        _ => return None,
+    };
+    Some(ListedArtifact {
+        artifact: ArtifactSummary {
+            id: artifact_id_in(entries)?,
+            title: clean_title(first(entries, "title")?.as_str()?).ok()?,
+            kind: Kind::parse(first(entries, "kind")?.as_str()?)?,
+            version: artifact_version_in(entries, "version")?,
+        },
+        updated: updated.to_string(),
+        via,
+    })
+}
+
+/// The list reply table: the bound, the reply gate, `artifacts` an array, `next` absent
+/// or a cursor; then the first `LIST_PAGE_MAX` elements held to the entry table, an entry
+/// that fails it skipped.
+fn expect_artifact_list_page(value: &Value) -> Result<ArtifactPage, ArtifactWireError> {
+    expect_request_bound(value)?;
+    let entries = expect_artifact_reply(value)?;
+    let listed = first(entries, "artifacts")
+        .and_then(Value::as_array)
+        .ok_or(ArtifactWireError::Malformed("artifacts"))?;
+    let next = optional_cursor(entries, "next").map_err(ArtifactWireError::Malformed)?;
+    Ok(ArtifactPage {
+        artifacts: listed
+            .iter()
+            .take(LIST_PAGE_MAX)
+            .filter_map(expect_listed)
+            .collect(),
+        next,
+    })
+}
+
+fn check_artifact_list_page(value: &Value) -> Result<(), String> {
+    agree_and_round_trip(
+        "artifact list page",
+        expect_artifact_list_page(value),
+        ArtifactPage::from_value(value, "fuzz"),
+        |page| ArtifactPage::from_value(&page.to_value(), "fuzz"),
+    )
+}
+
+/// A `sha256` as a manifest spells it: 64 lowercase hex digits, any text, or no `str`.
+#[derive(Debug, Arbitrary)]
+enum Sha256HexGen {
+    Hex([u8; 32]),
+    Text(String),
+    Odd(Scalar),
+}
+
+impl Sha256HexGen {
+    fn into_value(self) -> Value {
+        match self {
+            Self::Hex(bytes) => Value::from(hex_lower(&bytes)),
+            Self::Text(text) => Value::from(text),
+            Self::Odd(odd) => odd.into_value(),
+        }
+    }
+}
+
+#[derive(Debug, Arbitrary)]
+struct ManifestFileGen {
+    name: Likely<CappedTextGen>,
+    size: Likely<SmallUintGen>,
+    sha256: Likely<Sha256HexGen>,
+    shape: Shape,
+    replace: Unlikely<Scalar>,
+}
+
+impl ManifestFileGen {
+    fn into_value(self) -> Value {
+        let map = self.shape.map(vec![
+            (
+                key("name"),
+                present(self.name, |name| name.into_value(NAME_MAX)),
+            ),
+            (key("size"), present(self.size, SmallUintGen::into_value)),
+            (
+                key("sha256"),
+                present(self.sha256, Sha256HexGen::into_value),
+            ),
+        ]);
+        sub_map(map, self.replace)
+    }
+}
+
+/// The `entry`: the first file's name, so a generated manifest can pass the check, or
+/// any other text.
+#[derive(Debug, Arbitrary)]
+enum ManifestEntryGen {
+    FirstFile,
+    Other(CappedTextGen),
+}
+
+#[derive(Debug, Arbitrary)]
+struct ManifestGen {
+    format: Likely<SmallUintGen>,
+    id: Likely<ArtifactIdGen>,
+    version: Likely<SmallUintGen>,
+    title: Likely<CappedTextGen>,
+    kind: Likely<WordGen>,
+    language: Unlikely<CappedTextGen>,
+    entry: Likely<ManifestEntryGen>,
+    files: Likely<Vec<ManifestFileGen>>,
+    created: Likely<Rfc3339Gen>,
+    updated: Likely<Rfc3339Gen>,
+    shape: Shape,
+    replace: Unlikely<Scalar>,
+}
+
+impl ManifestGen {
+    fn into_value(self) -> Value {
+        let files: Option<Vec<Value>> = self.files.0.map(|files| {
+            files
+                .into_iter()
+                .take(MAX_CHILDREN)
+                .map(ManifestFileGen::into_value)
+                .collect()
+        });
+        let first_name = files
+            .as_ref()
+            .and_then(|files| files.first())
+            .and_then(Value::as_map)
+            .and_then(|file| first(file, "name"))
+            .cloned()
+            .unwrap_or_else(|| Value::from("index.md"));
+        let map = self.shape.map(vec![
+            (
+                key("format"),
+                present(self.format, SmallUintGen::into_value),
+            ),
+            (key("id"), present(self.id, ArtifactIdGen::into_value)),
+            (
+                key("version"),
+                present(self.version, SmallUintGen::into_value),
+            ),
+            (
+                key("title"),
+                present(self.title, |title| title.into_value(TITLE_MAX)),
+            ),
+            (
+                key("kind"),
+                present(self.kind, |kind| kind.into_value(&ARTIFACT_KINDS)),
+            ),
+            (
+                key("language"),
+                rare(self.language, |language| language.into_value(LANGUAGE_MAX)),
+            ),
+            (
+                key("entry"),
+                present(self.entry, |entry| match entry {
+                    ManifestEntryGen::FirstFile => first_name,
+                    ManifestEntryGen::Other(text) => text.into_value(NAME_MAX),
+                }),
+            ),
+            (key("files"), files.map(Value::Array)),
+            (
+                key("created"),
+                present(self.created, Rfc3339Gen::into_value),
+            ),
+            (
+                key("updated"),
+                present(self.updated, Rfc3339Gen::into_value),
+            ),
+        ]);
+        sub_map(map, self.replace)
+    }
+}
+
+#[derive(Debug, Arbitrary)]
+struct ManifestReplyGen {
+    v: Likely<Version1>,
+    manifest: Likely<ManifestGen>,
+    shape: Shape,
+    replace: Unlikely<ArbValue>,
+    dispatch: Unlikely<DispatchErrorGen>,
+}
+
+impl ManifestReplyGen {
+    fn into_value(self) -> Value {
+        if let Some(dispatch) = self.dispatch.0 {
+            return dispatch.into_value();
+        }
+        let map = self.shape.map(vec![
+            (key("v"), present(self.v, version1)),
+            (
+                key("manifest"),
+                present(self.manifest, ManifestGen::into_value),
+            ),
+        ]);
+        or_replaced(map, self.replace)
+    }
+}
+
+/// The manifest map read into the shape `CheckedManifest::check` takes: every key the
+/// type it names, `language` optional; anything else is not a manifest at all.
+fn expect_raw_manifest(entries: &[(Value, Value)]) -> Option<RawManifest> {
+    let text = |name: &str| first(entries, name)?.as_str().map(str::to_string);
+    let number = |name: &str| u32::try_from(first(entries, name)?.as_u64()?).ok();
+    let language = match first(entries, "language") {
+        None => None,
+        Some(language) => Some(language.as_str()?.to_string()),
+    };
+    let files = first(entries, "files")?
+        .as_array()?
+        .iter()
+        .map(|file| {
+            let file = file.as_map()?;
+            Some(RawFile {
+                name: first(file, "name")?.as_str()?.to_string(),
+                size: first(file, "size")?.as_u64()?,
+                sha256: first(file, "sha256")?.as_str()?.to_string(),
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(RawManifest {
+        format: number("format")?,
+        id: text("id")?,
+        version: number("version")?,
+        title: text("title")?,
+        kind: text("kind")?,
+        language,
+        entry: text("entry")?,
+        files,
+        created: text("created")?,
+        updated: text("updated")?,
+    })
+}
+
+/// The manifest reply table: the bound, the reply gate, `manifest` a map of the manifest
+/// shape, then the manifest rules themselves.
+fn expect_artifact_manifest(value: &Value) -> Result<CheckedManifest, ArtifactWireError> {
+    expect_request_bound(value)?;
+    let entries = expect_artifact_reply(value)?;
+    let raw = first(entries, "manifest")
+        .and_then(Value::as_map)
+        .and_then(|manifest| expect_raw_manifest(manifest))
+        .ok_or(ArtifactWireError::Malformed("manifest"))?;
+    CheckedManifest::check(raw, &Origin::Local).map_err(ArtifactWireError::Manifest)
+}
+
+fn check_artifact_manifest(value: &Value) -> Result<(), String> {
+    agree_and_round_trip(
+        "artifact manifest reply",
+        expect_artifact_manifest(value),
+        read_manifest_reply(value, &Origin::Local),
+        |manifest| read_manifest_reply(&manifest_reply(manifest), &Origin::Local),
+    )
+}
+
+#[derive(Debug, Arbitrary)]
+struct ArtifactFileReplyGen {
+    v: Likely<Version1>,
+    status: Option<WordGen>,
+    name: Likely<CappedTextGen>,
+    payload: Vec<u8>,
+    bytes: Likely<Expected>,
+    size: Likely<Expected>,
+    sha256: Likely<Expected>,
+    latest: Likely<SmallUintGen>,
+    shape: Shape,
+    replace: Unlikely<ArbValue>,
+    dispatch: Unlikely<DispatchErrorGen>,
+}
+
+impl ArtifactFileReplyGen {
+    /// `bytes`, `size` and `sha256` are honest about `payload` unless a field goes odd, so
+    /// a reply with no status is read to the end about as often as it is refused.
+    fn into_value(self) -> Value {
+        if let Some(dispatch) = self.dispatch.0 {
+            return dispatch.into_value();
+        }
+        let digest = Sha256::digest(&self.payload).to_vec();
+        let len = self.payload.len() as u64;
+        let map = self.shape.map(vec![
+            (key("v"), present(self.v, version1)),
+            (
+                key("status"),
+                self.status
+                    .map(|status| status.into_value(&ARTIFACT_FILE_STATUSES)),
+            ),
+            (
+                key("name"),
+                present(self.name, |name| name.into_value(NAME_MAX)),
+            ),
+            (
+                key("size"),
+                present(self.size, |size| size.into_value(|()| Value::from(len))),
+            ),
+            (
+                key("sha256"),
+                present(self.sha256, |sha256| {
+                    sha256.into_value(|()| Value::Binary(digest))
+                }),
+            ),
+            (
+                key("bytes"),
+                present(self.bytes, |bytes| {
+                    bytes.into_value(|()| Value::Binary(self.payload))
+                }),
+            ),
+            (
+                key("latest"),
+                present(self.latest, SmallUintGen::into_value),
+            ),
+        ]);
+        or_replaced(map, self.replace)
+    }
+}
+
+/// The file reply table: the reply gate, then a `status` naming one of the three, or no
+/// status and the file itself, judged `name`, `bytes`, their count against `FILE_MAX`,
+/// `size`, `sha256`, then the digest.
+fn expect_artifact_file_reply(value: &Value) -> Result<FileReply, ArtifactWireError> {
+    let entries = expect_artifact_reply(value)?;
+    let Some(status) = first(entries, "status") else {
+        return expect_artifact_file_bytes(entries);
+    };
+    match status
+        .as_str()
+        .ok_or(ArtifactWireError::Malformed("status"))?
+    {
+        "not_modified" => Ok(FileReply::NotModified),
+        "gone" => Ok(FileReply::Gone {
+            latest: artifact_version_in(entries, "latest")
+                .ok_or(ArtifactWireError::Malformed("latest"))?,
+        }),
+        "not_shared" => Ok(FileReply::NotShared),
+        _ => Err(ArtifactWireError::UnknownStatus),
+    }
+}
+
+fn expect_artifact_file_bytes(entries: &[(Value, Value)]) -> Result<FileReply, ArtifactWireError> {
+    let name = artifact_file_name_in(entries).ok_or(ArtifactWireError::Malformed("name"))?;
+    let Some(Value::Binary(bytes)) = first(entries, "bytes") else {
+        return Err(ArtifactWireError::Malformed("bytes"));
+    };
+    if bytes.len() as u64 > FILE_MAX {
+        return Err(ArtifactWireError::Oversize { len: bytes.len() });
+    }
+    if first(entries, "size").and_then(Value::as_u64) != Some(bytes.len() as u64) {
+        return Err(ArtifactWireError::Malformed("size"));
+    }
+    let sha256 =
+        bin32_of(first(entries, "sha256")).ok_or(ArtifactWireError::Malformed("sha256"))?;
+    if <[u8; 32]>::from(Sha256::digest(bytes)) != sha256 {
+        return Err(ArtifactWireError::Corrupt);
+    }
+    Ok(FileReply::Bytes {
+        name,
+        bytes: bytes.clone(),
+        sha256,
+    })
+}
+
+fn check_artifact_file_reply(value: &Value) -> Result<(), String> {
+    agree_and_round_trip(
+        "artifact file reply",
+        expect_artifact_file_reply(value),
+        FileReply::from_value(value),
+        |reply| FileReply::from_value(&reply.to_value()),
+    )
+}
+
 // --- /message body ---------------------------------------------------------------------
 
 const BODY_REASONS: [&str; 9] = [
@@ -3335,7 +4078,7 @@ impl DispositionGen {
     }
 }
 
-const PART_TYPES: [&str; 3] = ["text", "data", "file"];
+const PART_TYPES: [&str; 4] = ["text", "data", "file", "artifact"];
 
 /// One `parts` element: a well-formed part of each shape, a known type missing its
 /// fields, a type this build does not know, or no map at all.
@@ -3352,6 +4095,12 @@ enum PartGen {
         name: TextField,
         path: TextField,
         size: u64,
+    },
+    Artifact {
+        id: ArtifactIdGen,
+        title: CappedTextGen,
+        kind: WordGen,
+        version: SmallUintGen,
     },
     MissingFields(u8),
     UnknownType(String, Vec<(String, Scalar)>),
@@ -3394,6 +4143,20 @@ impl PartGen {
                     (key("size"), Value::from(size)),
                     (key("sha256"), Value::Binary(vec![9; 32])),
                     (key("ref"), Value::Map(vec![(key("path"), text(path))])),
+                ],
+            ),
+            Self::Artifact {
+                id,
+                title,
+                kind,
+                version,
+            } => typed(
+                "artifact",
+                vec![
+                    (key("id"), id.into_value()),
+                    (key("title"), title.into_value(TITLE_MAX)),
+                    (key("kind"), kind.into_value(&ARTIFACT_KINDS)),
+                    (key("version"), version.into_value()),
                 ],
             ),
             Self::MissingFields(i) => {
