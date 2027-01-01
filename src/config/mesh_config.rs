@@ -1233,11 +1233,12 @@ mod tests {
             WorkerConfig::default().work_root_in(cache),
             PathBuf::from("/tmp/cache/mesh/work")
         );
+        let work_root = std::env::temp_dir().join("work");
         let set = WorkerConfig {
-            work_root: Some(PathBuf::from("/srv/work")),
+            work_root: Some(work_root.clone()),
             ..Default::default()
         };
-        assert_eq!(set.work_root_in(cache), PathBuf::from("/srv/work"));
+        assert_eq!(set.work_root_in(cache), work_root);
     }
 
     #[test]
