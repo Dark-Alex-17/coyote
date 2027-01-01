@@ -325,7 +325,7 @@ impl LiveLimit {
         }
     }
 
-    /// The one home of the words: "unknown", "unlimited", or the number.
+    /// "unknown", "unlimited", or the number.
     pub(crate) fn text(&self) -> String {
         match self {
             Self::Number(limit) => limit.to_string(),
