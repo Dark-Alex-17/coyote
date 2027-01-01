@@ -38028,6 +38028,7 @@ mod tests {
                         assert_eq!(seen[0].kind, PeerKind::Task);
                         let filed = fx.ctx.app.mesh.correlations().get(&id).unwrap();
                         assert_eq!(filed.record.kind, CorrelationKind::Task);
+                        assert_eq!(filed.record.sent_by, SentBy::Human);
                         assert_eq!(filed.record.profile.as_deref(), Some("coding"));
                         assert!(
                             outcome.text.plain().ends_with(&format!(
@@ -38123,6 +38124,85 @@ mod tests {
                         assert_eq!(ask.question, TASK_SEND_QUESTION);
                         assert!(fx.stub.seen().is_empty(), "{:?}", fx.stub.seen());
                         assert!(task_ids(&fx).is_empty());
+                        fx.stop().await;
+                    });
+                }
+
+                /// Ctrl-C during the wait for an unheard destination makes the prepare
+                /// step come back empty, with nothing sent or opened.
+                #[test]
+                #[serial]
+                fn the_task_send_prepare_interrupted_while_looking_sends_nothing() {
+                    use crate::mesh::hex_lower;
+
+                    let _guard = TestConfigDirGuard::new("repl-mesh-task-send-prepare-ctrl-c");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install(&[]);
+                    run_async(async {
+                        let fx = PeerFixture::new("repl-mesh-task-send-prepare-ctrl-c").await;
+                        let unheard = hex_lower(&[0x6e; 16]);
+                        let abort = create_abort_signal();
+                        abort.set_ctrlc();
+                        let cx = CoreCx {
+                            app: &fx.ctx.app,
+                            abort: &abort,
+                            prompter: fx.ctx.prompter.as_ref(),
+                        };
+                        let input = TaskSendInput {
+                            destination: unheard.clone(),
+                            text: "x".to_string(),
+                            profile: None,
+                            params: Vec::new(),
+                            files: Vec::new(),
+                            expires_in_secs: None,
+                            thread: None,
+                        };
+
+                        let prepared = task_send_prepare(&cx, input, &unheard).await.unwrap();
+
+                        assert!(prepared.is_none());
+                        assert!(fx.stub.seen().is_empty(), "{:?}", fx.stub.seen());
+                        assert!(task_ids(&fx).is_empty());
+                        fx.stop().await;
+                    });
+                }
+
+                /// Ctrl-C during the wait for an unheard destination prints the wait's
+                /// own lines and nothing after them: no "Nothing was sent.", no prompt.
+                #[test]
+                #[serial]
+                fn a_task_send_interrupted_while_looking_prints_only_the_wait() {
+                    use crate::mesh::hex_lower;
+
+                    let _guard = TestConfigDirGuard::new("repl-mesh-task-send-ctrl-c");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install(&[]);
+                    run_async(async {
+                        let mut fx = PeerFixture::new("repl-mesh-task-send-ctrl-c").await;
+                        let unheard = hex_lower(&[0x6e; 16]);
+                        let abort = create_abort_signal();
+                        abort.set_ctrlc();
+
+                        let before = stdout_lines().len();
+                        let line = format!(".mesh task send {unheard} \"x\" --yes");
+                        let outcome = Box::pin(run_repl_command(&mut fx.ctx, abort, &line)).await;
+
+                        assert!(
+                            outcome.is_ok(),
+                            "an interrupted wait is not an error: {outcome:?}"
+                        );
+                        let out = stdout_lines()[before..].join("\n");
+                        assert_eq!(
+                            out,
+                            format!(
+                                "{ANNOUNCE_WAIT_LEAD}{short}{ANNOUNCE_WAIT_TAIL}\n\nStopped looking for {short}; nothing changed. Run the command again to ask once more.",
+                                short = short(&unheard)
+                            )
+                        );
+                        assert!(!out.contains(NOTHING_SENT), "{out}");
+                        assert!(fx.stub.seen().is_empty(), "{:?}", fx.stub.seen());
+                        assert!(task_ids(&fx).is_empty());
+                        assert_eq!(prompt_script::prompts_asked(), 0);
                         fx.stop().await;
                     });
                 }
