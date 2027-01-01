@@ -488,6 +488,8 @@ tokio::task_local! {
     /// What the last `.mesh` line came to, for a caller that sees only what the REPL
     /// line returned.
     static LAST_VERB_OUTCOME: Cell<Option<VerbOutcome>>;
+    /// Set while `capture_core` collects, whose caller shows the result alone.
+    static DROPS_PROGRESS: ();
 }
 
 /// Runs a command's handler and tells `Usage` from `Ran` by whether it printed its
@@ -525,14 +527,30 @@ pub(crate) fn record_verb_outcome(outcome: VerbOutcome) {
     let _ = LAST_VERB_OUTCOME.try_with(|last| last.set(Some(outcome)));
 }
 
-/// Runs `work` with everything it prints through `.mesh` output, its progress lines
-/// among them, collected and returned instead of written to fds 1 and 2.
+/// Marks the end of a verb's progress lines. Under `capture_core` everything collected
+/// so far is progress and is dropped; anywhere else a blank line sets the result apart
+/// on the terminal.
+pub(super) fn progress_done() {
+    if DROPS_PROGRESS.try_with(|()| ()).is_ok()
+        && OUTPUT.try_with(|output| output.lock().clear()).is_ok()
+    {
+        return;
+    }
+    out_text("");
+}
+
+/// Runs `work` with what it prints through `.mesh` output collected and returned
+/// instead of written to fds 1 and 2. Progress lines are left out: those a verb ends
+/// with `progress_done` and every `say_progress` line.
 pub(crate) async fn capture_core<F: Future>(work: F) -> (String, F::Output) {
     let output = Arc::new(parking_lot::Mutex::new(String::new()));
-    let result = OUTPUT
+    let result = DROPS_PROGRESS
         .scope(
-            Arc::clone(&output),
-            crate::mesh::with_progress(Arc::new(out_path_text), work),
+            (),
+            OUTPUT.scope(
+                Arc::clone(&output),
+                crate::mesh::with_progress(Arc::new(|_: &str| {}), work),
+            ),
         )
         .await;
     (std::mem::take(&mut *output.lock()), result)

@@ -1,5 +1,5 @@
 {
-  "note": "ben writes two docs and a share list that lets the sessions he trusts fetch docs/** (written directly: the allow command names the working dir, which on macOS is under /private/tmp), trusts ada and rejoins so ada hears him. The tape trusts and names him off camera and fetches one doc, then walks the three views of the Files tab.",
+  "note": "ben writes two docs and a share list that lets the sessions he trusts fetch docs/** (written directly: the allow command names the working dir, which on macOS is under /private/tmp), trusts ada and rejoins so ada hears him. After his last rejoin he leaves a rejoined file beside his working dir, which the tape waits for before it trusts him. The tape trusts and names him off camera and fetches one doc, then walks the three views of the Files tab.",
   "replies": [],
   "peer": {
     "name": "ben",
@@ -42,6 +42,9 @@
       },
       {
         "expect": "Joined the mesh as you / ben \\("
+      },
+      {
+        "send": "!touch ../rejoined"
       }
     ]
   }

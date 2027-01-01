@@ -3826,7 +3826,7 @@ pub(crate) const FOLLOW_UP_PROGRESS_TEMPLATE: &str =
 /// The blank line between a verb's progress line and whatever comes next (the result, a
 /// refusal or the interruption notice), so the two read apart on a terminal.
 fn result_follows() {
-    out_text("");
+    progress_done();
 }
 
 #[cfg(test)]
