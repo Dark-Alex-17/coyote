@@ -89,17 +89,18 @@ fn finished(slot: &Slot, report: Result<DoctorReport, String>) {
     };
 }
 
-/// A check that ended without storing a report, cancelled or failed, stops
-/// showing as running.
+/// A check that ended without storing a report, cancelled, failed or never
+/// started because another run was in flight, stops showing as running.
 pub(in crate::tui::popups::mesh) fn settled(slot: &Slot) {
     lock(slot).running = false;
 }
 
-/// This session's checks, into `slot`.
+/// This session's checks, into `slot`, which shows as running from here on
+/// so a second ask before the job is first polled starts nothing.
 pub(in crate::tui::popups::mesh) fn local_job(slot: Slot) -> PopupJob {
+    started(&slot);
     core_job(move |cx| {
         Box::pin(async move {
-            started(&slot);
             let report = doctor_local(&cx, cx.app.config.mesh.enabled).await;
             finished(&slot, Ok(report));
             Ok(CoreOutcome::empty())
@@ -108,12 +109,13 @@ pub(in crate::tui::popups::mesh) fn local_job(slot: Slot) -> PopupJob {
 }
 
 /// The checks between this session and the one at `destination`, into
-/// `slot`. A refusal is stored for the screen to show rather than failing
-/// the job, which would put it on the status line.
+/// `slot`, which shows as running from here on as `local_job`'s does. A
+/// refusal is stored for the screen to show rather than failing the job,
+/// which would put it on the status line.
 pub(in crate::tui::popups::mesh) fn person_job(slot: Slot, destination: String) -> PopupJob {
+    started(&slot);
     core_job(move |cx| {
         Box::pin(async move {
-            started(&slot);
             let report = doctor_person(&cx, &destination)
                 .await
                 .map_err(|error| error.to_string());
@@ -432,8 +434,9 @@ impl FlowBody for PersonCheck {
         }
     }
 
-    /// A check that ended without storing a report, cancelled or failed,
-    /// stops showing as running.
+    /// A check that ended without storing a report, cancelled, failed or
+    /// never started because another run was in flight, stops showing as
+    /// running.
     fn on_result(&mut self, _result: &RunResult) -> FlowStep {
         settled(&self.slot);
         FlowStep::Stay
@@ -530,6 +533,7 @@ mod tests {
     use crate::prompt::ScriptedPrompter;
     use crate::repl::mesh::{Check, CoreCx, MESH_OFF};
     use crate::tui::popups::kit::detail::{DetailPane, DetailView};
+    use crate::tui::popups::run::ANOTHER_RUN;
     use crate::tui::tests::Harness;
     use crate::tui::tests::grid::{dark_truecolor_theme, token_grid};
     use crate::utils::create_abort_signal;
@@ -951,7 +955,8 @@ mod tests {
         let (open, start) = open_person("Bea".to_string(), BEA.to_string());
         state_of(&mut harness).show_modal(open, &CX);
         let screen = harness.draw();
-        assert!(screen.contains(NOT_YET), "{screen}");
+        assert!(screen.contains(CHECKING), "{screen}");
+        assert!(!screen.contains(NOT_YET), "{screen}");
         let PopupOutcome::Run(job) = start else {
             panic!("opening the check starts nothing");
         };
@@ -965,6 +970,63 @@ mod tests {
         let refusal = format!("{} {MESH_OFF}", BannerKind::Error.glyph());
         assert!(screen.contains(&refusal), "{screen}");
         assert!(!screen.contains("Summary:"), "{screen}");
+    }
+
+    #[test]
+    fn r_right_after_opening_the_check_starts_no_second_one() {
+        let mut harness = on_contacts(120, 36);
+        let (open, _start) = open_person("Bea".to_string(), BEA.to_string());
+        let state = state_of(&mut harness);
+        state.show_modal(open, &CX);
+        assert!(matches!(
+            state.on_key(PopupKey::Act('r'), &CX),
+            PopupOutcome::None
+        ));
+        assert!(state.modal.is_some());
+    }
+
+    #[test]
+    fn a_check_blocked_by_another_run_stops_showing_as_running_over_contacts() {
+        let mut harness = on_contacts(120, 36);
+        let (open, _start) = open_person("Bea".to_string(), BEA.to_string());
+        state_of(&mut harness).show_modal(open, &CX);
+        let screen = harness.draw();
+        assert!(screen.contains(CHECKING), "{screen}");
+        let state = state_of(&mut harness);
+        state.on_result(RunResult {
+            output: String::new(),
+            error: Some(ANOTHER_RUN.to_string()),
+            cancelled: false,
+        });
+        assert!(state.modal.is_some());
+        let screen = harness.draw();
+        assert!(!screen.contains(CHECKING), "{screen}");
+        assert!(screen.contains(NOT_YET), "{screen}");
+        let state = state_of(&mut harness);
+        assert!(matches!(
+            state.on_key(PopupKey::Act('r'), &CX),
+            PopupOutcome::Run(PopupJob::Core(_))
+        ));
+    }
+
+    #[test]
+    fn a_hostile_name_never_reaches_the_screen_raw() {
+        let mut harness = on_contacts(120, 36);
+        let name = format!("Bea{HOSTILE}\nCole");
+        let open = OpenModal {
+            kind: Modal::Health,
+            body: Body::Flow(Box::new(PersonCheck::new(name, BEA.to_string()))),
+            on_yes: None,
+            row: None,
+        };
+        state_of(&mut harness).show_modal(open, &CX);
+        harness.draw();
+        let screen = resized(&mut harness, 120, 36);
+        assert_no_hostile_text(&screen, "title");
+        assert!(
+            screen.contains(&format!("{PERSON_HEADING}Bea[31m Cole:")),
+            "{screen}"
+        );
     }
 
     #[test]
@@ -1102,7 +1164,7 @@ mod tests {
         let mut check = PersonCheck::new("Bea".to_string(), BEA.to_string());
         let words = spaced(&screen(&drawn(&check, 120, 36, &theme)));
         assert!(words.contains(NOT_YET), "{words}");
-        started(&check.slot);
+        assert!(matches!(check.on_key(PopupKey::Act('r')), FlowStep::Run(_)));
         let words = spaced(&screen(&drawn(&check, 120, 36, &theme)));
         assert!(words.contains(CHECKING), "{words}");
         assert!(!words.contains(NOT_YET), "{words}");
@@ -1116,7 +1178,7 @@ mod tests {
     fn a_cancelled_check_stops_showing_as_running() {
         let theme = Theme::fallback(false);
         let mut check = checked_bea(Ok(bea_report()));
-        started(&check.slot);
+        assert!(matches!(check.on_key(PopupKey::Act('r')), FlowStep::Run(_)));
         check.on_result(&RunResult {
             output: String::new(),
             error: None,
@@ -1125,14 +1187,22 @@ mod tests {
         let words = spaced(&screen(&drawn(&check, 120, 36, &theme)));
         assert!(!words.contains(CHECKING), "{words}");
         assert!(words.contains("Summary: 0 failed"), "{words}");
+        assert!(matches!(check.on_key(PopupKey::Act('r')), FlowStep::Run(_)));
     }
 
     #[test]
-    fn r_while_a_check_runs_starts_no_second_one() {
+    fn r_twice_starts_one_check_until_a_failed_result_comes_back() {
         let mut check = checked_bea(Ok(bea_report()));
-        started(&check.slot);
+        assert!(matches!(
+            check.on_key(PopupKey::Act('r')),
+            FlowStep::Run(PopupOutcome::Run(PopupJob::Core(_)))
+        ));
         assert!(matches!(check.on_key(PopupKey::Act('r')), FlowStep::Stay));
-        settled(&check.slot);
+        check.on_result(&RunResult {
+            output: String::new(),
+            error: Some("the mesh service went away".to_string()),
+            cancelled: false,
+        });
         assert!(matches!(
             check.on_key(PopupKey::Act('r')),
             FlowStep::Run(PopupOutcome::Run(PopupJob::Core(_)))
@@ -1237,7 +1307,7 @@ mod tests {
         let words = spaced(&local_screen(&slot, now, 120, 36));
         assert!(words.contains(NOT_YET), "{words}");
         assert!(!words.contains("checked"), "{words}");
-        started(&slot);
+        let _job = local_job(Arc::clone(&slot));
         let words = spaced(&local_screen(&slot, now, 120, 36));
         assert!(words.contains(CHECKING), "{words}");
         assert!(!words.contains(LOCAL_HEADING), "{words}");
@@ -1247,7 +1317,7 @@ mod tests {
     fn a_cancelled_local_check_stops_showing_as_running() {
         let slot = Slot::default();
         let now = SystemTime::now();
-        started(&slot);
+        let _job = local_job(Arc::clone(&slot));
         settled(&slot);
         let words = spaced(&local_screen(&slot, now, 120, 36));
         assert!(!words.contains(CHECKING), "{words}");
