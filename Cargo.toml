@@ -239,6 +239,12 @@ if-addrs = "0.15"
 # `StampPolicy::disabled()`: the 0.19.0 default stamps announces and link requests and
 # enforces stamps on what it receives, which the 0.18 wire did not.
 #
+# The 0.19.2 release resets a Resource receiver's retry count when a new part arrives,
+# as Python RNS does, so only consecutive timeouts fail an inbound transfer. The 0.19.3
+# release makes concurrent `Transport::link` calls to one destination share one out
+# link: each call used to send its own link request, and the link stored last displaced
+# the others, which then timed out unproven.
+#
 # The fork re-exports `rand_core` and `rmpv`, so Coyote names the RNG its constructors
 # take as `rns_transport::rand_core::OsRng` and needs no `rand_core` entry of its own.
 #
@@ -259,7 +265,7 @@ if-addrs = "0.15"
 # re-exports surface this crate does not use, and it covers only the `rns-*` crates and
 # not `lxmf-wire`, so it cannot replace both entries anyway. Depending on the two
 # directly keeps one mechanism instead of two.
-coyote-rns-transport = "0.19.1"
+coyote-rns-transport = "0.19.3"
 lxmf-wire = "0.14.0"
 # Its `Value` appears in `rns_transport`'s `Link::request_payload` and
 # `unpack_response_envelope` signatures, so it must stay semver-unified with the

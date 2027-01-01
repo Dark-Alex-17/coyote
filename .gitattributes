@@ -81,6 +81,7 @@ tests/mesh_files_requests_walk_repl.rs comment-hygiene
 tests/mesh_first_run_repl.rs comment-hygiene
 tests/mesh_headless.rs comment-hygiene
 tests/mesh_headless_acp.rs comment-hygiene
+tests/mesh_idle_typing_repl.rs comment-hygiene
 tests/mesh_invite_repl.rs comment-hygiene
 tests/mesh_live_pass_fixes_repl.rs comment-hygiene
 tests/mesh_network_find_repl.rs comment-hygiene

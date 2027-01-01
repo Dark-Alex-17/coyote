@@ -23,6 +23,7 @@ use crate::mesh::trust::{IdentityStanding, Rule, TRUST_LABELS, Verdict, trust_la
 use crate::mesh::{Rfc3339, hex_lower};
 use crate::source_scan;
 use crate::supervisor::escalation::EscalationRequest;
+use crate::supervisor::notification::{MID_TURN_REPLY_RULE, SystemNotification};
 use crate::utils::create_abort_signal;
 use crate::utils::untrusted_content::{begin_line, end_line, short_begin_line, short_end_line};
 
@@ -2749,6 +2750,79 @@ async fn wait_on_an_interrupted_session_returns_interrupted_and_the_question_sta
         })
     );
     assert!(slot.correlations().is_open("q1"));
+}
+
+/// The message is queued before the call, so the first slice's end finds it; the outer
+/// timeout is far below the call's own.
+#[tokio::test]
+async fn a_user_message_ends_wait_and_collect_and_the_question_stays_open() {
+    let ctx = plain_ctx();
+    let slot = Arc::clone(&ctx.app.mesh);
+    open_question(&slot, "q1");
+    ctx.notification_queue
+        .push(SystemNotification::user_message("stop and look u7m"));
+
+    let waited = tokio::time::timeout(
+        Duration::from_secs(5),
+        handle_wait(&ctx, &json!({"ids": ["q1"], "timeout_secs": 60})),
+    )
+    .await
+    .expect("a waiting user message must end the wait before its timeout")
+    .unwrap();
+    assert_eq!(
+        waited,
+        json!({
+            "status": "user_message",
+            "ready": [],
+            "waiting": ["q1"],
+            "message": format!(
+                "mesh__wait returned early because the user sent you a message. {MID_TURN_REPLY_RULE} The watched questions are still open: after your reply, wait again."
+            ),
+        })
+    );
+
+    let collected = tokio::time::timeout(
+        Duration::from_secs(5),
+        handle_collect(&ctx, &json!({"id": "q1", "timeout_secs": 60})),
+    )
+    .await
+    .expect("a waiting user message must end the collect before its timeout")
+    .unwrap();
+    assert_eq!(collected["status"], "user_message", "{collected}");
+    assert_eq!(collected["id"], "q1", "{collected}");
+    assert_eq!(
+        collected["next_action"], "mesh__collect --id q1",
+        "{collected}"
+    );
+    assert_eq!(
+        collected["message"],
+        format!(
+            "mesh__collect returned early because the user sent you a message. {MID_TURN_REPLY_RULE} Question 'q1' is still open: after your reply, call mesh__collect on it again."
+        ),
+        "{collected}"
+    );
+    assert!(collected["user"].is_string(), "{collected}");
+    assert!(slot.correlations().is_open("q1"));
+}
+
+#[tokio::test]
+async fn a_landed_reply_wins_over_a_waiting_user_message() {
+    let ctx = plain_ctx();
+    let slot = Arc::clone(&ctx.app.mesh);
+    open_question(&slot, "q1");
+    slot.deliver_peer(peer_message(PeerKind::Reply, "r1", Some("q1")));
+    ctx.notification_queue
+        .push(SystemNotification::user_message("stop and look u7m"));
+
+    let waited = handle_wait(&ctx, &json!({"ids": ["q1"], "timeout_secs": 60}))
+        .await
+        .unwrap();
+    assert_eq!(waited["status"], "ready", "{waited}");
+    let collected = handle_collect(&ctx, &json!({"id": "q1", "timeout_secs": 60}))
+        .await
+        .unwrap();
+    assert_eq!(collected["status"], "replied", "{collected}");
+    assert_eq!(collected["reply"]["message_id"], "r1", "{collected}");
 }
 
 /// A watched question that goes away mid-wait is reported as gone, and the wait goes on
@@ -9484,6 +9558,39 @@ mod with_a_node {
             assert!(live.ctx.app.mesh.stop().await.unwrap());
             live.stub.stop().await;
         }
+    }
+
+    /// The wait of an ask is a collect under the ask's name, so a user message ends it
+    /// the same way and leaves the question open.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn a_user_message_ends_an_asks_wait_and_the_question_stays_open() {
+        let mut live = trusted_stub("mesh-tool-ask-wait-user-message").await;
+        live.ctx
+            .notification_queue
+            .push(SystemNotification::user_message("stop and look u7m"));
+        let args = json!({"to": live.to, "message": "what now?", "wait": true, "timeout_secs": 60});
+        let ask = format!("{MESH_FUNCTION_PREFIX}ask");
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            handle_mesh_tool(&mut live.ctx, &ask, &args),
+        )
+        .await
+        .expect("a waiting user message must end the ask's wait before its timeout")
+        .unwrap();
+        assert_eq!(result["status"], "user_message", "{result}");
+        let id = result["id"].as_str().unwrap();
+        assert_eq!(
+            result["message"],
+            format!(
+                "mesh__ask returned early because the user sent you a message. {MID_TURN_REPLY_RULE} Question '{id}' is still open: after your reply, call mesh__collect on it again."
+            ),
+            "{result}"
+        );
+        assert!(live.ctx.app.mesh.correlations().is_open(id));
+        assert!(live.ctx.app.mesh.stop().await.unwrap());
+        live.stub.stop().await;
     }
 
     mod reply_code_warning {

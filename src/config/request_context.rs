@@ -11621,6 +11621,107 @@ mod steer_delivery_tests {
         .await;
     }
 
+    /// Checks that a steer filed while mesh `tool` waits on an open question ends the
+    /// wait as a steer wake-up with `expected` as its message, rides on its result, and
+    /// leaves the question open.
+    async fn assert_a_steer_ends_the_mesh_wait(
+        tag: &str,
+        tool: &str,
+        arguments: Value,
+        expected: &str,
+    ) {
+        use crate::mesh::pending::{
+            CorrelationKind, DEFAULT_COLLECT_TIMEOUT, PENDING_RECORD_VERSION, PendingRecord,
+            PendingState, SentBy,
+        };
+
+        let mut session = SteeringSession::start(tag).await;
+        let now = SystemTime::now();
+        session
+            .ctx
+            .app
+            .mesh
+            .correlations()
+            .open(PendingRecord {
+                version: PENDING_RECORD_VERSION,
+                id: "q1".into(),
+                peer_destination: session.sender.destination.clone(),
+                peer_identity: session.sender.identity.clone(),
+                thread: "q1".into(),
+                question: "what now?".into(),
+                sent_at: Rfc3339::at(now),
+                timeout_at: Rfc3339::at(now + DEFAULT_COLLECT_TIMEOUT),
+                state: PendingState::Open,
+                reply: None,
+                kind: CorrelationKind::Ask,
+                sent_by: SentBy::Human,
+            })
+            .unwrap();
+        let app = Arc::clone(&session.ctx.app);
+        let sender = session.sender.clone();
+        crate::function::at_wait_race_point(move || {
+            file_steer(&app.mesh, &sender, "s1", "mid-wait-probe");
+        });
+        assert_eq!(session.ctx.wake_reason(), None);
+
+        let call = ToolCall::new(tool.into(), arguments, Some("call_1".into()));
+        let results = tokio::time::timeout(
+            Duration::from_secs(10),
+            eval_tool_calls(&mut session.ctx, vec![call]),
+        )
+        .await
+        .expect("a steer filed mid-wait must end the call promptly")
+        .unwrap();
+
+        let [result] = &results[..] else {
+            panic!("{results:?}");
+        };
+        let output = &result.output;
+        assert_eq!(output["status"], "steer", "{output}");
+        assert_eq!(output["message"], expected, "{output}");
+        let steers: Vec<&str> = output["system_notifications"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|note| note["event"] == "steer")
+            .map(|note| note["text"].as_str().unwrap())
+            .collect();
+        let [steer] = steers[..] else {
+            panic!("{output}");
+        };
+        assert!(steer.contains("mid-wait-probe"), "{steer}");
+        let instruction = output["notification_instruction"].as_str().unwrap();
+        assert!(instruction.contains(STEER_INSTRUCTION), "{instruction}");
+        assert_eq!(session.ctx.wake_reason(), None);
+        commit_tool_round(&session.ctx);
+        let handed = session.ctx.steers_handed.lock().clone();
+        assert_eq!(handed.len(), 1, "{handed:?}");
+        assert!(session.ctx.app.mesh.correlations().is_open("q1"));
+        session.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_steer_filed_while_mesh_wait_waits_ends_it_and_rides_on_its_result() {
+        assert_a_steer_ends_the_mesh_wait(
+            "rc-steer-mesh-wait",
+            "mesh__wait",
+            json!({"ids": ["q1"], "timeout_secs": 60}),
+            "mesh__wait returned early because a steer from another session arrived; it is in this tool round's notifications. The watched questions are still open: once you have dealt with the steer, wait again.",
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_steer_filed_while_mesh_collect_waits_ends_it_and_rides_on_its_result() {
+        assert_a_steer_ends_the_mesh_wait(
+            "rc-steer-mesh-collect",
+            "mesh__collect",
+            json!({"id": "q1", "timeout_secs": 60}),
+            "mesh__collect returned early because a steer from another session arrived; it is in this tool round's notifications. Question 'q1' is still open: once you have dealt with the steer, call mesh__collect on it again.",
+        )
+        .await;
+    }
+
     impl SteeringSession {
         fn record_owner_notices(&self) -> Arc<RecordingIdleSink> {
             let idle = RecordingIdleSink::new(true);

@@ -12998,7 +12998,7 @@ impl RelayNode {
 /// How long the shared-instance client waits, past its reconnect wait, before it
 /// re-announces every destination over a restored connection. Private to
 /// `src/transport/links_parts/transport_sections/shared_instance_reconnect.rs` in
-/// coyote-rns-transport 0.19.1.
+/// coyote-rns-transport 0.19.3.
 #[cfg(unix)]
 const REAPPEARED_ANNOUNCE_GRACE: Duration = Duration::from_secs(2);
 
