@@ -43,11 +43,12 @@ use super::run::{PopupJob, core_job, result_banner};
 use super::{OpenOpts, PopupCx, PopupFocus, PopupKey, PopupOutcome, RunResult};
 use crate::config::{AppState, RequestContext};
 use crate::prompt::{PromptAnswer, PromptRequest};
-use crate::repl::mesh::{ShareMatches, share_matches};
+use crate::repl::mesh::{CoreCx, ShareMatches, network_list_core, share_matches};
 use crate::tui::fold::{fold, toggle, unfold};
 use crate::tui::keys::PopupPane;
 use crate::tui::notice_center::side_by_side;
 use crate::tui::theme::Theme;
+use crate::utils::create_abort_signal;
 use actions::{ActionSpec, Target};
 use dialogs::{Answer, Body, FlowStep, Modal, OpenModal};
 use ratatui::Frame;
@@ -160,8 +161,20 @@ pub(crate) struct Detail {
 }
 
 pub(crate) async fn load(ctx: &RequestContext) -> anyhow::Result<Data> {
+    let mut view = view::load(&ctx.app).await?;
+    // The context's value wins because `.mesh off` rewrites the in-memory config.
+    view.enabled_in_config = ctx.mesh_enabled_in_config;
+    if view.on {
+        let abort = create_abort_signal();
+        let cx = CoreCx {
+            app: &ctx.app,
+            abort: &abort,
+            prompter: ctx.prompter.as_ref(),
+        };
+        (view.network, view.network_refusal) = view::network_of(network_list_core(&cx).await);
+    }
     Ok(Data {
-        view: Box::new(view::load(&ctx.app).await?),
+        view: Box::new(view),
         read_at: SystemTime::now(),
         app: Some(Arc::clone(&ctx.app)),
     })

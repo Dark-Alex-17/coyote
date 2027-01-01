@@ -351,7 +351,6 @@ pub(super) async fn network_list(ctx: &mut RequestContext, rest: Option<&str>) -
 }
 
 /// The public entries Coyote added with what the running mesh service shows of each.
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1952: a screen runs it"))]
 pub(crate) async fn network_list_core(cx: &CoreCx<'_>) -> Result<NetworkList> {
     let rnsd = &cx.app.config.mesh.rnsd;
     let probe = ConfigProbe::new(RnsdLocator::default(), rnsd);
