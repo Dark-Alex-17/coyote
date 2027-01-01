@@ -607,11 +607,14 @@ pub(crate) fn work_cancel_confirm(cache_dir: &Path, task: &str) -> Result<Ask> {
 }
 
 /// Cancels `task` in this user's queue; the worker stops it and tells its session.
+/// Refused when `task` is not a safe id, so a caller that skips the confirm step still
+/// cannot pass one through.
 pub(crate) fn work_cancel_core(
     cx: &CoreCx<'_>,
     task: &str,
     _consent: Consent,
 ) -> Result<CoreOutcome> {
+    refuse_unsafe_task_id(task)?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -1098,6 +1101,49 @@ mod tests {
             "Cancelled task t0001abc; the worker stops it and tells the session that sent it."
         );
         assert!(!owner::open_task(&cache_dir, "t0001abc").unwrap());
+    }
+
+    #[test]
+    #[serial]
+    fn cancel_core_refuses_a_bad_id_and_passes_on_the_queue_refusal() {
+        let _guard = TestConfigDirGuard::new("work-cancel-core-refusals");
+        let cache_dir = MeshPaths::from_env().cache_dir;
+        fs::create_dir_all(&cache_dir).unwrap();
+        queue_one_task(&cache_dir, "t0001abc");
+        let app = AppState::test_with(|_| {});
+        let abort = create_abort_signal();
+        let cx = CoreCx {
+            app: &app,
+            abort: &abort,
+            prompter: &crate::prompt::ScriptedPrompter::refusing(),
+        };
+
+        let unsafe_id = work_cancel_core(&cx, "t\u{7}x", Consent::Yes)
+            .err()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            unsafe_id,
+            refuse_unsafe_task_id("t\u{7}x").unwrap_err().to_string()
+        );
+        assert!(
+            unsafe_id.starts_with("'t\\u{7}x' is not a task id: "),
+            "{unsafe_id}"
+        );
+
+        let unknown = work_cancel_core(&cx, "t0009abc", Consent::Yes)
+            .err()
+            .unwrap()
+            .to_string();
+        let direct = owner::cancel(&cache_dir, "t0009abc", 1_700_000_000, app.mesh.hooks())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            unknown.starts_with("Task t0009abc was not cancelled: "),
+            "{unknown}"
+        );
+        assert_eq!(unknown, direct);
+        assert!(owner::open_task(&cache_dir, "t0001abc").unwrap());
     }
 
     fn store_knowing(tmp: &TempDir, identity: &str) -> TrustStore {

@@ -849,17 +849,6 @@ mod tests {
             ]
         );
         assert!(view.tasks.iter().all(|row| row.profile == "coding"));
-        let alice_box = WorkSessionKey::new(
-            &parse_hash(&alice).unwrap(),
-            &parse_hash(&"cd".repeat(16)).unwrap(),
-            "thread-1",
-        )
-        .box_name();
-        assert!(
-            alice_box.as_str().starts_with("coyote-work-"),
-            "{alice_box:?}"
-        );
-        assert_eq!(view.tasks[0].box_name.as_deref(), Some(alice_box.as_str()));
         assert_eq!(
             view.requesters,
             [
@@ -882,6 +871,32 @@ mod tests {
         assert_eq!(only.tasks.len(), 1);
         assert_eq!(only.requesters.len(), 1);
         assert_eq!(only.requesters[0].identity, bob);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_queue_row_names_the_worker_box_its_task_runs_in() {
+        let _config = TestConfigDirGuard::new("owner-queue-box");
+        let tmp = TempDir::new("owner-queue-box");
+        let daemon = runs_bridge::test_daemon().await;
+        let alice = "ab".repeat(16);
+        let record = admitted("t0001abc", &alice);
+        let expected = WorkSessionKey::new(
+            &parse_hash(&record.requester).unwrap(),
+            &parse_hash(&record.destination).unwrap(),
+            &record.thread,
+        )
+        .box_name();
+        let mut queue = WorkQueue::open(&tmp.path).unwrap();
+        queue.admit(record, NOW).unwrap();
+
+        let view = queue_view(&tmp.path, daemon.paths(), None).await.unwrap();
+
+        let name = view.tasks[0].box_name.as_deref().unwrap();
+        assert_eq!(name, expected.as_str());
+        let hex = name.strip_prefix("coyote-work-").unwrap();
+        assert_eq!(hex.len(), 24, "{name}");
+        assert!(hex.chars().all(|c| c.is_ascii_hexdigit()), "{name}");
     }
 
     #[tokio::test]
