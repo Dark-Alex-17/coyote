@@ -931,7 +931,8 @@ print(scenario.tool_calls(reply, captured)[0]["function"]["arguments"])
 
 /// A peer object with `"same_user": true` makes a same-user peer, which runs on
 /// the dirs it is given; any other value, or none, keeps the peer's own dirs.
-/// Every steering tape's peer is a same-user peer.
+/// The tapes where the filmed user grants steering to themselves have a
+/// same-user peer; a tape that grants it to another person does not.
 #[cfg(unix)]
 #[test]
 fn a_same_user_peer_runs_on_the_filmed_session_s_dirs() {

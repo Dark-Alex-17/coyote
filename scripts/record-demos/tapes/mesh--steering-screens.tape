@@ -61,7 +61,14 @@ Wait+Screen /At most/
 Sleep 4s
 Enter
 Wait+Screen /Granted/
+Wait+Screen /steers/
 Sleep 3s
+# Space lists his actions: S changes the grant and s takes it back.
+Space
+Wait+Screen /Take back/
+Sleep 4s
+Escape
+Sleep 1s
 # o on one of his sessions offers to keep it out of steering.
 Down
 Sleep 1s
