@@ -553,12 +553,57 @@ mod tests {
     /// The whole terminal as a grid of colour tokens, drawn in the theme whose
     /// tokens are all told apart.
     fn token_screen(harness: &mut Harness) -> String {
-        let theme = dark_truecolor_theme();
+        token_grid(&themed_buffer(harness), &dark_truecolor_theme())
+    }
+
+    fn themed_buffer(harness: &mut Harness) -> Buffer {
         harness.app.set_no_color(false);
         harness.app.set_theme(dark_truecolor_theme());
         let mut terminal = Terminal::new(TestBackend::new(WIDTH, HEIGHT)).unwrap();
         terminal.draw(|frame| harness.app.render(frame)).unwrap();
-        token_grid(terminal.backend().buffer(), &theme)
+        terminal.backend().buffer().clone()
+    }
+
+    /// The token grid's letter for `Ink::Error`, the theme's red.
+    const ERROR_INK: char = 'r';
+
+    /// The token letter of every drawn cell of the verdict, from its mark to
+    /// the blank row under it. Text and tokens come from one buffer, cell by
+    /// cell, since the printed screen drops the cell a wide character covers.
+    fn verdict_inks(harness: &mut Harness) -> Vec<char> {
+        let buffer = themed_buffer(harness);
+        let rows: Vec<Vec<char>> = (0..HEIGHT)
+            .map(|y| {
+                (0..WIDTH)
+                    .map(|x| buffer[(x, y)].symbol().chars().next().unwrap_or(' '))
+                    .collect()
+            })
+            .collect();
+        let inks: Vec<Vec<char>> = token_grid(&buffer, &dark_truecolor_theme())
+            .lines()
+            .map(|row| row.chars().collect())
+            .collect();
+        let mark = REFUSED.chars().next().unwrap();
+        let (top, at) = rows
+            .iter()
+            .enumerate()
+            .find_map(|(y, row)| Some((y, row.iter().position(|&c| c == mark)?)))
+            .expect("a verdict on screen");
+        let border = '│'; // debris-exempt: the box's drawn side
+        let left = rows[top][..at].iter().rposition(|&c| c == border).unwrap();
+        let right = at + rows[top][at..].iter().position(|&c| c == border).unwrap();
+        rows[top..]
+            .iter()
+            .zip(&inks[top..])
+            .map(|(row, ink)| (&row[left + 1..right], &ink[left + 1..right]))
+            .take_while(|(row, _)| row.iter().any(|&c| c != ' '))
+            .flat_map(|(row, ink)| {
+                row.iter()
+                    .zip(ink)
+                    .filter(|(c, _)| **c != ' ')
+                    .map(|(_, ink)| *ink)
+            })
+            .collect()
     }
 
     /// The text inside the box whose top border starts with `title`, row by
@@ -675,6 +720,25 @@ mod tests {
 
     fn sample_reply() -> String {
         ReplyCode::new([0x7e; 16], TOKEN).to_string()
+    }
+
+    /// The sample invite code claiming a version no coyote writes yet. A `Z`
+    /// as its second symbol sets the version's low bits to ones, so the
+    /// decoder calls every checksum a typo but the one that passes, and
+    /// refuses that one for its version. The encoder is private to the
+    /// codec, so the decoder finds it.
+    fn newer_code() -> String {
+        let code = sample_code();
+        let (data, sent) = code.split_at(code.len() - 2);
+        let head = format!("{}Z{}", &data[..6], &data[7..]);
+        let typo = code_check(&format!("{head}{sent}"));
+        let symbols = ('0'..='9').chain('A'..='Z').filter(|&c| c != 'U'); // Crockford base32 reads every other letter
+        symbols
+            .clone()
+            .flat_map(|a| symbols.clone().map(move |b| format!("{a}{b}")))
+            .map(|checksum| format!("{head}{checksum}"))
+            .find(|text| code_check(text) != typo)
+            .expect("a checksum that passes for the newer version")
     }
 
     /// What the core refuses a user it has not seen proven with, naming the
@@ -845,6 +909,48 @@ mod tests {
     }
 
     #[test]
+    fn every_decoder_wording_is_drawn_under_the_code_and_enter_runs_nothing() {
+        let code = sample_code();
+        let last = code.chars().last().unwrap();
+        let flipped = if last == '0' { '1' } else { '0' };
+        let inputs = [
+            code[5..15].to_string(),
+            code[..14].to_string(),
+            format!("{code}-0000"),
+            format!("{}U{}", &code[..5], &code[6..]),
+            format!("{}{flipped}", &code[..code.len() - 1]),
+            sample_reply(),
+            newer_code(),
+        ];
+        let mut lines = Vec::new();
+        for input in inputs {
+            let reason = match code_check(&input) {
+                Ok(CodeKind::Reply) => CodeKind::Reply.wrong_kind_line(),
+                Ok(CodeKind::Invite) => panic!("{input} is an invite code"),
+                Err(reason) => reason,
+            };
+            let mut harness = opened(WIDTH, HEIGHT, connect_form());
+            type_into(&mut harness, &input);
+            let text = joined(&harness.draw(), TITLE);
+            assert!(
+                text.contains(&format!("{REFUSED}{reason}")),
+                "{input}: {text}"
+            );
+            let inks = verdict_inks(&mut harness);
+            assert!(
+                !inks.is_empty() && inks.iter().all(|&ink| ink == ERROR_INK),
+                "{input}: {inks:?}"
+            );
+            assert!(matches!(enter(&mut harness), PopupOutcome::None), "{input}");
+            assert_eq!(showing(&mut harness), Some(TITLE), "{input}");
+            lines.push(reason);
+        }
+        for (at, line) in lines.iter().enumerate() {
+            assert!(!lines[at + 1..].contains(line), "{lines:#?}");
+        }
+    }
+
+    #[test]
     fn the_command_line_follows_the_code_and_the_scope() {
         let mut harness = opened(WIDTH, HEIGHT, connect_form());
         let line = |harness: &mut Harness| accent_shown(&harness.draw());
@@ -901,7 +1007,7 @@ mod tests {
                     ));
                     assert_eq!(showing(&mut harness), Some(TITLE));
                 }
-                "↑↓" => {
+                key if MOVE.starts_with(key) => {
                     assert!(!footer(&harness.draw(), TITLE).contains("Space choose"));
                     press(&mut harness, KeyCode::Down);
                     assert!(footer(&harness.draw(), TITLE).contains("Space choose"));
