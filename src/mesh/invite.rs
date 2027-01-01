@@ -57,14 +57,12 @@ impl CodeKind {
     }
 
     /// What a field that takes either kind says about a code of this kind.
-    #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1947: a screen runs it"))]
     pub(crate) fn checked_line(self) -> String {
         format!("This is {}.", self.name())
     }
 
     /// What a field expecting the other kind says about a code of this kind, worded as
     /// the decoder's refusal.
-    #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1947: a screen runs it"))]
     pub(crate) fn wrong_kind_line(self) -> String {
         CodeError::WrongKind { found: self }.to_string()
     }
@@ -404,7 +402,6 @@ impl fmt::Display for ReplyCode {
 
 /// Which kind of code `text` is, or the decoder's refusal of it as text. A code of
 /// either kind passes, so the refusal is never a wrong kind.
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1947: a screen runs it"))]
 pub(crate) fn code_check(text: &str) -> Result<CodeKind, String> {
     match decode(CodeKind::Invite, text) {
         Ok(_) => Ok(CodeKind::Invite),
