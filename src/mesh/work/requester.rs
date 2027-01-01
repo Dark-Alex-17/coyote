@@ -137,6 +137,18 @@ fn check_params(
     }
 }
 
+/// `check_params` with the refusal in words, for a form checked as it is typed.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "TASK-2001: the task send dialog calls it")
+)]
+pub(crate) fn check_task_params(
+    declared: &[ParamDescriptor],
+    params: &Map<String, Value>,
+) -> Result<(), String> {
+    check_params(declared, params).map_err(|err| err.to_string())
+}
+
 /// A request that a task be stopped, sent as an interim notice on it.
 #[derive(Debug, Clone)]
 pub(crate) struct CancelDraft<'a> {
@@ -459,6 +471,74 @@ mod tests {
             assert_eq!(err, expected, "{given}");
             assert_eq!(err.to_string(), text, "{given}");
         }
+    }
+
+    #[test]
+    fn the_live_param_check_words_each_refusal_as_the_draft_does() {
+        let declared = [
+            param("pr", ParamType::Uint),
+            param("x", ParamType::Str),
+            param("b", ParamType::Bool),
+            ParamDescriptor {
+                max_chars: Some(4),
+                ..param("short", ParamType::Str)
+            },
+            ParamDescriptor {
+                values: Some(vec!["main".to_string()]),
+                ..param("ref", ParamType::Str)
+            },
+            ParamDescriptor {
+                required: true,
+                ..param("repo", ParamType::Str)
+            },
+        ];
+        let cases = [
+            (
+                json!({"repo": "r", "pr": "7"}),
+                "param \"pr\" must be a whole number of at least 0",
+            ),
+            (json!({"repo": "r", "x": 7}), "param \"x\" must be a string"),
+            (
+                json!({"repo": "r", "b": "yes"}),
+                "param \"b\" must be true or false",
+            ),
+            (
+                json!({"repo": "r", "short": "longer"}),
+                "param \"short\" is longer than its 4-character limit",
+            ),
+            (
+                json!({"repo": "r", "ref": "dev"}),
+                "param \"ref\" is not one of the values the profile allows",
+            ),
+            (json!({"pr": 7}), "the profile requires param \"repo\""),
+            (
+                json!({"repo": "r", "nope": 1}),
+                "the profile does not declare param \"nope\"; its card lists every param it takes",
+            ),
+        ];
+        for (given, text) in cases {
+            assert_eq!(
+                check_task_params(&declared, &params(given.clone())),
+                Err(text.to_string()),
+                "{given}"
+            );
+        }
+        assert_eq!(
+            check_task_params(
+                &[param("x", ParamType::Bool)],
+                &params(json!({"x": "true"}))
+            ),
+            Err("param \"x\" must be true or false".to_string())
+        );
+        assert_eq!(
+            check_task_params(
+                &declared,
+                &params(
+                    json!({"repo": "r", "pr": 7, "x": "y", "b": true, "short": "abcd", "ref": "main"})
+                )
+            ),
+            Ok(())
+        );
     }
 
     #[test]

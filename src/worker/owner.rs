@@ -11,9 +11,10 @@ use crate::mesh::trust::{TrustStore, parse_hash, same_hash};
 use crate::mesh::work::card::{WorkOffer, card_preview};
 use crate::mesh::work::fields::ParamDescriptor;
 use crate::mesh::work::grant::{Acceptance, Why, WorkGrant, acceptance, work_acceptance};
+use crate::mesh::work::isolation::WorkSessionKey;
 use crate::mesh::work::profile_edit::{self, EditError};
 use crate::mesh::work::queue::{CancelBy, WorkQueue};
-use crate::mesh::work::task::TaskState;
+use crate::mesh::work::task::{TaskRecord, TaskState};
 
 pub(crate) use super::runs_bridge::UNLIMITED_GROUP_LIMIT;
 
@@ -233,6 +234,9 @@ pub(crate) struct QueueRow {
     pub(crate) state: &'static str,
     /// `None` until the task is handed to the runs queue.
     pub(crate) run_id: Option<u64>,
+    /// The worker box the task runs in; `None` when its requester or destination is not
+    /// a hash.
+    pub(crate) box_name: Option<String>,
 }
 
 /// One requester's share of the queue and the limit its run group holds now.
@@ -279,6 +283,7 @@ pub(crate) async fn queue_view(
                 profile: record.profile.clone(),
                 state: record.state().name(),
                 run_id,
+                box_name: box_name_of(record),
             })
         })
         .collect();
@@ -295,6 +300,15 @@ pub(crate) async fn queue_view(
         .collect();
     fill_group_limits(runs, &mut requesters).await;
     Ok(QueueView { tasks, requesters })
+}
+
+fn box_name_of(record: &TaskRecord) -> Option<String> {
+    let key = WorkSessionKey::new(
+        &parse_hash(&record.requester)?,
+        &parse_hash(&record.destination)?,
+        &record.thread,
+    );
+    Some(key.box_name().as_str().to_string())
 }
 
 /// Sets each load's limit from one runs snapshot; a limit that cannot be read stays
@@ -862,6 +876,56 @@ mod tests {
         assert_eq!(only.tasks.len(), 1);
         assert_eq!(only.requesters.len(), 1);
         assert_eq!(only.requesters[0].identity, bob);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_queue_row_names_the_worker_box_its_task_runs_in() {
+        let _config = TestConfigDirGuard::new("owner-queue-box");
+        let tmp = TempDir::new("owner-queue-box");
+        let daemon = runs_bridge::test_daemon().await;
+        let alice = "ab".repeat(16);
+        let record = admitted("t0001abc", &alice);
+        let expected = WorkSessionKey::new(
+            &parse_hash(&record.requester).unwrap(),
+            &parse_hash(&record.destination).unwrap(),
+            &record.thread,
+        )
+        .box_name();
+        let mut queue = WorkQueue::open(&tmp.path).unwrap();
+        queue.admit(record, NOW).unwrap();
+
+        let view = queue_view(&tmp.path, daemon.paths(), None).await.unwrap();
+
+        let name = view.tasks[0].box_name.as_deref().unwrap();
+        assert_eq!(name, expected.as_str());
+        let hex = name.strip_prefix("coyote-work-").unwrap();
+        assert_eq!(hex.len(), 24, "{name}");
+        assert!(hex.chars().all(|c| c.is_ascii_hexdigit()), "{name}");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_queue_row_has_no_box_name_when_a_hash_does_not_parse() {
+        let _config = TestConfigDirGuard::new("owner-queue-box-name");
+        let tmp = TempDir::new("owner-queue-box-name");
+        let daemon = runs_bridge::test_daemon().await;
+        let mut queue = WorkQueue::open(&tmp.path).unwrap();
+        queue
+            .admit(admitted("t0001abc", "not-a-user"), NOW)
+            .unwrap();
+        let mut bad_destination = admitted("t0002abc", &"ab".repeat(16));
+        bad_destination.destination = "not-a-session".to_string();
+        queue.admit(bad_destination, NOW).unwrap();
+
+        let view = queue_view(&tmp.path, daemon.paths(), None).await.unwrap();
+
+        let names: Vec<(&str, Option<&str>)> = view
+            .tasks
+            .iter()
+            .map(|row| (row.id.as_str(), row.box_name.as_deref()))
+            .collect();
+        assert_eq!(names, [("t0001abc", None), ("t0002abc", None)]);
     }
 
     #[tokio::test]
