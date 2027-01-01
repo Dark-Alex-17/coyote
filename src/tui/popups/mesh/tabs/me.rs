@@ -2820,7 +2820,7 @@ mod tests {
     #[test]
     fn the_pick_box_snapshots() {
         insta::with_settings!({ snapshot_path => "../snapshots" }, {
-            for (width, height) in [(120, 36), (80, 24)] {
+            for (width, height) in [(120, 36), (80, 24), (160, 48)] {
                 let view = steering_on(fixtures::invites_view());
                 insta::assert_snapshot!(
                     format!("me_invites_pick_{width}x{height}"),
@@ -2828,6 +2828,28 @@ mod tests {
                 );
             }
         });
+    }
+
+    #[test]
+    fn the_pick_box_keeps_its_question_options_same_as_and_keys_at_every_size() {
+        for (width, height) in [(80, 24), (120, 36), (160, 48)] {
+            let view = steering_on(fixtures::invites_view());
+            let screen = cancelling(width, height, view).draw();
+            let mut shown = vec![
+                CANCEL_TITLE,
+                "Sam",
+                INVITE_NO_LABEL,
+                SAME_AS,
+                ".mesh invite cancel Sam",
+            ];
+            shown.extend(PICK_HINTS[0]);
+            for shown in shown {
+                assert!(
+                    screen.contains(shown),
+                    "{width}x{height} {shown}:\n{screen}"
+                );
+            }
+        }
     }
 
     #[test]
