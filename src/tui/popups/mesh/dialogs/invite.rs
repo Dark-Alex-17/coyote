@@ -1693,6 +1693,43 @@ mod tests {
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         #[serial]
+        async fn the_forms_scope_uses_and_lifetime_reach_the_invite_it_makes() {
+            let _guard = TestConfigDirGuard::new("invite-dialog-settings");
+            let node = Node::start("invite-dialog-settings").await;
+            let started = SystemTime::now();
+            let mut harness = opened(200, 60, invite_form());
+            press(&mut harness, KeyCode::Char(' '));
+            press(&mut harness, KeyCode::Down);
+            press(&mut harness, KeyCode::Down);
+            erase(&mut harness, 1);
+            type_into(&mut harness, "3");
+            press(&mut harness, KeyCode::Down);
+            erase(&mut harness, 3);
+            type_into(&mut harness, "2h");
+            let outcome = enter(&mut harness);
+            finish(&mut harness, &node.app, outcome).await;
+            assert_eq!(showing(&mut harness), Some(CODE_TITLE));
+            let text = joined(&harness.draw(), CODE_TITLE);
+            assert!(text.contains("expires in 2h at "), "{text}");
+
+            let records = node.store().list(SystemTime::now()).unwrap();
+            assert_eq!(records.len(), 1);
+            let record = &records[0];
+            assert_eq!(record.scope, InviteScope::User);
+            assert_eq!(record.uses_left, 3);
+            let created = record.created.time().unwrap();
+            let expires = record.expires.time().unwrap();
+            assert_eq!(
+                expires.duration_since(created).unwrap(),
+                Duration::from_secs(2 * 3_600)
+            );
+            assert!(created + Duration::from_secs(5) >= started);
+            assert!(created <= SystemTime::now());
+            node.stop().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
         async fn the_command_line_the_form_shows_makes_the_invite_it_makes() {
             let _guard = TestConfigDirGuard::new("invite-dialog-line");
             let node = Node::start("invite-dialog-line").await;
