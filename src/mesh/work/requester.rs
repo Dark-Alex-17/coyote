@@ -511,6 +511,10 @@ mod tests {
                 "param \"ref\" is not one of the values the profile allows",
             ),
             (json!({"pr": 7}), "the profile requires param \"repo\""),
+            (
+                json!({"repo": "r", "nope": 1}),
+                "the profile does not declare param \"nope\"; its card lists every param it takes",
+            ),
         ];
         for (given, text) in cases {
             assert_eq!(

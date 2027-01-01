@@ -19,6 +19,8 @@ const TASK_REFUSAL_TAIL: &str = "A task goes only to a session you trust.";
 
 pub(crate) const NOTHING_SENT: &str = "Nothing was sent.";
 
+pub(crate) const TASK_SEND_QUESTION: &str = "Send the task?";
+
 /// The same words as the messaging cores' refusal of a token where a yes was asked.
 const TOKEN_NOT_ASKED: &str =
     "This command is confirmed with a yes, not a typed token; nothing was done.";
@@ -230,7 +232,7 @@ pub(crate) async fn task_send_prepare(
     }
     let ask = Ask {
         confirm: Confirm::YesNo(joined_text(preview.iter().cloned(), "\n")),
-        question: "Send the task?".to_string(),
+        question: TASK_SEND_QUESTION.to_string(),
     };
     let task = PreparedTask {
         out,

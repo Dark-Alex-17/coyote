@@ -38040,6 +38040,120 @@ mod tests {
                     });
                 }
 
+                /// A task with a file prints its preview, the attaching line, then the
+                /// sent and follow-up lines, and nothing else.
+                #[test]
+                #[serial]
+                fn a_task_send_with_a_file_prints_the_attaching_line_after_its_preview() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-task-send-file");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install(&[]);
+                    run_async(async {
+                        let mut fx = PeerFixture::new("repl-mesh-task-send-file").await;
+                        remember_card(&fx, &["message", "work"], Some(coding_offer()));
+                        fs::create_dir_all(fx.root.path.join("docs")).unwrap();
+                        fs::write(fx.root.path.join("docs/notes.md"), b"# notes\n\n").unwrap();
+                        let to = fx.stub.destination_hex();
+
+                        let out = out_of(
+                            &mut fx.ctx,
+                            &format!(
+                                ".mesh task send {to} \"fix the build\" --param repo=coyote --file docs/notes.md --yes"
+                            ),
+                        )
+                        .await
+                        .unwrap();
+
+                        let id = new_task_id(&fx, &[]);
+                        let seen = fx.stub.seen();
+                        assert_eq!(seen.len(), 1, "{seen:?}");
+                        assert_eq!(seen[0].parts.len(), 1, "{:?}", seen[0].parts);
+                        assert_eq!(
+                            out,
+                            format!(
+                                "This sends a task to {who} (profile: the worker's default) over the mesh.\nAttaching `docs/notes.md` (9 bytes) inline.\nSent {sent} to {who} (via direct).\nTask {id}: `.mesh task list` follows it and `.mesh task cancel {id}` stops it.",
+                                who = fx.who(),
+                                sent = short(&seen[0].id),
+                            )
+                        );
+                        fx.stop().await;
+                    });
+                }
+
+                /// The prepared question for a task with a file is a yes or no over the
+                /// preview line and the attaching line.
+                #[test]
+                #[serial]
+                fn the_task_send_prepare_asks_a_yes_or_no_over_the_preview_and_notices() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-task-send-prepare-file");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install(&[]);
+                    run_async(async {
+                        let fx = PeerFixture::new("repl-mesh-task-send-prepare-file").await;
+                        remember_card(&fx, &["message", "work"], Some(coding_offer()));
+                        fs::create_dir_all(fx.root.path.join("docs")).unwrap();
+                        fs::write(fx.root.path.join("docs/notes.md"), b"# notes\n\n").unwrap();
+                        let to = fx.stub.destination_hex();
+                        let abort = create_abort_signal();
+                        let cx = CoreCx {
+                            app: &fx.ctx.app,
+                            abort: &abort,
+                            prompter: fx.ctx.prompter.as_ref(),
+                        };
+                        let input = TaskSendInput {
+                            destination: to.clone(),
+                            text: "fix the build".to_string(),
+                            profile: Some("coding".to_string()),
+                            params: vec![("repo".to_string(), "coyote".to_string())],
+                            files: vec!["docs/notes.md".to_string()],
+                            expires_in_secs: None,
+                            thread: None,
+                        };
+
+                        let (ask, _) = task_send_prepare(&cx, input, &to).await.unwrap().unwrap();
+
+                        assert!(matches!(ask.confirm, Confirm::YesNo(_)));
+                        assert_eq!(
+                            ask.confirm.text().render(live_prefix()),
+                            format!(
+                                "This sends a task to {} (profile: coding) over the mesh.\nAttaching `docs/notes.md` (9 bytes) inline.",
+                                fx.who()
+                            )
+                        );
+                        assert_eq!(ask.question, TASK_SEND_QUESTION);
+                        assert!(fx.stub.seen().is_empty(), "{:?}", fx.stub.seen());
+                        assert!(task_ids(&fx).is_empty());
+                        fx.stop().await;
+                    });
+                }
+
+                /// A `--thread` this session never sent or received is refused, and
+                /// nothing is sent or opened.
+                #[test]
+                #[serial]
+                fn a_task_send_on_an_unseen_thread_is_refused_unsent() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-task-send-thread");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install(&[]);
+                    run_async(async {
+                        let mut fx = PeerFixture::new("repl-mesh-task-send-thread").await;
+                        remember_card(&fx, &["message", "work"], Some(coding_offer()));
+                        let to = fx.stub.destination_hex();
+
+                        assert_eq!(
+                            refusal(
+                                &mut fx.ctx,
+                                &format!(".mesh task send {to} \"x\" --param repo=coyote --thread nope --yes")
+                            )
+                            .await,
+                            "\"nope\" is not a thread this session sent or received; leave `--thread` out to start a new one. Nothing was sent."
+                        );
+                        assert!(fx.stub.seen().is_empty(), "{:?}", fx.stub.seen());
+                        assert!(task_ids(&fx).is_empty());
+                        fx.stop().await;
+                    });
+                }
+
                 /// A cancel goes only for a task this session holds still sent or
                 /// accepted, to the session it went to, as a message on the task with
                 /// `fields.work.cancel`; an unknown, escalated or finished task is
