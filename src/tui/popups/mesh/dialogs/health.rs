@@ -18,7 +18,7 @@ use crate::tui::popups::{PopupKey, PopupOutcome, RunResult};
 use crate::tui::theme::Theme;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::Style;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Widget};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -33,11 +33,13 @@ pub(super) static SPEC: DialogSpec = DialogSpec {
 
 const LOCAL_TITLE: &str = "Health check";
 const PERSON_HINT: &str = "h on a contact checks that one person.";
+/// Lines the hint up with the text after the check marks.
+const HINT_INDENT: &str = "  ";
 const NOT_YET: &str = "Press r to check.";
 const CHECKING: &str = "Checking...";
 const STEP_MARK: &str = "!";
 const READ_ONLY: &str = "read-only";
-const SAME_AS: &str = "Same as ";
+const SAME_AS: &str = "Same as";
 const DOCTOR_LINE: &str = ".mesh doctor";
 const RULE: &str = "┄"; // debris-exempt: the rule is drawn
 const PERSON_HINTS: HintLadder = &[
@@ -115,75 +117,87 @@ pub(in crate::tui::popups::mesh) fn person_job(slot: Slot, destination: String) 
     })
 }
 
-/// One line of a report before it is wrapped.
-enum Row {
-    /// Text after a mark in its kind's colour, its later rows hung under
-    /// the text.
-    Marked(&'static str, BannerKind, String),
-    Text(String),
-}
-
-/// The report's lines in the command's words, a step's `<who>` naming
-/// `session`; one line instead while a check runs, before one has, or when
-/// it was refused.
-fn report_rows(health: &Health, session: Option<&str>) -> Vec<Row> {
+/// The report's lines in the command's words before they are wrapped, a
+/// step's `<who>` naming `session`; one line instead while a check runs,
+/// before one has, or when it was refused.
+fn report_lines(health: &Health, session: Option<&str>, theme: &Theme) -> Vec<Line<'static>> {
     if health.running {
-        return vec![Row::Text(CHECKING.to_string())];
+        return vec![Line::raw(CHECKING)];
     }
     let Some(checked) = &health.last else {
-        return vec![Row::Text(NOT_YET.to_string())];
+        return vec![Line::raw(NOT_YET)];
     };
     let report = match &checked.report {
         Ok(report) => report,
         Err(reason) => {
-            let kind = BannerKind::Error;
-            return vec![Row::Marked(kind.glyph(), kind, reason.clone())];
+            let mark = format!("{} ", BannerKind::Error.glyph());
+            return vec![Line::from(vec![Span::raw(mark), Span::raw(reason.clone())])];
         }
     };
-    let mut rows = Vec::new();
+    let label = Style::new().add_modifier(Modifier::BOLD);
+    let step_mark = BannerKind::Warn.style(theme);
+    let step = step_mark.remove_modifier(Modifier::BOLD);
+    let command = theme.your_turn.remove_modifier(Modifier::BOLD);
+    let mut lines = Vec::new();
     for check in &report.checks {
         let kind = match check.status {
             CheckStatus::Ok => BannerKind::Ok,
             CheckStatus::Warn => BannerKind::Warn,
             CheckStatus::Fail => BannerKind::Error,
         };
-        let text = format!("{}: {}", check.what, check.detail);
-        rows.push(Row::Marked(kind.glyph(), kind, text));
-        if let Some(step) = step_for(check, session) {
-            let text = format!("{NEXT_STEP}{step}");
-            rows.push(Row::Marked(STEP_MARK, BannerKind::Warn, text));
+        lines.push(Line::from(vec![
+            Span::raw(format!("{} ", kind.glyph())),
+            Span::styled(format!("{}:", check.what), label),
+            Span::raw(format!(" {}", check.detail)),
+        ]));
+        if let Some(next) = step_for(check, session) {
+            let mut spans = vec![Span::styled(format!("{STEP_MARK} "), step_mark)];
+            spans.extend(code_spans(&format!("{NEXT_STEP}{next}"), step, command));
+            lines.push(Line::from(spans));
         }
     }
-    rows.push(Row::Text(String::new()));
-    rows.push(Row::Text(summary_line(report)));
-    rows
+    lines.push(Line::default());
+    lines.push(Line::raw(summary_line(report)));
+    lines
+}
+
+/// `text` in `style`, each span the command put between backticks in `code`
+/// instead, the backticks dropped.
+fn code_spans(text: &str, style: Style, code: Style) -> Vec<Span<'static>> {
+    text.split('`')
+        .enumerate()
+        .filter(|(_, piece)| !piece.is_empty())
+        .map(|(at, piece)| {
+            let style = if at % 2 == 1 { code } else { style };
+            Span::styled(piece.to_string(), style)
+        })
+        .collect()
 }
 
 /// This session's report as a section, with how long before `now` it was
-/// checked at its right.
+/// checked at its right. Its lines wrap back to the left edge, as the
+/// person check's do.
 pub(in crate::tui::popups::mesh) fn local_section(
     slot: &Slot,
     now: SystemTime,
     theme: &Theme,
 ) -> Section {
     let health = lock(slot);
+    let flush = |section: Section, line| section.hanging_line(Span::raw(""), line);
     let mut section = Section::new(LOCAL_TITLE);
     if let Some(checked) = health.last.as_ref().filter(|_| !health.running) {
-        section = section
-            .right(checked_ago(checked.at, now))
-            .text(LOCAL_HEADING)
-            .text("");
+        section = section.right(checked_ago(checked.at, now));
+        let heading = Line::from(Span::styled(LOCAL_HEADING, theme.title));
+        section = flush(section, heading).text("");
     }
-    report_rows(&health, None)
+    report_lines(&health, None, theme)
         .into_iter()
-        .fold(section, |section, row| match row {
-            Row::Marked(mark, kind, text) => {
-                section.bulleted(Span::styled(mark, kind.style(theme)), text, Style::new())
-            }
-            Row::Text(text) => section.text(text),
-        })
+        .fold(section, flush)
         .text("")
-        .text(PERSON_HINT)
+        .hanging_line(
+            Span::raw(HINT_INDENT),
+            Line::from(Span::styled(PERSON_HINT, theme.faded)),
+        )
         .rule()
 }
 
@@ -244,14 +258,21 @@ impl PersonCheck {
     }
 
     fn lines(&self, width: usize, theme: &Theme) -> Vec<Line<'static>> {
-        let rows = report_rows(&lock(&self.slot), Some(&self.destination));
-        let mut lines: Vec<Line<'static>> = rows
-            .into_iter()
-            .flat_map(|row| row_lines(row, width, theme))
+        let report = report_lines(&lock(&self.slot), Some(&self.destination), theme);
+        let mut lines: Vec<Line<'static>> = report
+            .iter()
+            .flat_map(|line| wrap_line(line, width))
             .collect();
         lines.push(Line::styled(RULE.repeat(width), theme.separator));
-        let same_as = format!("{SAME_AS}{}", self.command());
-        lines.extend(wrap(&same_as, width).into_iter().map(Line::raw));
+        let same_as = Line::from(vec![
+            Span::styled(SAME_AS, theme.faded),
+            Span::raw(" "),
+            Span::styled(
+                self.command(),
+                theme.your_turn.remove_modifier(Modifier::BOLD),
+            ),
+        ]);
+        lines.extend(wrap_line(&same_as, width));
         lines
     }
 }
@@ -275,8 +296,9 @@ impl FlowBody for PersonCheck {
         FlowStep::Stay
     }
 
-    /// Centres the box in `area`, as tall as its wrapped lines and no
-    /// taller than the area.
+    /// Centres the box in `area` a row above the middle, as the boxed
+    /// actions sit, as tall as its wrapped lines and no taller than the area,
+    /// with a blank column either side, as a kit dialog has.
     fn render(&self, area: Rect, buf: &mut Buffer, theme: &Theme) {
         let room = area.inner(MARGIN).intersection(*buf.area());
         let width = share_width(PERSON_SHARE, area.width).min(room.width);
@@ -291,7 +313,7 @@ impl FlowBody for PersonCheck {
             .min(room.height);
         let frame = Rect {
             x: room.x + (room.width - width) / 2,
-            y: room.y + (room.height - height) / 2,
+            y: room.y + ((room.height - height) / 2).saturating_sub(1),
             width,
             height,
         };
@@ -304,8 +326,14 @@ impl FlowBody for PersonCheck {
         if fits_note {
             block = block.title(Line::styled(note, theme.faded).right_aligned());
         }
-        Clear.render(frame, buf);
-        buf.set_style(frame, theme.surface_raised);
+        let band = Rect {
+            x: frame.x.saturating_sub(1),
+            width: frame.width + 2,
+            ..frame
+        }
+        .intersection(*buf.area());
+        Clear.render(band, buf);
+        buf.set_style(band, theme.surface_raised);
         block.render(frame, buf);
         for (y, line) in (frame.y + 1..frame.bottom() - 1).zip(&lines) {
             buf.set_line(frame.x + 2, y, line, text_width);
@@ -313,40 +341,44 @@ impl FlowBody for PersonCheck {
     }
 }
 
-fn row_lines(row: Row, width: usize, theme: &Theme) -> Vec<Line<'static>> {
-    match row {
-        Row::Text(text) => wrap(&text, width).into_iter().map(Line::raw).collect(),
-        Row::Marked(mark, kind, text) => {
-            let indent = mark.width() + 1;
-            wrap(&text, width.saturating_sub(indent))
-                .into_iter()
-                .enumerate()
-                .map(|(at, piece)| {
-                    let lead = if at == 0 {
-                        Span::styled(format!("{mark} "), kind.style(theme))
-                    } else {
-                        Span::raw(" ".repeat(indent))
-                    };
-                    Line::from(vec![lead, Span::raw(piece)])
-                })
-                .collect()
-        }
-    }
-}
-
-fn wrap(text: &str, width: usize) -> Vec<String> {
-    textwrap::wrap(text, width.max(1))
+/// `line` wrapped at `width` back to the left edge, each row keeping the
+/// styles of the spans its text came from.
+fn wrap_line(line: &Line<'static>, width: usize) -> Vec<Line<'static>> {
+    let text: String = line
+        .spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect();
+    let mut cursor = 0;
+    textwrap::wrap(&text, width.max(1))
         .into_iter()
-        .map(|piece| piece.into_owned())
+        .map(|piece| {
+            let start = cursor + text[cursor..].find(piece.as_ref()).unwrap_or(0);
+            let stop = start + piece.len();
+            cursor = stop;
+            let mut end = 0;
+            let spans: Vec<Span<'static>> = line
+                .spans
+                .iter()
+                .filter_map(|span| {
+                    let from = end.max(start);
+                    end += span.content.len();
+                    let to = end.min(stop);
+                    (from < to).then(|| Span::styled(text[from..to].to_string(), span.style))
+                })
+                .collect();
+            Line::from(spans)
+        })
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::Tab;
-    use super::super::super::fixtures;
-    use super::super::super::test_support::{CX, open_on, press, state_of};
+    use super::super::super::fixtures::{self, user_id};
+    use super::super::super::test_support::{CX, open_on, press, select, state_of};
     use super::super::super::tests::hint_keys;
+    use super::super::super::view::Standing;
+    use super::super::super::{RowKey, Tab};
     use super::*;
     use crate::config::AppState;
     use crate::prompt::ScriptedPrompter;
@@ -358,7 +390,8 @@ mod tests {
     use crossterm::event::KeyCode;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
-    use ratatui::style::Modifier;
+    use ratatui::buffer::Cell;
+    use ratatui::style::Color;
     use serial_test::serial;
     use std::time::Duration;
 
@@ -413,7 +446,7 @@ mod tests {
                     "did they refuse you",
                     "they refused or did not answer a request for their status card; \
                      they may not have trusted you yet",
-                    Some("ask them to trust you with .mesh access ask <who>"),
+                    Some("ask them to trust you with `.mesh access ask <who>`"),
                 ),
             ],
         }
@@ -452,7 +485,7 @@ mod tests {
                     "mailbox server",
                     "no mailbox server seen; messages to people who are offline can't be \
                      held for them",
-                    Some("add one to mesh.propagation_nodes"),
+                    Some("add one to `mesh.propagation_nodes`"),
                 ),
             ],
         }
@@ -482,6 +515,24 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// The cells of the first row that shows `text`, one per character.
+    fn cells_of(buf: &Buffer, text: &str) -> Vec<Cell> {
+        let area = buf.area;
+        (area.top()..area.bottom())
+            .find_map(|y| {
+                let row: Vec<&Cell> = (area.left()..area.right()).map(|x| &buf[(x, y)]).collect();
+                let symbols: String = row.iter().map(|cell| cell.symbol()).collect();
+                let skip = symbols[..symbols.find(text)?].chars().count();
+                let shown = row[skip..skip + text.chars().count()].iter();
+                Some(shown.map(|cell| (*cell).clone()).collect())
+            })
+            .unwrap_or_else(|| panic!("{text} is not drawn"))
+    }
+
+    fn bold(cell: &Cell) -> bool {
+        cell.modifier.contains(Modifier::BOLD)
     }
 
     /// The screen's words one space apart, the box's sides dropped, so a
@@ -522,11 +573,17 @@ mod tests {
         }
     }
 
+    /// Contacts with Bea's row selected.
     fn on_contacts(width: u16, height: u16) -> Harness {
         let mut harness = open_on(width, height, fixtures::view());
         press(&mut harness, KeyCode::Tab);
         press(&mut harness, KeyCode::Tab);
         assert_eq!(state_of(&mut harness).tab, Tab::Contacts);
+        let bea = RowKey::User {
+            standing: Standing::Trusted,
+            id: user_id("Bea"),
+        };
+        select(state_of(&mut harness), &bea);
         harness
     }
 
@@ -698,16 +755,18 @@ mod tests {
     }
 
     #[test]
-    fn each_mark_takes_its_kinds_colour_and_a_step_only_follows_a_check_with_one() {
+    fn marks_are_plain_text_and_a_step_only_follows_a_check_with_one_in_the_warning_colour() {
         let theme = dark_truecolor_theme();
         let check = checked_bea(Ok(bea_report()));
         let buf = drawn(&check, 120, 36, &theme);
+        let text = Color::Reset;
+        let warn = theme.thread_running.fg.unwrap();
         let expected = [
-            (BannerKind::Ok.glyph(), theme.thread_completed, 3),
-            (BannerKind::Warn.glyph(), theme.thread_running, 3),
-            (STEP_MARK, theme.thread_running, 2),
+            (BannerKind::Ok.glyph(), text, false, 3),
+            (BannerKind::Warn.glyph(), text, false, 3),
+            (STEP_MARK, warn, true, 2),
         ];
-        for (mark, style, count) in expected {
+        for (mark, fg, bold, count) in expected {
             let cells: Vec<_> = buf
                 .content
                 .iter()
@@ -715,8 +774,8 @@ mod tests {
                 .collect();
             assert_eq!(cells.len(), count, "{mark}");
             for cell in cells {
-                assert_eq!(cell.fg, style.fg.unwrap(), "{mark}");
-                assert!(cell.modifier.contains(Modifier::BOLD), "{mark}");
+                assert_eq!(cell.fg, fg, "{mark}");
+                assert_eq!(cell.modifier.contains(Modifier::BOLD), bold, "{mark}");
             }
         }
         assert!(
@@ -727,7 +786,31 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_check_takes_the_failure_colour() {
+    fn a_label_is_bold_a_step_is_in_the_warning_colour_and_its_command_in_the_accent() {
+        let theme = dark_truecolor_theme();
+        let check = checked_bea(Ok(bea_report()));
+        let buf = drawn(&check, 120, 36, &theme);
+        let cells = |text: &str| cells_of(&buf, text);
+        let accent = theme.your_turn.fg.unwrap();
+        let warn = theme.thread_running.fg.unwrap();
+        assert!(cells("reachable:").iter().all(bold));
+        assert!(!cells(" no route to them").iter().any(bold));
+        let step = cells("next step: ask them to trust you with ");
+        assert!(step.iter().all(|cell| cell.fg == warn && !bold(cell)));
+        let command = cells(".mesh access ask c41d77a0");
+        assert!(command.iter().all(|cell| cell.fg == accent && !bold(cell)));
+        assert!(!screen(&buf).contains('`'));
+        assert!(
+            cells("Same as")
+                .iter()
+                .all(|cell| Some(cell.fg) == theme.faded.fg)
+        );
+        let same = cells(".mesh doctor c41d77a0");
+        assert!(same.iter().all(|cell| cell.fg == accent));
+    }
+
+    #[test]
+    fn a_failed_check_is_marked_as_failed() {
         let theme = dark_truecolor_theme();
         let report = DoctorReport {
             checks: vec![check(
@@ -744,7 +827,7 @@ mod tests {
             .iter()
             .find(|cell| cell.symbol() == BannerKind::Error.glyph())
             .expect("the failure is marked");
-        assert_eq!(mark.fg, theme.thread_failed.fg.unwrap());
+        assert_eq!(mark.fg, Color::Reset);
         let words = spaced(&screen(&buf));
         assert!(
             words.contains("Summary: 1 failed, 0 to look at, 0 passed."),
@@ -793,18 +876,27 @@ mod tests {
         assert!(words.contains("Summary: 0 failed"), "{words}");
     }
 
-    fn local_screen(slot: &Slot, now: SystemTime, width: u16, height: u16) -> String {
-        let theme = Theme::fallback(false);
+    fn local_drawn(slot: &Slot, now: SystemTime, width: u16, height: u16, theme: &Theme) -> Buffer {
         let area = Rect::new(0, 0, width, height);
         let mut buf = Buffer::empty(area);
-        let mut pane = DetailPane::new("Me").section(local_section(slot, now, &theme));
+        let mut pane = DetailPane::new("Me").section(local_section(slot, now, theme));
         DetailView {
             pane: &mut pane,
             actions: None,
-            theme: &theme,
+            theme,
         }
         .render(area, &mut buf);
-        screen(&buf)
+        buf
+    }
+
+    fn local_screen(slot: &Slot, now: SystemTime, width: u16, height: u16) -> String {
+        screen(&local_drawn(
+            slot,
+            now,
+            width,
+            height,
+            &Theme::fallback(false),
+        ))
     }
 
     fn checked_at(slot: &Slot) -> SystemTime {
@@ -839,6 +931,43 @@ mod tests {
     }
 
     #[test]
+    fn the_local_report_draws_marks_plain_labels_bold_and_steps_in_the_warning_colour() {
+        let slot = Slot::default();
+        finished(&slot, Ok(local_report()));
+        let now = checked_at(&slot);
+        let theme = dark_truecolor_theme();
+        let buf = local_drawn(&slot, now, 120, 36, &theme);
+        let cells = |text: &str| cells_of(&buf, text);
+        assert!(cells(LOCAL_HEADING).iter().all(bold));
+        assert!(
+            cells("checked 0s ago")
+                .iter()
+                .all(|cell| Some(cell.fg) == theme.faded.fg)
+        );
+        let mark = &cells(BannerKind::Warn.glyph())[0];
+        assert!(mark.fg == Color::Reset && !bold(mark));
+        assert!(cells("mailbox server:").iter().all(bold));
+        assert!(
+            cells("!")
+                .iter()
+                .all(|cell| Some(cell.fg) == theme.thread_running.fg && bold(cell))
+        );
+        let command = cells("mesh.propagation_nodes");
+        assert!(
+            command
+                .iter()
+                .all(|cell| Some(cell.fg) == theme.your_turn.fg)
+        );
+        let hint = format!("{HINT_INDENT}{PERSON_HINT}");
+        let hint = cells(&hint);
+        assert!(
+            hint[HINT_INDENT.len()..]
+                .iter()
+                .all(|cell| Some(cell.fg) == theme.faded.fg)
+        );
+    }
+
+    #[test]
     fn the_local_report_before_and_during_a_check_says_so_and_no_time() {
         let slot = Slot::default();
         let now = SystemTime::now();
@@ -858,12 +987,12 @@ mod tests {
             (
                 false,
                 "the mesh is off",
-                "join with `.mesh on`, or set `mesh.enabled`",
+                "join with .mesh on, or set mesh.enabled",
             ),
             (
                 true,
                 "the mesh is set to start but is not running in this session",
-                "run `.mesh on`",
+                "run .mesh on",
             ),
         ] {
             let app = AppState::test_with(|config| config.mesh.enabled = enabled);

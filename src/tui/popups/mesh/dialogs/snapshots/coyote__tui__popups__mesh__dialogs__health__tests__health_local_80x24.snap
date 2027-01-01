@@ -13,10 +13,10 @@ Checking this session's mesh:
 ✓ wider network: connected through 'Air Barcelona Node'
 ✓ sessions seen: 4 sessions seen
 ⚠ mailbox server: no mailbox server seen; messages to people who are offline
-  can't be held for them
+can't be held for them
 ! next step: add one to mesh.propagation_nodes
 
 Summary: 0 failed, 1 to look at, 5 passed.
 
-h on a contact checks that one person.
+  h on a contact checks that one person.
 ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
