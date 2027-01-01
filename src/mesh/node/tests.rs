@@ -21656,7 +21656,8 @@ fn lend_own_artifact(
         .join(artifact.as_str());
     std::fs::create_dir_all(&own).unwrap();
     std::fs::write(own.join("meta.json"), "{}").unwrap();
-    crate::mesh::artifact_grants::ArtifactGrants::new(cache_dir, instance)
+    crate::mesh::artifact_grants::ArtifactGrants::open(cache_dir, instance, now, |_| true)
+        .unwrap()
         .lend(
             artifact,
             peer_destination,

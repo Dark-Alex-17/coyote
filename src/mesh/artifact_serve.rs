@@ -68,7 +68,7 @@ mod tests {
     #[test]
     fn access_follows_the_truth_table() {
         let tmp = TempDir::new("artifact-serve-access");
-        let grants = ArtifactGrants::new(&tmp.path, "inst");
+        let grants = ArtifactGrants::open(&tmp.path, "inst", t_epoch(1_000), |_| true).unwrap();
         let id = ArtifactId::parse("0123456789abcdef").unwrap();
         let lent_to = fake_hash(0x2b);
         let stranger = fake_hash(0x3c);
@@ -115,7 +115,7 @@ mod tests {
     #[test]
     fn a_lend_store_that_cannot_be_read_refuses() {
         let tmp = TempDir::new("artifact-serve-unreadable");
-        let grants = ArtifactGrants::new(&tmp.path, "inst");
+        let grants = ArtifactGrants::open(&tmp.path, "inst", t_epoch(1_000), |_| true).unwrap();
         let id = ArtifactId::parse("0123456789abcdef").unwrap();
         let destination = fake_hash(0x2b);
         let peer = PeerRef {

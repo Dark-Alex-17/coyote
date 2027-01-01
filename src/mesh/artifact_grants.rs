@@ -100,7 +100,7 @@ pub(crate) struct ArtifactGrants {
 }
 
 impl ArtifactGrants {
-    pub(crate) fn new(cache_dir: &Path, instance_id: &str) -> Self {
+    fn new(cache_dir: &Path, instance_id: &str) -> Self {
         Self {
             file: JsonlStore::new(
                 mesh_cache_dir(cache_dir).join(format!("artifact-grants-{instance_id}.jsonl")),
