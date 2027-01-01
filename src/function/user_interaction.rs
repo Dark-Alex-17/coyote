@@ -48,7 +48,7 @@ pub(crate) fn take_worker_denied_question() -> Option<String> {
 /// on. The question stays out of the message: its text must not read as a transient
 /// error that a retry would answer.
 pub(crate) fn stop_if_worker_question_denied() -> Result<()> {
-    if worker_denied_question().is_some() {
+    if worker_run_exec() && worker_denied_question().is_some() {
         bail!("The worker run stopped: {WORKER_DENY_REASON}");
     }
     Ok(())
@@ -1349,6 +1349,18 @@ mod tests {
         deny_in_worker_run("not denied g5n").unwrap();
         assert_eq!(worker_denied_question(), None);
         stop_if_worker_question_denied().unwrap();
+    }
+
+    #[test]
+    #[serial]
+    fn a_recorded_denial_stops_nothing_outside_a_worker_run() {
+        let _worker = WorkerRunGuard::set(false);
+        record_worker_denied_question("recorded outside r7m");
+        stop_if_worker_question_denied().unwrap();
+        assert_eq!(
+            take_worker_denied_question().as_deref(),
+            Some("recorded outside r7m")
+        );
     }
 
     #[test]
