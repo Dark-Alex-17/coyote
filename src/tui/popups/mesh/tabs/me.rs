@@ -95,8 +95,6 @@ const CODE_HEAD: &str = "mesh-";
 /// share of any other.
 const CANCEL_SHARE: u16 = 76;
 const NOTE_INDENT: u16 = 2;
-/// The most options a menu dialog keys, one digit each.
-const MENU_OPTIONS: usize = 9;
 /// Room for the longest setting's name, wider than a ruled pane's field names.
 const SETTING_NAME_COLUMNS: usize = 15;
 /// Room for `Autonomous` and `Your model` and two blanks before their values,
@@ -1226,26 +1224,17 @@ impl CancelInvite {
 }
 
 /// The open invites as radio options, each with its terms under it and its
-/// command line under the options while it is highlighted. A menu keys each
-/// option by one digit, so past nine the options carry their terms as a
-/// plain list.
+/// command line under the options while it is highlighted.
 fn pick_dialog(choices: &[CancelChoice]) -> Dialog {
-    let menu = choices.len() <= MENU_OPTIONS;
     let options = choices
         .iter()
         .map(|choice| DialogOption {
-            label: match menu {
-                true => choice.label.clone(),
-                false => format!("{}{BETWEEN}{}", choice.label, choice.terms),
-            },
+            label: choice.label.clone(),
             danger: false,
         })
         .collect();
     let dialog =
         Dialog::new(CANCEL_TITLE, Vec::new(), options, PICK_HINTS).width_share(CANCEL_SHARE);
-    if !menu {
-        return dialog;
-    }
     choices.iter().enumerate().fold(
         dialog.menu().radio().wrap_details(),
         |dialog, (at, choice)| {
@@ -3027,10 +3016,10 @@ mod tests {
     }
 
     #[test]
-    fn past_nine_invites_the_pick_lists_each_with_its_terms_and_still_asks() {
+    fn past_nine_invites_the_pick_keeps_its_radio_look_and_same_as_line() {
         let view = fixtures::view_with(|view| {
             let sam = fixtures::invites_view().invites.remove(0);
-            view.invites = (0..MENU_OPTIONS + 1)
+            view.invites = (0..12)
                 .map(|at| Invite {
                     label: Some(format!("guest{at}")),
                     id: format!("{at:06}"),
@@ -3038,17 +3027,35 @@ mod tests {
                 })
                 .collect();
         });
-        let screen = cancelling(120, 36, view.clone()).draw();
-        let listed = format!(
-            "guest0{BETWEEN}{}",
-            invite_trusts_text(InviteScope::Session)
-        );
-        assert!(screen.contains(&listed), "{screen}");
+        insta::with_settings!({ snapshot_path => "../snapshots" }, {
+            for (width, height) in [(80, 24), (120, 36)] {
+                let mut harness = cancelling(width, height, view.clone());
+                let screen = harness.draw();
+                let radio = ["●  guest0", "○  guest1"]; // debris-exempt: the radio marks are drawn
+                for shown in radio.into_iter().chain([".mesh invite cancel guest0"]) {
+                    assert!(screen.contains(shown), "{width}x{height} {shown}:\n{screen}");
+                }
+                insta::assert_snapshot!(
+                    format!("me_invites_pick_past_nine_{width}x{height}"),
+                    screen
+                );
+                for _ in 0..10 {
+                    send(&mut harness, KeyCode::Down);
+                }
+                let screen = harness.draw();
+                let highlighted = "●  guest10"; // debris-exempt: the radio mark is drawn
+                for shown in [highlighted, ".mesh invite cancel guest10"] {
+                    assert!(screen.contains(shown), "{width}x{height} {shown}:\n{screen}");
+                }
+            }
+        });
         let mut state = cancel_open(view);
-        state.on_key(PopupKey::Down, &CX);
+        for _ in 0..10 {
+            state.on_key(PopupKey::Down, &CX);
+        }
         state.on_key(PopupKey::Enter, &CX);
         let line = composed(state.on_key(PopupKey::Act('c'), &CX));
-        assert_eq!(line, ".mesh invite cancel guest1");
+        assert_eq!(line, ".mesh invite cancel guest10");
     }
 
     #[test]
