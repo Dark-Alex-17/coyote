@@ -41,6 +41,9 @@ const RADIO_ON: &str = "●"; // debris-exempt: the glyph is drawn
 const RADIO_OFF: &str = "○"; // debris-exempt: the glyph is drawn
 const CHECKED: &str = "[x]";
 const UNCHECKED: &str = "[ ]";
+/// A checkbox's mark, checked and not, when it is drawn as a square.
+const SQUARE_CHECKED: &str = "■"; // debris-exempt: the glyph is drawn
+const SQUARE_UNCHECKED: &str = "□"; // debris-exempt: the glyph is drawn
 /// What a checkbox's value reads as, checked and not.
 const YES: &str = "yes";
 const NO: &str = "no";
@@ -80,6 +83,9 @@ pub(crate) struct Field {
     option_asides: Vec<String>,
     /// Columns a note is set in from the left of a box.
     indent: u16,
+    /// A checkbox drawn in a box with a square mark, its text in line with
+    /// a radio option's.
+    square: bool,
 }
 
 enum Kind {
@@ -306,6 +312,7 @@ impl Field {
             aside: None,
             option_asides: Vec::new(),
             indent: 0,
+            square: false,
         }
     }
 
@@ -319,7 +326,6 @@ impl Field {
 
     /// A note of `runs`, each in its own ink, wrapped in a box as one
     /// paragraph; a form outside a box draws its text as a plain note.
-    #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1947: the invite dialogs"))]
     pub(crate) fn inked_note(runs: &[(Ink, &str)]) -> Self {
         let text: String = runs.iter().map(|(_, run)| *run).collect();
         let runs = runs
@@ -337,7 +343,6 @@ impl Field {
     }
 
     /// A dashed rule across a box, between the fields it stands among.
-    #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1947: the invite dialogs"))]
     pub(crate) fn rule() -> Self {
         Self::new("", Kind::Note(NoteLook::Rule))
     }
@@ -374,7 +379,6 @@ impl Field {
     /// A checkbox labelled `label`; its value reads as the text `yes` when
     /// checked and `no` when not, and `FormState::checked` gives it as a
     /// `bool`.
-    #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1951: settings form"))]
     pub(crate) fn check(label: &str, checked: bool) -> Self {
         Self::new(label, Kind::Check(checked))
     }
@@ -412,7 +416,6 @@ impl Field {
 
     /// A select drawn in a box as a radio group, one row per option under
     /// no label of its own, so a section above it asks the question.
-    #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1951: settings form"))]
     pub(crate) fn radio(mut self) -> Self {
         self.kind = match self.kind {
             Kind::Select { options, chosen } => Kind::Radio { options, chosen },
@@ -492,6 +495,13 @@ impl Field {
         self
     }
 
+    /// A checkbox drawn in a box as a filled or an empty square, its text
+    /// in the column a radio option's text starts in.
+    pub(crate) fn square(mut self) -> Self {
+        self.square = true;
+        self
+    }
+
     fn is_input(&self) -> bool {
         !matches!(self.kind, Kind::Section | Kind::Note(_) | Kind::Hidden(_))
     }
@@ -532,6 +542,8 @@ impl Field {
         let (mark, gap) = match &self.kind {
             Kind::Radio { chosen, .. } if option == *chosen => (RADIO_ON, 2),
             Kind::Radio { .. } => (RADIO_OFF, 2),
+            Kind::Check(true) if self.square => (SQUARE_CHECKED, 2),
+            Kind::Check(false) if self.square => (SQUARE_UNCHECKED, 2),
             Kind::Check(true) => (CHECKED, 1),
             Kind::Check(false) => (UNCHECKED, 1),
             _ => return None,
@@ -789,7 +801,6 @@ impl FormState {
 
     /// In a box, each input follows the one before with no blank row
     /// between; a blank note puts one back where the form wants a gap.
-    #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1947: the invite dialogs"))]
     pub(crate) fn compact(mut self) -> Self {
         self.compact = true;
         self
@@ -1081,6 +1092,18 @@ impl FormState {
             Kind::Check(checked) if field.label == label => Some(checked),
             _ => None,
         })
+    }
+
+    /// Every checkbox's state in field order, for checkboxes whose labels
+    /// may repeat and so cannot be told apart by `checked`.
+    pub(crate) fn checks(&self) -> Vec<bool> {
+        self.fields
+            .iter()
+            .filter_map(|field| match field.kind {
+                Kind::Check(checked) => Some(checked),
+                _ => None,
+            })
+            .collect()
     }
 
     /// The rows shown out of all of them, as `1-22/25`, when the form
@@ -3731,6 +3754,66 @@ mod tests {
         let rows = rows_of(&draw_dialog(state, 120, 36));
         let check = boxed_row(&rows, JOIN).iter().collect::<String>();
         assert!(check.starts_with(&format!("│▸ [ ] {JOIN}")), "{rows:#?}"); // debris-exempt: the box's drawn border
+    }
+
+    #[test]
+    fn a_square_checkbox_draws_its_text_in_the_radio_column() {
+        const LEAVE: &str = "Leave the mesh when Coyote quits?";
+        let mut fields = choice_fields();
+        fields.truncate(2);
+        fields.push(Field::check(JOIN, true).square());
+        fields.push(Field::check(LEAVE, false).square());
+        let state = FormState::new(fields).compact().focused(JOIN);
+        let dialog =
+            FormDialog::new("Mesh settings", "", state, &[&["Esc cancel"]]).width_share(112);
+
+        let terminal = draw_box(&dialog, 120, 36);
+        insta::assert_snapshot!("square_check_120x36", text(&terminal));
+        let rows = rows_of(&terminal);
+        let radio = boxed_row(&rows, NAMED_RNSD);
+        let checked = boxed_row(&rows, JOIN);
+        let unchecked = boxed_row(&rows, LEAVE);
+        assert_eq!(checked[1..6].iter().collect::<String>(), "▸ ■  "); // debris-exempt: the drawn mark
+        assert_eq!(unchecked[1..6].iter().collect::<String>(), "  □  "); // debris-exempt: the drawn mark
+        let column = |row: &[char], text: &str| {
+            let row: String = row.iter().collect();
+            row.find(text).map(|at| row[..at].chars().count())
+        };
+        assert_eq!(column(&radio, NAMED_RNSD), column(&checked, JOIN));
+        let join = rows.iter().position(|row| row.contains(JOIN));
+        let leave = rows.iter().position(|row| row.contains(LEAVE));
+        assert_eq!(join.map(|at| at + 1), leave, "{rows:#?}");
+
+        let terminal = draw_box(&dialog, 80, 24);
+        insta::assert_snapshot!("square_check_80x24", text(&terminal));
+        let rows = rows_of(&terminal);
+        let unchecked = boxed_row(&rows, LEAVE);
+        assert_eq!(unchecked[1..6].iter().collect::<String>(), "  □  "); // debris-exempt: the drawn mark
+    }
+
+    #[test]
+    fn a_square_checkbox_toggles_and_reads_back_as_any_checkbox() {
+        let mut state = FormState::new(vec![Field::check(JOIN, false).square()]);
+        assert!(state.handle(PopupKey::Space));
+        assert_eq!(state.checked(JOIN), Some(true));
+        assert_eq!(state.text(JOIN), "yes");
+
+        let rows = rows_of(&draw_dialog(state, 120, 36));
+        let check = boxed_row(&rows, JOIN).iter().collect::<String>();
+        assert!(check.starts_with(&format!("│▸ ■  {JOIN}")), "{rows:#?}"); // debris-exempt: the box's drawn border and mark
+    }
+
+    #[test]
+    fn checkboxes_sharing_a_label_read_back_by_position() {
+        let mut state = FormState::new(vec![
+            Field::note("Peers"),
+            Field::check(JOIN, false),
+            Field::check(JOIN, false),
+        ]);
+        assert!(state.handle(PopupKey::Down));
+        assert!(state.handle(PopupKey::Space));
+        assert_eq!(state.checks(), vec![false, true]);
+        assert_eq!(state.checked(JOIN), Some(false));
     }
 
     #[test]
