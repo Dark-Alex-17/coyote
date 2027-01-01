@@ -937,7 +937,7 @@
     max_input_tokens: 262144
     input_price: 0.0
     output_price: 0.0
-    cache_read_price: 0.029
+    cache_read_price: 0.039
     max_output_tokens: 32768
     supports_vision: true
     supports_function_calling: true
@@ -3291,6 +3291,40 @@
     supports_function_calling: true
 - provider: bedrock
   models:
+  - name: global.moonshotai.kimi-k3.2-flash
+    type: chat
+    max_input_tokens: 1048576
+    input_price: 0.36
+    output_price: 1.44
+    cache_read_price: 0.0072
+    cache_write_price: 0.54
+    max_output_tokens: 1048576
+    supports_vision: true
+    supports_function_calling: true
+    supports_structured_output: true
+    reasoning_levels:
+    - low
+    - medium
+    - high
+    - xhigh
+    - max
+  - name: us.moonshotai.kimi-k3.2-flash
+    type: chat
+    max_input_tokens: 1048576
+    input_price: 0.396
+    output_price: 1.584
+    cache_read_price: 0.00792
+    cache_write_price: 0.594
+    max_output_tokens: 1048576
+    supports_vision: true
+    supports_function_calling: true
+    supports_structured_output: true
+    reasoning_levels:
+    - low
+    - medium
+    - high
+    - xhigh
+    - max
   - name: global.anthropic.claude-opus-5-6
     type: chat
     max_input_tokens: 1000000
@@ -7182,7 +7216,6 @@
     max_input_tokens: 262144
     input_price: 0.6
     output_price: 3.6
-    cache_read_price: 0.1
     max_output_tokens: 65536
     supports_vision: true
     supports_function_calling: true
@@ -7560,36 +7593,6 @@
     - low
     - high
     - max
-  - name: kimi-k2.7-code
-    type: chat
-    max_input_tokens: 262144
-    input_price: 0.95
-    output_price: 4.0
-    cache_read_price: 0.19
-    max_output_tokens: 262144
-    supports_vision: true
-    supports_function_calling: true
-    supports_structured_output: true
-  - name: kimi-k2.7-code-highspeed
-    type: chat
-    max_input_tokens: 262144
-    input_price: 1.9
-    output_price: 8.0
-    cache_read_price: 0.38
-    max_output_tokens: 262144
-    supports_vision: true
-    supports_function_calling: true
-    supports_structured_output: true
-  - name: kimi-k2.6
-    type: chat
-    max_input_tokens: 262144
-    input_price: 0.95
-    output_price: 4.0
-    cache_read_price: 0.16
-    max_output_tokens: 262144
-    supports_vision: true
-    supports_function_calling: true
-    supports_structured_output: true
 - provider: deepseek
   models:
   - name: deepseek-flash
@@ -8217,8 +8220,8 @@
   - name: amazon/ergo-1.0:batch
     type: chat
     max_input_tokens: 1048576
-    input_price: 0.468
-    output_price: 1.403
+    input_price: 0.44
+    output_price: 1.317
     cache_read_price: 0.015
     max_output_tokens: 131072
     supports_function_calling: true
@@ -9554,9 +9557,9 @@
   - name: google/gemma-4-31b-it
     type: chat
     max_input_tokens: 262144
-    input_price: 0.059
-    output_price: 0.098
-    cache_read_price: 0.029
+    input_price: 0.079
+    output_price: 0.132
+    cache_read_price: 0.039
     max_output_tokens: 16384
     supports_vision: true
     supports_function_calling: true
@@ -9721,9 +9724,10 @@
   - name: meta-llama/llama-3.1-8b-instruct
     type: chat
     max_input_tokens: 131072
-    input_price: 0.02
-    output_price: 0.04
-    max_output_tokens: 16384
+    input_price: 0.05
+    output_price: 0.08
+    cache_read_price: 0.025
+    max_output_tokens: 117964
     supports_function_calling: true
     supports_structured_output: true
   - name: meta-llama/llama-3.2-3b-instruct
@@ -9878,13 +9882,6 @@
     supports_vision: true
     supports_function_calling: true
     supports_structured_output: true
-  - name: microsoft/phi-4
-    type: chat
-    max_input_tokens: 16384
-    input_price: 0.07
-    output_price: 0.14
-    max_output_tokens: 14745
-    supports_structured_output: true
   - name: minimax/minimax-m2.5
     type: chat
     max_input_tokens: 65536
@@ -9914,9 +9911,9 @@
   - name: minimax/minimax-m3.1-flash
     type: chat
     max_input_tokens: 1048576
-    input_price: 0.15
-    output_price: 0.6
-    cache_read_price: 0.015
+    input_price: 0.075
+    output_price: 0.3
+    cache_read_price: 0.0075
     max_output_tokens: 524288
     supports_vision: true
     supports_function_calling: true
@@ -9938,24 +9935,6 @@
     cache_read_price: 0.05
     max_output_tokens: 524288
     supports_vision: true
-    supports_function_calling: true
-    supports_structured_output: true
-  - name: mistralai/codestral-2508
-    type: chat
-    max_input_tokens: 256000
-    input_price: 0.3
-    output_price: 0.9
-    cache_read_price: 0.03
-    max_output_tokens: 204800
-    supports_function_calling: true
-    supports_structured_output: true
-  - name: mistralai/codestral-2508:batch
-    type: chat
-    max_input_tokens: 256000
-    input_price: 0.15
-    output_price: 0.45
-    cache_read_price: 0.015
-    max_output_tokens: 204800
     supports_function_calling: true
     supports_structured_output: true
   - name: mistralai/ministral-14b-2512
@@ -11889,10 +11868,9 @@
   - name: qwen/qwen3.6-27b
     type: chat
     max_input_tokens: 262144
-    input_price: 0.45
+    input_price: 0.32
     output_price: 3.2
-    cache_read_price: 0.1
-    max_output_tokens: 32768
+    max_output_tokens: 81920
     supports_vision: true
     supports_function_calling: true
     supports_structured_output: true
@@ -12774,6 +12752,16 @@
     supports_vision: true
     supports_function_calling: true
     supports_structured_output: true
+  - name: z-ai/glm-5.4:tee
+    type: chat
+    max_input_tokens: 262144
+    input_price: 1.4
+    output_price: 4.4
+    cache_read_price: 0.26
+    max_output_tokens: 131072
+    supports_vision: true
+    supports_function_calling: true
+    supports_structured_output: true
   - name: z-ai/glm-5v-turbo
     type: chat
     max_input_tokens: 202752
@@ -13056,11 +13044,12 @@
     supports_structured_output: true
   - name: ~z-ai/glm-latest:tee
     type: chat
-    max_input_tokens: 1048576
-    input_price: 1.8
-    output_price: 5.75
-    cache_read_price: 0.45
-    max_output_tokens: 943718
+    max_input_tokens: 262144
+    input_price: 1.4
+    output_price: 4.4
+    cache_read_price: 0.26
+    max_output_tokens: 131072
+    supports_vision: true
     supports_function_calling: true
     supports_structured_output: true
 - provider: github
