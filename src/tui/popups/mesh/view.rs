@@ -547,7 +547,7 @@ pub(crate) struct NetworkEntry {
 
 /// Reads the mesh as it stands without changing it: no read mark moves and no
 /// store is pruned. The file reads run off the async runtime. The public entries
-/// are left at their default; `mesh::load` reads them.
+/// are left at their default; the area's `load` in mod.rs reads them.
 pub(crate) async fn load(app: &AppState) -> anyhow::Result<MeshView> {
     let app = app.clone();
     let Some(runtime) = app.mesh.get() else {
@@ -1516,6 +1516,21 @@ mod tests {
         assert_eq!(network_of(Ok(list)), (want, None));
         let refused = network_of(Err(anyhow::anyhow!("no config")));
         assert_eq!(refused, (Network::default(), Some("no config".to_string())));
+    }
+
+    #[test]
+    fn network_of_an_empty_list_keeps_the_path_and_gives_no_entries() {
+        let list = NetworkList {
+            path: PathBuf::from("/etc/rns/config"),
+            rows: vec![],
+            discovery: false,
+        };
+        let want = Network {
+            path: PathBuf::from("/etc/rns/config"),
+            entries: vec![],
+            discovery: false,
+        };
+        assert_eq!(network_of(Ok(list)), (want, None));
     }
 
     fn delivered(id: &str, kind: PeerKind) -> PeerMessage {
