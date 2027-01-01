@@ -30,6 +30,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// Most offers kept from one peer. Past it the oldest offer with no fetched copy goes.
 pub(crate) const MAX_OFFERS_PER_PEER: usize = 256;
@@ -38,6 +39,9 @@ const RECEIVED_VERSIONS_KEPT: usize = 1;
 /// Largest manifest.json, meta.json or offer.json read back; a manifest at every cap
 /// stays well under it.
 const JSON_MAX_BYTES: u64 = 64 * 1024;
+/// A temp version directory older than this was left by an interrupted writer; a
+/// younger one may still be filling in for another process and is left alone.
+const STALE_TEMP_VERSION_AGE: Duration = Duration::from_secs(60 * 60);
 const OWN: &str = "own";
 const RECEIVED: &str = "received";
 const MANIFEST_FILE: &str = "manifest.json";
@@ -92,6 +96,21 @@ fn version_name(version: u32) -> String {
 fn parse_version_name(name: &str) -> Option<u32> {
     let version: u32 = name.strip_prefix('v')?.parse().ok()?;
     (version >= 1 && version_name(version) == name).then_some(version)
+}
+
+/// Whether `name` has the shape `write_version` gives a version while it is written,
+/// `v<digits>.tmp-<hex>`.
+fn is_temp_version_name(name: &str) -> bool {
+    let Some((version, suffix)) = name.split_once(".tmp-") else {
+        return false;
+    };
+    let all = |text: &str, accept: fn(&u8) -> bool| {
+        !text.is_empty() && text.bytes().all(|byte| accept(&byte))
+    };
+    version
+        .strip_prefix('v')
+        .is_some_and(|digits| all(digits, u8::is_ascii_digit))
+        && all(suffix, u8::is_ascii_hexdigit)
 }
 
 fn now() -> String {
@@ -230,9 +249,18 @@ impl Store {
     }
 
     /// The file at `segments`, refused once it holds more than `limit` bytes so a planted
-    /// huge file is never read whole.
+    /// huge file is never read whole, and refused unless it is a regular file so a planted
+    /// FIFO or device is never opened.
     fn read_file(&self, segments: &[String], limit: u64) -> Result<Vec<u8>> {
         let path = self.path(segments)?;
+        let metadata = fs::symlink_metadata(&path)
+            .with_context(|| format!("Failed to read '{}'", path.display()))?;
+        if !metadata.is_file() {
+            bail!(
+                "'{}' is not a regular file. Delete the artifact and try again.",
+                path.display()
+            );
+        }
         let mut bytes = Vec::new();
         fs::File::open(&path)
             .and_then(|file| file.take(limit + 1).read_to_end(&mut bytes))
@@ -299,9 +327,45 @@ impl Store {
         Ok(versions)
     }
 
+    /// Removes the temp directories an interrupted `write_version` left in `dir_path`.
+    /// Only plain directories named like one and older than `STALE_TEMP_VERSION_AGE`
+    /// are touched; a symlink is never followed.
+    fn sweep_temp_versions(dir: &ArtifactDir, dir_path: &Path) {
+        let Ok(entries) = fs::read_dir(dir_path) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let is_temp = entry.file_name().to_str().is_some_and(is_temp_version_name);
+            if !is_temp || !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            let stale = entry
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .is_ok_and(|modified| {
+                    modified
+                        .elapsed()
+                        .is_ok_and(|age| age >= STALE_TEMP_VERSION_AGE)
+                });
+            if !stale {
+                continue;
+            }
+            let path = entry.path();
+            if let Err(err) = fs::remove_dir_all(&path) {
+                log::warn!(
+                    "Could not remove the leftover temp version of artifact {} at '{}': {err}",
+                    dir.id,
+                    path.display()
+                );
+            }
+        }
+    }
+
     /// The one way a version gets into the store. The files are verified against the
     /// manifest before anything is written, the version is written under a temp name and
-    /// renamed into place, and then only the newest `dir.keep` versions stay.
+    /// renamed into place, and then only the newest `dir.keep` versions stay. Pruning is
+    /// best-effort: once the new version is in place a version that cannot be removed is
+    /// logged and the write still succeeds, so callers record the version they wrote.
     fn write_version(
         &self,
         dir: &ArtifactDir,
@@ -318,6 +382,7 @@ impl Store {
             );
         }
         let dir_path = self.prepare_dir(&dir.segments)?;
+        Self::sweep_temp_versions(dir, &dir_path);
         let name = version_name(version);
         let target = dir_path.join(&name);
         let tmp = dir_path.join(format!("{name}.tmp-{:016x}", rand::random::<u64>()));
@@ -337,8 +402,13 @@ impl Store {
         let stale = kept.len().saturating_sub(dir.keep);
         for old in &kept[..stale] {
             let old_path = dir_path.join(version_name(*old));
-            fs::remove_dir_all(&old_path)
-                .with_context(|| format!("Failed to remove '{}'", old_path.display()))?;
+            if let Err(err) = fs::remove_dir_all(&old_path) {
+                log::warn!(
+                    "Could not remove old version {old} of artifact {} at '{}': {err}",
+                    dir.id,
+                    old_path.display()
+                );
+            }
         }
         Ok(())
     }
@@ -428,11 +498,25 @@ impl Store {
         entry: &str,
         files: Vec<(String, Vec<u8>)>,
     ) -> Result<CheckedManifest> {
+        self.create_as(ArtifactId::generate(), title, kind, language, entry, files)
+    }
+
+    /// `create` under a given id. meta.json goes first and the directory is removed if the
+    /// version then fails, so no own artifact is ever left without its settings.
+    fn create_as(
+        &self,
+        id: ArtifactId,
+        title: &str,
+        kind: Kind,
+        language: Option<String>,
+        entry: &str,
+        files: Vec<(String, Vec<u8>)>,
+    ) -> Result<CheckedManifest> {
         let created = now();
         let (listed, bytes) = split_files(files);
         let checked = check_local(RawManifest {
             format: MANIFEST_FORMAT,
-            id: ArtifactId::generate().to_string(),
+            id: id.to_string(),
             version: 1,
             title: title.to_string(),
             kind: kind.as_str().to_string(),
@@ -442,13 +526,19 @@ impl Store {
             created: created.clone(),
             updated: created.clone(),
         })?;
-        self.write_version(&ArtifactDir::own(checked.id()), checked.clone(), bytes)?;
         let meta = OwnMeta {
             published: false,
             created: created.clone(),
             updated: created,
         };
-        self.write_meta(checked.id(), &meta)?;
+        self.write_meta(&id, &meta)?;
+        let dir = ArtifactDir::own(&id);
+        if let Err(err) = self.write_version(&dir, checked.clone(), bytes) {
+            if let Err(cleanup) = self.remove_dir(&dir) {
+                log::warn!("Could not remove the partly created artifact {id}: {cleanup:#}");
+            }
+            return Err(err);
+        }
         Ok(checked)
     }
 
@@ -461,7 +551,7 @@ impl Store {
         title: Option<&str>,
         entry: Option<&str>,
     ) -> Result<CheckedManifest> {
-        let mut meta = self.read_meta(id)?;
+        self.read_meta(id)?;
         let dir = ArtifactDir::own(id);
         let newest = self.read_manifest(&dir, None)?;
         let version = newest
@@ -483,6 +573,8 @@ impl Store {
             updated: updated.clone(),
         })?;
         self.write_version(&dir, checked.clone(), bytes)?;
+        // Read again so a `set_published` made while the version was written survives.
+        let mut meta = self.read_meta(id)?;
         meta.updated = updated;
         self.write_meta(id, &meta)?;
         Ok(checked)
@@ -1218,5 +1310,201 @@ mod tests {
         assert!(error.contains("No artifact"), "{error}");
         assert!(store.delete(&id).is_err());
         assert!(store.list().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_old_version_that_cannot_be_pruned_does_not_fail_the_update() {
+        let tmp = TempDir::new("artifacts-prune-fails");
+        let store = store(&tmp);
+        let id = create_bundle(&store).id().clone();
+        for _ in 0..4 {
+            store.update(&id, bundle(), None, None).unwrap();
+        }
+        let dir = store.root.join(OWN).join(id.as_str());
+        let v1 = dir.join("v1");
+        set_mode(&v1, 0o500);
+        let updated = store.update(&id, bundle(), None, None);
+        set_mode(&v1, 0o700);
+
+        let updated = updated.unwrap();
+        assert_eq!(updated.version(), 6);
+        assert_eq!(version_dirs(&dir), ["v1", "v2", "v3", "v4", "v5", "v6"]);
+        let (newest, meta) = store.list().unwrap().remove(0);
+        assert_eq!(newest, updated);
+        assert_eq!(meta.updated, updated.updated());
+    }
+
+    #[test]
+    fn a_create_whose_version_fails_leaves_no_artifact() {
+        let tmp = TempDir::new("artifacts-create-fails");
+        let store = store(&tmp);
+        let id = ArtifactId::generate();
+        let dir = store.root.join(OWN).join(id.as_str());
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("v1"), b"not a directory").unwrap();
+
+        let created = store.create_as(id, "Site", Kind::Html, None, "index.html", bundle());
+        assert!(created.is_err());
+        assert!(!dir.exists());
+        assert!(store.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_new_offer_is_refused_when_every_held_offer_has_a_copy() {
+        let tmp = TempDir::new("artifacts-offer-cap-full");
+        let store = store(&tmp);
+        let received = store.received(PEER).unwrap();
+        let ids: Vec<ArtifactId> = (0..=MAX_OFFERS_PER_PEER)
+            .map(|_| ArtifactId::generate())
+            .collect();
+        for (index, id) in ids.iter().take(MAX_OFFERS_PER_PEER).enumerate() {
+            received
+                .record_offer(offer(id, 1, &offered_at(index)))
+                .unwrap();
+            received
+                .commit(peer_manifest(id, 1, b"# Hi"), vec![b"# Hi".to_vec()])
+                .unwrap();
+        }
+
+        let newest = &ids[MAX_OFFERS_PER_PEER];
+        let at = offered_at(MAX_OFFERS_PER_PEER);
+        assert!(received.record_offer(offer(newest, 1, &at)).is_err());
+
+        assert_eq!(received.local_copy(newest), None);
+        let held = received.list();
+        assert_eq!(held.len(), MAX_OFFERS_PER_PEER);
+        assert!(held.iter().all(|(_, copy)| *copy == LocalCopy::Current(1)));
+    }
+
+    #[test]
+    fn an_update_keeps_the_settings_and_fields_it_does_not_change() {
+        let tmp = TempDir::new("artifacts-update-keeps");
+        let store = store(&tmp);
+        let code = |name: &str, body: &[u8]| vec![(name.to_string(), body.to_vec())];
+        let created = store
+            .create(
+                "Tool",
+                Kind::Code,
+                Some("rust".to_string()),
+                "main.rs",
+                code("main.rs", b"fn main() {}"),
+            )
+            .unwrap();
+        let id = created.id();
+        store.set_published(id, true).unwrap();
+
+        let renamed = store
+            .update(
+                id,
+                code("lib.rs", b"pub fn f() {}"),
+                Some("Renamed"),
+                Some("lib.rs"),
+            )
+            .unwrap();
+        assert_eq!(renamed.title(), "Renamed");
+        assert_eq!(renamed.entry(), "lib.rs");
+
+        let kept = store
+            .update(id, code("lib.rs", b"pub fn g() {}"), None, None)
+            .unwrap();
+        assert_eq!(kept.version(), 3);
+        assert_eq!(kept.title(), "Renamed");
+        assert_eq!(kept.entry(), "lib.rs");
+        assert_eq!(kept.kind(), Kind::Code);
+        assert_eq!(kept.language(), Some("rust"));
+        assert_eq!(kept.created(), created.created());
+
+        let (_, meta) = store.list().unwrap().remove(0);
+        assert!(meta.published);
+        assert_eq!(meta.created, created.created());
+        assert_eq!(meta.updated, kept.updated());
+    }
+
+    #[test]
+    fn a_directory_planted_as_a_file_is_refused() {
+        let tmp = TempDir::new("artifacts-file-dir");
+        let store = store(&tmp);
+        let id = create_bundle(&store).id().clone();
+        let f0 = store.root.join(OWN).join(id.as_str()).join("v1").join("f0");
+        fs::remove_file(&f0).unwrap();
+        fs::create_dir(&f0).unwrap();
+        let error = store.load(&id, None).unwrap_err().to_string();
+        assert!(error.contains("not a regular file"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_planted_as_a_file_is_refused_without_blocking() {
+        let tmp = TempDir::new("artifacts-file-fifo");
+        let store = store(&tmp);
+        let id = create_bundle(&store).id().clone();
+        let f0 = store.root.join(OWN).join(id.as_str()).join("v1").join("f0");
+        fs::remove_file(&f0).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(&f0)
+            .status()
+            .unwrap();
+        assert!(made.success(), "{made}");
+        let error = store.load(&id, None).unwrap_err().to_string();
+        assert!(error.contains("not a regular file"), "{error}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn leftover_temp_versions_are_swept_on_the_next_write() {
+        let tmp = TempDir::new("artifacts-sweep");
+        let store = store(&tmp);
+        let id = create_bundle(&store).id().clone();
+        let dir = store.root.join(OWN).join(id.as_str());
+        let leftover = dir.join("v2.tmp-00ff");
+        fs::create_dir(&leftover).unwrap();
+        fs::write(leftover.join("f0"), b"partial").unwrap();
+        fs::File::open(&leftover)
+            .unwrap()
+            .set_modified(
+                std::time::SystemTime::now() - STALE_TEMP_VERSION_AGE - Duration::from_secs(60),
+            )
+            .unwrap();
+        let in_flight = "v2.tmp-abcd";
+        let kept = [
+            "v2.tmp-xyz",
+            "w2.tmp-00ff",
+            "v.tmp-00ff",
+            "v2.tmp-",
+            in_flight,
+        ];
+        for name in kept {
+            fs::create_dir(dir.join(name)).unwrap();
+        }
+        fs::write(dir.join("v3.tmp-abcd"), b"a file").unwrap();
+        #[cfg(unix)]
+        let target = {
+            let target = tmp.path.join("target");
+            fs::create_dir(&target).unwrap();
+            fs::write(target.join("keep"), b"keep").unwrap();
+            std::os::unix::fs::symlink(&target, dir.join("v4.tmp-abcd")).unwrap();
+            target
+        };
+
+        store.update(&id, bundle(), None, None).unwrap();
+
+        assert!(!leftover.exists());
+        for name in kept {
+            assert!(dir.join(name).is_dir(), "{name}");
+        }
+        assert!(dir.join("v3.tmp-abcd").is_file());
+        #[cfg(unix)]
+        {
+            assert!(fs::symlink_metadata(dir.join("v4.tmp-abcd")).is_ok());
+            assert!(target.join("keep").exists());
+        }
+        assert_eq!(version_dirs(&dir), ["v1", "v2"]);
     }
 }
