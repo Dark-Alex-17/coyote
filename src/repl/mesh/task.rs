@@ -975,11 +975,46 @@ mod tests {
         assert!(task.reply.is_none());
     }
 
+    /// `sent_tasks` adds no cleaning of its own: a refusal reaches the task as the stored
+    /// reply holds it, controls and all. `PeerMessage::new` cleans peer text as it
+    /// arrives, so the test sets the refusal past it.
+    #[test]
+    fn a_sent_task_keeps_the_workers_refusal_raw() {
+        let app = AppState::test_with(|_| {});
+        app.mesh
+            .correlations()
+            .open(task("t1", PendingState::Open, None).record)
+            .unwrap();
+        let reason = "busy\u{202E}won\u{200B}t";
+        let mut refused = result("r1", "t1", Disposition::Refused, json!({}));
+        refused.fields = Some(json!({"refusal": reason}));
+        answered_in_inbox(&app, refused);
+
+        let tasks = sent_tasks(&app);
+
+        let [task] = tasks.as_slice() else {
+            panic!("{} tasks", tasks.len());
+        };
+        assert_eq!(
+            task.last_notice,
+            format!("cdcdcdcd / abababab refused task t1: {reason}")
+        );
+        let refusal = task
+            .reply
+            .as_ref()
+            .and_then(|reply| reply.fields.as_ref())
+            .and_then(|fields| fields.get("refusal"))
+            .and_then(Value::as_str);
+        assert_eq!(refusal, Some(reason));
+    }
+
     #[cfg(unix)]
     mod cancel {
         use super::*;
-        use crate::mesh::test_support::started_runtime;
+        use crate::mesh::test_support::{PeerStub, started_runtime, started_runtime_on};
+        use crate::mesh::trust::TrustOptions;
         use crate::testing::TestConfigDirGuard;
+        use rns_transport::iface::tcp_server::TcpServer;
         use serial_test::serial;
 
         fn unheld(id: &str) -> String {
@@ -1040,6 +1075,70 @@ mod tests {
 
             assert!(app.mesh.stop().await.unwrap());
             started.relay_handle.abort();
+        }
+
+        /// A cancel for an open task goes to the worker's session as a message on the
+        /// task asking it to stop, and the core returns the done text unprinted.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn a_cancel_for_an_open_task_asks_its_worker_to_stop() {
+            let tag = "task-core-cancel-sent";
+            let _guard = TestConfigDirGuard::new(tag);
+            let stub =
+                PeerStub::listen(&format!("{tag}-stub"), TcpServer::DEFAULT_CLIENT_MTU).await;
+            let started = started_runtime_on(tag, stub.port()).await;
+            let runtime = started.runtime.clone();
+            let app = AppState::test_with(|_| {});
+            app.mesh.install(runtime.clone()).unwrap();
+            stub.trust(&runtime.current_destination_hash(), runtime.fingerprint());
+            stub.announce(Some("Stub")).await;
+            let to = stub.destination_hex();
+            stub.wait_to_be_filed(&runtime.peers(), &to).await;
+            runtime
+                .trust()
+                .trust_destination(
+                    app.mesh.as_ref(),
+                    &to,
+                    TrustOptions::default(),
+                    SystemTime::now(),
+                )
+                .unwrap();
+            runtime
+                .trust()
+                .set_person_alias(&stub.identity_hex(), Some("Stub"), &[])
+                .unwrap();
+            stub.wait_until_reachable(&runtime).await;
+            let mut open = task("t1", PendingState::Open, None).record;
+            open.peer_destination = to.clone();
+            open.peer_identity = stub.identity_hex();
+            app.mesh.correlations().open(open).unwrap();
+
+            let abort = create_abort_signal();
+            let cx = CoreCx {
+                app: &app,
+                abort: &abort,
+                prompter: &crate::prompt::ScriptedPrompter::refusing(),
+            };
+            let (printed, outcome) = capture_core(task_cancel_core(&cx, "t1", Consent::Yes)).await;
+
+            assert_eq!(printed, "");
+            assert_eq!(
+                outcome.unwrap().text.plain(),
+                format!(
+                    "Asked Stub / {} to stop task t1. `.mesh task list` shows it failed once the worker stops it, or answered if the cancel came too late.",
+                    &to[..8]
+                )
+            );
+            let seen = stub.seen();
+            assert_eq!(seen.len(), 1, "{seen:?}");
+            assert_eq!(seen[0].kind, PeerKind::Message);
+            assert_eq!(seen[0].in_reply_to.as_deref(), Some("t1"));
+            assert_eq!(seen[0].content, "cancel");
+            assert_eq!(seen[0].fields, Some(json!({"work": {"cancel": true}})));
+
+            assert!(app.mesh.stop().await.unwrap());
+            started.relay_handle.abort();
+            stub.stop().await;
         }
     }
 }
