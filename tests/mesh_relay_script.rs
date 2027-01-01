@@ -218,13 +218,14 @@ fn embedded_guard() -> String {
 }
 
 /// The guard file under the test HOME's XDG config dir, written mode 644 with the
-/// embedded guard and no temp file beside it.
+/// embedded guard and no temp file beside it, in a mode 755 dir.
 fn assert_guard_written(home: &Home) -> PathBuf {
     let guard = home
         .config_home()
         .join("coyote/mesh/rnsd-guard/sitecustomize.py");
     assert_eq!(fs::read_to_string(&guard).unwrap(), embedded_guard());
     assert_eq!(mode_of(&guard), 0o644);
+    assert_eq!(mode_of(guard.parent().unwrap()), 0o755);
     assert_eq!(
         names_in(guard.parent().unwrap()),
         vec!["sitecustomize.py".to_string()],
@@ -1565,7 +1566,7 @@ fn an_unchanged_service_is_left_alone_a_changed_unit_is_restarted_and_a_squatter
 
 /// A guard file that differs from the one the script carries is rewritten, and an
 /// active service is restarted for it even though its unit is current, so rnsd loads
-/// the new guard; with both current, nothing is restarted.
+/// the new guard in a dir tightened back to 755; with both current, nothing is restarted.
 /// Not a row: it holds the 4242 lock and its own listener across all three runs, and
 /// makes the guard stale between them.
 #[test]
@@ -1602,6 +1603,7 @@ fn a_changed_guard_alone_restarts_the_active_linux_service() {
     );
 
     fs::write(&guard, "# an older guard\n").unwrap();
+    fs::set_permissions(guard.parent().unwrap(), fs::Permissions::from_mode(0o777)).unwrap();
     fs::write(&log, "").unwrap();
     let (code, out, err) = run(home.relay(&bash, &["--dry-run"]).env("PATH", tools.path()));
     assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
@@ -1739,19 +1741,30 @@ fn a_changed_guard_alone_reloads_the_loaded_launchd_agent() {
     );
 }
 
-/// systemd reads `"` and `%` inside `Environment=` as syntax, so a coyote config dir
-/// holding either is refused with exit 2 before anything is installed or written.
+/// PYTHONPATH splits on `:` on both platforms, and systemd reads `"`, `%` and a newline
+/// inside `Environment=` as syntax, so a coyote config dir holding one is refused with
+/// exit 2 before anything is installed or written.
 #[test]
-fn a_guard_dir_systemd_cannot_carry_exits_2_before_writing_anything() {
+fn a_guard_dir_the_service_cannot_carry_exits_2_before_writing_anything() {
     let bash = pinned_bash_or_skip!();
-    for (label, dir) in [("quote", "co\"yote"), ("percent", "co%yote")] {
-        let home = Home::new(&format!("guard-dir-{label}"));
+    let unit =
+        "a systemd unit cannot carry a path holding a double quote, a percent sign or a newline";
+    let pythonpath = "PYTHONPATH cannot carry a path holding a colon";
+    for (os, label, dir, reason) in [
+        ("Linux", "quote", "co\"yote", unit),
+        ("Linux", "percent", "co%yote", unit),
+        ("Linux", "newline", "co\nyote", unit),
+        ("Linux", "colon", "co:yote", pythonpath),
+        ("Darwin", "colon", "co:yote", pythonpath),
+    ] {
+        let home = Home::new(&format!("guard-dir-{os}-{label}"));
         home.seed_rnsd();
         let log = home.path().join("calls.log");
         let tools = Tools::new(&home);
         tools
-            .uname_answering("Linux")
-            .fake("systemctl", &log, "exit 0");
+            .uname_answering(os)
+            .fake("systemctl", &log, "exit 0")
+            .fake("launchctl", &log, "exit 0");
         let config_dir = home.path().join(dir);
         for flags in [&[][..], &["--dry-run"][..]] {
             let before = home.entries();
@@ -1759,16 +1772,17 @@ fn a_guard_dir_systemd_cannot_carry_exits_2_before_writing_anything() {
                 .relay(&bash, flags)
                 .env("PATH", tools.path())
                 .env("COYOTE_CONFIG_DIR", &config_dir));
-            assert_eq!(code, 2, "{label} {flags:?}: stdout:\n{out}\nstderr:\n{err}");
+            let row = format!("{os} {label} {flags:?}");
+            assert_eq!(code, 2, "{row}: stdout:\n{out}\nstderr:\n{err}");
             assert!(
                 err.contains(&format!(
-                    "Error: the mesh service guard would live in {}/mesh/rnsd-guard, and a systemd unit cannot carry a path holding a double quote, a percent sign or a newline",
+                    "Error: the mesh service guard would live in {}/mesh/rnsd-guard, and {reason}",
                     config_dir.display()
                 )),
-                "{label} {flags:?}: {err}"
+                "{row}: {err}"
             );
-            assert_eq!(home.entries(), before, "{label} {flags:?}: {out}");
-            assert_eq!(recorded(&log), "", "{label} {flags:?}");
+            assert_eq!(home.entries(), before, "{row}: {out}");
+            assert_eq!(recorded(&log), "", "{row}");
         }
     }
 }

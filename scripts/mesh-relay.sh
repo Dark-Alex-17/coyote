@@ -1032,13 +1032,26 @@ _run_next_sitecustomize()
 COYOTE_RNSD_GUARD
 }
 
-# systemd reads `"` and `%` inside Environment= as syntax, and a newline ends the line.
-refuse_unit_unsafe_guard_dir() {
+# PYTHONPATH splits on `:`, so the guard would not load on either platform. systemd also
+# reads `"` and `%` inside Environment= as syntax, and a newline ends the line.
+refuse_unsafe_guard_dir() {
+  case "$GUARD_DIR" in
+    *:*)
+      err "the mesh service guard would live in $GUARD_DIR, and PYTHONPATH cannot carry a path holding a colon; set COYOTE_CONFIG_DIR to a directory without one"
+      exit 2;;
+  esac
+  if [[ "$OS" != "linux" ]]; then return 0; fi
   case "$GUARD_DIR" in
     *'"'*|*%*|*$'\n'*)
       err "the mesh service guard would live in $GUARD_DIR, and a systemd unit cannot carry a path holding a double quote, a percent sign or a newline; set COYOTE_CONFIG_DIR to a directory without them"
       exit 2;;
   esac
+}
+
+# rnsd imports Python from here at startup, so nobody but the owner may write to it.
+prepare_guard_dir() {
+  (umask 022; mkdir -p "$GUARD_DIR")
+  chmod 755 "$GUARD_DIR"
 }
 
 systemd_unit_text() {
@@ -1216,6 +1229,7 @@ service_linux() {
   fi
 
   local changed=0 reason="the new $GUARD_FILE takes effect"
+  prepare_guard_dir
   if write_if_changed "$GUARD_FILE" "$guard"; then
     changed=1
     log "Wrote $GUARD_FILE"
@@ -1318,6 +1332,7 @@ service_darwin() {
   fi
 
   local changed=0 reason="the new $GUARD_FILE takes effect"
+  prepare_guard_dir
   if write_if_changed "$GUARD_FILE" "$guard"; then
     changed=1
     log "Wrote $GUARD_FILE"
@@ -1419,9 +1434,10 @@ main() {
   elif [[ "$RNS_DIR_SYSTEM" -eq 1 ]]; then
     log "Service: skipped; the mesh service reads the system config $RNS_CONFIG, so run it the way that config's owner intends (a user service here would start a second mesh service on --config $RNS_DIR)"
   elif [[ "$OS" == "linux" ]]; then
-    refuse_unit_unsafe_guard_dir
+    refuse_unsafe_guard_dir
     log "Service: systemd user unit $SYSTEMD_UNIT"
   else
+    refuse_unsafe_guard_dir
     log "Service: launchd agent $LAUNCHD_PLIST"
   fi
 
