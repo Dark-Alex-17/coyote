@@ -287,11 +287,11 @@ impl FlowBody for InviteFlow {
                         None => self.form.set_warning(vec![NO_CODE.to_string()]),
                     },
                     Some(Err(refusal)) if refusal.starts_with(LABEL_REFUSAL) => {
-                        self.form.state.set_error(LABEL, Some(refusal));
+                        self.form.state.set_error(LABEL, Some(printable(&refusal)));
                     }
                     // A form laid out in a well draws no banner, so the
                     // refusal opens the box as its warning.
-                    Some(Err(refusal)) => self.form.set_warning(vec![refusal]),
+                    Some(Err(refusal)) => self.form.set_warning(vec![printable(&refusal)]),
                     None => {}
                 }
                 FlowStep::Stay
@@ -456,7 +456,10 @@ fn create_job(invite: NewInvite, created: Created) -> TypedJob {
 /// so the head line with the uses and the expiry always shows. `None` when
 /// no line of `text` is an invite code.
 fn code_dialog(text: &str, refusal: &Refusal) -> Option<FormDialog> {
-    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let lines: Vec<String> = text
+        .lines()
+        .map(|line| printable(line).trim().to_string())
+        .collect();
     let code_at = lines
         .iter()
         .position(|line| code_check(line) == Ok(CodeKind::Invite))?;
@@ -466,11 +469,11 @@ fn code_dialog(text: &str, refusal: &Refusal) -> Option<FormDialog> {
     let mut fields: Vec<Field> = head
         .iter()
         .filter(|line| !line.is_empty())
-        .map(|line| Field::inked_note(&[(Ink::Text, &printable(line))]))
+        .map(|line| Field::inked_note(&[(Ink::Text, line.as_str())]))
         .collect();
     fields.extend([
         Field::gap(),
-        Field::inked_note(&[(Ink::Accent, code)]),
+        Field::inked_note(&[(Ink::Accent, code.as_str())]),
         Field::gap(),
     ]);
     fields.extend(
@@ -540,13 +543,15 @@ fn verdict(reply: &str) -> Option<String> {
 }
 
 /// The refusal of the reply code the field holds, if the last accept was
-/// refused, else what the decoder makes of it.
+/// refused, else what the decoder makes of it, made printable because a
+/// refusal can name a peer's session.
 fn reply_note(state: &FormState, refusal: &Mutex<Option<String>>) -> Option<String> {
     let refused = refusal.lock().unwrap_or_else(PoisonError::into_inner);
-    match refused.as_deref() {
+    let note = match refused.as_deref() {
         Some(refused) => Some(format!("{REFUSED}{refused}")),
         None => verdict(&state.text(REPLY)),
-    }
+    };
+    note.as_deref().map(printable)
 }
 
 /// A verdict drawn in the colour of what it says.
@@ -968,6 +973,79 @@ mod tests {
         assert_eq!(showing(&mut harness), Some(CREATE_TITLE));
         let text = joined(&harness.draw(), CREATE_TITLE);
         assert!(text.contains(ADDRESS_UNREADABLE), "{text}");
+    }
+
+    /// A peer's name carrying an escape sequence, a bell, a bidi override
+    /// and a zero-width space, and what is left of it once made printable.
+    const HOSTILE_NAME: &str = "Ma\u{1b}[31m\u{7}\u{202e}\u{200b}ki";
+    const READABLE_NAME: &str = "Ma[31mki";
+
+    fn assert_printable(rows: &[String]) {
+        for row in rows {
+            assert!(
+                !row.chars()
+                    .any(|c| c.is_control() || matches!(c, '\u{202e}' | '\u{200b}')),
+                "{row:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_peer_name_in_a_refusal_of_the_reply_is_drawn_printable() {
+        let refusal = Refusal::default();
+        let form = code_dialog(&sample_text(), &refusal).expect("no invite code in the text");
+        let mut harness = opened(
+            160,
+            48,
+            InviteFlow::open(Modal::InviteCreate, Stage::Code, form, Arc::clone(&refusal)),
+        );
+        *refusal.lock().unwrap() = Some(format!(
+            "You blocked this session ({HOSTILE_NAME}). Unblock it with `.mesh access unblock session 7e7e7e7e` first if you want to accept their reply code."
+        ));
+        let rows = box_rows(&harness.draw(), CODE_TITLE);
+        assert_printable(&rows);
+        let text = rows.join(" ");
+        assert!(
+            text.contains(&format!("You blocked this session ({READABLE_NAME}).")),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_peer_name_in_a_create_refusal_is_drawn_printable() {
+        for refused in [
+            format!("{LABEL_REFUSAL}names {HOSTILE_NAME}."),
+            format!("{HOSTILE_NAME} refused."),
+        ] {
+            let created = Created::default();
+            let mut harness = creating(&created);
+            *created.lock().unwrap() = Some(Err(refused));
+            job_returned(&mut harness);
+            assert_eq!(showing(&mut harness), Some(CREATE_TITLE));
+            let rows = box_rows(&harness.draw(), CREATE_TITLE);
+            assert_printable(&rows);
+            let text = rows.join(" ");
+            assert!(text.contains(READABLE_NAME), "{text}");
+        }
+    }
+
+    #[test]
+    fn control_characters_in_the_created_text_never_reach_the_code_view() {
+        let text = sample_text()
+            .replace("Sam", HOSTILE_NAME)
+            .replace("Send it", &format!("{HOSTILE_NAME} Send it"))
+            .replace("Anyone", &format!("{HOSTILE_NAME} Anyone"))
+            .replace("It names", &format!("{HOSTILE_NAME} It names"));
+        let mut harness = opened(160, 48, code_view(&text));
+        let rows = box_rows(&harness.draw(), CODE_TITLE);
+        assert_printable(&rows);
+        let shown = joined(&harness.draw(), CODE_TITLE);
+        assert!(
+            shown.contains(&format!("Invite code for {READABLE_NAME} (one use")),
+            "{shown}"
+        );
+        assert_eq!(shown.matches(READABLE_NAME).count(), 4, "{shown}");
+        assert!(shown.contains(&sample_code()), "{shown}");
     }
 
     /// The invite form whose create job hands what it made to `created`.

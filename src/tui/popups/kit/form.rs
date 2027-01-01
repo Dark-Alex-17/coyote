@@ -625,7 +625,9 @@ fn wrap_runs(runs: &[(Ink, String)], width: usize) -> Vec<Vec<(Ink, String)>> {
     wrapped(&text, width)
         .into_iter()
         .map(|piece| {
-            let start = cursor + text[cursor..].find(&piece).unwrap_or(0);
+            let found = text[cursor..].find(&piece);
+            debug_assert!(found.is_some(), "wrapped row {piece:?} is not in {text:?}");
+            let start = cursor + found.unwrap_or(0);
             let stop = start + piece.len();
             cursor = stop;
             let mut from = start;
