@@ -17,6 +17,12 @@ const REFUSAL_SHOWN_MAX_CHARS: usize = 64;
 
 const TASK_REFUSAL_TAIL: &str = "A task goes only to a session you trust.";
 
+pub(crate) const NOTHING_SENT: &str = "Nothing was sent.";
+
+/// The same words as the messaging cores' refusal of a token where a yes was asked.
+const TOKEN_NOT_ASKED: &str =
+    "This command is confirmed with a yes, not a typed token; nothing was done.";
+
 /// Where a task this session sent stands, as `.mesh task list` names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TaskState {
@@ -72,32 +78,119 @@ pub(super) async fn task_send(
     rest: Option<&str>,
 ) -> Result<()> {
     let args = parse_task_send_args(rest.unwrap_or(""))?;
-    let runtime = live(ctx)?;
-    let destination = destination_hash(ctx, &args.destination)?;
-    let Some(Contact { asked, .. }) =
-        peer_for_contact(&runtime, &destination, TASK_REFUSAL_TAIL, abort_signal).await?
-    else {
+    let yes = args.yes;
+    let input = TaskSendInput::from(args);
+    // A node that is off says so before the session's name is looked up.
+    live(ctx)?;
+    let destination = destination_hash(ctx, &input.destination)?;
+    let cx = CoreCx {
+        app: &ctx.app,
+        abort: abort_signal,
+        prompter: ctx.prompter.as_ref(),
+    };
+    let Some((ask, mut task)) = task_send_prepare(&cx, input, &destination).await? else {
         return Ok(());
     };
-    let who = runtime.who_at(&destination);
+    for line in std::mem::take(&mut task.preview) {
+        MeshOutput.say(line);
+    }
+    if !confirm_preview_or_flag(
+        ctx.prompter.as_ref(),
+        &ask.confirm.text().render(live_prefix()),
+        &ask.question,
+        "--yes",
+        yes,
+    )? {
+        MeshOutput.say(NOTHING_SENT);
+        return Ok(());
+    }
+    warn_then_say_outcome_lines(task_send_core(&cx, task, Consent::Yes).await?);
+    Ok(())
+}
+
+/// A `.mesh task send` as typed, less the `--yes` that only the REPL reads.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct TaskSendInput {
+    pub(crate) destination: String,
+    pub(crate) text: String,
+    pub(crate) profile: Option<String>,
+    pub(crate) params: Vec<(String, String)>,
+    pub(crate) files: Vec<String>,
+    pub(crate) expires_in_secs: Option<u64>,
+    pub(crate) thread: Option<String>,
+}
+
+impl From<TaskSendArgs> for TaskSendInput {
+    fn from(args: TaskSendArgs) -> Self {
+        let TaskSendArgs {
+            destination,
+            text,
+            profile,
+            params,
+            files,
+            expires_in_secs,
+            thread,
+            yes: _,
+        } = args;
+        Self {
+            destination,
+            text,
+            profile,
+            params,
+            files,
+            expires_in_secs,
+            thread,
+        }
+    }
+}
+
+/// A task `task_send_prepare` built and checked, for `task_send_core` once the human
+/// agrees.
+pub(crate) struct PreparedTask {
+    out: OutboundPeer,
+    destination: String,
+    identity: String,
+    who: Who,
+    first_contact: bool,
+    text: String,
+    profile: Option<String>,
+    /// The lines the question is made of, for a caller that prints them before it asks.
+    preview: Vec<NoticeText>,
+}
+
+/// What `.mesh task send` runs before it asks: the pre-flight on the session at
+/// `destination` (typed as `input.destination`), the task checked against its last card,
+/// then the question. `None` when Ctrl-C ended the wait for an unheard session.
+pub(crate) async fn task_send_prepare(
+    cx: &CoreCx<'_>,
+    input: TaskSendInput,
+    destination: &str,
+) -> Result<Option<(Ask, PreparedTask)>> {
+    let runtime = live_runtime(cx.app)?;
+    let Some(Contact { asked, .. }) =
+        peer_for_contact(&runtime, destination, TASK_REFUSAL_TAIL, cx.abort).await?
+    else {
+        return Ok(None);
+    };
+    let who = runtime.who_at(destination);
     let name = who.to_string();
-    let Some(identity) = runtime.identity_at(&destination) else {
+    let Some(identity) = runtime.identity_at(destination) else {
         bail!(
             "The user behind {} is not known yet, so the result of a task could not be matched to it; nothing was sent. `.mesh people info {}` shows what is known of it.",
-            with_hash(&name, &destination),
-            args.destination
+            with_hash(&name, destination),
+            input.destination
         );
     };
-    let card = runtime.last_card(&destination);
+    let card = runtime.last_card(destination);
     let declared = card
         .as_ref()
-        .and_then(|card| described_params(card, args.profile.as_deref()));
-    let attachments = args
+        .and_then(|card| described_params(card, input.profile.as_deref()));
+    let attachments = input
         .files
         .iter()
         .map(|path| {
             attachment(
-                &ctx.app,
+                cx.app,
                 path,
                 false,
                 &runtime.part_limits(),
@@ -105,56 +198,82 @@ pub(super) async fn task_send(
             )
         })
         .collect::<Result<Vec<_>>>()?;
-    let notices: Vec<String> = attachments
-        .iter()
-        .map(|attachment| attaching_notice(attachment, &destination))
-        .collect();
+    let mut preview = vec![task_confirmation(
+        &name,
+        destination,
+        input.profile.as_deref(),
+    )];
+    preview.extend(
+        attachments.iter().map(|attachment| {
+            NoticeText::default().peer(attaching_notice(attachment, destination))
+        }),
+    );
     let now = unix_secs(SystemTime::now());
     let out = TaskDraft {
-        profile: args.profile.as_deref(),
-        params: typed_params(&args.params, declared),
-        expires_in_secs: args.expires_in_secs,
-        thread: args.thread.clone(),
+        profile: input.profile.as_deref(),
+        params: typed_params(&input.params, declared),
+        expires_in_secs: input.expires_in_secs,
+        thread: input.thread,
         files: attachments
             .into_iter()
             .map(|attachment| attachment.part)
             .collect(),
         title: None,
-        text: &args.text,
+        text: &input.text,
     }
     .build(card.as_ref(), now)
-    .map_err(|err| draft_refusal(err, &name, &destination, &args.destination))?;
-    if let Err(SendError::UnknownThread(thread)) = ctx.app.mesh.refuse_unseen_thread(&out) {
+    .map_err(|err| draft_refusal(err, &name, destination, &input.destination))?;
+    if let Err(SendError::UnknownThread(thread)) = cx.app.mesh.refuse_unseen_thread(&out) {
         bail!(
             "\"{thread}\" is not a thread this session sent or received; leave `--thread` out to start a new one. Nothing was sent."
         );
     }
-    let mut preview =
-        task_confirmation(&name, &destination, args.profile.as_deref()).render(live_prefix());
-    out_path_text(&preview);
-    for notice in notices {
-        out_path_text(&notice);
-        preview = format!("{preview}\n{notice}");
+    let ask = Ask {
+        confirm: Confirm::YesNo(joined_text(preview.iter().cloned(), "\n")),
+        question: "Send the task?".to_string(),
+    };
+    let task = PreparedTask {
+        out,
+        destination: destination.to_string(),
+        identity,
+        who,
+        first_contact: asked,
+        text: input.text,
+        profile: input.profile,
+        preview,
+    };
+    Ok(Some((ask, task)))
+}
+
+/// Sends the prepared task and opens its correlation. It returns the sent line and the
+/// line naming the commands that follow and stop the task, in that order, one per line.
+pub(crate) async fn task_send_core(
+    cx: &CoreCx<'_>,
+    task: PreparedTask,
+    consent: Consent,
+) -> Result<CoreOutcome> {
+    if let Consent::Token(_) = consent {
+        bail!(TOKEN_NOT_ASKED);
     }
-    if !confirm_preview_or_flag(
-        ctx.prompter.as_ref(),
-        &preview,
-        "Send the task?",
-        "--yes",
-        args.yes,
-    )? {
-        MeshOutput.say("Nothing was sent.");
-        return Ok(());
-    }
+    let runtime = live_runtime(cx.app)?;
+    let PreparedTask {
+        out,
+        destination,
+        identity,
+        who,
+        first_contact,
+        text,
+        profile,
+        ..
+    } = task;
+    let name = who.to_string();
     let thread = out.thread.as_deref().unwrap_or(&out.id);
-    let (sent, ()) = ctx
+    let (sent, ()) = cx
         .app
         .mesh
         .send_tracked(
             &runtime,
-            ForegroundLending {
-                first_contact: asked,
-            },
+            ForegroundLending { first_contact },
             TrackedSend {
                 open: Some(TrackedOpen::Required(CorrelationOpen {
                     kind: CorrelationKind::Task,
@@ -162,10 +281,10 @@ pub(super) async fn task_send(
                     identity: &identity,
                     id: &out.id,
                     thread,
-                    question: &args.text,
+                    question: &text,
                     now: SystemTime::now(),
                     timeout: DEFAULT_COLLECT_TIMEOUT,
-                    profile: args.profile.as_deref(),
+                    profile: profile.as_deref(),
                     sent_by: SentBy::Human,
                 })),
                 to: &destination,
@@ -178,24 +297,65 @@ pub(super) async fn task_send(
         )
         .await?;
     let outcome = sent.map_err(|err| quoted_send_failure(err, &name))?;
-    MeshOutput.say(sent_line(
-        &outcome,
-        &destination,
-        &name,
-        &who.user,
-        SystemTime::now(),
-    ));
-    out_text(&format!(
+    let follow_up = NoticeText::from(format!(
         "Task {}: `.mesh task list` follows it and `.mesh task cancel {}` stops it.",
         outcome.id, outcome.id
     ));
-    Ok(())
+    Ok(CoreOutcome {
+        text: joined_text(
+            [
+                sent_line(&outcome, &destination, &name, &who.user, SystemTime::now()),
+                follow_up,
+            ],
+            "\n",
+        ),
+        warnings: Vec::new(),
+    })
+}
+
+/// The bare `.mesh task send` line for `input`, each value spelled so the verb's parser
+/// reads it back whole. The parser has no escape, so a value holding a `"` or opening
+/// with `--` is shown but does not read back.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "TASK-2001: the task send dialog calls it")
+)]
+pub(crate) fn task_command_line(input: &TaskSendInput) -> String {
+    let quoted = |value: &str| quoted_pattern(value).unwrap_or_else(|| format!("\"{value}\""));
+    let word = |value: &str| {
+        if value.is_empty() || value.contains(|c: char| c.is_whitespace() || c == '"') {
+            quoted(value)
+        } else {
+            value.to_string()
+        }
+    };
+    let mut line = format!(
+        ".mesh task send {} {}",
+        word(&input.destination),
+        quoted(&input.text)
+    );
+    if let Some(profile) = &input.profile {
+        line.push_str(&format!(" --profile {}", word(profile)));
+    }
+    for (key, value) in &input.params {
+        line.push_str(&format!(" --param {}", word(&format!("{key}={value}"))));
+    }
+    for file in &input.files {
+        line.push_str(&format!(" --file {}", word(file)));
+    }
+    if let Some(secs) = input.expires_in_secs {
+        line.push_str(&format!(" --expires-in {secs}"));
+    }
+    if let Some(thread) = &input.thread {
+        line.push_str(&format!(" --thread {}", word(thread)));
+    }
+    line
 }
 
 /// Each typed value as the card's descriptor types it. A value that does not read as its
 /// type, or a param the card does not describe, goes as a string, so the draft's check
 /// names the param that is wrong.
-fn typed_params(
+pub(crate) fn typed_params(
     params: &[(String, String)],
     declared: Option<&[ParamDescriptor]>,
 ) -> Map<String, Value> {
@@ -298,7 +458,7 @@ pub(super) async fn task_cancel(ctx: &RequestContext, rest: Option<&str>) -> Res
         "--yes",
         args.yes,
     )? {
-        MeshOutput.say("Nothing was sent.");
+        MeshOutput.say(NOTHING_SENT);
         return Ok(());
     }
     let (sent, ()) = ctx
@@ -652,5 +812,64 @@ mod tests {
             Value::Object(typed_params(&unreadable, Some(&declared))),
             json!({"depth": "-1", "dry": "yes"})
         );
+    }
+
+    fn input(text: &str) -> TaskSendInput {
+        TaskSendInput {
+            destination: "ab12cd34".to_string(),
+            text: text.to_string(),
+            profile: None,
+            params: Vec::new(),
+            files: Vec::new(),
+            expires_in_secs: None,
+            thread: None,
+        }
+    }
+
+    #[test]
+    fn the_command_line_names_every_flag_in_order_and_never_yes() {
+        let plain = TaskSendInput {
+            profile: Some("coding".to_string()),
+            params: vec![
+                ("repo".to_string(), "coyote".to_string()),
+                ("depth".to_string(), "3".to_string()),
+            ],
+            files: vec!["notes.md".to_string()],
+            expires_in_secs: Some(60),
+            thread: Some("t-1".to_string()),
+            ..input("fix the build")
+        };
+        assert_eq!(
+            task_command_line(&plain),
+            ".mesh task send ab12cd34 \"fix the build\" --profile coding --param repo=coyote --param depth=3 --file notes.md --expires-in 60 --thread t-1"
+        );
+        assert_eq!(
+            task_command_line(&input("go")),
+            ".mesh task send ab12cd34 \"go\""
+        );
+    }
+
+    #[test]
+    fn the_command_line_reads_back_as_the_same_task() {
+        let spaced = TaskSendInput {
+            destination: "Ann / laptop".to_string(),
+            profile: Some("deep review".to_string()),
+            params: vec![
+                ("title".to_string(), "it's two words".to_string()),
+                ("empty".to_string(), String::new()),
+            ],
+            files: vec!["my notes.md".to_string(), "b.txt".to_string()],
+            expires_in_secs: Some(5),
+            thread: Some("t 2".to_string()),
+            ..input("don't   break 'it'")
+        };
+        for sent in [spaced, input("one")] {
+            let line = task_command_line(&sent);
+            assert!(!line.contains("--yes"), "{line}");
+            let rest = line.strip_prefix(".mesh task send ").unwrap();
+            let args = parse_task_send_args(rest).unwrap();
+            assert!(!args.yes, "{line}");
+            assert_eq!(TaskSendInput::from(args), sent, "{line}");
+        }
     }
 }

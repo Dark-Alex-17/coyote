@@ -37803,6 +37803,182 @@ mod tests {
                     });
                 }
 
+                /// A task sent with `--yes` prints the line naming where it goes, the sent
+                /// line and the line naming the commands that follow and stop it, and
+                /// nothing else.
+                #[test]
+                #[serial]
+                fn a_task_send_prints_its_preview_then_the_sent_and_follow_up_lines() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-task-send-lines");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install(&[]);
+                    run_async(async {
+                        let mut fx = PeerFixture::new("repl-mesh-task-send-lines").await;
+                        remember_card(&fx, &["message", "work"], Some(coding_offer()));
+                        let to = fx.stub.destination_hex();
+
+                        let out = out_of(
+                            &mut fx.ctx,
+                            &format!(
+                                ".mesh task send {to} \"fix the build\" --profile coding --param repo=coyote --yes"
+                            ),
+                        )
+                        .await
+                        .unwrap();
+
+                        let id = new_task_id(&fx, &[]);
+                        let seen = fx.stub.seen();
+                        assert_eq!(seen.len(), 1, "{seen:?}");
+                        assert_eq!(
+                            out,
+                            format!(
+                                "This sends a task to {who} (profile: coding) over the mesh.\nSent {sent} to {who} (via direct).\nTask {id}: `.mesh task list` follows it and `.mesh task cancel {id}` stops it.",
+                                who = fx.who(),
+                                sent = short(&seen[0].id),
+                            )
+                        );
+                        assert_eq!(prompt_script::prompts_asked(), 0);
+                        fx.stop().await;
+                    });
+                }
+
+                /// A no to the question prints the preview, then says nothing was sent,
+                /// and nothing is sent or opened.
+                #[test]
+                #[serial]
+                fn a_task_send_answered_no_says_nothing_was_sent() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-task-send-no");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install(&[false]);
+                    run_async(async {
+                        let mut fx = PeerFixture::new("repl-mesh-task-send-no").await;
+                        remember_card(&fx, &["message", "work"], Some(coding_offer()));
+                        let to = fx.stub.destination_hex();
+
+                        let out = out_of(
+                            &mut fx.ctx,
+                            &format!(".mesh task send {to} \"fix the build\" --param repo=coyote"),
+                        )
+                        .await
+                        .unwrap();
+
+                        assert_eq!(
+                            out,
+                            format!(
+                                "This sends a task to {} (profile: the worker's default) over the mesh.\nNothing was sent.",
+                                fx.who()
+                            )
+                        );
+                        assert_eq!(prompt_script::prompts_asked(), 1);
+                        assert!(fx.stub.seen().is_empty(), "{:?}", fx.stub.seen());
+                        assert!(task_ids(&fx).is_empty());
+                        fx.stop().await;
+                    });
+                }
+
+                /// A zero expiry and a required param left out are refused on the line,
+                /// worded as before, and nothing is sent.
+                #[test]
+                #[serial]
+                fn a_task_send_refuses_a_zero_expiry_and_a_missing_param_unsent() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-task-send-refusals");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install(&[]);
+                    run_async(async {
+                        let mut fx = PeerFixture::new("repl-mesh-task-send-refusals").await;
+                        remember_card(&fx, &["message", "work"], Some(coding_offer()));
+                        let to = fx.stub.destination_hex();
+
+                        assert_eq!(
+                            refusal(
+                                &mut fx.ctx,
+                                &format!(".mesh task send {to} \"fix it\" --param repo=coyote --expires-in 0 --yes")
+                            )
+                            .await,
+                            format!(
+                                "`--expires-in` takes a whole number of seconds, at least 1; '0' is not one. {}",
+                                render_verb_help("task", "send")
+                            )
+                        );
+                        assert_eq!(
+                            refusal(
+                                &mut fx.ctx,
+                                &format!(".mesh task send {to} \"fix it\" --param depth=3 --yes")
+                            )
+                            .await,
+                            "The task was not sent: the profile requires param \"repo\"."
+                        );
+
+                        assert!(fx.stub.seen().is_empty(), "{:?}", fx.stub.seen());
+                        assert!(task_ids(&fx).is_empty());
+                        fx.stop().await;
+                    });
+                }
+
+                /// The send's cores: a yes sends the prepared task once and opens its task
+                /// correlation; a typed token is refused and sends nothing.
+                #[test]
+                #[serial]
+                fn the_task_send_core_sends_on_a_yes_and_refuses_a_token() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-task-send-core");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install(&[]);
+                    run_async(async {
+                        let fx = PeerFixture::new("repl-mesh-task-send-core").await;
+                        remember_card(&fx, &["message", "work"], Some(coding_offer()));
+                        let to = fx.stub.destination_hex();
+                        let abort = create_abort_signal();
+                        let cx = CoreCx {
+                            app: &fx.ctx.app,
+                            abort: &abort,
+                            prompter: fx.ctx.prompter.as_ref(),
+                        };
+                        let input = || TaskSendInput {
+                            destination: to.clone(),
+                            text: "fix the build".to_string(),
+                            profile: Some("coding".to_string()),
+                            params: vec![("repo".to_string(), "coyote".to_string())],
+                            files: Vec::new(),
+                            expires_in_secs: None,
+                            thread: None,
+                        };
+
+                        let (ask, task) =
+                            task_send_prepare(&cx, input(), &to).await.unwrap().unwrap();
+                        assert_eq!(ask.question, "Send the task?");
+                        let Err(refused) =
+                            task_send_core(&cx, task, Consent::Token("yes".to_string())).await
+                        else {
+                            panic!("the token was taken as a yes");
+                        };
+                        assert_eq!(
+                            refused.to_string(),
+                            "This command is confirmed with a yes, not a typed token; nothing was done."
+                        );
+                        assert!(fx.stub.seen().is_empty(), "{:?}", fx.stub.seen());
+                        assert!(task_ids(&fx).is_empty());
+
+                        let (_, task) =
+                            task_send_prepare(&cx, input(), &to).await.unwrap().unwrap();
+                        let outcome = task_send_core(&cx, task, Consent::Yes).await.unwrap();
+                        let id = new_task_id(&fx, &[]);
+                        let seen = fx.stub.seen();
+                        assert_eq!(seen.len(), 1, "{seen:?}");
+                        assert_eq!(seen[0].kind, PeerKind::Task);
+                        let filed = fx.ctx.app.mesh.correlations().get(&id).unwrap();
+                        assert_eq!(filed.record.kind, CorrelationKind::Task);
+                        assert_eq!(filed.record.profile.as_deref(), Some("coding"));
+                        assert!(
+                            outcome.text.plain().ends_with(&format!(
+                                "\nTask {id}: `.mesh task list` follows it and `.mesh task cancel {id}` stops it."
+                            )),
+                            "{}",
+                            outcome.text
+                        );
+                        fx.stop().await;
+                    });
+                }
+
                 /// A cancel goes only for a task this session holds still sent or
                 /// accepted, to the session it went to, as a message on the task with
                 /// `fields.work.cancel`; an unknown, escalated or finished task is
