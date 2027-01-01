@@ -39,6 +39,7 @@ pub(crate) use steering::*;
 pub(crate) use args::ForgetScope;
 pub(crate) use args::parse_duration_text;
 use args::*;
+pub(crate) use args::{parse_invite_lifetime, parse_invite_uses};
 #[cfg(test)]
 pub(crate) use doctor::Check;
 pub(crate) use doctor::CheckStatus;
@@ -50,7 +51,6 @@ pub(crate) use doctor::doctor_local;
 pub(crate) use doctor::doctor_person;
 pub(crate) use doctor::step_for;
 pub(crate) use doctor::summary_line;
-pub(crate) use args::{parse_invite_lifetime, parse_invite_uses};
 #[cfg(test)]
 pub(crate) use invite::ADDRESS_UNREADABLE;
 pub(crate) use invite::INVITE_EXCHANGE;
