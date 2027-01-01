@@ -408,6 +408,7 @@ impl FlowBody for PersonCheck {
     /// scroll a box too short for its rows.
     fn on_key(&mut self, key: PopupKey) -> FlowStep {
         match key {
+            PopupKey::Act('r') if lock(&self.slot).running => FlowStep::Stay,
             PopupKey::Act('r') => FlowStep::Run(PopupOutcome::Run(self.job())),
             PopupKey::Act('c') => FlowStep::Close(PopupOutcome::ToComposer(self.command())),
             PopupKey::Esc => FlowStep::Close(PopupOutcome::None),
@@ -1124,6 +1125,18 @@ mod tests {
         let words = spaced(&screen(&drawn(&check, 120, 36, &theme)));
         assert!(!words.contains(CHECKING), "{words}");
         assert!(words.contains("Summary: 0 failed"), "{words}");
+    }
+
+    #[test]
+    fn r_while_a_check_runs_starts_no_second_one() {
+        let mut check = checked_bea(Ok(bea_report()));
+        started(&check.slot);
+        assert!(matches!(check.on_key(PopupKey::Act('r')), FlowStep::Stay));
+        settled(&check.slot);
+        assert!(matches!(
+            check.on_key(PopupKey::Act('r')),
+            FlowStep::Run(PopupOutcome::Run(PopupJob::Core(_)))
+        ));
     }
 
     fn local_drawn(slot: &Slot, now: SystemTime, width: u16, height: u16, theme: &Theme) -> Buffer {
