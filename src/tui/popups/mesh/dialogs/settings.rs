@@ -99,6 +99,11 @@ const COLUMN_GAP: &str = "   ";
 const TABLE_INDENT: &str = "  ";
 /// The borders and a blank inside each side.
 const CHROME: u16 = 4;
+/// The kit's width for a dialog with a preview section.
+const REVIEW_WIDTH: u16 = 78;
+/// The review's rows other than its preview lines: the border and a blank
+/// inside each end, its two options, and the preview's rules and heading.
+const REVIEW_FRAME_ROWS: u16 = 9;
 const RULE: &str = "┄"; // debris-exempt: the glyph draws the rule over the warning
 const WARNING_MARK: &str = "! ";
 const CONTINUED: &str = "  ";
@@ -306,7 +311,14 @@ impl FlowBody for SettingsFlow {
                 theme,
             }
             .render(area, buf),
-            Stage::Review { dialog, .. } => DialogView { dialog, theme }.render(area, buf),
+            Stage::Review { dialog, plan } => {
+                let elided = plan
+                    .as_ref()
+                    .and_then(|plan| elided_review(plan, area, buf))
+                    .map(|elided| elided.selected(dialog.highlighted()));
+                let dialog = elided.as_ref().unwrap_or(&**dialog);
+                DialogView { dialog, theme }.render(area, buf);
+            }
             Stage::Saved(report) => render_saved(report, area, buf, theme),
         }
     }
@@ -646,14 +658,51 @@ fn mailbox_aside(questions: &SettingsQuestions, mailbox_servers: &[String]) -> S
 /// The core's preview confirmation of `plan`, its table laid out in
 /// columns that wrap in the dialog rather than the REPL's bordered table.
 fn review(plan: &SettingsPlan) -> Option<Dialog> {
+    review_of(plan, change_rows(plan.changes()))
+}
+
+/// The review asking over `table`, the change table's lines.
+fn review_of(plan: &SettingsPlan, table: Vec<String>) -> Option<Dialog> {
     let mut request = settings_confirm(plan).prompt_request();
-    let mut lines = change_rows(plan.changes());
+    let mut lines = table;
     lines.extend([String::new(), CONFIRM_QUESTION.to_string()]);
     request.question = lines.join("\n");
     match confirm::ask(&request, None)?.0.body {
         Body::Choice(dialog) => Some(dialog),
         Body::Typed(_) | Body::Form(_) | Body::Flow(_) => None,
     }
+}
+
+/// The review drawn in `upper` with only the change rows that fit, so the
+/// question and the options stay; None when the whole table fits.
+fn elided_review(plan: &SettingsPlan, upper: Rect, buf: &Buffer) -> Option<Dialog> {
+    let room = upper.inner(MARGIN).intersection(*buf.area());
+    let width = usize::from(
+        REVIEW_WIDTH
+            .min(room.width.saturating_sub(2))
+            .saturating_sub(CHROME),
+    );
+    let rows = usize::from(room.height.saturating_sub(REVIEW_FRAME_ROWS));
+    let wrap = |line: &str| -> Vec<String> {
+        textwrap::wrap(line, width.max(1))
+            .into_iter()
+            .map(|piece| piece.into_owned())
+            .collect()
+    };
+    let help = settings_confirm(plan).prompt_request().help;
+    let tail: usize = ["", CONFIRM_QUESTION]
+        .into_iter()
+        .chain(help.iter().flat_map(|help| help.split('\n')))
+        .map(|line| wrap(line).len())
+        .sum();
+    let mut table: Vec<Vec<String>> = change_rows(plan.changes())
+        .iter()
+        .map(|row| wrap(row))
+        .collect();
+    if !elide_rows(&mut table, rows.saturating_sub(tail), more_text) {
+        return None;
+    }
+    review_of(plan, table.into_iter().flatten().collect())
 }
 
 /// The header and a row per change, in columns; an absent value reads as
@@ -861,27 +910,41 @@ fn saved_lines(
             tail.extend(warning_lines(warning, width, theme));
         }
     }
-    let table_height: usize = table.iter().map(Vec::len).sum();
-    if lines.len() + table_height + tail.len() > rows && table.len() > 1 {
-        let mut room = rows.saturating_sub(lines.len() + table[0].len() + tail.len() + 1);
-        let shown = 1 + table[1..]
-            .iter()
-            .take_while(|row| {
-                let fits = row.len() <= room;
-                room = room.saturating_sub(row.len());
-                fits
-            })
-            .count();
-        let hidden = table.len() - shown;
-        table.truncate(shown);
-        table.push(vec![Line::styled(
-            format!("{TABLE_INDENT}and {hidden} more"),
-            theme.faded,
-        )]);
-    }
+    elide_rows(
+        &mut table,
+        rows.saturating_sub(lines.len() + tail.len()),
+        |hidden| Line::styled(format!("{TABLE_INDENT}{}", more_text(hidden)), theme.faded),
+    );
     lines.extend(table.into_iter().flatten());
     lines.extend(tail);
     lines
+}
+
+/// Whether `table`, its header and then a row per change, each as the
+/// lines it takes, had to be cut to `room` lines: the header stays, then
+/// the rows that fit and one line from `more` counting those left out.
+fn elide_rows<T>(table: &mut Vec<Vec<T>>, room: usize, more: impl FnOnce(usize) -> T) -> bool {
+    let height: usize = table.iter().map(Vec::len).sum();
+    if height <= room || table.len() <= 1 {
+        return false;
+    }
+    let mut left = room.saturating_sub(table[0].len() + 1);
+    let shown = 1 + table[1..]
+        .iter()
+        .take_while(|row| {
+            let fits = row.len() <= left;
+            left = left.saturating_sub(row.len());
+            fits
+        })
+        .count();
+    let hidden = table.len() - shown;
+    table.truncate(shown);
+    table.push(vec![more(hidden)]);
+    true
+}
+
+fn more_text(hidden: usize) -> String {
+    format!("and {hidden} more")
 }
 
 /// `text` wrapped after `mark`, its further rows set in under the first's
@@ -1440,6 +1503,63 @@ mod tests {
             let screen = drawn(&flow, width, height).join("\n");
             for text in shown.iter().copied().chain(hint_keys(DIALOG_HINTS)) {
                 assert!(screen.contains(text), "{width}x{height} {text}: {screen}");
+            }
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn many_changes_in_review_keep_the_header_question_and_keys_at_every_size() {
+        let _config = Config::new("settings-review-many", &body());
+        let mut flow = opened();
+        fill(&mut flow, DISPLAY_NAME, "Ada");
+        fill(&mut flow, PERSON_NAME, "Ada Lovelace");
+        choose_service(&mut flow, TCP_SERVICE);
+        fill(&mut flow, PORT, "37430");
+        let auto = brief_option(&flow, MeshBrief::Auto);
+        choose(&mut flow, BRIEF, auto);
+        fill(&mut flow, MAILBOX, "0123456789abcdef0123456789abcdef");
+        fill(&mut flow, MESSAGES, "30");
+        fill(&mut flow, CONCURRENT, "2");
+        fill(&mut flow, TOKENS, "5000");
+        fill(&mut flow, COST, "2");
+        fill(&mut flow, INBOX_DIR, "/tmp/coyote-inbox");
+        submitted(&mut flow);
+        let Stage::Review {
+            plan: Some(plan), ..
+        } = &flow.stage
+        else {
+            panic!("no review");
+        };
+        let changes = plan.changes().to_vec();
+        assert!(changes.len() >= 9, "{changes:?}");
+        let header = &change_rows(&changes)[0];
+
+        for (width, height) in SIZES {
+            let rows = drawn(&flow, width, height);
+            let screen = rows.join("\n");
+            let words = box_words(&rows)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            for shown in [header.as_str(), CONFIRM_QUESTION] {
+                let shown = shown.split_whitespace().collect::<Vec<_>>().join(" ");
+                assert!(words.contains(&shown), "{width}x{height} {shown}: {screen}");
+            }
+            for key in hint_keys(DIALOG_HINTS) {
+                assert!(screen.contains(key), "{width}x{height} {key}: {screen}");
+            }
+            let hidden = changes
+                .iter()
+                .filter(|change| !words.contains(&format!("{} ", change.key)))
+                .count();
+            assert_eq!(
+                words.contains(&more_text(hidden)),
+                hidden > 0,
+                "{width}x{height}: {screen}"
+            );
+            if (width, height) == (80, 24) {
+                assert!(hidden > 0, "{screen}");
             }
         }
     }
