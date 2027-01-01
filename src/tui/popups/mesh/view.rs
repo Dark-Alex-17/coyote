@@ -585,21 +585,19 @@ pub(crate) async fn load(app: &AppState) -> anyhow::Result<MeshView> {
 }
 
 async fn fill_live_limits(view: &mut MeshView, runs: &RunsPaths) {
-    let holders: Vec<&str> = view
+    let holders: Vec<UserId> = view
         .work
         .people
         .iter()
         .filter(|(_, work)| work.facts.grant.is_some())
-        .map(|(id, _)| id.as_str())
+        .map(|(id, _)| id.clone())
         .collect();
-    let limits = person_live_limits(runs, &holders).await;
-    let granted = view
-        .work
-        .people
-        .iter_mut()
-        .filter(|(_, work)| work.facts.grant.is_some());
-    for ((_, work), live) in granted.zip(limits) {
-        work.live = live;
+    let identities: Vec<&str> = holders.iter().map(UserId::as_str).collect();
+    let limits = person_live_limits(runs, &identities).await;
+    for (id, live) in holders.iter().zip(limits) {
+        if let Some(work) = view.work.people.get_mut(id) {
+            work.live = live;
+        }
     }
 }
 
