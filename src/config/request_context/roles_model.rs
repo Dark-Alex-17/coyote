@@ -548,3 +548,6 @@ impl RequestContext {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
