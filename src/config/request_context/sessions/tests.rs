@@ -24,7 +24,9 @@ use crate::graph;
 use crate::hooks::test_sink;
 use crate::prompt::{PromptAction, PromptAnswer, PromptRequest, ScriptedPrompter, prompt_events};
 use crate::supervisor::mailbox::Inbox;
-use crate::testing::{EnvVarGuard, install_log_collector, warn_snapshot};
+#[cfg(unix)]
+use crate::testing::EnvVarGuard;
+use crate::testing::{install_log_collector, warn_snapshot};
 use crate::utils::get_env_name;
 use crate::utils::process::ProcessStamp;
 use serial_test::serial;

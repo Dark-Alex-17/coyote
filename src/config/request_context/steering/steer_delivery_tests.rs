@@ -33,7 +33,7 @@ use crate::supervisor::{
 use crate::turn::driver::TurnOutcome;
 use crate::turn::{TurnDriver, TurnMode};
 use crate::utils::create_abort_signal;
-use anyhow::anyhow;
+use anyhow::{Result, anyhow};
 use parking_lot::RwLock;
 use serde_json::{Value, json};
 use std::slice;

@@ -14,6 +14,8 @@ use super::{
 };
 use crate::client::native_format::NativeFormatState;
 use crate::client::{Model, ModelType, RunUsage, TokenUsage};
+use crate::config::request_context::steering::canonical_exclusions;
+use crate::config::session::SessionSteering;
 use crate::function::{Functions, ToolCallTracker, jobs::DEFAULT_MAX_CONCURRENT_JOBS};
 use crate::graph::route::Branch;
 use crate::mcp::McpServersConfig;
@@ -966,6 +968,30 @@ impl RequestContext {
             test_summary_fetch: parent.test_summary_fetch.clone(),
         }
     }
+
+    /// The one writer of the session's steering settings. Exclusions are stored as
+    /// canonical hashes, and settings left all unset remove the session's `steering`
+    /// key. `Ok(false)` when there is no session; an error, with the session untouched,
+    /// when `f` leaves an exclusion that is not a hash.
+    pub fn update_session_steering(
+        &mut self,
+        f: impl FnOnce(&mut SessionSteering),
+    ) -> Result<bool> {
+        let Some(session) = self.session.as_mut() else {
+            return Ok(false);
+        };
+        let mut steering = session.steering().cloned().unwrap_or_default();
+        f(&mut steering);
+        let (hashes, rejected) = canonical_exclusions(&steering.excluded);
+        if let Some(entry) = rejected.first() {
+            bail!(
+                "The steering exclusion {entry:?} is not a 32-hex destination hash; nothing was changed."
+            );
+        }
+        steering.excluded = hashes;
+        session.set_steering((steering != SessionSteering::default()).then_some(steering));
+        Ok(true)
+    }
 }
 
 /// The point in `empty_session` after the root lock is let go and before
@@ -1022,6 +1048,8 @@ fn tool_loop_checkpoint_tokens(window: Option<usize>) -> usize {
 mod tests {
     use super::*;
     use crate::client::{Message, MessageRole, ModelData};
+    use crate::config::UiKind;
+    use crate::config::UiMode;
     use crate::config::agent::AgentConfig;
     use crate::config::child_sessions::RootFile;
     use crate::config::conflict::InstallMode;
@@ -1037,7 +1065,7 @@ mod tests {
     use crate::config::request_context::listings::macro_state_display;
     use crate::config::request_context::roles_model::MemoryConfig;
     use crate::config::request_context::test_support::{
-        ADMIT_GLOBAL_HOOKS, ALL_MESH_TOOLS, ECHO_SKILL_BODY, GAUNTLET_ADVERSARY_CRASH_STUB,
+        ADMIT_GLOBAL_HOOKS, ECHO_SKILL_BODY, GAUNTLET_ADVERSARY_CRASH_STUB,
         GAUNTLET_ADVERSARY_DEGRADED, GAUNTLET_ADVERSARY_DEGRADED_COUNTED,
         GAUNTLET_ADVERSARY_DEGRADED_DIED, GAUNTLET_ADVERSARY_DIVERGES, GAUNTLET_ADVERSARY_FAULT,
         GAUNTLET_ADVERSARY_QUOTED_DEGRADED, GAUNTLET_MERGE_READY, GRAPH_SESSION_BLOCK,
@@ -1059,15 +1087,17 @@ mod tests {
         run_code_reviewer_script_env, run_code_reviewer_script_raw, run_deep_research_script,
         run_deep_research_script_raw, run_end_only_graph, run_fv_script, run_fv_script_raw,
         run_gauntlet_script, run_gauntlet_script_env, run_step_runner_script, running_mcp_servers,
-        scope_names, seat_session_file, selected_mesh_tools, server_keys, session_dirty,
-        session_uid, skill_grant_ctx, skill_mcp_ctx, skip_step_runner_bash_harness,
-        slice_summarization_chunks, sorted_child_names, string_set, strings, stub_budget,
-        stub_mcp_connection, test_decl, text_message, toggle_agent, toggle_mcp, tool_results,
-        unique_name, use_session_with_stubs, windowed_model, with_stub_spawns, withheld_families,
-        worker_run_scope_ctx, write_chat_agent, write_child, write_global_memory_store,
-        write_global_tool_stubs, write_grants_mcp_skill, write_graph_agent,
-        write_paused_todo_session, write_session_file, write_skill,
+        scope_names, seat_session_file, server_keys, session_dirty, session_uid, skill_grant_ctx,
+        skill_mcp_ctx, skip_step_runner_bash_harness, slice_summarization_chunks,
+        sorted_child_names, string_set, strings, stub_budget, stub_mcp_connection, test_decl,
+        text_message, toggle_agent, toggle_mcp, tool_results, unique_name, use_session_with_stubs,
+        windowed_model, with_stub_spawns, withheld_families, worker_run_scope_ctx,
+        write_chat_agent, write_child, write_global_memory_store, write_global_tool_stubs,
+        write_grants_mcp_skill, write_graph_agent, write_paused_todo_session, write_session_file,
+        write_skill,
     };
+    #[cfg(unix)]
+    use crate::config::request_context::test_support::{ALL_MESH_TOOLS, selected_mesh_tools};
     use crate::config::request_context::use_switch::incorporate_last_exchange;
     use crate::config::session::{
         AUTONAME_LABEL_PREFIX, AUTONAME_PLACEHOLDER, INTERRUPTED_RESPONSE_TEXT, SessionScope,
@@ -1092,6 +1122,7 @@ mod tests {
     use crate::prompt::{PromptAction, PromptRequest, ScriptedPrompter};
     use crate::testing::{AtomicFlagGuard, EnvVarGuard, TestConfigDirGuard};
     use crate::turn::SilentSink;
+    use crate::utils::UserInterrupt;
     use crate::utils::process::ProcessStamp;
     use crate::utils::{self, estimate_token_length, get_env_name, temp_file};
     use anyhow::anyhow;
@@ -2903,6 +2934,69 @@ mod tests {
         let ctx = create_test_ctx();
 
         assert!(ctx.parent_inbox.is_none());
+    }
+
+    /// A spawned child must not carry the SIGINT arm on any of its spinners,
+    /// or the first Ctrl-C of a turn would kill every child mid-request.
+    #[test]
+    #[serial]
+    fn interrupt_policy_is_owned_for_root_and_not_owned_for_spawned_child() {
+        let root = create_test_ctx();
+        assert_eq!(root.interrupt_policy(), UserInterrupt::Owned);
+
+        let mut parent = create_test_ctx();
+        parent.session_abort = Some(utils::create_abort_signal());
+        let child = RequestContext::new_for_child(
+            Arc::clone(&parent.app),
+            &parent,
+            1,
+            Arc::new(Inbox::new()),
+            "agent_test_1".to_string(),
+        );
+        assert_eq!(child.interrupt_policy(), UserInterrupt::NotOwned);
+    }
+
+    /// Under the full-screen UI the loop owns the keyboard, so even the
+    /// root turn's spinners must not arm SIGINT.
+    #[test]
+    #[serial]
+    fn interrupt_policy_is_not_owned_while_the_tui_is_active() {
+        let root = create_test_ctx();
+        assert_eq!(root.interrupt_policy(), UserInterrupt::Owned);
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        assert_eq!(root.interrupt_policy(), UserInterrupt::NotOwned);
+    }
+
+    /// An interactive run configured for the full-screen UI is `Tui` from
+    /// the start, but the spinners it runs before the loop takes the
+    /// terminal (the MCP start, the models refresh) still paint the normal
+    /// screen with nobody reading Esc, so they keep SIGINT armed until the
+    /// UI is actually up.
+    #[test]
+    #[serial]
+    fn interrupt_policy_stays_owned_until_the_configured_tui_takes_the_terminal() {
+        let _headless = AtomicFlagGuard::set(&utils::HEADLESS, false);
+        let _acp = AtomicFlagGuard::set(&utils::ACP_SERVER, false);
+        let mut ctx = RequestContext::new(default_app_state(), WorkingMode::Repl);
+        ctx.update_app_config(|app| app.ui = Some(UiMode::Tui));
+        assert!(!crate::tui::active());
+        assert_eq!(ctx.ui_kind(), UiKind::Tui);
+        assert_eq!(ctx.interrupt_policy(), UserInterrupt::Owned);
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        assert_eq!(ctx.interrupt_policy(), UserInterrupt::NotOwned);
+    }
+
+    /// A prompt run never starts the full-screen UI, so the config value
+    /// does not change its surface or who owns its interrupt.
+    #[test]
+    #[serial]
+    fn configured_tui_is_ignored_on_the_command_path() {
+        let _headless = AtomicFlagGuard::set(&utils::HEADLESS, false);
+        let _acp = AtomicFlagGuard::set(&utils::ACP_SERVER, false);
+        let mut ctx = RequestContext::new(default_app_state(), WorkingMode::Cmd);
+        ctx.update_app_config(|app| app.ui = Some(UiMode::Tui));
+        assert_eq!(ctx.ui_kind(), UiKind::Repl);
+        assert_eq!(ctx.interrupt_policy(), UserInterrupt::Owned);
     }
 
     /// `.role <new>` and `.macro new` open the editor on a file under the

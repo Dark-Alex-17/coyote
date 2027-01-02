@@ -26,15 +26,15 @@ use crate::config::session::{Session, SessionScope};
 use crate::config::todo::{TodoError, TodoList};
 use crate::config::todo_state::TodoState;
 use crate::config::{
-    Agent, AppState, Role, RoleLike, StateFlags, UiKind, UiMode, WorkingMode, child_sessions,
-    ensure_parent_exists, paths,
+    Agent, AppState, Role, RoleLike, StateFlags, WorkingMode, child_sessions, ensure_parent_exists,
+    paths,
 };
 use crate::function::FunctionDeclaration;
 use crate::hooks::test_sink;
 use crate::prompt::{PromptAction, PromptAnswer, ScriptedPrompter};
 use crate::supervisor::mailbox::Inbox;
 use crate::testing::AtomicFlagGuard;
-use crate::utils::{self, UserInterrupt};
+use crate::utils::{self};
 use anyhow::Result;
 use serde_json::json;
 use serial_test::serial;
@@ -44,7 +44,9 @@ use std::fs::{create_dir_all, read_dir, read_to_string, remove_dir_all, write};
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
+use std::time::{Duration, Instant};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Both review graphs import the lint from `<agents dir>/.shared`, so
 /// the installed tree, not the source tree, is what production runs.
@@ -374,69 +376,6 @@ fn user_interrupts_here_for_root_and_inline_node_but_not_spawned_child() {
         "agent_test_1".to_string(),
     );
     assert!(!child.user_interrupts_here());
-}
-
-/// A spawned child must not carry the SIGINT arm on any of its spinners,
-/// or the first Ctrl-C of a turn would kill every child mid-request.
-#[test]
-#[serial]
-fn interrupt_policy_is_owned_for_root_and_not_owned_for_spawned_child() {
-    let root = create_test_ctx();
-    assert_eq!(root.interrupt_policy(), UserInterrupt::Owned);
-
-    let mut parent = create_test_ctx();
-    parent.session_abort = Some(utils::create_abort_signal());
-    let child = RequestContext::new_for_child(
-        Arc::clone(&parent.app),
-        &parent,
-        1,
-        Arc::new(Inbox::new()),
-        "agent_test_1".to_string(),
-    );
-    assert_eq!(child.interrupt_policy(), UserInterrupt::NotOwned);
-}
-
-/// Under the full-screen UI the loop owns the keyboard, so even the
-/// root turn's spinners must not arm SIGINT.
-#[test]
-#[serial]
-fn interrupt_policy_is_not_owned_while_the_tui_is_active() {
-    let root = create_test_ctx();
-    assert_eq!(root.interrupt_policy(), UserInterrupt::Owned);
-    let _tui_on = crate::tui::OwnerGuard::tui_for_test();
-    assert_eq!(root.interrupt_policy(), UserInterrupt::NotOwned);
-}
-
-/// An interactive run configured for the full-screen UI is `Tui` from
-/// the start, but the spinners it runs before the loop takes the
-/// terminal (the MCP start, the models refresh) still paint the normal
-/// screen with nobody reading Esc, so they keep SIGINT armed until the
-/// UI is actually up.
-#[test]
-#[serial]
-fn interrupt_policy_stays_owned_until_the_configured_tui_takes_the_terminal() {
-    let _headless = AtomicFlagGuard::set(&utils::HEADLESS, false);
-    let _acp = AtomicFlagGuard::set(&utils::ACP_SERVER, false);
-    let mut ctx = RequestContext::new(default_app_state(), WorkingMode::Repl);
-    ctx.update_app_config(|app| app.ui = Some(UiMode::Tui));
-    assert!(!crate::tui::active());
-    assert_eq!(ctx.ui_kind(), UiKind::Tui);
-    assert_eq!(ctx.interrupt_policy(), UserInterrupt::Owned);
-    let _tui_on = crate::tui::OwnerGuard::tui_for_test();
-    assert_eq!(ctx.interrupt_policy(), UserInterrupt::NotOwned);
-}
-
-/// A prompt run never starts the full-screen UI, so the config value
-/// does not change its surface or who owns its interrupt.
-#[test]
-#[serial]
-fn configured_tui_is_ignored_on_the_command_path() {
-    let _headless = AtomicFlagGuard::set(&utils::HEADLESS, false);
-    let _acp = AtomicFlagGuard::set(&utils::ACP_SERVER, false);
-    let mut ctx = RequestContext::new(default_app_state(), WorkingMode::Cmd);
-    ctx.update_app_config(|app| app.ui = Some(UiMode::Tui));
-    assert_eq!(ctx.ui_kind(), UiKind::Repl);
-    assert_eq!(ctx.interrupt_policy(), UserInterrupt::Owned);
 }
 
 /// A seeded child hands out the very signal `agent__cancel` sets; the

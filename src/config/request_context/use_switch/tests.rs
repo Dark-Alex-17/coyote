@@ -4,14 +4,16 @@ use crate::config::child_sessions::{self, ChildSessionRoot, RootFile};
 use crate::config::notices::NoticeChange;
 use crate::config::rag_cache::RagKey;
 use crate::config::request_context::RequestContext;
+#[cfg(unix)]
+use crate::config::request_context::test_support::mesh_tool_names;
 use crate::config::request_context::test_support::{
     ADMIT_GLOBAL_HOOKS, ALL_MESH_TOOLS, GRAPH_SESSION_BLOCK, HelperConfigDirGuard, StubServers,
     agent_mcp_toggle_ctx, app_state_with_mcp_command, complete_turn, create_test_ctx,
     declaration_names, fc_model, fork_session, hooks_map_of, knock_filed, make_running_job,
-    marker_captures, mcp_app_state, mesh_tool_names, retention_root_file, retention_time,
-    run_async, selected_mesh_tools_for, strings, todo_updates_bearing, toggle_mcp,
-    uid_session_body, unique_name, write_global_tool_stubs, write_graph_agent,
-    write_paused_todo_session, write_session_file,
+    marker_captures, mcp_app_state, retention_root_file, retention_time, run_async,
+    selected_mesh_tools_for, strings, todo_updates_bearing, toggle_mcp, uid_session_body,
+    unique_name, write_global_tool_stubs, write_graph_agent, write_paused_todo_session,
+    write_session_file,
 };
 use crate::config::reserved_agents::{BuiltinAgentUnavailable, BuiltinSourceGuard, FixedDirSource};
 use crate::config::session::{Session, SessionScope};

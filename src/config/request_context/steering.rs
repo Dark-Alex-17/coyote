@@ -1,5 +1,5 @@
 use super::RequestContext;
-use crate::config::session::{Session, SessionSteering, SteeringSource};
+use crate::config::session::{Session, SteeringSource};
 use crate::config::{Input, RoleLike};
 use crate::function::user_interaction::USER_FUNCTION_PREFIX;
 use crate::function::withdraw_steer_notifications;
@@ -12,14 +12,13 @@ use crate::mesh::request::short;
 use crate::mesh::steering::handoff::HandOff;
 use crate::mesh::steering::{NotedStep, SteerHandle, SteerNotice, SteerRef, answer, review};
 use crate::prompt::human_present;
-use anyhow::{Result, bail};
 use log::warn;
 use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 
 /// The canonical hashes among `excluded`, and the entries that are not hashes.
-fn canonical_exclusions(excluded: &BTreeSet<String>) -> (BTreeSet<String>, Vec<&str>) {
+pub(super) fn canonical_exclusions(excluded: &BTreeSet<String>) -> (BTreeSet<String>, Vec<&str>) {
     let mut rejected = Vec::new();
     let hashes = excluded
         .iter()
@@ -84,30 +83,6 @@ impl RequestContext {
             );
         }
         hashes
-    }
-
-    /// The one writer of the session's steering settings. Exclusions are stored as
-    /// canonical hashes, and settings left all unset remove the session's `steering`
-    /// key. `Ok(false)` when there is no session; an error, with the session untouched,
-    /// when `f` leaves an exclusion that is not a hash.
-    pub fn update_session_steering(
-        &mut self,
-        f: impl FnOnce(&mut SessionSteering),
-    ) -> Result<bool> {
-        let Some(session) = self.session.as_mut() else {
-            return Ok(false);
-        };
-        let mut steering = session.steering().cloned().unwrap_or_default();
-        f(&mut steering);
-        let (hashes, rejected) = canonical_exclusions(&steering.excluded);
-        if let Some(entry) = rejected.first() {
-            bail!(
-                "The steering exclusion {entry:?} is not a 32-hex destination hash; nothing was changed."
-            );
-        }
-        steering.excluded = hashes;
-        session.set_steering((steering != SessionSteering::default()).then_some(steering));
-        Ok(true)
     }
 
     /// Records that `handle` was put before the model, saves its steer delivered so no
