@@ -19,6 +19,7 @@ mod task;
 #[cfg(test)]
 mod test_support;
 mod work;
+pub(crate) mod work_edit;
 
 pub(crate) use access::*;
 pub(crate) use config::*;

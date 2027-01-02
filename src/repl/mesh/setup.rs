@@ -96,7 +96,7 @@ pub(super) async fn setup(ctx: &mut RequestContext, rest: Option<&str>) -> Resul
 }
 
 /// The refusals `.mesh setup` makes before it reads `path`.
-fn refuse_unless_settable(path: &Path) -> Result<()> {
+pub(crate) fn refuse_unless_settable(path: &Path) -> Result<()> {
     if env::var_os(SANDBOX_ENV_FLAG).is_some() {
         bail!(SANDBOX_REFUSAL);
     }
@@ -707,7 +707,7 @@ fn refuse_settings_answers(answers: &SettingsAnswers) -> Result<()> {
     Ok(())
 }
 
-fn config_token(text: &str) -> String {
+pub(crate) fn config_token(text: &str) -> String {
     hex_lower(&Sha256::digest(text.as_bytes()))
 }
 

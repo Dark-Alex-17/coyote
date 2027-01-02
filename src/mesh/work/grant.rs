@@ -309,10 +309,7 @@ pub(crate) fn work_acceptance(
 /// names. An `all` grant names none, so it never holds a profile in use.
 #[cfg_attr(
     not(test),
-    expect(
-        dead_code,
-        reason = "no caller until a command edits the worker profiles"
-    )
+    expect(dead_code, reason = "TASK-2007: Me > Work opens the editors")
 )]
 pub(crate) fn granted_profile_names(store: &TrustStore) -> Vec<(String, Vec<String>)> {
     store

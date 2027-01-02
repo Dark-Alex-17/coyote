@@ -91,13 +91,6 @@ pub(crate) fn apply(
 
 /// Writes a planned `mesh.worker` edit, then hands the new worker settings to
 /// the running session, leaving its other mesh settings as they are.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "no caller until a command edits the worker profiles"
-    )
-)]
 pub(crate) fn apply_worker(
     ctx: &mut RequestContext,
     path: &Path,
