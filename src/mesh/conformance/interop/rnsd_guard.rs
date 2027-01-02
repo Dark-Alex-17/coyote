@@ -37,8 +37,6 @@ const NO_EPOLL: &str = concat!(
 );
 const GUARD: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/rnsd-guard");
 
-/// Mirrors `SEND_TIMEOUT` in scripts/rnsd-guard/sitecustomize.py.
-const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 /// Mirrors `CONTROL_RECV_TIMEOUT` in scripts/rnsd-guard/sitecustomize.py.
 const CONTROL_RECV_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the unguarded rnsd must leave RPC unanswered to count as stalled.
@@ -48,8 +46,12 @@ const STALL_WINDOW: Duration = Duration::from_secs(10);
 /// megabytes, so this is sized for Linux rather than macOS.
 const FLOOD_COUNT: usize = 10_000;
 const FLOOD_TIMEOUT: Duration = Duration::from_secs(120);
-/// How long the unguarded rnsd must sit on the marker to count as wedged.
-const WEDGE_WINDOW: Duration = Duration::from_secs(20);
+/// How soon the guarded rnsd must relay the marker: the guard's 10 s send timeout plus
+/// the backlog it then drains, with margin for a loaded host.
+const RELAYED_WITHIN: Duration = Duration::from_secs(60);
+/// How long the unguarded rnsd must sit on the marker to count as wedged: no shorter
+/// than the guarded deadline, so an rnsd that is merely slow cannot pass both tests.
+const WEDGE_WINDOW: Duration = RELAYED_WITHIN;
 /// How soon the unguarded rnsd must relay the marker once the stalled client closes;
 /// draining the backlog of a full flood can take well past `LINK_TIMEOUT`.
 const UNWEDGED_WITHIN: Duration = Duration::from_secs(60);
@@ -334,10 +336,9 @@ async fn the_guard_drops_a_client_that_never_reads() {
     let stalled_port = flooded.stalled.local_addr().unwrap().port();
 
     let marker = flooded.flood.announce_marker().await;
-    let within = SEND_TIMEOUT + Duration::from_secs(15);
     assert!(
-        flooded.observer.hears(&marker, within).await,
-        "the guarded rnsd did not relay the marker within {within:?}"
+        flooded.observer.hears(&marker, RELAYED_WITHIN).await,
+        "the guarded rnsd did not relay the marker within {RELAYED_WITHIN:?}"
     );
     let dropped = format!("[coyote-rnsd-guard] dropped client 127.0.0.1:{stalled_port}");
     let stderr = flooded.rnsd.stderr_text();
