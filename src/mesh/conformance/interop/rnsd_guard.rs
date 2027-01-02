@@ -34,11 +34,15 @@ const GUARD: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/rnsd-guard");
 /// Mirrors `SEND_TIMEOUT` in scripts/rnsd-guard/sitecustomize.py.
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 /// Announces in the flood, with margin over what fills the stalled client's receive
-/// buffer and rnsd's send buffer to it.
-const FLOOD_COUNT: usize = 2000;
-const FLOOD_TIMEOUT: Duration = Duration::from_secs(60);
+/// buffer and rnsd's send buffer to it. Linux autotunes loopback socket buffers up to
+/// megabytes, so this is sized for Linux rather than macOS.
+const FLOOD_COUNT: usize = 10_000;
+const FLOOD_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long the unguarded rnsd must sit on the marker to count as wedged.
 const WEDGE_WINDOW: Duration = Duration::from_secs(20);
+/// How soon the unguarded rnsd must relay the marker once the stalled client closes;
+/// draining the backlog of a full flood can take well past `LINK_TIMEOUT`.
+const UNWEDGED_WITHIN: Duration = Duration::from_secs(60);
 const STALLED_RCVBUF: u32 = 4096;
 
 /// One `flood.py` process and its config dir; the process is killed on drop.
@@ -248,8 +252,8 @@ async fn an_unguarded_rnsd_wedges_on_a_client_that_never_reads() {
 
     drop(flooded.stalled);
     assert!(
-        flooded.observer.hears(&marker, LINK_TIMEOUT).await,
-        "rnsd did not relay the marker within {LINK_TIMEOUT:?} of the stalled client closing"
+        flooded.observer.hears(&marker, UNWEDGED_WITHIN).await,
+        "rnsd did not relay the marker within {UNWEDGED_WITHIN:?} of the stalled client closing"
     );
     let status = flooded.rnsd.terminate();
     assert!(status.success(), "rnsd exited {status} on SIGTERM");
