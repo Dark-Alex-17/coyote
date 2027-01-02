@@ -371,7 +371,7 @@ pub(super) fn people_with(
                 group.extend(
                     items
                         .into_iter()
-                        .map(|item| item_row(item, session_depth + 1, now)),
+                        .map(|item| item_row_in(view, item, session_depth + 1, now)),
                 );
             }
         }
@@ -388,8 +388,8 @@ pub(super) fn people_with(
 /// `groups` of tasks under the person row of the requester each came from, by
 /// standing; the tag `requesters` gives a requester sits at their row's right
 /// edge. A requester the view does not list stands where the view puts an
-/// identity it does not list, named by their short id. A Here task's row is
-/// found by the id of the task its key points at in `view.tasks_here`.
+/// identity it does not list, named by their short id. Every requester gets a
+/// person row, under ME too, so the tree always has three levels.
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "TASK-2000: the Tasks Here tab builds it")
@@ -400,10 +400,6 @@ pub(super) fn people_by_requester(
     groups: &[(UserId, Vec<Item>)],
     now: SystemTime,
 ) -> Tree {
-    let task_id = |item: &Item| match item.key {
-        RowKey::HereTask(at) => (view.tasks_here.tasks.get(at)).map(|task| task.id.as_str()),
-        _ => None,
-    };
     let mut rows = Vec::new();
     for standing in STANDINGS {
         let mut group = Vec::new();
@@ -427,10 +423,7 @@ pub(super) fn people_by_requester(
                 .unwrap_or_default();
             group.push(row);
             count += items.len();
-            group.extend(items.iter().map(|item| match task_id(item) {
-                Some(id) => item_row_with_id(item, id, 2, now),
-                None => item_row(item, 2, now),
-            }));
+            group.extend(items.iter().map(|item| item_row_in(view, item, 2, now)));
         }
         if group.is_empty() {
             continue;
@@ -634,6 +627,7 @@ fn session_row(session: &Session, standing: Standing, depth: usize, items: &[&It
     }
 }
 
+/// A task key has only its index to show here; `item_row_in` shows its task id.
 fn item_row(item: &Item, depth: usize, now: SystemTime) -> Row {
     let index;
     let id = match &item.key {
@@ -650,6 +644,23 @@ fn item_row(item: &Item, depth: usize, now: SystemTime) -> Row {
         RowKey::Share(_) | RowKey::HereRequester(_) => "",
     };
     item_row_with_id(item, id, depth, now)
+}
+
+/// `item_row`, with a task key's row found by the id of the task it points at
+/// in `view`.
+fn item_row_in(view: &MeshView, item: &Item, depth: usize, now: SystemTime) -> Row {
+    match task_id(view, &item.key) {
+        Some(id) => item_row_with_id(item, id, depth, now),
+        None => item_row(item, depth, now),
+    }
+}
+
+fn task_id<'a>(view: &'a MeshView, key: &RowKey) -> Option<&'a str> {
+    match *key {
+        RowKey::SentTask(at) => view.tasks_sent.get(at).map(|task| task.id.as_str()),
+        RowKey::HereTask(at) => (view.tasks_here.tasks.get(at)).map(|task| task.id.as_str()),
+        _ => None,
+    }
 }
 
 /// `item_row` with `id` as what the filter matches after the item's text, for a
@@ -1561,6 +1572,53 @@ mod tests {
     }
 
     #[test]
+    fn a_requester_stands_under_the_first_standing_any_of_their_sessions_holds() {
+        let view = fixtures::view_with(|view| {
+            let maki = view.people.iter_mut().find(|person| person.name == "Maki");
+            let ephemeris = &mut maki.unwrap().sessions[0];
+            assert_eq!(ephemeris.id, session_id("ephemeris"));
+            ephemeris.standing = Standing::Known;
+        });
+        let groups = [(user_id("Maki"), vec![task_item(RowKey::HereTask(0))])];
+        let tree = people_by_requester(&view, &[], &groups, now());
+        assert_eq!(
+            shape(&tree),
+            [
+                (RowKey::Group(Standing::Trusted), 0, 2),
+                (RowKey::HereRequester(user_id("Maki")), 1, 1),
+                (RowKey::HereTask(0), 2, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_tasks_session_does_not_move_it_in_the_requester_tree() {
+        let view = fixtures::work_view();
+        let tree_of = |session: &str| {
+            let item = Item {
+                session: session_id(session),
+                ..task_item(RowKey::HereTask(0))
+            };
+            people_by_requester(&view, &[], &[(user_id("Maki"), vec![item])], now())
+        };
+        assert_eq!(tree_of("ephemeris"), tree_of("2d6c88e1"));
+    }
+
+    #[test]
+    fn a_requester_of_your_own_gets_a_person_row_under_me() {
+        let groups = [(user_id("you"), vec![task_item(RowKey::HereTask(0))])];
+        let tree = people_by_requester(&fixtures::view(), &[], &groups, now());
+        assert_eq!(
+            shape(&tree),
+            [
+                (RowKey::Group(Standing::Me), 0, 2),
+                (RowKey::HereRequester(user_id("you")), 1, 1),
+                (RowKey::HereTask(0), 2, 0),
+            ]
+        );
+    }
+
+    #[test]
     fn a_requesters_name_is_drawn_printable() {
         let view = fixtures::view_with(|view| {
             let maki = view.people.iter_mut().find(|person| person.name == "Maki");
@@ -1577,10 +1635,21 @@ mod tests {
 
     #[test]
     fn a_task_row_is_an_item_with_no_fold_mark() {
-        for key in [RowKey::SentTask(0), RowKey::HereTask(0)] {
-            let row = item_row(&task_item(key.clone()), 2, now());
-            assert_eq!(row.line(false), "      * Review PR 398", "{key:?}");
-            assert_eq!(row.label, "Review PR 398 0", "{key:?}");
+        let view = fixtures::work_view();
+        let sent = Item {
+            session: session_id("ephemeris"),
+            ..task_item(RowKey::SentTask(0))
+        };
+        let sent = people_with(&view, &[sent], true, now(), &PeopleOptions::PLAIN);
+        let here = [(user_id("Maki"), vec![task_item(RowKey::HereTask(0))])];
+        let here = people_by_requester(&view, &[], &here, now());
+        for (tree, key, id) in [
+            (&sent, RowKey::SentTask(0), "8c1f3e2a"),
+            (&here, RowKey::HereTask(0), "2b7e19f0"),
+        ] {
+            let row = tree.row(tree.position(&key).unwrap());
+            assert_eq!(row.line(false).trim_start(), "* Review PR 398", "{key:?}");
+            assert_eq!(row.label, format!("Review PR 398 {id}"), "{key:?}");
         }
     }
 
