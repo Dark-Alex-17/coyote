@@ -1,14 +1,19 @@
+use crate::client::oauth::list_oauth_capable_clients;
 use crate::client::{ModelType, list_models};
 use crate::config::paths;
 use crate::config::{
-    AppConfig, Config, labeled_session_names, list_agents_with_descriptions, sanitize_display_text,
+    AppConfig, Config, labeled_session_names, list_agents_for_humans, sanitize_display_text,
     session_scope_dirs,
 };
+use crate::runs::completion;
+use crate::runs::model::RunRecord;
 use crate::vault::Vault;
 use clap_complete::{CompletionCandidate, Shell, generate};
 use clap_complete_nushell::Nushell;
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::io;
+use std::path::Path;
 use std::{env, fs};
 
 const COYOTE_CLI_NAME: &str = "coyote";
@@ -75,16 +80,12 @@ pub(super) fn role_completer(current: &OsStr) -> Vec<CompletionCandidate> {
 
 pub(super) fn agent_completer(current: &OsStr) -> Vec<CompletionCandidate> {
     let cur = current.to_string_lossy();
-    list_agents_with_descriptions()
+    list_agents_for_humans()
         .into_iter()
-        .filter(|(a, _)| a.starts_with(&*cur))
-        .map(|(name, desc)| {
-            let help = if desc.is_empty() {
-                None
-            } else {
-                Some(desc.into())
-            };
-            CompletionCandidate::new(name).help(help)
+        .filter(|listing| listing.name.starts_with(&*cur))
+        .map(|listing| {
+            let help = listing.help_option().map(Into::into);
+            CompletionCandidate::new(listing.name).help(help)
         })
         .collect()
 }
@@ -164,23 +165,40 @@ fn session_candidates(cur: &str, agent: Option<&str>) -> Vec<CompletionCandidate
         .collect()
 }
 
+pub(super) fn run_group_completer(current: &OsStr) -> Vec<CompletionCandidate> {
+    let cur = current.to_string_lossy();
+    completion::group_names()
+        .into_iter()
+        .filter(|name| name.starts_with(&*cur))
+        .map(CompletionCandidate::new)
+        .collect()
+}
+
+pub(super) fn run_id_completer(current: &OsStr) -> Vec<CompletionCandidate> {
+    run_id_candidates(current, |_| true)
+}
+
+pub(super) fn unfinished_run_id_completer(current: &OsStr) -> Vec<CompletionCandidate> {
+    run_id_candidates(current, |run| !run.status.is_finished())
+}
+
+fn run_id_candidates(
+    current: &OsStr,
+    filter: impl Fn(&RunRecord) -> bool,
+) -> Vec<CompletionCandidate> {
+    let cur = current.to_string_lossy();
+    completion::run_ids(filter)
+        .into_iter()
+        .map(|(id, task)| (id.to_string(), task))
+        .filter(|(id, _)| id.starts_with(&*cur))
+        .map(|(id, task)| CompletionCandidate::new(id).help(Some(task.into())))
+        .collect()
+}
+
 pub(super) fn mcp_server_completer(current: &OsStr) -> Vec<CompletionCandidate> {
     let cur = current.to_string_lossy();
-    let content = match fs::read_to_string(paths::mcp_config_file()) {
-        Ok(c) => c,
-        Err(_) => return vec![],
-    };
-    let json: serde_json::Value = match serde_json::from_str(&content) {
-        Ok(v) => v,
-        Err(_) => return vec![],
-    };
-    let servers = match json.get("mcpServers").and_then(|v| v.as_object()) {
-        Some(s) => s,
-        None => return vec![],
-    };
-
-    servers
-        .iter()
+    mcp_servers_in(&paths::mcp_config_file())
+        .into_iter()
         .filter(|(_, v)| {
             v.get("type")
                 .and_then(|t| t.as_str())
@@ -190,6 +208,41 @@ pub(super) fn mcp_server_completer(current: &OsStr) -> Vec<CompletionCandidate> 
         .filter(|(k, _)| k.starts_with(&*cur))
         .map(|(k, _)| CompletionCandidate::new(k))
         .collect()
+}
+
+pub(super) fn mcp_any_server_completer(current: &OsStr) -> Vec<CompletionCandidate> {
+    let cur = current.to_string_lossy();
+    let files = std::iter::once(paths::mcp_config_file()).chain(paths::workspace_mcp_config_file());
+    files
+        .flat_map(|file| mcp_servers_in(&file).into_iter().map(|(name, _)| name))
+        .filter(|name| name.starts_with(&*cur))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(CompletionCandidate::new)
+        .collect()
+}
+
+fn mcp_servers_in(file: &Path) -> serde_json::Map<String, serde_json::Value> {
+    fs::read_to_string(file)
+        .ok()
+        .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())
+        .and_then(|mut json| match json.get_mut("mcpServers")?.take() {
+            serde_json::Value::Object(servers) => Some(servers),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+pub(super) fn oauth_client_completer(current: &OsStr) -> Vec<CompletionCandidate> {
+    let cur = current.to_string_lossy();
+    match load_app_config_for_completion() {
+        Ok(app_config) => list_oauth_capable_clients(&app_config.clients)
+            .into_iter()
+            .filter(|name| name.starts_with(&*cur))
+            .map(CompletionCandidate::new)
+            .collect(),
+        Err(_) => vec![],
+    }
 }
 
 pub(super) fn secrets_completer(current: &OsStr) -> Vec<CompletionCandidate> {
@@ -213,9 +266,24 @@ pub(super) fn secrets_completer(current: &OsStr) -> Vec<CompletionCandidate> {
 mod tests {
     use super::*;
     use crate::config::default_sessions_dir;
+    use crate::config::reserved_agents::{BuiltinSourceGuard, FixedDirSource};
     use crate::testing::{EnvVarGuard, TestConfigDirGuard};
     use serial_test::serial;
     use std::path::Path;
+    use std::sync::Arc;
+
+    fn candidate_names(candidates: &[CompletionCandidate]) -> Vec<String> {
+        candidates
+            .iter()
+            .map(|c| c.get_value().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn write_session(dir: &Path, name: &str) {
+        let sessions = dir.join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        fs::write(sessions.join(format!("{name}.yaml")), "").unwrap();
+    }
 
     fn seed(dir: &Path, name: &str) {
         fs::create_dir_all(dir).unwrap();
@@ -232,6 +300,53 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    #[serial]
+    fn agent_completer_lists_builtin_envoy_with_marker() {
+        let _guard = TestConfigDirGuard::new("completer-envoy");
+
+        let candidates = agent_completer(OsStr::new(""));
+
+        let envoy = candidates
+            .iter()
+            .find(|c| c.get_value() == "envoy")
+            .expect("envoy candidate");
+        let help = envoy.get_help().expect("envoy help").to_string();
+        assert!(help.contains("(built-in)"), "{help}");
+    }
+
+    #[test]
+    #[serial]
+    fn agent_completer_filters_by_prefix() {
+        let _guard = TestConfigDirGuard::new("completer-prefix");
+
+        assert_eq!(
+            candidate_names(&agent_completer(OsStr::new("env"))),
+            vec!["envoy".to_string()]
+        );
+        assert!(agent_completer(OsStr::new("zzz")).is_empty());
+    }
+
+    #[test]
+    #[serial]
+    fn oauth_client_completer_offers_only_the_oauth_clients() {
+        let _guard = TestConfigDirGuard::new("completer-oauth");
+        fs::write(
+            paths::config_file(),
+            "model: keyed:test-chat\nclients:\n  - type: claude\n    name: work\n    auth: oauth\n  - type: claude\n    name: keyed\n    api_key: sk-test\n    models:\n      - name: test-chat\n  - type: claude\n    name: home\n    auth: oauth\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            candidate_names(&oauth_client_completer(OsStr::new(""))),
+            ["work", "home"]
+        );
+        assert_eq!(
+            candidate_names(&oauth_client_completer(OsStr::new("h"))),
+            ["home"]
+        );
     }
 
     #[test]
@@ -257,6 +372,48 @@ mod tests {
                 ("only-ws".to_string(), Some("workspace".to_string())),
                 ("only-global".to_string(), Some("global".to_string())),
             ]
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn session_candidates_never_list_shadow_reserved_dir() {
+        let _guard = TestConfigDirGuard::new("completer-shadow-sessions");
+        write_session(&paths::agents_data_dir().join("envoy"), "leak");
+
+        let names = candidate_names(&session_candidates("", Some("envoy")));
+
+        assert!(!names.contains(&"leak".to_string()), "got: {names:?}");
+    }
+
+    #[test]
+    #[serial]
+    fn session_candidates_list_registered_builtin_sessions() {
+        let guard = TestConfigDirGuard::new("completer-builtin-sessions");
+        write_session(&paths::agents_data_dir().join("envoy"), "leak");
+        let dir = guard.path.join("builtin-envoy");
+        write_session(&dir, "real");
+        let _source = BuiltinSourceGuard::new(Arc::new(FixedDirSource(dir)));
+
+        let names = candidate_names(&session_candidates("", Some("Envoy")));
+
+        assert_eq!(names, vec!["real".to_string()]);
+    }
+
+    #[test]
+    #[serial]
+    fn session_candidates_list_user_agent_sessions() {
+        let _guard = TestConfigDirGuard::new("completer-user-sessions");
+        write_session(&paths::agents_data_dir().join("other"), "mine");
+        write_session(&paths::agents_data_dir().join("other"), "yours");
+
+        let mut names = candidate_names(&session_candidates("", Some("other")));
+        names.sort();
+        assert_eq!(names, vec!["mine".to_string(), "yours".to_string()]);
+
+        assert_eq!(
+            candidate_names(&session_candidates("m", Some("other"))),
+            vec!["mine".to_string()]
         );
     }
 
@@ -370,5 +527,93 @@ mod tests {
             assert!(default_sessions_dir().starts_with(&guard.path));
         }
         assert_eq!(default_sessions_dir(), junk);
+    }
+
+    #[test]
+    #[serial]
+    fn runs_submit_offers_what_the_shell_completers_offer() {
+        let _guard = TestConfigDirGuard::new("completer-runs-submit");
+        fs::create_dir_all(paths::roles_dir()).unwrap();
+        fs::write(paths::role_file("reviewer"), "Review.\n").unwrap();
+        seed(&paths::macros_dir(), "nightly");
+        seed(&paths::rags_dir(), "docs");
+        seed(&default_sessions_dir(), "standup");
+
+        type Completer = fn(&OsStr) -> Vec<CompletionCandidate>;
+        let completers: [(&str, Completer); 9] = [
+            ("-m", model_completer),
+            ("--model", model_completer),
+            ("-a", agent_completer),
+            ("-r", role_completer),
+            ("--role", role_completer),
+            ("--rag", rag_completer),
+            ("--macro", macro_completer),
+            ("-s", session_completer),
+            ("--session", session_completer),
+        ];
+        for (flag, completer) in completers {
+            let shell = labeled(completer(OsStr::new("")));
+            // The model list is cached for the whole process, so what it
+            // holds depends on which test loaded it first.
+            if !matches!(flag, "-m" | "--model") {
+                assert!(!shell.is_empty(), "{flag}");
+            }
+            assert_eq!(
+                crate::repl::runs::completions(&["submit", flag, ""]),
+                shell,
+                "{flag}"
+            );
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn run_completers_offer_nothing_and_start_nothing_without_a_daemon() {
+        let _guard = TestConfigDirGuard::new("completer-runs-none");
+        let runs_dir = crate::runs::paths::RunsPaths::resolve().dir().to_path_buf();
+
+        assert!(run_group_completer(OsStr::new("")).is_empty());
+        assert!(run_id_completer(OsStr::new("")).is_empty());
+        assert!(unfinished_run_id_completer(OsStr::new("")).is_empty());
+
+        assert!(!runs_dir.exists());
+    }
+
+    #[test]
+    #[serial]
+    fn run_completers_read_the_tui_snapshot_and_filter_by_prefix() {
+        use crate::runs::model::test_support::record;
+        use crate::runs::model::{GroupStatus, RunGroup, RunStatus, RunsSnapshot};
+        let _guard = TestConfigDirGuard::new("completer-runs-tui");
+        let _tui = crate::tui::OwnerGuard::tui_for_test();
+        completion::cache_snapshot(RunsSnapshot {
+            groups: vec![RunGroup {
+                name: "reviews".to_string(),
+                status: GroupStatus::Running,
+                parallel: 1,
+            }],
+            runs: vec![
+                RunRecord {
+                    prompt: Some("Review the pull request\nin detail".to_string()),
+                    ..record(7, "reviews", RunStatus::Running)
+                },
+                record(12, "reviews", RunStatus::Failed),
+            ],
+        });
+
+        assert_eq!(
+            candidate_names(&run_group_completer(OsStr::new("rev"))),
+            ["reviews"]
+        );
+        assert!(run_group_completer(OsStr::new("x")).is_empty());
+        assert_eq!(
+            labeled(unfinished_run_id_completer(OsStr::new(""))),
+            [("7".to_string(), Some("Review the pull request".to_string()))]
+        );
+        assert_eq!(
+            candidate_names(&run_id_completer(OsStr::new(""))),
+            ["7", "12"]
+        );
+        assert_eq!(candidate_names(&run_id_completer(OsStr::new("1"))), ["12"]);
     }
 }

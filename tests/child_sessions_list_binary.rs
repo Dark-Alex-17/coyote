@@ -8,15 +8,19 @@
 //! model and an operator would see it. Every run uses a fresh fake HOME and
 //! a scrubbed sandbox/provider env so host state cannot leak in.
 
+mod support;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{env, process};
+
+use support::bin::{Dirs, coyote_command};
 
 use serde_json::{Value, json};
 
@@ -218,26 +222,22 @@ fn run_turn(dir: &Path, prompt: &str, save: bool) -> Output {
         macro_text.push_str("  - \".save session\"\n");
     }
     fs::write(dir.join("macros/turn.yaml"), macro_text).unwrap();
-    let home = dir.join("home");
-    Command::new(env!("CARGO_BIN_EXE_coyote"))
-        .args(["-a", AGENT, "--session", SESSION, "--macro", "turn"])
-        .current_dir(dir)
-        .env("COYOTE_CONFIG_DIR", dir)
-        .env("COYOTE_CACHE_DIR", dir.join("cache"))
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
-        .env("NO_COLOR", "1")
-        // Loopback must not be sent through a host proxy.
-        .env("NO_PROXY", "127.0.0.1,localhost")
-        .env("no_proxy", "127.0.0.1,localhost")
-        .env_remove("COYOTE_LOG_PATH")
-        .env_remove("COYOTE_WORKSPACE_CONFIG_DIR")
-        .env_remove("IS_SANDBOX")
-        .env_remove("COYOTE_PROVIDER")
-        .env_remove("COYOTE_PLATFORM")
-        .stdin(Stdio::null())
-        .output()
-        .unwrap()
+    coyote_command(&Dirs {
+        config: dir.to_path_buf(),
+        cache: dir.join("cache"),
+        home: dir.join("home"),
+        temp: env::temp_dir(),
+    })
+    .args(["-a", AGENT, "--session", SESSION, "--macro", "turn"])
+    .current_dir(dir)
+    .env("NO_COLOR", "1")
+    // Loopback must not be sent through a host proxy.
+    .env("NO_PROXY", "127.0.0.1,localhost")
+    .env("no_proxy", "127.0.0.1,localhost")
+    .env_remove("IS_SANDBOX")
+    .stdin(Stdio::null())
+    .output()
+    .unwrap()
 }
 
 fn combined(output: &Output) -> String {
@@ -275,7 +275,8 @@ fn ids(page: &Value) -> Vec<&str> {
 }
 
 /// Every path under `root` with its bytes (directories map to `None`), so
-/// two snapshots compare by both the entry set and the file contents.
+/// two snapshots compare by both the entry set and the file contents. The
+/// top-level `usage/` ledger is left out: it is append-only measurement.
 fn snapshot(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
     fn walk(dir: &Path, root: &Path, out: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {
         let Ok(entries) = fs::read_dir(dir) else {
@@ -284,6 +285,9 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
         for entry in entries.flatten() {
             let path = entry.path();
             let relative = path.strip_prefix(root).unwrap().to_path_buf();
+            if relative == Path::new("usage") {
+                continue;
+            }
             if path.is_dir() {
                 out.insert(relative, None);
                 walk(&path, root, out);
@@ -434,16 +438,14 @@ fn list_sessions_through_the_binary_lists_a_saved_sessions_children_read_only() 
     let session = session_file(&dir);
     let mut text = fs::read_to_string(&session).unwrap();
     assert!(!text.contains("uid:"), "a plain turn mints no uid: {text}");
-    // The minted file carries the knob it was saved under; a session that
-    // says `save_session: true` flushes after every turn (and a flush
-    // records the parent in the child root under its lock). Dropping the
-    // line leaves the knob to the config, which the turns below set off,
-    // so nothing but the listing can reach the root.
+    // The minted file leaves the knob to the config, which the turns below
+    // set off, so no per-turn flush (which records the parent in the child
+    // root under its lock) runs and nothing but the listing can reach the
+    // root.
     assert!(
-        text.contains("save_session: true\n"),
-        "run 0 saved the session under save_session: true: {text}"
+        !text.contains("save_session"),
+        "run 0 wrote the config's save_session into the session: {text}"
     );
-    text = text.replace("save_session: true\n", "");
     text.push_str(&format!("uid: {UID}\n"));
     fs::write(&session, text).unwrap();
 

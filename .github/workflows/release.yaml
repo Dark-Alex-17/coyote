@@ -513,6 +513,26 @@ jobs:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
 
+      # The gate: the same Dockerfile and build-arg the push step uses, built for the
+      # runner's own arch only and loaded into the daemon so the smoke can run it. The
+      # multi-platform push below is untouched by this and the smoke never executes
+      # under QEMU; the buildx builder shares its layer cache, so the amd64 half of the
+      # push is largely a cache hit (ci.yaml builds on the daemon's own builder instead:
+      # it has no multi-platform push to share a cache with).
+      - name: Build host-arch image for the smoke
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: coyote-smoke:release
+          build-args: COYOTE_VERSION=${{ env.version }}
+
+      - name: Smoke the image
+        run: scripts/image-smoke.sh coyote-smoke:release
+
       - name: Push to Docker Hub
         uses: docker/build-push-action@v5
         with:

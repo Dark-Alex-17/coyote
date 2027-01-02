@@ -16,12 +16,15 @@ pub(crate) mod kit;
 #[cfg(test)]
 mod live_tests;
 pub(crate) mod mcp_credentials;
+mod mesh;
 mod mixins;
 pub(crate) mod preflight;
+pub(crate) mod worker_box;
 
 pub(crate) use mcp_credentials::sandbox_secret_env_var;
 
 use crate::config::AppConfig;
+use crate::config::CONFIG_FILE_NAME;
 use crate::config::Config;
 use crate::config::VAULT_DATA_FILE_NAME;
 use crate::config::paths;
@@ -29,7 +32,9 @@ use crate::mcp::McpServer;
 use crate::mcp::oauth;
 use crate::rag::RagData;
 use crate::sandbox::mcp_credentials::{CredentialSource, MCP_MIXIN_NAME};
+use crate::sandbox::mesh::{MeshForward, MeshSandboxPlan};
 use crate::sandbox::mixins::DiscoveredKit;
+use crate::utils::fs::write_private_atomic;
 use crate::utils::{get_env_name, run_command_with_output};
 use crate::vault::SECRET_RE;
 use crate::vault::Vault;
@@ -140,20 +145,29 @@ pub fn launch(invocation: SandboxInvocation) -> Result<i32> {
     if !config_path.exists() {
         bail!("No Coyote config found. Run `coyote` on your host to complete setup first.");
     }
+    let (config, config_content) = Config::load_from_file(&config_path)?;
 
     // Preflight runs before any `sbx secret set` (LLM key included) and
     // before the vault is opened: a refused composition must register no
     // sbx secret (an MCP token would otherwise sit under a service id the
     // base kit binds) and must not ask for a vault password it will not use.
-    let mcp_plan = if fresh { None } else { plan_mcp_mixin()? };
-    let mixin_yaml = mcp_plan.as_ref().map(|plan| plan.yaml.as_str());
+    let abstract_sockets = cfg!(any(target_os = "linux", target_os = "android"));
+    let mesh_plan = launch_mesh_plan(fresh, || mesh::plan(&config.mesh, abstract_sockets));
+    let mixin_plan = if fresh {
+        None
+    } else {
+        plan_generated_mixin(mesh_plan.forward())?
+    };
+    let mixin_yaml = mixin_plan.as_ref().map(|plan| plan.yaml.as_str());
+    for warning in mesh::launch_warnings(&mesh_plan, &name, abstract_sockets, mesh::tcp_accepts) {
+        eprintln!("{warning}");
+    }
     let composition = if sandbox_exists(&name)? {
         None
     } else {
-        Some(check_composition(&kit_path, mcp_plan.as_ref())?)
+        Some(check_composition(&kit_path, mixin_plan.as_ref())?)
     };
 
-    let (config, config_content) = Config::load_from_file(&config_path)?;
     let bootstrap = AppConfig {
         vault_password_file: config.vault_password_file.clone(),
         secrets_provider: config.secrets_provider.clone(),
@@ -167,7 +181,7 @@ pub fn launch(invocation: SandboxInvocation) -> Result<i32> {
         collect_rag_custom_secrets(&mut custom_plans)?;
     }
 
-    if let Some(plan) = &mcp_plan {
+    if let Some(plan) = &mixin_plan {
         provision_mcp_secrets(&vault, &registered, &plan.credentials, &mut custom_plans)?;
     }
     let new_custom_envs = provision_custom_secrets(&vault, &registered, custom_plans)?;
@@ -179,10 +193,25 @@ pub fn launch(invocation: SandboxInvocation) -> Result<i32> {
             &kit_path,
             &discovered,
             generated.as_ref().map(|kit| kit.dir.as_path()),
+            Path::new("."),
         )?;
         persist_mixin_hash(&name, mixin_yaml);
         if !fresh {
-            copy_host_files(&name)?;
+            let config_dir = paths::config_dir();
+            let config_override =
+                select_config_override(&mesh_plan, &name, &config_dir, &config_path, |path| {
+                    fs::read_to_string(path)
+                        .with_context(|| format!("Failed to read {}", path.display()))
+                });
+            if let ConfigOverride::Unavailable(warning) = &config_override {
+                eprintln!("{warning}");
+            }
+            let copied = copy_host_files(&name, config_override.content(), CopyPolicy::Full)?;
+            if let Some(warning) =
+                post_copy_warning(&name, &config_dir, &mesh_plan, &copied.config_override)
+            {
+                eprintln!("{warning}");
+            }
         }
     } else {
         info!("Re-attaching to existing sandbox '{name}'");
@@ -201,7 +230,7 @@ pub fn launch(invocation: SandboxInvocation) -> Result<i32> {
     exec_coyote(&name, &forwarded)
 }
 
-fn ensure_sbx_installed() -> Result<()> {
+pub(crate) fn ensure_sbx_installed() -> Result<()> {
     which(SBX_BINARY).map_err(|_| {
         anyhow!(
             "`sbx` binary not found in PATH.\n\n\
@@ -256,7 +285,7 @@ fn check_sbx_version(parsed: Option<(u64, u64, u64)>) -> Result<()> {
     Ok(())
 }
 
-fn bail_if_nested() -> Result<()> {
+pub(crate) fn bail_if_nested() -> Result<()> {
     if env::var_os(SANDBOX_ENV_FLAG).is_some() {
         bail!("Refusing to nest sandboxes: ${SANDBOX_ENV_FLAG} is set, already inside one");
     }
@@ -404,11 +433,12 @@ fn compute_kit_hash() -> Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-/// The generated `coyote-mcp` mixin is baked into a sandbox at create time and
-/// never re-applied on re-attach, so its hash is persisted per sandbox to
-/// detect when the MCP config drifts from the rules the sandbox runs with.
-/// An absent mixin hashes as the empty string, keeping the comparison total.
-fn credentials_mixin_hash(mixin: Option<&str>) -> String {
+/// The generated launch mixin (handle `coyote-mcp`) is baked into a sandbox at
+/// create time and never re-applied on re-attach, so its hash is persisted per
+/// sandbox to detect when the MCP or mesh config drifts from the rules the
+/// sandbox runs with. An absent mixin hashes as the empty string, keeping the
+/// comparison total.
+fn generated_mixin_hash(mixin: Option<&str>) -> String {
     let mut hasher = Sha256::new();
     hasher.update(mixin.unwrap_or("").as_bytes());
     format!("{:x}", hasher.finalize())
@@ -421,7 +451,7 @@ fn persist_mixin_hash(name: &str, mixin: Option<&str>) {
             fs::create_dir_all(parent)?;
         }
 
-        fs::write(path, credentials_mixin_hash(mixin))
+        fs::write(path, generated_mixin_hash(mixin))
     };
 
     if let Err(e) = write(&path) {
@@ -439,11 +469,11 @@ fn warn_if_mixin_drifted(name: &str, mixin: Option<&str>) {
         return;
     };
 
-    if stored.trim() != credentials_mixin_hash(mixin) {
+    if stored.trim() != generated_mixin_hash(mixin) {
         eprintln!(
-            "Warning: the MCP config changed since sandbox '{name}' was created; its \
-             baked-in network and credential rules are stale. Remove and re-create \
-             the sandbox to apply the new rules: sbx rm {name}"
+            "Warning: the MCP or mesh config changed since sandbox '{name}' was created; \
+             its baked-in network, credential and mesh rules are stale. Remove and \
+             re-create the sandbox to apply the new rules: sbx rm {name}"
         );
     }
 }
@@ -492,45 +522,38 @@ fn inject_llm_secret(
     Ok(())
 }
 
-/// Everything the MCP config asks of the sandbox, worked out before any
-/// secret is registered: the credentials to provision, the rendered
-/// `coyote-mcp` mixin kit document and, for each proxy-managed credential
-/// it declares, the vault secret name its sandbox service id was derived
-/// from, so a service id collision can be explained in the user's terms.
-struct McpMixinPlan {
+/// Everything the MCP and mesh config ask of the sandbox, worked out before
+/// any secret is registered: the credentials to provision, the rendered
+/// generated launch mixin (handle `coyote-mcp`) and, for each proxy-managed
+/// credential it declares, the vault secret name its sandbox service id was
+/// derived from, so a service id collision can be explained in the user's
+/// terms.
+struct GeneratedMixinPlan {
     credentials: Vec<mcp_credentials::CredentialSpec>,
     yaml: String,
     secret_names: BTreeMap<String, String>,
 }
 
-/// Reads the MCP config and renders the `coyote-mcp` mixin kit document
-/// (network egress for every remote MCP server + credential declarations),
-/// or `None` when the config references no remote servers and no secrets.
-/// Reads which remote servers have a stored OAuth token file but touches
-/// neither the vault nor sbx: the composition is preflighted on the plan
-/// first and `provision_mcp_secrets` registers the credentials after.
-fn plan_mcp_mixin() -> Result<Option<McpMixinPlan>> {
-    let mcp_path = paths::mcp_config_file();
-    if !mcp_path.exists() {
+/// Reads the MCP config and renders the generated launch mixin (handle
+/// `coyote-mcp`): network egress for every remote MCP server, credential
+/// declarations and, with `mesh`, the forward to the host rnsd. `None` when
+/// there is no forward and the config references no remote servers and no
+/// secrets. Reads which remote servers have a stored OAuth token file but
+/// touches neither the vault nor sbx: the composition is preflighted on the
+/// plan first and `provision_mcp_secrets` registers the credentials after.
+fn plan_generated_mixin(mesh: Option<MeshForward>) -> Result<Option<GeneratedMixinPlan>> {
+    let (credentials, allow_entries) = mcp_mixin_parts()?;
+    if credentials.is_empty() && allow_entries.is_empty() && mesh.is_none() {
         return Ok(None);
     }
 
-    let content = fs::read_to_string(&mcp_path)
-        .with_context(|| format!("Failed to read {}", mcp_path.display()))?;
-    let mcp: Value = serde_json::from_str(&content)
-        .with_context(|| format!("Failed to parse {}", mcp_path.display()))?;
-
-    let Some(servers) = mcp.get("mcpServers").and_then(|v| v.as_object()) else {
-        return Ok(None);
-    };
-
-    let credentials = mcp_credentials::collect_credentials(servers, &mcp_oauth_servers(servers))?;
-    let allow_entries = mcp_credentials::collect_server_allow_entries(servers);
-    if credentials.is_empty() && allow_entries.is_empty() {
-        return Ok(None);
-    }
-
-    let yaml = mcp_credentials::render_mixin_yaml(&credentials, &allow_entries)?;
+    let yaml = mcp_credentials::render_mixin_yaml(
+        &credentials,
+        &allow_entries,
+        &mesh
+            .map(|forward| forward.mixin_extras())
+            .unwrap_or_default(),
+    )?;
     let secret_names = credentials
         .iter()
         .filter(|c| c.proxy_managed)
@@ -541,11 +564,33 @@ fn plan_mcp_mixin() -> Result<Option<McpMixinPlan>> {
             CredentialSource::McpOAuth { .. } => None,
         })
         .collect();
-    Ok(Some(McpMixinPlan {
+    Ok(Some(GeneratedMixinPlan {
         credentials,
         yaml,
         secret_names,
     }))
+}
+
+/// The credentials and server allow entries the MCP config contributes to the
+/// generated mixin; both empty when there is no config or no `mcpServers`.
+fn mcp_mixin_parts() -> Result<(Vec<mcp_credentials::CredentialSpec>, Vec<String>)> {
+    let mcp_path = paths::mcp_config_file();
+    if !mcp_path.exists() {
+        return Ok(Default::default());
+    }
+
+    let content = fs::read_to_string(&mcp_path)
+        .with_context(|| format!("Failed to read {}", mcp_path.display()))?;
+    let mcp: Value = serde_json::from_str(&content)
+        .with_context(|| format!("Failed to parse {}", mcp_path.display()))?;
+
+    let Some(servers) = mcp.get("mcpServers").and_then(|v| v.as_object()) else {
+        return Ok(Default::default());
+    };
+
+    let credentials = mcp_credentials::collect_credentials(servers, &mcp_oauth_servers(servers))?;
+    let allow_entries = mcp_credentials::collect_server_allow_entries(servers);
+    Ok((credentials, allow_entries))
 }
 
 /// Remote MCP servers with a stored host OAuth token. An entry that does not
@@ -668,22 +713,31 @@ fn provision_mcp_secrets(
     Ok(())
 }
 
-/// Discovers the mixin kits, writes the generated `coyote-mcp` kit when the
-/// plan calls for one and checks the whole set against the base kit. The
-/// kits returned are the ones `create_sandbox` applies.
+/// Discovers the mixin kits, writes the generated launch mixin (handle
+/// `coyote-mcp`) when the plan calls for one and checks the whole set against
+/// the base kit. The kits returned are the ones `create_sandbox` applies.
 fn check_composition(
     kit_path: &Path,
-    mcp_plan: Option<&McpMixinPlan>,
+    mixin_plan: Option<&GeneratedMixinPlan>,
 ) -> Result<(Vec<DiscoveredKit>, Option<kit::KitDir>)> {
     let discovered = mixins::discover()?;
-    let generated = mcp_plan
+    let generated = mixin_plan
         .map(|plan| mixins::write_generated_kit(MCP_MIXIN_NAME, &plan.yaml))
         .transpose()?;
     let no_secret_names = BTreeMap::new();
-    let secret_names = mcp_plan.map_or(&no_secret_names, |plan| &plan.secret_names);
-    let base = kit::load(kit_path)?;
-    preflight::check(&base, &discovered, generated.as_ref(), secret_names)?;
+    let secret_names = mixin_plan.map_or(&no_secret_names, |plan| &plan.secret_names);
+    check_kits(kit_path, &discovered, generated.as_ref(), secret_names)?;
     Ok((discovered, generated))
+}
+
+fn check_kits(
+    kit_path: &Path,
+    kits: &[DiscoveredKit],
+    generated: Option<&kit::KitDir>,
+    secret_names: &BTreeMap<String, String>,
+) -> Result<()> {
+    let base = kit::load(kit_path)?;
+    preflight::check(&base, kits, generated, secret_names)
 }
 
 fn mcp_secret_missing_hint(secret_name: &str, servers: &[String]) -> String {
@@ -1371,8 +1425,12 @@ fn sbx_secret_rm_custom(placeholder: &str) -> Result<bool> {
 }
 
 fn sandbox_exists(name: &str) -> Result<bool> {
+    sandbox_exists_with(SBX_BINARY, name)
+}
+
+fn sandbox_exists_with(program: &str, name: &str) -> Result<bool> {
     let (success, stdout, stderr) =
-        run_command_with_output(SBX_BINARY, &["ls"], None).context("Failed to run `sbx ls`")?;
+        run_command_with_output(program, &["ls"], None).context("Failed to run `sbx ls`")?;
     if !success {
         bail!("`sbx ls` failed: {stderr}");
     }
@@ -1388,11 +1446,32 @@ fn create_sandbox(
     kit_path: &Path,
     kits: &[DiscoveredKit],
     credentials_kit: Option<&Path>,
+    workspace: &Path,
+) -> Result<()> {
+    create_sandbox_with(
+        SBX_BINARY,
+        setup_stdin_mode(io::stdin().is_terminal()),
+        name,
+        kit_path,
+        kits,
+        credentials_kit,
+        workspace,
+    )
+}
+
+fn create_sandbox_with(
+    program: &str,
+    stdin: StdinMode,
+    name: &str,
+    kit_path: &Path,
+    kits: &[DiscoveredKit],
+    credentials_kit: Option<&Path>,
+    workspace: &Path,
 ) -> Result<()> {
     info!("Creating sandbox '{name}'");
-    let args = build_create_args(name, kit_path, kits, credentials_kit)?;
+    let args = build_create_args(name, kit_path, kits, credentials_kit, workspace)?;
     debug!("sbx {}", args.join(" "));
-    let status = setup_command(&args)
+    let status = setup_command_for(program, stdin, &args)
         .status()
         .context("Failed to spawn `sbx create`")?;
 
@@ -1408,6 +1487,7 @@ fn build_create_args(
     kit_path: &Path,
     kits: &[DiscoveredKit],
     credentials_kit: Option<&Path>,
+    workspace: &Path,
 ) -> Result<Vec<String>> {
     let kit_str = kit_path
         .to_str()
@@ -1439,29 +1519,371 @@ fn build_create_args(
         args.push(cred_str);
     }
 
-    args.push(".".to_string());
+    let workspace_str = workspace
+        .to_str()
+        .ok_or_else(|| anyhow!("Workspace path is not valid UTF-8: {}", workspace.display()))?;
+    args.push(workspace_str.to_string());
 
     Ok(args)
 }
 
-fn copy_host_files(name: &str) -> Result<()> {
+/// What `copy_host_files` did with a replacement for the sandbox's config.yaml.
+#[derive(Debug)]
+enum OverrideOutcome {
+    NotRequested,
+    /// A replacement was asked for but no config.yaml entry was sent.
+    Missing,
+    Applied,
+    /// The replacement could not be staged, so the host's config.yaml went over unchanged.
+    Failed(anyhow::Error),
+}
+
+#[derive(Debug)]
+struct CopyOutcome {
+    config_override: OverrideOutcome,
+}
+
+/// What the sandbox's copy of config.yaml should be under a mesh plan.
+#[derive(Debug, PartialEq, Eq)]
+enum ConfigOverride {
+    /// The host's config.yaml fits the sandbox as it is.
+    Keep,
+    Replace(String),
+    /// The sandbox needs a different config.yaml but gets the host's; the warning names
+    /// the fix.
+    Unavailable(String),
+}
+
+impl ConfigOverride {
+    fn content(&self) -> Option<&str> {
+        match self {
+            Self::Replace(content) => Some(content),
+            Self::Keep | Self::Unavailable(_) => None,
+        }
+    }
+}
+
+/// `--fresh` launches without the mesh, so `plan` only runs for a normal launch.
+fn launch_mesh_plan(fresh: bool, plan: impl FnOnce() -> MeshSandboxPlan) -> MeshSandboxPlan {
+    if fresh { MeshSandboxPlan::Off } else { plan() }
+}
+
+/// Chooses the sandbox's config.yaml for `plan`. The copy sends
+/// `config_dir/config.yaml`, so only that file is rewritten, read through `read`; when
+/// `config_file` is somewhere else the override would not match the config in use.
+fn select_config_override(
+    plan: &MeshSandboxPlan,
+    sandbox: &str,
+    config_dir: &Path,
+    config_file: &Path,
+    read: impl FnOnce(&Path) -> Result<String>,
+) -> ConfigOverride {
+    if *plan == MeshSandboxPlan::Off {
+        return ConfigOverride::Keep;
+    }
+    let copied = config_dir.join(CONFIG_FILE_NAME);
+    if config_file != copied {
+        return ConfigOverride::Unavailable(mesh::config_file_elsewhere_warning(
+            sandbox, config_dir, plan,
+        ));
+    }
+    match read(&copied).and_then(|host| plan.box_config(&host)) {
+        Ok(Some(content)) => ConfigOverride::Replace(content),
+        Ok(None) => ConfigOverride::Keep,
+        Err(err) => ConfigOverride::Unavailable(mesh::override_failed_warning(sandbox, plan, &err)),
+    }
+}
+
+/// The warning to print after the copy: the override could not be staged, or one was
+/// requested but the host had no config.yaml to replace.
+fn post_copy_warning(
+    sandbox: &str,
+    config_dir: &Path,
+    plan: &MeshSandboxPlan,
+    outcome: &OverrideOutcome,
+) -> Option<String> {
+    match outcome {
+        OverrideOutcome::Failed(err) => Some(mesh::override_failed_warning(sandbox, plan, err)),
+        OverrideOutcome::Missing => Some(mesh::no_config_yaml_warning(sandbox, config_dir, plan)),
+        OverrideOutcome::NotRequested | OverrideOutcome::Applied => None,
+    }
+}
+
+/// A temp dir removed on drop, so a staged file never outlives its copy, even when the
+/// copy fails.
+struct StagedDir(PathBuf);
+
+impl Drop for StagedDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The file `sbx cp` sends for one config-dir entry; a staged replacement lives as long
+/// as this does.
+struct CopySource {
+    path: PathBuf,
+    _staged: Option<StagedDir>,
+}
+
+/// What to send for the config-dir entry `path`: for config.yaml with `config_override`
+/// set, a file holding the override staged under `temp_root`; otherwise `path` itself,
+/// which is also the fallback when staging fails.
+fn copy_source(
+    path: &Path,
+    config_override: Option<&str>,
+    temp_root: &Path,
+) -> (CopySource, OverrideOutcome) {
+    let original = || CopySource {
+        path: path.to_path_buf(),
+        _staged: None,
+    };
+    let Some(content) = config_override
+        .filter(|_| path.file_name().is_some_and(|n| n == CONFIG_FILE_NAME) && path.is_file())
+    else {
+        return (original(), OverrideOutcome::NotRequested);
+    };
+    match stage_config(content, temp_root) {
+        Ok(staged) => (
+            CopySource {
+                path: staged.0.join(CONFIG_FILE_NAME),
+                _staged: Some(staged),
+            },
+            OverrideOutcome::Applied,
+        ),
+        Err(err) => (original(), OverrideOutcome::Failed(err)),
+    }
+}
+
+/// Writes `content` as an owner-only config.yaml in a fresh dir under `temp_root`. The
+/// file keeps that name because `sbx cp` copies it into a directory.
+fn stage_config(content: &str, temp_root: &Path) -> Result<StagedDir> {
+    stage_config_in(create_staging_dir(temp_root)?, content)
+}
+
+const STAGING_DIR_PREFIX: &str = "coyote-sandbox-config-";
+
+/// A fresh owner-only dir under `temp_root`.
+fn create_staging_dir(temp_root: &Path) -> Result<StagedDir> {
+    let dir = temp_root.join(format!(
+        "{STAGING_DIR_PREFIX}{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    // Not recursive: an existing dir at this path is refused rather than reused.
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(false);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder
+        .create(&dir)
+        .with_context(|| format!("Failed to create {}", dir.display()))?;
+    Ok(StagedDir(dir))
+}
+
+fn stage_config_in(staged: StagedDir, content: &str) -> Result<StagedDir> {
+    let file = staged.0.join(CONFIG_FILE_NAME);
+    write_private_atomic(&file, content)
+        .with_context(|| format!("Failed to write {}", file.display()))?;
+    Ok(staged)
+}
+
+/// Matches the private `SESSIONS_DIR_NAME` in the config module.
+const AGENT_SESSIONS_DIR_NAME: &str = "sessions";
+
+/// Copies the config-dir dir `dir` into a fresh dir under `temp_root`, under the same
+/// name so `sbx cp` lands it in the same place. With `skip_sessions` each agent's
+/// session history is left out.
+fn stage_dir(dir: &Path, skip_sessions: bool, temp_root: &Path) -> Result<StagedDir> {
+    let Some(name) = dir.file_name() else {
+        bail!("No file name in {}", dir.display());
+    };
+    let staged = create_staging_dir(temp_root)?;
+    copy_plain_tree(dir, &staged.0.join(name), skip_sessions, 0)
+        .with_context(|| format!("Failed to stage {}", dir.display()))?;
+    Ok(staged)
+}
+
+/// Copies `src` to the new dir `dest`, skipping anything that is not a plain file or
+/// dir, so no symlink is followed. With `skip_sessions`, `<agent>/sessions` dirs (found
+/// at `depth` 1) are skipped too.
+fn copy_plain_tree(src: &Path, dest: &Path, skip_sessions: bool, depth: usize) -> Result<()> {
+    fs::create_dir(dest).with_context(|| format!("Failed to create {}", dest.display()))?;
+    for entry in fs::read_dir(src).with_context(|| format!("Failed to read {}", src.display()))? {
+        let entry = entry?;
+        let from = entry.path();
+        let to = dest.join(entry.file_name());
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            if skip_sessions && depth == 1 && entry.file_name() == AGENT_SESSIONS_DIR_NAME {
+                continue;
+            }
+            copy_plain_tree(&from, &to, skip_sessions, depth + 1)?;
+        } else if file_type.is_file() {
+            fs::copy(&from, &to).with_context(|| format!("Failed to copy {}", from.display()))?;
+        } else {
+            debug!("Not copying {} into a worker run sandbox", from.display());
+        }
+    }
+    Ok(())
+}
+
+/// Which host files a new sandbox gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopyPolicy {
+    /// The whole config dir except the vault data file, plus the OAuth token files.
+    Full,
+    /// Only config.yaml and the `WORKER_RUN_DIRS`, so the box gets no mesh state, vault
+    /// data or OAuth tokens.
+    WorkerRun,
+}
+
+const AGENTS_DIR_NAME: &str = "agents";
+
+const WORKER_RUN_DIRS: [&str; 4] = [AGENTS_DIR_NAME, "roles", "functions", "skills"];
+
+impl CopyPolicy {
+    fn sends(&self, name: &OsStr) -> bool {
+        match self {
+            Self::Full => name != VAULT_DATA_FILE_NAME,
+            Self::WorkerRun => {
+                name == CONFIG_FILE_NAME || WORKER_RUN_DIRS.iter().any(|&dir| name == dir)
+            }
+        }
+    }
+
+    fn copies_oauth_tokens(self) -> bool {
+        self == Self::Full
+    }
+}
+
+/// Passes each entry of `config_dir` that `policy` sends to `copy`, with a staged
+/// `config_override` standing in for config.yaml. Under the worker run policy
+/// everything is staged before anything is sent, and a missing override, a missing
+/// config.yaml or a staging failure is an error rather than a reason to send the host
+/// file.
+fn copy_config_entries(
+    config_dir: &Path,
+    config_override: Option<&str>,
+    policy: CopyPolicy,
+    temp_root: &Path,
+    mut copy: impl FnMut(&Path) -> Result<()>,
+) -> Result<OverrideOutcome> {
+    if policy == CopyPolicy::WorkerRun {
+        let Some(content) = config_override else {
+            bail!(
+                "A worker run needs its rewritten config.yaml, but none was given; nothing was copied"
+            );
+        };
+        let host_config = config_dir.join(CONFIG_FILE_NAME);
+        if !host_config.is_file() {
+            bail!(
+                "A worker run needs {} to replace, but there is none; nothing was copied",
+                host_config.display()
+            );
+        }
+        let mut sources = Vec::new();
+        for entry in fs::read_dir(config_dir)
+            .with_context(|| format!("Failed to read {}", config_dir.display()))?
+        {
+            let path = entry?.path();
+            if path.file_name().is_some_and(|n| policy.sends(n)) {
+                sources.extend(worker_run_source(&path, content, temp_root)?);
+            }
+        }
+        for source in &sources {
+            copy(&source.path)?;
+        }
+        return Ok(OverrideOutcome::Applied);
+    }
+
+    let mut override_outcome = missing_unless_sent(config_override);
+    for entry in fs::read_dir(config_dir)
+        .with_context(|| format!("Failed to read {}", config_dir.display()))?
+    {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.file_name().is_some_and(|n| policy.sends(n)) {
+            continue;
+        }
+        let (source, outcome) = copy_source(&path, config_override, temp_root);
+        if !matches!(outcome, OverrideOutcome::NotRequested) {
+            override_outcome = outcome;
+        }
+        copy(&source.path)?;
+    }
+    Ok(override_outcome)
+}
+
+/// What a worker run gets for the config-dir entry `path`: `content` staged as
+/// config.yaml, a staged copy of a dir (the agents dir without session history), or
+/// nothing for a symlink or any other entry.
+fn worker_run_source(path: &Path, content: &str, temp_root: &Path) -> Result<Option<CopySource>> {
+    let Some(name) = path.file_name() else {
+        bail!("No file name in {}", path.display());
+    };
+    let file_type = fs::symlink_metadata(path)
+        .with_context(|| format!("Failed to inspect {}", path.display()))?
+        .file_type();
+    let staged = if name == CONFIG_FILE_NAME {
+        stage_config(content, temp_root)
+            .context("Failed to stage the worker run config.yaml; nothing was copied")?
+    } else if file_type.is_dir() {
+        stage_dir(path, name == AGENTS_DIR_NAME, temp_root)?
+    } else {
+        debug!("Not copying {} into a worker run sandbox", path.display());
+        return Ok(None);
+    };
+    Ok(Some(CopySource {
+        path: staged.0.join(name),
+        _staged: Some(staged),
+    }))
+}
+
+/// The outcome before any config.yaml has been sent with `config_override`.
+fn missing_unless_sent(config_override: Option<&str>) -> OverrideOutcome {
+    match config_override {
+        Some(_) => OverrideOutcome::Missing,
+        None => OverrideOutcome::NotRequested,
+    }
+}
+
+fn copy_host_files(
+    name: &str,
+    config_override: Option<&str>,
+    policy: CopyPolicy,
+) -> Result<CopyOutcome> {
+    copy_host_files_with(
+        SBX_BINARY,
+        setup_stdin_mode(io::stdin().is_terminal()),
+        name,
+        config_override,
+        policy,
+    )
+}
+
+fn copy_host_files_with(
+    program: &str,
+    stdin: StdinMode,
+    name: &str,
+    config_override: Option<&str>,
+    policy: CopyPolicy,
+) -> Result<CopyOutcome> {
     let config_dir = paths::config_dir();
+    let mut config_override_outcome = missing_unless_sent(config_override);
 
     if config_dir.exists() {
         let sandbox_config_dir = "/home/agent/.config/coyote";
-        ensure_sandbox_dir(name, sandbox_config_dir)?;
+        ensure_sandbox_dir(program, stdin, name, sandbox_config_dir)?;
         let dest = format!("{name}:{sandbox_config_dir}/");
-        for entry in fs::read_dir(&config_dir)
-            .with_context(|| format!("Failed to read {}", config_dir.display()))?
-        {
-            let entry = entry?;
-            let path = entry.path();
-            if path.file_name().is_some_and(|n| n == VAULT_DATA_FILE_NAME) {
-                continue;
-            }
-            sbx_cp(&path.display().to_string(), &dest)?;
-        }
-        chown_agent_recursive(name, sandbox_config_dir)?;
+        config_override_outcome = copy_config_entries(
+            &config_dir,
+            config_override,
+            policy,
+            &env::temp_dir(),
+            |path| sbx_cp(program, stdin, &path.display().to_string(), &dest),
+        )?;
+        chown_agent_recursive(program, stdin, name, sandbox_config_dir)?;
     } else {
         debug!(
             "Skipping config copy: {} does not exist",
@@ -1470,10 +1892,12 @@ fn copy_host_files(name: &str) -> Result<()> {
     }
 
     let oauth_tokens_dir = paths::oauth_tokens_dir();
-    if oauth_tokens_dir.exists() {
+    if !policy.copies_oauth_tokens() {
+        debug!("Skipping OAuth token copy for a worker run sandbox");
+    } else if oauth_tokens_dir.exists() {
         let sandbox_cache_dir = "/home/agent/.cache";
         let sandbox_oauth_dir = "/home/agent/.cache/coyote/oauth";
-        ensure_sandbox_dir(name, sandbox_oauth_dir)?;
+        ensure_sandbox_dir(program, stdin, name, sandbox_oauth_dir)?;
         let dest = format!("{name}:{sandbox_oauth_dir}/");
         for entry in fs::read_dir(&oauth_tokens_dir)
             .with_context(|| format!("Failed to read {}", oauth_tokens_dir.display()))?
@@ -1483,9 +1907,9 @@ fn copy_host_files(name: &str) -> Result<()> {
             if !is_copied_oauth_file(&path) {
                 continue;
             }
-            sbx_cp(&path.display().to_string(), &dest)?;
+            sbx_cp(program, stdin, &path.display().to_string(), &dest)?;
         }
-        chown_agent_recursive(name, sandbox_cache_dir)?;
+        chown_agent_recursive(program, stdin, name, sandbox_cache_dir)?;
     } else {
         debug!(
             "Skipping OAuth token copy: {} does not exist",
@@ -1493,7 +1917,9 @@ fn copy_host_files(name: &str) -> Result<()> {
         );
     }
 
-    Ok(())
+    Ok(CopyOutcome {
+        config_override: config_override_outcome,
+    })
 }
 
 /// MCP OAuth files stay on the host: the sandbox gets those tokens only
@@ -1505,13 +1931,13 @@ fn is_copied_oauth_file(path: &Path) -> bool {
         .is_some_and(oauth::is_mcp_oauth_file)
 }
 
-fn ensure_sandbox_dir(sandbox: &str, dir: &str) -> Result<()> {
+fn ensure_sandbox_dir(program: &str, stdin: StdinMode, sandbox: &str, dir: &str) -> Result<()> {
     let dir_q = shell_words::quote(dir);
     let cmd = format!("sudo mkdir -p {dir_q} && sudo chown agent:agent {dir_q}");
 
     debug!("sbx exec {sandbox}: {cmd}");
 
-    let status = setup_command(["exec", sandbox, "sh", "-c", &cmd])
+    let status = setup_command_for(program, stdin, ["exec", sandbox, "sh", "-c", &cmd])
         .status()
         .context("Failed to spawn `sbx exec` to prepare destination directory")?;
 
@@ -1522,9 +1948,9 @@ fn ensure_sandbox_dir(sandbox: &str, dir: &str) -> Result<()> {
     Ok(())
 }
 
-fn sbx_cp(src: &str, dest: &str) -> Result<()> {
+fn sbx_cp(program: &str, stdin: StdinMode, src: &str, dest: &str) -> Result<()> {
     debug!("sbx cp {src} {dest}");
-    let status = setup_command(["cp", src, dest])
+    let status = setup_command_for(program, stdin, ["cp", src, dest])
         .status()
         .context("Failed to spawn `sbx cp`")?;
 
@@ -1677,10 +2103,22 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    let mut command = Command::new(SBX_BINARY);
+    setup_command_for(
+        SBX_BINARY,
+        setup_stdin_mode(io::stdin().is_terminal()),
+        args,
+    )
+}
+
+fn setup_command_for<I, S>(program: &str, stdin: StdinMode, args: I) -> Command
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut command = Command::new(program);
     command
         .args(args)
-        .stdin(setup_stdin_mode(io::stdin().is_terminal()))
+        .stdin(stdin)
         .stdout(Stdio::from(io::stderr()))
         .stderr(Stdio::inherit());
     command
@@ -1742,13 +2180,13 @@ fn exec_args(name: &str, cwd: &Path, stdin_is_tty: bool, forwarded: &[OsString])
     args
 }
 
-fn chown_agent_recursive(sandbox: &str, path: &str) -> Result<()> {
+fn chown_agent_recursive(program: &str, stdin: StdinMode, sandbox: &str, path: &str) -> Result<()> {
     let path_q = shell_words::quote(path);
     let cmd = format!("sudo chown -R agent:agent {path_q}");
 
     debug!("sbx exec {sandbox}: {cmd}");
 
-    let status = setup_command(["exec", sandbox, "sh", "-c", &cmd])
+    let status = setup_command_for(program, stdin, ["exec", sandbox, "sh", "-c", &cmd])
         .status()
         .context("Failed to spawn `sbx exec` to chown copied files")?;
 
@@ -1764,7 +2202,8 @@ mod tests {
     use super::*;
     use crate::sandbox::kit::KitSummary;
     use crate::testing::{
-        CacheDirGuard, TempLocalVault, TestConfigDirGuard, install_log_collector, warn_snapshot,
+        CacheDirGuard, ScratchDirGuard, TempLocalVault, TestConfigDirGuard, install_log_collector,
+        warn_snapshot,
     };
     use serial_test::serial;
 
@@ -2322,7 +2761,7 @@ my-box   api.stripe.com   API_KEY   sbx-cs-abc12   sk-***
 
     #[test]
     #[serial]
-    fn plan_mcp_mixin_provisions_a_signed_in_remote_server_without_a_vault_secret_name() {
+    fn plan_generated_mixin_provisions_a_signed_in_remote_server_without_a_vault_secret_name() {
         let _config = TestConfigDirGuard::new("mcp-plan-oauth");
         write_mcp_oauth_token("notion");
         fs::write(
@@ -2331,7 +2770,7 @@ my-box   api.stripe.com   API_KEY   sbx-cs-abc12   sk-***
         )
         .unwrap();
 
-        let plan = plan_mcp_mixin().unwrap().unwrap();
+        let plan = plan_generated_mixin(None).unwrap().unwrap();
 
         assert_eq!(plan.credentials.len(), 1);
         assert_eq!(
@@ -2437,9 +2876,618 @@ SCOPE      TYPE      NAME                      SECRET
         ));
     }
 
+    fn listing(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    const HOST_CONFIG: &str = "mesh:\n  enabled: true\n";
+
+    /// A host config dir holding config.yaml and a second file, plus an empty temp root.
+    fn copy_fixture(label: &str) -> (ScratchDirGuard, PathBuf, PathBuf) {
+        let scratch = ScratchDirGuard::new(label);
+        let host_dir = scratch.path.join("host");
+        let temp_root = scratch.path.join("tmp");
+        fs::create_dir(&host_dir).unwrap();
+        fs::create_dir(&temp_root).unwrap();
+        fs::write(host_dir.join(CONFIG_FILE_NAME), HOST_CONFIG).unwrap();
+        fs::write(host_dir.join("mcp.json"), "{}").unwrap();
+        (scratch, host_dir, temp_root)
+    }
+
+    #[test]
+    fn an_override_sends_a_private_staged_config_yaml() {
+        let (_scratch, host_dir, temp_root) = copy_fixture("copy-override");
+        let host_config = host_dir.join(CONFIG_FILE_NAME);
+        let content = "mesh:\n  enabled: true\n  rnsd:\n    port: 4242\n";
+
+        let (source, outcome) = copy_source(&host_config, Some(content), &temp_root);
+
+        assert!(matches!(outcome, OverrideOutcome::Applied), "{outcome:?}");
+        assert_ne!(source.path, host_config);
+        assert!(source.path.starts_with(&temp_root));
+        assert_eq!(source.path.file_name().unwrap(), CONFIG_FILE_NAME);
+        assert_eq!(fs::read_to_string(&source.path).unwrap(), content);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&source.path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+            let staging_dir = source.path.parent().unwrap();
+            let dir_mode = fs::metadata(staging_dir).unwrap().permissions().mode();
+            assert_eq!(dir_mode & 0o777, 0o700);
+        }
+        drop(source);
+        assert!(listing(&temp_root).is_empty(), "{:?}", listing(&temp_root));
+        assert_eq!(
+            fs::read_to_string(&host_config).unwrap(),
+            "mesh:\n  enabled: true\n"
+        );
+    }
+
+    #[test]
+    fn an_override_that_cannot_be_staged_sends_the_host_file() {
+        let (scratch, host_dir, _temp_root) = copy_fixture("copy-override-fails");
+        let host_config = host_dir.join(CONFIG_FILE_NAME);
+        let not_a_dir = scratch.path.join("not-a-dir");
+        fs::write(&not_a_dir, "").unwrap();
+
+        let (source, outcome) = copy_source(&host_config, Some("mesh: {}\n"), &not_a_dir);
+
+        let OverrideOutcome::Failed(err) = outcome else {
+            panic!("expected a staging failure, got {outcome:?}");
+        };
+        assert!(format!("{err:#}").contains("Failed to create"), "{err:#}");
+        assert_eq!(source.path, host_config);
+        drop(source);
+        assert_eq!(fs::read(&not_a_dir).unwrap(), b"");
+        assert_eq!(
+            fs::read_to_string(&host_config).unwrap(),
+            "mesh:\n  enabled: true\n"
+        );
+    }
+
+    #[test]
+    fn without_an_override_the_host_config_is_sent() {
+        let (_scratch, host_dir, temp_root) = copy_fixture("copy-no-override");
+        let host_config = host_dir.join(CONFIG_FILE_NAME);
+
+        let (source, outcome) = copy_source(&host_config, None, &temp_root);
+
+        assert!(
+            matches!(outcome, OverrideOutcome::NotRequested),
+            "{outcome:?}"
+        );
+        assert_eq!(source.path, host_config);
+        assert!(listing(&temp_root).is_empty());
+    }
+
+    #[test]
+    fn an_override_leaves_other_entries_alone() {
+        let (_scratch, host_dir, temp_root) = copy_fixture("copy-other-entry");
+        let other = host_dir.join("mcp.json");
+
+        let (source, outcome) = copy_source(&other, Some("mesh: {}\n"), &temp_root);
+
+        assert!(
+            matches!(outcome, OverrideOutcome::NotRequested),
+            "{outcome:?}"
+        );
+        assert_eq!(source.path, other);
+        assert!(listing(&temp_root).is_empty());
+        assert_eq!(fs::read_to_string(&other).unwrap(), "{}");
+    }
+
+    #[test]
+    fn an_override_for_a_missing_config_yaml_is_not_requested() {
+        let (_scratch, host_dir, temp_root) = copy_fixture("copy-missing-config");
+        let host_config = host_dir.join(CONFIG_FILE_NAME);
+        fs::remove_file(&host_config).unwrap();
+
+        let (source, outcome) = copy_source(&host_config, Some("mesh: {}\n"), &temp_root);
+
+        assert!(
+            matches!(outcome, OverrideOutcome::NotRequested),
+            "{outcome:?}"
+        );
+        assert_eq!(source.path, host_config);
+        assert!(listing(&temp_root).is_empty());
+    }
+
+    /// `copy_fixture` plus a vault data file, which the copy loop must never send.
+    fn config_dir_fixture(label: &str) -> (ScratchDirGuard, PathBuf, PathBuf) {
+        let (scratch, host_dir, temp_root) = copy_fixture(label);
+        fs::write(host_dir.join(VAULT_DATA_FILE_NAME), "secret: x\n").unwrap();
+        (scratch, host_dir, temp_root)
+    }
+
+    fn assert_host_unchanged(host_dir: &Path) {
+        assert_eq!(
+            fs::read_to_string(host_dir.join(CONFIG_FILE_NAME)).unwrap(),
+            HOST_CONFIG
+        );
+        assert_eq!(fs::read_to_string(host_dir.join("mcp.json")).unwrap(), "{}");
+        assert_eq!(
+            fs::read_to_string(host_dir.join(VAULT_DATA_FILE_NAME)).unwrap(),
+            "secret: x\n"
+        );
+    }
+
+    #[test]
+    fn copy_config_entries_sends_a_staged_override_and_the_other_entries() {
+        let (_scratch, host_dir, temp_root) = config_dir_fixture("copy-loop-applied");
+        fs::write(host_dir.join("a-before.json"), "{}").unwrap();
+        fs::write(host_dir.join("z-after.json"), "{}").unwrap();
+        let content = "mesh:\n  enabled: true\n  rnsd:\n    port: 4242\n";
+        let mut sent = Vec::new();
+
+        let outcome = copy_config_entries(
+            &host_dir,
+            Some(content),
+            CopyPolicy::Full,
+            &temp_root,
+            |path| {
+                if path.starts_with(&temp_root) {
+                    assert_eq!(path.file_name().unwrap(), CONFIG_FILE_NAME);
+                    assert_eq!(fs::read_to_string(path).unwrap(), content);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let mode = fs::metadata(path).unwrap().permissions().mode();
+                        assert_eq!(mode & 0o777, 0o600);
+                    }
+                    sent.push(PathBuf::from("<staged>"));
+                } else {
+                    sent.push(path.to_path_buf());
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert!(matches!(outcome, OverrideOutcome::Applied), "{outcome:?}");
+        sent.sort();
+        let mut expected = vec![
+            PathBuf::from("<staged>"),
+            host_dir.join("a-before.json"),
+            host_dir.join("mcp.json"),
+            host_dir.join("z-after.json"),
+        ];
+        expected.sort();
+        assert_eq!(sent, expected);
+        assert!(listing(&temp_root).is_empty(), "{:?}", listing(&temp_root));
+        assert_host_unchanged(&host_dir);
+    }
+
+    #[test]
+    fn copy_config_entries_sends_the_host_config_when_staging_fails() {
+        let (scratch, host_dir, _temp_root) = config_dir_fixture("copy-loop-failed");
+        let not_a_dir = scratch.path.join("not-a-dir");
+        fs::write(&not_a_dir, "").unwrap();
+        let mut sent = Vec::new();
+
+        let outcome = copy_config_entries(
+            &host_dir,
+            Some("mesh: {}\n"),
+            CopyPolicy::Full,
+            &not_a_dir,
+            |path| {
+                sent.push(path.to_path_buf());
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        let OverrideOutcome::Failed(err) = outcome else {
+            panic!("expected a staging failure, got {outcome:?}");
+        };
+        assert!(format!("{err:#}").contains("Failed to create"), "{err:#}");
+        sent.sort();
+        let mut expected = vec![host_dir.join(CONFIG_FILE_NAME), host_dir.join("mcp.json")];
+        expected.sort();
+        assert_eq!(sent, expected);
+        assert_eq!(fs::read(&not_a_dir).unwrap(), b"");
+        assert_host_unchanged(&host_dir);
+    }
+
+    #[test]
+    fn copy_config_entries_propagates_a_copy_error_and_cleans_up() {
+        let (_scratch, host_dir, temp_root) = config_dir_fixture("copy-loop-copy-error");
+
+        let result = copy_config_entries(
+            &host_dir,
+            Some("mesh: {}\n"),
+            CopyPolicy::Full,
+            &temp_root,
+            |path| {
+                if path.starts_with(&temp_root) {
+                    bail!("sbx cp failed");
+                }
+                Ok(())
+            },
+        );
+
+        let err = result.unwrap_err();
+        assert!(format!("{err:#}").contains("sbx cp failed"), "{err:#}");
+        assert!(listing(&temp_root).is_empty(), "{:?}", listing(&temp_root));
+        assert_host_unchanged(&host_dir);
+    }
+
+    #[test]
+    fn copy_config_entries_without_a_config_yaml_reports_the_override_missing() {
+        let (_scratch, host_dir, temp_root) = config_dir_fixture("copy-loop-no-config");
+        fs::remove_file(host_dir.join(CONFIG_FILE_NAME)).unwrap();
+        let mut sent = Vec::new();
+
+        let outcome = copy_config_entries(
+            &host_dir,
+            Some("mesh: {}\n"),
+            CopyPolicy::Full,
+            &temp_root,
+            |path| {
+                sent.push(path.to_path_buf());
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert!(matches!(outcome, OverrideOutcome::Missing), "{outcome:?}");
+        assert_eq!(sent, vec![host_dir.join("mcp.json")]);
+        assert!(listing(&temp_root).is_empty(), "{:?}", listing(&temp_root));
+    }
+
+    #[test]
+    fn copy_config_entries_without_an_override_is_not_requested() {
+        let (_scratch, host_dir, temp_root) = config_dir_fixture("copy-loop-no-override");
+        fs::remove_file(host_dir.join(CONFIG_FILE_NAME)).unwrap();
+        let mut sent = Vec::new();
+
+        let outcome = copy_config_entries(&host_dir, None, CopyPolicy::Full, &temp_root, |path| {
+            sent.push(path.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+
+        assert!(
+            matches!(outcome, OverrideOutcome::NotRequested),
+            "{outcome:?}"
+        );
+        assert_eq!(sent, vec![host_dir.join("mcp.json")]);
+        assert!(listing(&temp_root).is_empty(), "{:?}", listing(&temp_root));
+    }
+
+    #[test]
+    fn an_override_counts_as_missing_until_a_config_yaml_is_sent() {
+        let requested = missing_unless_sent(Some("mesh: {}\n"));
+        assert!(
+            matches!(requested, OverrideOutcome::Missing),
+            "{requested:?}"
+        );
+
+        let not_requested = missing_unless_sent(None);
+        assert!(
+            matches!(not_requested, OverrideOutcome::NotRequested),
+            "{not_requested:?}"
+        );
+    }
+
+    #[test]
+    fn copy_config_entries_does_not_apply_the_override_over_a_config_yaml_dir() {
+        let (_scratch, host_dir, temp_root) = config_dir_fixture("copy-loop-config-dir");
+        let host_config = host_dir.join(CONFIG_FILE_NAME);
+        fs::remove_file(&host_config).unwrap();
+        fs::create_dir(&host_config).unwrap();
+        let mut sent = Vec::new();
+
+        let outcome = copy_config_entries(
+            &host_dir,
+            Some("mesh: {}\n"),
+            CopyPolicy::Full,
+            &temp_root,
+            |path| {
+                sent.push(path.to_path_buf());
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert!(matches!(outcome, OverrideOutcome::Missing), "{outcome:?}");
+        sent.sort();
+        let mut expected = vec![host_config, host_dir.join("mcp.json")];
+        expected.sort();
+        assert_eq!(sent, expected);
+        assert!(listing(&temp_root).is_empty(), "{:?}", listing(&temp_root));
+    }
+
+    /// `config_dir_fixture` plus mesh state and the dirs a worker run box gets, with
+    /// two agents, one of them holding session history.
+    fn worker_run_fixture(label: &str) -> (ScratchDirGuard, PathBuf, PathBuf) {
+        let (scratch, host_dir, temp_root) = config_dir_fixture(label);
+        fs::create_dir(host_dir.join("mesh")).unwrap();
+        fs::write(host_dir.join("mesh").join("identity"), "key").unwrap();
+        for dir in WORKER_RUN_DIRS {
+            fs::create_dir(host_dir.join(dir)).unwrap();
+        }
+        let agents = host_dir.join(AGENTS_DIR_NAME);
+        fs::create_dir_all(agents.join("a").join("sessions")).unwrap();
+        fs::create_dir_all(agents.join("a").join("notes")).unwrap();
+        fs::create_dir(agents.join("b")).unwrap();
+        fs::write(agents.join("a").join("sessions").join("s.yaml"), "chat").unwrap();
+        fs::write(agents.join("a").join(CONFIG_FILE_NAME), "model: x\n").unwrap();
+        fs::write(agents.join("a").join("kb.yaml"), "rag").unwrap();
+        fs::write(agents.join("a").join("notes").join("extra.txt"), "note").unwrap();
+        fs::write(agents.join("b").join("tools.sh"), "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            host_dir.join(VAULT_DATA_FILE_NAME),
+            agents.join("b").join("vault-link"),
+        )
+        .unwrap();
+        (scratch, host_dir, temp_root)
+    }
+
+    /// Every path under `dir`, relative to it, without following symlinks.
+    fn tree(dir: &Path) -> Vec<String> {
+        fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                out.push(
+                    path.strip_prefix(root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/"),
+                );
+                if entry.file_type().unwrap().is_dir() {
+                    walk(root, &path, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(dir, dir, &mut out);
+        out.sort();
+        out
+    }
+
+    const PRUNED_AGENTS: [&str; 7] = [
+        "a",
+        "a/config.yaml",
+        "a/kb.yaml",
+        "a/notes",
+        "a/notes/extra.txt",
+        "b",
+        "b/tools.sh",
+    ];
+
+    #[test]
+    fn copy_config_entries_for_a_worker_run_sends_only_the_allowlist() {
+        let (_scratch, host_dir, temp_root) = worker_run_fixture("copy-loop-worker-run");
+        let host_agents = tree(&host_dir.join(AGENTS_DIR_NAME));
+        let content = "mesh:\n  enabled: false\n";
+        let mut sent = Vec::new();
+
+        let outcome = copy_config_entries(
+            &host_dir,
+            Some(content),
+            CopyPolicy::WorkerRun,
+            &temp_root,
+            |path| {
+                assert!(path.starts_with(&temp_root), "{}", path.display());
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                if name == AGENTS_DIR_NAME {
+                    assert_eq!(tree(path), PRUNED_AGENTS);
+                    assert_eq!(
+                        fs::read_to_string(path.join("b").join("tools.sh")).unwrap(),
+                        "#!/bin/sh\n"
+                    );
+                } else if name == CONFIG_FILE_NAME {
+                    assert_eq!(fs::read_to_string(path).unwrap(), content);
+                } else {
+                    assert!(tree(path).is_empty(), "{:?}", tree(path));
+                }
+                sent.push(name);
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert!(matches!(outcome, OverrideOutcome::Applied), "{outcome:?}");
+        sent.sort();
+        let mut expected: Vec<String> = WORKER_RUN_DIRS.iter().map(|d| d.to_string()).collect();
+        expected.push(CONFIG_FILE_NAME.to_string());
+        expected.sort();
+        assert_eq!(sent, expected);
+        assert!(listing(&temp_root).is_empty(), "{:?}", listing(&temp_root));
+        assert_host_unchanged(&host_dir);
+        assert_eq!(tree(&host_dir.join(AGENTS_DIR_NAME)), host_agents);
+        assert!(host_agents.contains(&"a/sessions/s.yaml".to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_config_entries_for_a_worker_run_stages_functions_without_symlinks_or_pruning() {
+        let (_scratch, host_dir, temp_root) = worker_run_fixture("copy-loop-worker-run-functions");
+        let functions = host_dir.join("functions");
+        fs::create_dir_all(functions.join("sessions")).unwrap();
+        fs::create_dir_all(functions.join("f").join("sessions")).unwrap();
+        fs::write(functions.join("sessions").join("x"), "kept").unwrap();
+        fs::write(functions.join("f").join("sessions").join("x"), "kept").unwrap();
+        std::os::unix::fs::symlink(
+            host_dir.join(VAULT_DATA_FILE_NAME),
+            functions.join("vault-link"),
+        )
+        .unwrap();
+        let mut staged_functions = None;
+
+        copy_config_entries(
+            &host_dir,
+            Some("mesh: {}\n"),
+            CopyPolicy::WorkerRun,
+            &temp_root,
+            |path| {
+                if path.file_name().unwrap() == "functions" {
+                    assert!(path.starts_with(&temp_root), "{}", path.display());
+                    staged_functions = Some(tree(path));
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            staged_functions.unwrap(),
+            ["f", "f/sessions", "f/sessions/x", "sessions", "sessions/x"]
+        );
+        assert!(listing(&temp_root).is_empty(), "{:?}", listing(&temp_root));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_config_entries_for_a_worker_run_does_not_send_a_symlinked_dir() {
+        let (scratch, host_dir, temp_root) = worker_run_fixture("copy-loop-worker-run-skills-link");
+        let elsewhere = scratch.path.join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::write(elsewhere.join("secret"), "x").unwrap();
+        fs::remove_dir(host_dir.join("skills")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, host_dir.join("skills")).unwrap();
+        let mut sent = Vec::new();
+
+        copy_config_entries(
+            &host_dir,
+            Some("mesh: {}\n"),
+            CopyPolicy::WorkerRun,
+            &temp_root,
+            |path| {
+                sent.push(path.file_name().unwrap().to_string_lossy().into_owned());
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        sent.sort();
+        assert_eq!(
+            sent,
+            [AGENTS_DIR_NAME, CONFIG_FILE_NAME, "functions", "roles"]
+        );
+        assert!(listing(&temp_root).is_empty(), "{:?}", listing(&temp_root));
+    }
+
+    #[test]
+    fn copy_config_entries_for_a_worker_run_without_an_override_sends_nothing() {
+        let (_scratch, host_dir, temp_root) = worker_run_fixture("copy-loop-worker-run-host");
+        let mut sent = Vec::new();
+
+        let result =
+            copy_config_entries(&host_dir, None, CopyPolicy::WorkerRun, &temp_root, |path| {
+                sent.push(path.to_path_buf());
+                Ok(())
+            });
+
+        let err = result.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("needs its rewritten config.yaml"),
+            "{err:#}"
+        );
+        assert!(sent.is_empty(), "{sent:?}");
+        assert!(listing(&temp_root).is_empty(), "{:?}", listing(&temp_root));
+    }
+
+    #[test]
+    fn copy_config_entries_for_a_worker_run_never_sends_the_host_config_when_staging_fails() {
+        let (scratch, host_dir, _temp_root) = worker_run_fixture("copy-loop-worker-run-fails");
+        let not_a_dir = scratch.path.join("not-a-dir");
+        fs::write(&not_a_dir, "").unwrap();
+        let mut sent = Vec::new();
+
+        let result = copy_config_entries(
+            &host_dir,
+            Some("mesh: {}\n"),
+            CopyPolicy::WorkerRun,
+            &not_a_dir,
+            |path| {
+                sent.push(path.to_path_buf());
+                Ok(())
+            },
+        );
+
+        let err = result.unwrap_err();
+        assert!(format!("{err:#}").contains("Failed to create"), "{err:#}");
+        assert!(!sent.contains(&host_dir.join(CONFIG_FILE_NAME)), "{sent:?}");
+        assert!(sent.is_empty(), "{sent:?}");
+        assert_eq!(fs::read(&not_a_dir).unwrap(), b"");
+        assert_host_unchanged(&host_dir);
+    }
+
+    #[test]
+    fn copy_config_entries_for_a_worker_run_without_a_config_yaml_sends_nothing() {
+        let (_scratch, host_dir, temp_root) = worker_run_fixture("copy-loop-worker-run-missing");
+        fs::remove_file(host_dir.join(CONFIG_FILE_NAME)).unwrap();
+        let mut sent = Vec::new();
+
+        let result = copy_config_entries(
+            &host_dir,
+            Some("mesh: {}\n"),
+            CopyPolicy::WorkerRun,
+            &temp_root,
+            |path| {
+                sent.push(path.to_path_buf());
+                Ok(())
+            },
+        );
+
+        let err = result.unwrap_err();
+        assert!(format!("{err:#}").contains("to replace"), "{err:#}");
+        assert!(sent.is_empty(), "{sent:?}");
+        assert!(listing(&temp_root).is_empty(), "{:?}", listing(&temp_root));
+    }
+
+    #[test]
+    fn copy_config_entries_sends_the_whole_host_agents_dir_by_default() {
+        let (_scratch, host_dir, temp_root) = worker_run_fixture("copy-loop-full-agents");
+        let mut sent = Vec::new();
+
+        copy_config_entries(
+            &host_dir,
+            Some("mesh: {}\n"),
+            CopyPolicy::Full,
+            &temp_root,
+            |path| {
+                sent.push(path.to_path_buf());
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert!(sent.contains(&host_dir.join(AGENTS_DIR_NAME)), "{sent:?}");
+    }
+
+    #[test]
+    fn only_a_full_copy_sends_the_oauth_tokens() {
+        assert!(CopyPolicy::Full.copies_oauth_tokens());
+        assert!(!CopyPolicy::WorkerRun.copies_oauth_tokens());
+    }
+
+    #[test]
+    fn a_failed_config_write_removes_the_staging_dir() {
+        let (_scratch, _host_dir, temp_root) = copy_fixture("stage-write-fails");
+        let dir = temp_root.join("staging");
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir(dir.join(CONFIG_FILE_NAME)).unwrap();
+
+        let result = stage_config_in(StagedDir(dir), "mesh: {}\n");
+
+        let err = result.err().expect("writing over a directory should fail");
+        assert!(format!("{err:#}").contains("Failed to write"), "{err:#}");
+        assert!(listing(&temp_root).is_empty(), "{:?}", listing(&temp_root));
+    }
+
     #[test]
     #[serial]
-    fn plan_mcp_mixin_maps_a_header_placeholder_to_a_proxy_managed_service() {
+    fn plan_generated_mixin_maps_a_header_placeholder_to_a_proxy_managed_service() {
         let _config = TestConfigDirGuard::new("mcp-plan");
         fs::write(
             paths::mcp_config_file(),
@@ -2448,7 +3496,7 @@ SCOPE      TYPE      NAME                      SECRET
         )
         .unwrap();
 
-        let plan = plan_mcp_mixin().unwrap().unwrap();
+        let plan = plan_generated_mixin(None).unwrap().unwrap();
 
         let service = mcp_credentials::secret_service_id("my_token");
         assert_eq!(service, "my-token");
@@ -2468,9 +3516,331 @@ SCOPE      TYPE      NAME                      SECRET
 
     #[test]
     #[serial]
-    fn plan_mcp_mixin_is_none_without_an_mcp_config() {
+    fn plan_generated_mixin_is_none_without_an_mcp_config() {
         let _config = TestConfigDirGuard::new("mcp-plan-none");
-        assert!(plan_mcp_mixin().unwrap().is_none());
+        assert!(plan_generated_mixin(None).unwrap().is_none());
+    }
+
+    #[test]
+    #[serial]
+    fn plan_generated_mixin_is_none_for_an_mcp_config_without_servers() {
+        let _config = TestConfigDirGuard::new("mcp-plan-no-servers");
+        fs::write(paths::mcp_config_file(), r#"{"mcpServers": {}}"#).unwrap();
+
+        assert!(plan_generated_mixin(None).unwrap().is_none());
+    }
+
+    #[test]
+    #[serial]
+    fn plan_generated_mixin_renders_a_forward_alone_without_mcp_servers() {
+        let _config = TestConfigDirGuard::new("mcp-plan-forward-only");
+        let forward = MeshForward { port: 4242 };
+        let expected =
+            mcp_credentials::render_mixin_yaml(&[], &[], &forward.mixin_extras()).unwrap();
+
+        let without_config = plan_generated_mixin(Some(forward)).unwrap().unwrap();
+        assert_eq!(without_config.yaml, expected);
+        assert!(without_config.credentials.is_empty());
+        assert!(without_config.secret_names.is_empty());
+
+        fs::write(paths::mcp_config_file(), r#"{"mcpServers": {}}"#).unwrap();
+        let without_servers = plan_generated_mixin(Some(forward)).unwrap().unwrap();
+        assert_eq!(without_servers.yaml, expected);
+    }
+
+    const HEADER_MCP_CONFIG: &str = r#"{"mcpServers": {"notes": {"url": "https://mcp.example.com/sse",
+        "headers": {"Authorization": "Bearer {{my_token}}"}}}}"#;
+
+    #[test]
+    #[serial]
+    fn plan_generated_mixin_without_a_forward_renders_only_the_mcp_parts() {
+        let _config = TestConfigDirGuard::new("mcp-plan-mesh-off");
+        fs::write(paths::mcp_config_file(), HEADER_MCP_CONFIG).unwrap();
+        let mcp: Value = serde_json::from_str(HEADER_MCP_CONFIG).unwrap();
+        let servers = mcp["mcpServers"].as_object().unwrap();
+        let credentials = mcp_credentials::collect_credentials(servers, &BTreeSet::new()).unwrap();
+        let allow_entries = mcp_credentials::collect_server_allow_entries(servers);
+        let expected = mcp_credentials::render_mixin_yaml(
+            &credentials,
+            &allow_entries,
+            &mcp_credentials::MixinExtras::default(),
+        )
+        .unwrap();
+
+        let off = plan_generated_mixin(MeshSandboxPlan::Off.forward())
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(off.yaml, expected);
+    }
+
+    #[test]
+    #[serial]
+    fn plan_generated_mixin_adds_the_forward_to_the_mcp_parts() {
+        let _config = TestConfigDirGuard::new("mcp-plan-mesh-join");
+        fs::write(paths::mcp_config_file(), HEADER_MCP_CONFIG).unwrap();
+
+        let off = plan_generated_mixin(None).unwrap().unwrap();
+        let join = plan_generated_mixin(Some(MeshForward { port: 4242 }))
+            .unwrap()
+            .unwrap();
+
+        assert!(join.yaml.contains("localhost:4242"), "{}", join.yaml);
+        assert!(!off.yaml.contains("localhost:4242"), "{}", off.yaml);
+        assert_eq!(join.credentials.len(), off.credentials.len());
+        assert_eq!(join.secret_names, off.secret_names);
+    }
+
+    fn mesh_config(enabled: bool, port: Option<u16>) -> crate::config::MeshConfig {
+        crate::config::MeshConfig {
+            enabled,
+            rnsd: crate::config::mesh_config::MeshRnsd {
+                instance: None,
+                port,
+            },
+            ..Default::default()
+        }
+    }
+
+    fn hash_for(config: &crate::config::MeshConfig) -> String {
+        let plan = plan_generated_mixin(mesh::plan(config, false).forward()).unwrap();
+        generated_mixin_hash(plan.as_ref().map(|plan| plan.yaml.as_str()))
+    }
+
+    #[test]
+    #[serial]
+    fn the_generated_hash_follows_the_mesh_port_and_switch() {
+        let _config = TestConfigDirGuard::new("mixin-hash-mesh");
+        fs::write(paths::mcp_config_file(), HEADER_MCP_CONFIG).unwrap();
+
+        let off = hash_for(&mesh_config(false, Some(4242)));
+        let on = hash_for(&mesh_config(true, Some(4242)));
+        let other_port = hash_for(&mesh_config(true, Some(4243)));
+
+        assert_ne!(off, on);
+        assert_ne!(on, other_port);
+        assert_eq!(on, hash_for(&mesh_config(true, Some(4242))));
+        assert_eq!(off, hash_for(&mesh_config(false, Some(4243))));
+    }
+
+    #[test]
+    #[serial]
+    fn the_generated_hash_without_mcp_config_changes_when_the_mesh_turns_on() {
+        let _config = TestConfigDirGuard::new("mixin-hash-mesh-only");
+
+        assert_eq!(
+            hash_for(&mesh_config(false, None)),
+            generated_mixin_hash(None)
+        );
+        assert_ne!(
+            hash_for(&mesh_config(true, None)),
+            generated_mixin_hash(None)
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn fresh_and_a_disabled_mesh_launch_like_mcp_only() {
+        let _config = TestConfigDirGuard::new("mixin-mesh-off-launch");
+        fs::write(paths::mcp_config_file(), HEADER_MCP_CONFIG).unwrap();
+        let mcp_only = plan_generated_mixin(None).unwrap().unwrap();
+        let enabled = mesh_config(true, Some(4242));
+
+        for plan in [
+            launch_mesh_plan(true, || {
+                panic!("planned the mesh for {enabled:?} under --fresh")
+            }),
+            launch_mesh_plan(false, || mesh::plan(&mesh_config(false, Some(4242)), false)),
+        ] {
+            assert_eq!(plan, MeshSandboxPlan::Off);
+            assert_eq!(plan.forward(), None);
+            let warnings = mesh::launch_warnings(&plan, "box", false, |_| {
+                panic!("probed the host for a mesh that is off")
+            });
+            assert!(warnings.is_empty(), "{warnings:?}");
+            let selected = select_config_override(
+                &plan,
+                "box",
+                Path::new(CONFIG_DIR),
+                Path::new("/elsewhere/config.yaml"),
+                |_| panic!("read config.yaml for a mesh that is off"),
+            );
+            assert_eq!(selected, ConfigOverride::Keep);
+
+            let generated = plan_generated_mixin(plan.forward()).unwrap().unwrap();
+            assert_eq!(generated.yaml, mcp_only.yaml);
+            assert_eq!(
+                generated_mixin_hash(Some(&generated.yaml)),
+                generated_mixin_hash(Some(&mcp_only.yaml))
+            );
+        }
+
+        assert_eq!(
+            launch_mesh_plan(false, || mesh::plan(&enabled, false)),
+            join_plan(4242)
+        );
+    }
+
+    const CONFIG_DIR: &str = "/home/me/.config/coyote";
+
+    fn select(plan: &MeshSandboxPlan, config_file: &Path, host: Result<&str>) -> ConfigOverride {
+        let config_dir = Path::new(CONFIG_DIR);
+        let read = |path: &Path| {
+            assert_eq!(path, config_dir.join(CONFIG_FILE_NAME));
+            host.map(str::to_string)
+        };
+        select_config_override(plan, "box", config_dir, config_file, read)
+    }
+
+    fn in_config_dir() -> PathBuf {
+        Path::new(CONFIG_DIR).join(CONFIG_FILE_NAME)
+    }
+
+    fn join_plan(port: u16) -> MeshSandboxPlan {
+        MeshSandboxPlan::Join(MeshForward { port })
+    }
+
+    fn skip_plan() -> MeshSandboxPlan {
+        MeshSandboxPlan::Skip {
+            reason: mesh::SkipReason::PortZero,
+        }
+    }
+
+    #[test]
+    fn an_off_plan_keeps_the_host_config_without_reading_it() {
+        let selected = select_config_override(
+            &MeshSandboxPlan::Off,
+            "box",
+            Path::new(CONFIG_DIR),
+            Path::new("/elsewhere/config.yaml"),
+            |_| panic!("an Off plan must not read config.yaml"),
+        );
+
+        assert_eq!(selected, ConfigOverride::Keep);
+        assert_eq!(selected.content(), None);
+    }
+
+    #[test]
+    fn join_and_skip_rewrite_the_config_dir_copy() {
+        let host = "model: openai:gpt-4o\nmesh:\n  enabled: true\n";
+        for plan in [join_plan(4242), skip_plan()] {
+            let expected = plan.box_config(host).unwrap().unwrap();
+
+            let selected = select(&plan, &in_config_dir(), Ok(host));
+
+            assert_eq!(selected, ConfigOverride::Replace(expected.clone()));
+            assert_eq!(selected.content(), Some(expected.as_str()));
+        }
+    }
+
+    #[test]
+    fn a_config_that_already_fits_is_kept() {
+        let host = "mesh:\n  enabled: true\n  rnsd:\n    port: 4242\n";
+
+        assert_eq!(
+            select(&join_plan(4242), &in_config_dir(), Ok(host)),
+            ConfigOverride::Keep
+        );
+    }
+
+    #[test]
+    fn a_config_file_elsewhere_gets_no_override_and_a_warning() {
+        let elsewhere = Path::new("/elsewhere/config.yaml");
+        for plan in [join_plan(4242), skip_plan()] {
+            let selected =
+                select_config_override(&plan, "box", Path::new(CONFIG_DIR), elsewhere, |_| {
+                    panic!("the config dir copy is not rewritten for a config file elsewhere")
+                });
+
+            assert_eq!(
+                selected,
+                ConfigOverride::Unavailable(mesh::config_file_elsewhere_warning(
+                    "box",
+                    Path::new(CONFIG_DIR),
+                    &plan
+                ))
+            );
+            assert_eq!(selected.content(), None);
+        }
+    }
+
+    #[test]
+    fn an_unparseable_config_gets_no_override_and_the_fallback_warning() {
+        let selected = select(&join_plan(4242), &in_config_dir(), Ok("mesh: [unclosed\n"));
+
+        let ConfigOverride::Unavailable(warning) = &selected else {
+            panic!("expected a fallback warning, got {selected:?}");
+        };
+        assert!(
+            warning.starts_with("Warning: could not write the mesh port"),
+            "{warning}"
+        );
+        assert!(warning.contains("Failed to parse config.yaml"), "{warning}");
+        assert_eq!(selected.content(), None);
+    }
+
+    #[test]
+    fn an_unreadable_config_gets_no_override_and_the_fallback_warning() {
+        let selected = select(
+            &skip_plan(),
+            &in_config_dir(),
+            Err(anyhow!("permission denied")),
+        );
+
+        let ConfigOverride::Unavailable(warning) = &selected else {
+            panic!("expected a fallback warning, got {selected:?}");
+        };
+        assert!(warning.contains("(permission denied)"), "{warning}");
+        assert!(warning.contains("mesh.enabled: false"), "{warning}");
+    }
+
+    #[test]
+    fn post_copy_warns_when_the_override_could_not_be_staged() {
+        let plan = join_plan(4242);
+        let outcome = OverrideOutcome::Failed(anyhow!("disk full"));
+
+        let warning = post_copy_warning("box", Path::new(CONFIG_DIR), &plan, &outcome);
+
+        let expected = mesh::override_failed_warning("box", &plan, &anyhow!("disk full"));
+        assert_eq!(warning, Some(expected));
+    }
+
+    #[test]
+    fn post_copy_warns_when_a_requested_override_found_no_config_yaml() {
+        let plan = skip_plan();
+
+        let warning = post_copy_warning(
+            "box",
+            Path::new(CONFIG_DIR),
+            &plan,
+            &OverrideOutcome::Missing,
+        );
+
+        assert_eq!(
+            warning,
+            Some(mesh::no_config_yaml_warning(
+                "box",
+                Path::new(CONFIG_DIR),
+                &plan
+            ))
+        );
+    }
+
+    #[test]
+    fn post_copy_is_silent_when_the_override_applied_or_none_was_requested() {
+        let config_dir = Path::new(CONFIG_DIR);
+        let plan = join_plan(4242);
+
+        assert_eq!(
+            post_copy_warning("box", config_dir, &plan, &OverrideOutcome::Applied),
+            None
+        );
+        for plan in [MeshSandboxPlan::Off, plan] {
+            assert_eq!(
+                post_copy_warning("box", config_dir, &plan, &OverrideOutcome::NotRequested),
+                None
+            );
+        }
     }
 
     #[test]
@@ -2522,18 +3892,15 @@ SCOPE      TYPE      NAME                      SECRET
     }
 
     #[test]
-    fn credentials_mixin_hash_distinguishes_content_and_absence() {
+    fn generated_mixin_hash_distinguishes_content_and_absence() {
         assert_eq!(
-            credentials_mixin_hash(Some("kind: mixin\n")),
-            credentials_mixin_hash(Some("kind: mixin\n"))
+            generated_mixin_hash(Some("kind: mixin\n")),
+            generated_mixin_hash(Some("kind: mixin\n"))
         );
-        assert_eq!(
-            credentials_mixin_hash(None),
-            credentials_mixin_hash(Some(""))
-        );
+        assert_eq!(generated_mixin_hash(None), generated_mixin_hash(Some("")));
         assert_ne!(
-            credentials_mixin_hash(None),
-            credentials_mixin_hash(Some("kind: mixin\n"))
+            generated_mixin_hash(None),
+            generated_mixin_hash(Some("kind: mixin\n"))
         );
     }
 
@@ -2815,7 +4182,7 @@ SCOPE      TYPE      NAME                      SECRET
             discovered(&dir_b, "sql", "functions"),
         ];
 
-        let args = build_create_args("my-box", &base, &kits, None).unwrap();
+        let args = build_create_args("my-box", &base, &kits, None, Path::new(".")).unwrap();
 
         assert_eq!(
             args,
@@ -2840,7 +4207,7 @@ SCOPE      TYPE      NAME                      SECRET
         let _cache = CacheDirGuard::new("args-none");
         let base = paths::base_kit_dir();
 
-        let args = build_create_args("box", &base, &[], None).unwrap();
+        let args = build_create_args("box", &base, &[], None, Path::new(".")).unwrap();
 
         assert_eq!(
             args,
@@ -2862,7 +4229,8 @@ SCOPE      TYPE      NAME                      SECRET
         let base = paths::base_kit_dir();
         let credentials_kit = paths::generated_kit_dir(MCP_MIXIN_NAME);
 
-        let args = build_create_args("box", &base, &[], Some(&credentials_kit)).unwrap();
+        let args =
+            build_create_args("box", &base, &[], Some(&credentials_kit), Path::new(".")).unwrap();
 
         assert_eq!(
             args,
@@ -2887,7 +4255,8 @@ SCOPE      TYPE      NAME                      SECRET
         let dir = env::temp_dir().join("coyote-kit-user");
         let kits = vec![discovered(&dir, "user", "config")];
 
-        let args = build_create_args("box", &base, &kits, Some(&credentials_kit)).unwrap();
+        let args =
+            build_create_args("box", &base, &kits, Some(&credentials_kit), Path::new(".")).unwrap();
 
         assert_eq!(
             args,
@@ -2904,6 +4273,17 @@ SCOPE      TYPE      NAME                      SECRET
             ]
         );
         assert!(!args.iter().any(|a| a == crate::config::BASE_KIT_HANDLE));
+    }
+
+    #[test]
+    fn build_create_args_ends_with_the_workspace() {
+        let base = env::temp_dir().join("coyote-kit-base");
+        let workspace = env::temp_dir().join("coyote-workspace");
+
+        let args = build_create_args("box", &base, &[], None, &workspace).unwrap();
+
+        assert_eq!(args.last(), Some(&workspace.display().to_string()));
+        assert!(!args.iter().any(|a| a == "."), "{args:?}");
     }
 
     #[test]

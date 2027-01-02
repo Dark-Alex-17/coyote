@@ -14,6 +14,7 @@ mod splitter;
 use self::graph::{KnowledgeGraph, extract_entities};
 use self::provider::RagProvider;
 use self::providers::{DuckDbProvider, QdrantProvider, YamlProvider};
+use crate::config::usage_ledger::{self, UsagePurpose, UsageTags};
 use crate::hooks::RagSyncHooks;
 use crate::prompt::{
     Prompter, can_ask, confirm, confirm_with_help, input, reask, require_human, required_input,
@@ -1196,6 +1197,7 @@ impl Rag {
                                 format!("Extracting entities [{}/{}]", i + 1, total),
                             );
                             match extract_entities(
+                                &self.app_config,
                                 client.as_ref(),
                                 &content,
                                 self.data.extractor_prompt.as_deref(),
@@ -1293,8 +1295,19 @@ impl Rag {
                     documents.push(text);
                 }
                 let data = RerankData::new(query.to_string(), documents, top_k);
-                let list = client.rerank(&data).await.context("Failed to rerank")?;
-                let ids: Vec<_> = list
+                let reranked = client.rerank(&data).await.context("Failed to rerank")?;
+                let (usage, estimated) =
+                    reported_or_estimated(reranked.usage, || data.estimated_usage());
+                usage_ledger::record_detached(
+                    &self.app_config,
+                    &UsageTags::default(),
+                    UsagePurpose::Rerank,
+                    client.model(),
+                    &usage,
+                    estimated,
+                );
+                let ids: Vec<_> = reranked
+                    .results
                     .into_iter()
                     .take(top_k)
                     .filter_map(|item| documents_ids.get(item.index).cloned())
@@ -1511,7 +1524,17 @@ impl Rag {
                     }
                 }
             };
-            output.extend(chunk_output);
+            let (usage, estimated) =
+                reported_or_estimated(chunk_output.usage, || chunk_data.estimated_usage());
+            usage_ledger::record_detached(
+                &self.app_config,
+                &UsageTags::default(),
+                UsagePurpose::Embeddings,
+                &self.embedding_model,
+                &usage,
+                estimated,
+            );
+            output.extend(chunk_output.vectors);
         }
         Ok(output)
     }
@@ -2380,22 +2403,41 @@ fn reciprocal_rank_fusion(
 async fn probe_embedding_dim(app: &AppConfig, model_id: &str) -> Result<usize> {
     let model = Model::retrieve_model(app, model_id, ModelType::Embedding)?;
     let client = init_client(&Arc::new(app.clone()), model)?;
-    let out = client
-        .embeddings(&EmbeddingsData::new(vec!["dimension probe".into()], false))
-        .await
-        .with_context(|| {
-            format!(
-                "Failed to probe the embedding dimension of model '{model_id}'. \
+    let probe = EmbeddingsData::new(vec!["dimension probe".into()], false);
+    let out = client.embeddings(&probe).await.with_context(|| {
+        format!(
+            "Failed to probe the embedding dimension of model '{model_id}'. \
                  Creating a duckdb RAG requires one call to the embedding endpoint."
-            )
-        })?;
-    let dim = out.first().map(|v| v.len()).unwrap_or(0);
+        )
+    })?;
+    let dim = out.vectors.first().map(|v| v.len()).unwrap_or(0);
+    let (usage, estimated) = reported_or_estimated(out.usage, || probe.estimated_usage());
+    usage_ledger::record_detached(
+        app,
+        &UsageTags::default(),
+        UsagePurpose::Embeddings,
+        client.model(),
+        &usage,
+        estimated,
+    );
 
     if dim == 0 {
         bail!("Embedding model '{model_id}' returned an empty vector during the dimension probe");
     }
 
     Ok(dim)
+}
+
+/// The provider's reported usage, or a local estimate when it reported none;
+/// the flag is true for the estimate.
+fn reported_or_estimated(
+    reported: Option<TokenUsage>,
+    estimate: impl FnOnce() -> TokenUsage,
+) -> (TokenUsage, bool) {
+    match reported {
+        Some(usage) => (usage, false),
+        None => (estimate(), true),
+    }
 }
 
 /// True only for "the vault does not hold this key".
@@ -2531,7 +2573,7 @@ mod tests {
         HeadlessPrompter, NeedsHuman, PromptAction, PromptAnswer, ScriptedPrompter,
     };
     use crate::sandbox::kit;
-    use crate::testing::TempLocalVault;
+    use crate::testing::{CacheDirGuard, TempLocalVault};
     use serial_test::serial;
     use std::path::PathBuf;
 
@@ -3017,6 +3059,178 @@ mod tests {
         assert_eq!(ids, vec![DocumentId::new(0, 0)]);
         assert_eq!(embeddings, "[Source: notes.txt]\nthe only chunk");
         assert_eq!(sources, "- notes.txt");
+    }
+
+    /// Answers one scripted JSON body per connection, in order, on a
+    /// loopback port, so embeddings and rerank calls never leave the host.
+    fn serve_json(bodies: Vec<&'static str>) -> std::net::SocketAddr {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for body in bodies {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let header_end = loop {
+                    let n = sock.read(&mut chunk).unwrap();
+                    assert!(n > 0, "client closed before the headers ended");
+                    request.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let content_length = content_length(&request[..header_end]);
+                while request.len() < header_end + content_length {
+                    let n = sock.read(&mut chunk).unwrap();
+                    assert!(n > 0, "client closed before the body ended");
+                    request.extend_from_slice(&chunk[..n]);
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        addr
+    }
+
+    /// A ledger-enabled config whose `test-seeded` client, the one the model
+    /// registry knows, is an openai-compatible endpoint at `addr`.
+    fn loopback_ledger_app(addr: std::net::SocketAddr) -> AppConfig {
+        let client: ClientConfig = serde_yaml::from_str(&format!(
+            "type: openai-compatible\nname: test-seeded\nauth: none\napi_key: unused\n\
+             api_base: http://{addr}/v1\nextra:\n  proxy: '-'\n"
+        ))
+        .unwrap();
+        AppConfig {
+            clients: vec![client],
+            usage_ledger: true,
+            ..Default::default()
+        }
+    }
+
+    fn ledger_lines(guard: &CacheDirGuard) -> Vec<serde_json::Value> {
+        let files: Vec<PathBuf> = fs::read_dir(guard.root.join("usage"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1, "{files:?}");
+        fs::read_to_string(&files[0])
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn each_embeddings_batch_writes_a_billed_ledger_line() {
+        let guard = CacheDirGuard::new("rag-embeddings-ledger");
+        let addr = serve_json(vec![
+            r#"{"data":[{"embedding":[1.0]}],"usage":{"prompt_tokens":1000000}}"#,
+            r#"{"data":[{"embedding":[0.5]}]}"#,
+        ]);
+        let dir = TempDir::new("embeddings-ledger");
+        let mut data = buildable_data();
+        data.batch_size = Some(1);
+        let mut rag = yaml_rag("kb", &dir.path.join("kb.yaml"), data);
+        rag.app_config = Arc::new(loopback_ledger_app(addr));
+        let mut embedder = ModelData::new("priced-embedder");
+        embedder.model_type = "embedding".to_string();
+        embedder.input_price = Some(0.02);
+        rag.embedding_model = Model::from_config("test-seeded", &[embedder]).remove(0);
+
+        let vectors = rag
+            .create_embeddings(
+                EmbeddingsData::new(vec!["abcd".into(), "abcdefgh".into()], false),
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(vectors, vec![vec![1.0], vec![0.5]]);
+        let lines = ledger_lines(&guard);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        for line in &lines {
+            assert_eq!(line["label"], "embeddings");
+            assert_eq!(line["model"], "test-seeded:priced-embedder");
+        }
+        assert_eq!(lines[0]["input"], 1_000_000);
+        assert_eq!(lines[0]["estimated"], false);
+        let billed = lines[0]["billed_usd"].as_f64().unwrap();
+        assert!((billed - 0.02).abs() < 1e-12, "{billed}");
+        // The second batch reported no usage: "abcdefgh" is estimated at 2.
+        assert_eq!(lines[1]["input"], 2);
+        assert_eq!(lines[1]["estimated"], true);
+        let billed = lines[1]["billed_usd"].as_f64().unwrap();
+        assert!((billed - 2.0 * 0.02 / 1e6).abs() < 1e-18, "{billed}");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_reranked_search_writes_an_embeddings_and_a_rerank_ledger_line() {
+        let guard = CacheDirGuard::new("rag-rerank-ledger");
+        let addr = serve_json(vec![
+            r#"{"data":[{"embedding":[1.0,0.0,0.0]}],"usage":{"prompt_tokens":3}}"#,
+            r#"{"results":[{"index":0,"relevance_score":0.9}],"usage":{"total_tokens":7}}"#,
+        ]);
+        let dir = TempDir::new("rerank-ledger");
+        let mut data = buildable_data();
+        data.files.insert(
+            0,
+            RagFile {
+                hash: "abc".into(),
+                path: "notes.txt".into(),
+                documents: vec![RagDocument::new("the only chunk")],
+            },
+        );
+        data.vectors
+            .insert(DocumentId::new(0, 0), vec![1.0, 0.0, 0.0]);
+        let mut rag = yaml_rag("kb", &dir.path.join("kb.yaml"), data);
+        rag.app_config = Arc::new(loopback_ledger_app(addr));
+        rag.embedding_model = Model::new("test-seeded", "embed");
+
+        let hits = rag
+            .hybrid_search("chunk", 5, Some("test-seeded:stub-reranker"))
+            .await
+            .unwrap();
+
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, DocumentId::new(0, 0));
+        let lines = ledger_lines(&guard);
+        let labels: Vec<&str> = lines
+            .iter()
+            .map(|line| line["label"].as_str().unwrap())
+            .collect();
+        assert_eq!(labels, ["embeddings", "rerank"]);
+        assert_eq!(lines[1]["model"], "test-seeded:stub-reranker");
+        assert_eq!(lines[1]["input"], 7);
+        assert_eq!(lines[1]["estimated"], false);
+        assert_eq!(lines[1]["billed_usd"], serde_json::Value::Null);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn the_dimension_probe_writes_an_estimated_unpriced_ledger_line() {
+        let guard = CacheDirGuard::new("rag-probe-ledger");
+        let addr = serve_json(vec![r#"{"data":[{"embedding":[1.0,0.0,0.0]}]}"#]);
+        let app = loopback_ledger_app(addr);
+
+        let dim = probe_embedding_dim(&app, "test-seeded:test-embedder")
+            .await
+            .unwrap();
+
+        assert_eq!(dim, 3);
+        let lines = ledger_lines(&guard);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["label"], "embeddings");
+        assert_eq!(lines[0]["model"], "test-seeded:test-embedder");
+        assert_eq!(lines[0]["estimated"], true);
+        assert_eq!(lines[0]["billed_usd"], serde_json::Value::Null);
+        assert_eq!(lines[0]["cost_usd"], serde_json::Value::Null);
     }
 
     /// A knowledge base whose only document is routed through a loader
@@ -4984,6 +5198,25 @@ mod tests {
     fn reciprocal_rank_fusion_empty_lists() {
         let result = reciprocal_rank_fusion(vec![], vec![], 5);
         assert!(result.is_empty(), "empty input should produce empty output");
+    }
+
+    #[test]
+    fn reported_usage_wins_and_the_estimate_is_only_a_fallback() {
+        let reported = TokenUsage {
+            input_tokens: Some(7),
+            ..Default::default()
+        };
+        let (usage, estimated) = reported_or_estimated(Some(reported), || {
+            panic!("the estimate must not run when usage was reported")
+        });
+        assert_eq!(usage.input_tokens, Some(7));
+        assert!(!estimated);
+
+        let data = EmbeddingsData::new(vec!["dimension probe".into()], false);
+        let (usage, estimated) = reported_or_estimated(None, || data.estimated_usage());
+        assert_eq!(usage.input_tokens, data.estimated_usage().input_tokens);
+        assert!(usage.input_tokens.is_some_and(|tokens| tokens > 0));
+        assert!(estimated);
     }
 
     #[test]

@@ -14,10 +14,10 @@ enabled_tools:                        # Tools to enable for this role. Accepts a
   - fs_ls                             # or a comma-separated string (e.g. `enabled_tools: fs_ls,fs_cat`).
   - fs_cat                            # Use `all` to enable every visible tool.
 enabled_mcp_servers:                  # MCP servers to enable for this role. Accepts a YAML list (preferred)
-  - github                            # or a comma-separated string (e.g. `enabled_mcp_servers: github,gitmcp`).
-  - gitmcp                            # Use `all` to enable every configured MCP server.
+  - atlassian                         # or a comma-separated string (e.g. `enabled_mcp_servers: atlassian,ddg-search`).
+  - ddg-search                        # Use `all` to enable every configured MCP server.
 mcp_tools:                            # Per-server MCP tool allowlists for this role (globs: * and ?).
-  github:                             # Intersects with the global config / mcp.json `allowedTools`.
+  atlassian:                          # Intersects with the global config / mcp.json `allowedTools`.
     - get_*                           # Layers only narrow. Tools matching no pattern are hidden from
     - search_*                        # the model as if they don't exist.
 skills_enabled: true                  # Master switch for skills in this role (default: inherit from global).

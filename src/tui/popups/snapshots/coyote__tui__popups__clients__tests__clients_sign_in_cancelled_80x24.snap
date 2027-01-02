@@ -1,0 +1,28 @@
+---
+source: src/tui/popups/clients.rs
+expression: folded
+---
+"                                                                                "
+" ┌ Clients ──────────────────────────────────────────────── .client · Alt+O c ┐ "
+" │ gemini                                                       needs sign-in │ "
+" │ Gemini · OAuth · ~/.config/coyote/config.yaml                              │ "
+" │                                                                            │ "
+" │ ✗ Sign-in cancelled. Nothing was saved.                                    │ "
+" │                                                                            │ "
+" │ Models (7)                                                                 │ "
+" │ gemini-2.5-pro, gemini-2.5-flash, gemini-2.0-flash and 4 more              │ "
+" │ ────────────────────────────────────────────────────────────────────────── │ "
+" │ a        sign in (.authenticate gemini)                                    │ "
+" │ m        its models (opens Models, filtered)                               │ "
+" │ n        add a client (.client add)                                        │ "
+" │ D        remove (.client remove gemini)                                    │ "
+" └ Esc back  ? keys ──────────────────────────────────────────────────────────┘ "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "

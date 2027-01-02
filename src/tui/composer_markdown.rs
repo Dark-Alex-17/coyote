@@ -63,6 +63,31 @@ pub(super) fn line_marks(line: &str, in_fence: bool) -> Vec<Option<Mark>> {
     line.char_indices().map(|(at, _)| bytes[at]).collect()
 }
 
+/// The marks of every line of `text`, each run of one mark merged into a
+/// byte range over the whole text; a fence codes the lines after it up to
+/// the next one.
+pub(super) fn text_marks(text: &str) -> Vec<(Range<usize>, Mark)> {
+    let mut ranges: Vec<(Range<usize>, Mark)> = Vec::new();
+    let mut in_fence = false;
+    let mut line_start = 0;
+    for line in text.split('\n') {
+        let marks = line_marks(line, in_fence);
+        for ((at, c), mark) in line.char_indices().zip(marks) {
+            let Some(mark) = mark else {
+                continue;
+            };
+            let (start, end) = (line_start + at, line_start + at + c.len_utf8());
+            match ranges.last_mut() {
+                Some((range, last)) if *last == mark && range.end == start => range.end = end,
+                _ => ranges.push((start..end, mark)),
+            }
+        }
+        in_fence ^= is_fence(line);
+        line_start += line.len() + 1;
+    }
+    ranges
+}
+
 fn block_marks(line: &str, mark: &mut impl FnMut(Range<usize>, Mark)) {
     let heading = HEADING_RE.captures(line).ok().flatten();
     if let Some(hashes) = heading.and_then(|caps| caps.get(1)) {
@@ -196,5 +221,45 @@ mod tests {
         let fits = format!("**bold**{}", "\u{e9}".repeat(MAX_MARKED_CHARS - 8));
         assert_eq!(marked(&fits, false, Mark::Bold), "bold");
         assert!(line_marks(&format!("{fits}x"), false).is_empty());
+    }
+
+    /// The text under each range `text_marks` gives `wanted`, in order.
+    fn text_marked(text: &str, wanted: Mark) -> Vec<&str> {
+        text_marks(text)
+            .into_iter()
+            .filter(|(_, mark)| *mark == wanted)
+            .map(|(range, _)| &text[range])
+            .collect()
+    }
+
+    #[test]
+    fn text_marks_merge_each_run_into_one_byte_range_per_line() {
+        let text = "# Head\n- a `code` **b**";
+        assert_eq!(text_marked(text, Mark::Heading), [" Head"]);
+        assert_eq!(text_marked(text, Mark::List), ["-"]);
+        assert_eq!(text_marked(text, Mark::Code), ["code"]);
+        assert_eq!(text_marked(text, Mark::Bold), ["b"]);
+        assert_eq!(text_marked(text, Mark::Marker), ["#", "`", "`", "**", "**"]);
+    }
+
+    #[test]
+    fn text_marks_code_the_lines_inside_a_fence_and_not_after_it() {
+        let text = "```\n**x**\n```\n**y**";
+        assert_eq!(text_marked(text, Mark::Code), ["**x**"]);
+        assert_eq!(text_marked(text, Mark::Marker), ["```", "```", "**", "**"]);
+        assert_eq!(text_marked(text, Mark::Bold), ["y"]);
+    }
+
+    #[test]
+    fn text_marks_range_multibyte_text_by_its_bytes() {
+        let text = "\u{e9}\n**\u{e9}t\u{e9}**";
+        assert_eq!(text_marked(text, Mark::Bold), ["\u{e9}t\u{e9}"]);
+    }
+
+    #[test]
+    fn text_marks_leave_a_line_over_the_limit_plain() {
+        let long = format!("**bold**{}x", "\u{e9}".repeat(MAX_MARKED_CHARS - 8));
+        let text = format!("{long}\n**b**");
+        assert_eq!(text_marked(&text, Mark::Bold), ["b"]);
     }
 }

@@ -367,7 +367,7 @@ fn plain_http_allow_entries_are_exactly_the_known_ones() {
     assert_eq!(found, expected);
 }
 
-const BUILT_IN_TOOLS_HOSTS: [&str; 19] = [
+const BUILT_IN_TOOLS_HOSTS: [&str; 18] = [
     "r.jina.ai",
     "wttr.in",
     "export.arxiv.org",
@@ -378,7 +378,6 @@ const BUILT_IN_TOOLS_HOSTS: [&str; 19] = [
     "api.perplexity.ai",
     "api.tavily.com",
     "api.twilio.com",
-    "api.githubcopilot.com",
     "mcp.atlassian.com",
     "duckduckgo.com",
     "html.duckduckgo.com",

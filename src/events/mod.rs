@@ -1,6 +1,6 @@
 use crate::config::RequestContext;
 use crate::config::child_sessions::ChildSessionRoot;
-use crate::config::todo::TodoItem;
+use crate::config::todo::TodoList;
 use crate::hooks::HookEvent;
 use crate::prompt::PromptAction;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -166,6 +166,12 @@ pub enum Event {
     ThinkingStopped {
         origin: Origin,
     },
+    /// The readable text of a completed thinking block, for display only;
+    /// the block itself travels with the reply's history.
+    ThinkingText {
+        text: String,
+        origin: Origin,
+    },
     AssistantText {
         text: String,
         markdown: bool,
@@ -202,7 +208,7 @@ pub enum Event {
         origin: Origin,
     },
     TodoUpdated {
-        items: Vec<TodoItem>,
+        list: TodoList,
     },
     PromptRequested {
         id: String,

@@ -11,6 +11,8 @@
 //! Every spawn runs against fresh config/cache dirs and a fresh fake HOME,
 //! with IS_SANDBOX scrubbed unless sandbox mode is the subject.
 
+mod support;
+
 use std::fs;
 use std::io::Read;
 use std::path::PathBuf;
@@ -18,6 +20,8 @@ use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{env, process, thread};
+
+use support::bin::{Dirs, coyote_command};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
@@ -74,17 +78,15 @@ impl Env {
 
     fn command(&self, args: &[&str], extra_env: &[(&str, &str)]) -> Command {
         let home = self.root.join("home");
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_coyote"));
+        let mut cmd = coyote_command(&Dirs {
+            config: self.root.join("config"),
+            cache: self.cache(),
+            home: home.clone(),
+            temp: env::temp_dir(),
+        });
         cmd.args(args)
-            .env("COYOTE_CONFIG_DIR", self.root.join("config"))
-            .env("COYOTE_CACHE_DIR", self.cache())
-            .env_remove("COYOTE_LOG_PATH")
             .env("COYOTE_LOG_LEVEL", "debug")
-            .env("HOME", &home)
-            .env("USERPROFILE", &home)
             .env_remove("IS_SANDBOX")
-            .env_remove("COYOTE_PROVIDER")
-            .env_remove("COYOTE_PLATFORM")
             .current_dir(&home)
             .envs(extra_env.iter().copied());
         cmd

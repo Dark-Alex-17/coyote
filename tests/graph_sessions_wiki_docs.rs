@@ -1043,11 +1043,8 @@ fn usage_probe_no_tool_is_named_as_denied_anywhere_the_rule_is_taught() {
         &session_tools_comment(&read(repo_root().join("graph.example.yaml"))),
     );
     let validator = src(&["graph", "validator.rs"]);
-    let message = string_literals(&fn_body(&validator, "pub fn denied_chat_tool_message("))
-        .into_iter()
-        .find(|l| l.contains("is not allowed in the chat turn ("))
-        .expect("denied_chat_tool_message spells the denied-tool sentence");
-    check("the denied-tool message", &message);
+    let (families, _) = denied_chat_tool_messages(&validator);
+    check("the denied-tool message", &families);
     let parser = src(&["graph", "parser.rs"]);
     assert!(
         !flat(&parser).contains("write/spawn"),
@@ -1062,6 +1059,57 @@ fn usage_probe_no_tool_is_named_as_denied_anywhere_the_rule_is_taught() {
     );
     let sessions = section(SENTINEL_PAGE, &page, "# Sessions");
     check("the wiki validation bullet", &flat(&sessions));
+}
+
+/// The two sentences `denied_chat_tool_message` prints, with `{tool}` still
+/// in place: the one naming every refused family, then the `mesh__` one.
+fn denied_chat_tool_messages(validator: &str) -> (String, String) {
+    let literals = string_literals(&fn_body(validator, "pub fn denied_chat_tool_message("));
+    let find = |needle: &str| {
+        literals
+            .iter()
+            .find(|l| l.contains("is not allowed in the chat turn (") && l.contains(needle))
+            .cloned()
+            .unwrap_or_else(|| {
+                panic!("denied_chat_tool_message has no deny sentence carrying {needle:?}")
+            })
+    };
+    (
+        find("built-in families are refused"),
+        find("the mesh tools follow"),
+    )
+}
+
+/// A `mesh__*` entry in `session.chat.tools` is refused with a sentence
+/// pointing at `.mesh on` / `.mesh off`, and the chat-tools section quotes
+/// it for `mesh__send` while saying where the tools do come from.
+#[test]
+fn the_mesh_deny_message_points_at_the_mesh_commands_and_the_wiki_quotes_it() {
+    let validator = src(&["graph", "validator.rs"]);
+    let (_, mesh) = denied_chat_tool_messages(&validator);
+    assert!(mesh.is_ascii(), "{mesh}");
+    assert!(mesh.ends_with("run .mesh on"), "{mesh}");
+    for needle in [".mesh on", ".mesh off", "session.chat.tools"] {
+        assert!(
+            mesh.contains(needle),
+            "the mesh deny message must point at {needle}: {mesh}"
+        );
+    }
+    let quoted = mesh.replace("{tool}", "mesh__send");
+
+    let Some(wiki) = wiki_dir() else { return };
+    let page = read(wiki.join(SENTINEL_PAGE));
+    let tools = flat(&section(SENTINEL_PAGE, &page, "### Tools in the chat turn"));
+    assert!(
+        tools.contains(&quoted),
+        "the chat-tools section does not quote {quoted:?}"
+    );
+    for needle in ["`.mesh on`", "`.mesh off`", "global mesh"] {
+        assert!(
+            tools.contains(needle),
+            "the chat-tools section does not say {needle}"
+        );
+    }
 }
 
 #[test]
@@ -1357,7 +1405,8 @@ fn validation_bullets_quote_the_messages() {
     let fragments = [
         "session.chat.instructions must be non-empty",
         "is not declared anywhere (add it to initial_state, or have a node write it via state_updates / output_schema)",
-        "is not allowed in the chat turn (the agent__, job__, todo__, user__ and memory__ built-in families are refused)",
+        "is not allowed in the chat turn (the agent__, job__, todo__, user__, memory__ and mesh__ built-in families are refused)",
+        "is not allowed in the chat turn (the mesh tools follow .mesh on and .mesh off, not session.chat.tools); drop it from the list and run .mesh on",
         "must name a GLOBAL tool declared for this agent (agent-local tools.* subcommands are not allowed)",
         "references unknown model",
         "tools unavailable on",
@@ -1428,6 +1477,66 @@ fn validation_bullets_quote_the_messages() {
         assert!(
             validation.contains(needle),
             "the Validation section lost {needle:?}"
+        );
+    }
+}
+
+/// The chat turn's no-function-calling warning names what the block asked
+/// for and lost: the listed tools, else the memory tools, else the mesh
+/// tools (which arrive from the global mesh state, never from the list).
+/// The three subjects are distinct, the mesh one ends on where the tools
+/// come from, and the Sessions section quotes the listed and mesh forms
+/// with `<model>` in place. The code side is checked on every run.
+#[test]
+fn the_chat_turn_warning_names_the_listed_memory_or_mesh_tools_and_the_wiki_quotes_it() {
+    let turn = src(&["graph", "session_turn.rs"]);
+    let validator = src(&["graph", "validator.rs"]);
+    let memory = const_str(&validator, "CHAT_MEMORY_UNAVAILABLE_PREFIX");
+    let mesh = const_str(&turn, "CHAT_MESH_UNAVAILABLE_PREFIX");
+    let mesh_tail = const_str(&turn, "CHAT_MESH_FOLLOWS_TAIL");
+    let body = fn_body(&turn, "fn warn_tools_unavailable(");
+    let listed = string_literals(&body)
+        .into_iter()
+        .find(|l| l.starts_with("session.chat.tools: "))
+        .expect("warn_tools_unavailable keeps the listed-tools subject");
+    for (label, subject) in [("listed", &listed), ("memory", &memory), ("mesh", &mesh)] {
+        assert!(
+            subject.is_ascii(),
+            "the {label} subject is not ASCII: {subject}"
+        );
+        assert!(
+            subject.ends_with("tools unavailable"),
+            "the {label} subject does not end on `tools unavailable`: {subject}"
+        );
+    }
+    assert_ne!(listed, memory);
+    assert_ne!(memory, mesh);
+    assert!(mesh.starts_with("session.chat: mesh"), "{mesh}");
+    assert!(
+        mesh_tail.is_ascii() && mesh_tail.ends_with(".mesh on and .mesh off"),
+        "{mesh_tail}"
+    );
+    for name in [
+        "CHAT_MEMORY_UNAVAILABLE_PREFIX",
+        "CHAT_MESH_UNAVAILABLE_PREFIX",
+        "CHAT_MESH_FOLLOWS_TAIL",
+    ] {
+        assert!(
+            body.contains(name),
+            "warn_tools_unavailable does not use {name}"
+        );
+    }
+
+    let Some(wiki) = wiki_dir() else { return };
+    let page = read(wiki.join(SENTINEL_PAGE));
+    let sessions = flat(&section(SENTINEL_PAGE, &page, "# Sessions"));
+    for quoted in [
+        format!("`Warning: {listed} on '<model>' (no function calling)`"),
+        format!("`Warning: {mesh} on '<model>' (no function calling){mesh_tail}`"),
+    ] {
+        assert!(
+            sessions.contains(&quoted),
+            "the Sessions section does not quote {quoted}"
         );
     }
 }
@@ -2941,6 +3050,10 @@ fn ctrl_c_wording_names_the_session_split() {
 #[test]
 fn wiki_documents_the_collect_tools_user_message_status() {
     let status = "{\"status\":\"user_message\"}";
+    assert!(
+        wake_status_source().contains("Wake::UserMessage => \"user_message\""),
+        "Wake::status no longer maps Wake::UserMessage to \"user_message\""
+    );
     for (file, page, heading, tool) in [
         ("agents.rs", "Agents.md", None, "`agent__collect`"),
         (
@@ -2952,8 +3065,8 @@ fn wiki_documents_the_collect_tools_user_message_status() {
     ] {
         let collect = fn_body(&src(&["function", file]), "async fn handle_collect(");
         assert!(
-            collect.contains("\"status\": \"user_message\""),
-            "{file} handle_collect no longer returns status \"user_message\""
+            collect.contains("\"status\": wake.status()"),
+            "{file} handle_collect no longer reports the status of the wake that ended it"
         );
         let Some(wiki) = wiki_dir() else { continue };
         let text = read(wiki.join(page));
@@ -2966,11 +3079,33 @@ fn wiki_documents_the_collect_tools_user_message_status() {
     }
 }
 
+/// `Wake::status`, which spells the status a wait or collect reports when it
+/// hands the turn back early.
+fn wake_status_source() -> String {
+    let wake = fn_body(&src(&["config", "request_context.rs"]), "impl Wake {");
+    fn_body(&wake, "fn status(self)")
+}
+
+/// The text that spells a wait tool's statuses: `handle_wait` itself, plus the
+/// file's `wait_interrupted` body when `handle_wait` builds its interrupted
+/// reply through that helper.
+fn wait_status_source(file_src: &str, handle_wait: &str) -> String {
+    if handle_wait.contains("wait_interrupted(") {
+        format!(
+            "{handle_wait}\n{}",
+            fn_body(file_src, "fn wait_interrupted(")
+        )
+    } else {
+        handle_wait.to_string()
+    }
+}
+
 #[test]
 fn wiki_documents_the_wait_tools() {
     let Some(wiki) = wiki_dir() else { return };
     let jobs_rs = src(&["function", "jobs.rs"]);
     let handle_wait = fn_body(&jobs_rs, "async fn handle_wait(");
+    let wait_statuses = wait_status_source(&jobs_rs, &handle_wait);
     let jobs = read(wiki.join("Background-Jobs.md"));
     let tools = section("Background-Jobs.md", &jobs, "## The Six Tools");
     let row = table_row("Background-Jobs.md", &tools, "`job__wait`");
@@ -2989,27 +3124,27 @@ fn wiki_documents_the_wait_tools() {
     let lead = "`job__wait` answers with a `status`";
     let statuses = flat(&paragraph("Background-Jobs.md", &tools, lead));
     for needle in [
-        "`ready`, `timeout`, `interrupted`, `pending`, `user_message` or `none`",
+        "`ready`, `timeout`, `interrupted`, `pending`, `user_message`, `steer` or `none`",
         "an `outcome` of `success` or `failed`",
+        "When a steer from another session arrives while the wait runs, `job__wait` and `job__collect` return early with `{\"status\":\"steer\"}` instead: the steer is in that tool round's notifications, and the jobs keep running.",
     ] {
         assert!(
             statuses.contains(needle),
             "the Background-Jobs.md job__wait result sentence does not list {needle}"
         );
     }
-    for status in [
-        "ready",
-        "timeout",
-        "interrupted",
-        "pending",
-        "user_message",
-        "none",
-    ] {
+    for status in ["ready", "timeout", "interrupted", "pending", "none"] {
         assert!(
-            handle_wait.contains(&format!("\"status\": \"{status}\"")),
+            wait_statuses.contains(&format!("\"status\": \"{status}\"")),
             "handle_wait no longer returns status {status:?}"
         );
     }
+    assert!(
+        handle_wait.contains("\"status\": wake.status()")
+            && wake_status_source().contains("Wake::UserMessage => \"user_message\"")
+            && wake_status_source().contains("Wake::Steer => \"steer\""),
+        "handle_wait no longer returns status \"user_message\" and \"steer\" through Wake::status"
+    );
     for outcome in ["success", "failed"] {
         assert!(
             handle_wait.contains(&format!("=> \"{outcome}\"")),
@@ -3164,32 +3299,34 @@ fn wiki_documents_the_wait_tools() {
     for line in step {
         assert!(line.is_ascii(), "the Agents.md agent__wait step: {line}");
     }
-    let agent_wait = fn_body(&src(&["function", "agents.rs"]), "async fn handle_wait(");
+    let agents_rs = src(&["function", "agents.rs"]);
+    let agent_wait = fn_body(&agents_rs, "async fn handle_wait(");
+    let agent_wait_statuses = wait_status_source(&agents_rs, &agent_wait);
     let agent_lead = "`agent__wait` answers with a `status`";
     let agent_statuses = flat(&paragraph("Agents.md", &agents, agent_lead));
     for needle in [
-        "`ready`, `timeout`, `interrupted`, `pending`, `user_message` or `none`",
+        "`ready`, `timeout`, `interrupted`, `pending`, `user_message`, `steer` or `none`",
         "an `outcome` of `success`, `failed`, or `finished`",
         "(Background-Jobs#the-six-tools)",
+        "When a steer from another session arrives while the wait runs, `agent__wait` and `agent__collect` return early with `{\"status\":\"steer\"}` instead: the steer is in that tool round's notifications, and the agents keep running.",
     ] {
         assert!(
             agent_statuses.contains(needle),
             "the Agents.md agent__wait result sentence does not say {needle}"
         );
     }
-    for status in [
-        "ready",
-        "timeout",
-        "interrupted",
-        "pending",
-        "user_message",
-        "none",
-    ] {
+    for status in ["ready", "timeout", "interrupted", "pending", "none"] {
         assert!(
-            agent_wait.contains(&format!("\"status\": \"{status}\"")),
+            agent_wait_statuses.contains(&format!("\"status\": \"{status}\"")),
             "agents.rs handle_wait no longer returns status {status:?}"
         );
     }
+    assert!(
+        agent_wait.contains("\"status\": wake.status()")
+            && wake_status_source().contains("Wake::UserMessage => \"user_message\"")
+            && wake_status_source().contains("Wake::Steer => \"steer\""),
+        "agents.rs handle_wait no longer returns status \"user_message\" and \"steer\" through Wake::status"
+    );
     for outcome in [
         "=> \"success\"",
         "=> \"failed\"",

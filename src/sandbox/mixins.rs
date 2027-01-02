@@ -16,8 +16,20 @@ pub(crate) struct DiscoveredKit {
     pub(crate) doc: serde_yaml::Value,
 }
 
+impl DiscoveredKit {
+    pub(crate) fn declares(&self, capability: &str) -> bool {
+        kit::capabilities_of(&self.doc).any(|entry| kit::cap_type(entry) == Some(capability))
+    }
+}
+
 pub(crate) fn discover() -> Result<Vec<DiscoveredKit>> {
     discover_from(env::current_dir().ok().as_deref())
+}
+
+/// The owner's kits without the workspace walk: a worker's cwd is not curated by the
+/// owner, so kits found from it are not attached to a worker box.
+pub(crate) fn discover_for_worker() -> Result<Vec<DiscoveredKit>> {
+    discover_from(None)
 }
 
 pub(crate) fn discover_from(cwd: Option<&Path>) -> Result<Vec<DiscoveredKit>> {
@@ -570,10 +582,15 @@ capabilities:
     #[test]
     #[serial]
     fn write_generated_kit_lands_a_loadable_mixin_in_the_cache_and_overwrites() {
-        use crate::sandbox::mcp_credentials::render_mixin_yaml;
+        use crate::sandbox::mcp_credentials::{MixinExtras, render_mixin_yaml};
 
         let cache = CacheDirGuard::new("generated-kit");
-        let first = render_mixin_yaml(&[], &["api.example.com".to_string()]).unwrap();
+        let first = render_mixin_yaml(
+            &[],
+            &["api.example.com".to_string()],
+            &MixinExtras::default(),
+        )
+        .unwrap();
 
         let kit = write_generated_kit("coyote-mcp", &first).unwrap();
         let dir = kit.dir.clone();
@@ -585,7 +602,12 @@ capabilities:
         assert_eq!(fs::read_to_string(&file).unwrap(), first);
         kit.check_mixin().unwrap();
 
-        let second = render_mixin_yaml(&[], &["other.example.com".to_string()]).unwrap();
+        let second = render_mixin_yaml(
+            &[],
+            &["other.example.com".to_string()],
+            &MixinExtras::default(),
+        )
+        .unwrap();
         assert_ne!(first, second);
         assert_eq!(write_generated_kit("coyote-mcp", &second).unwrap().dir, dir);
         assert_eq!(fs::read_to_string(&file).unwrap(), second);
@@ -751,13 +773,23 @@ capabilities:
     #[test]
     #[serial]
     fn usage_probe_write_generated_kit_leaves_only_the_yaml_behind() {
-        use crate::sandbox::mcp_credentials::render_mixin_yaml;
+        use crate::sandbox::mcp_credentials::{MixinExtras, render_mixin_yaml};
 
         let cache = CacheDirGuard::new("generated-kit-residue");
         // Cold cache: the sbx-kits root does not exist yet.
         assert!(!cache.root.join("sbx-kits").exists());
-        let first = render_mixin_yaml(&[], &["api.example.com".to_string()]).unwrap();
-        let second = render_mixin_yaml(&[], &["other.example.com".to_string()]).unwrap();
+        let first = render_mixin_yaml(
+            &[],
+            &["api.example.com".to_string()],
+            &MixinExtras::default(),
+        )
+        .unwrap();
+        let second = render_mixin_yaml(
+            &[],
+            &["other.example.com".to_string()],
+            &MixinExtras::default(),
+        )
+        .unwrap();
 
         let dir = write_generated_kit("coyote-mcp", &first).unwrap().dir;
         write_generated_kit("coyote-mcp", &second).unwrap();
@@ -944,5 +976,28 @@ capabilities:
         let kits = discover_from(Some(&ghost)).unwrap();
         assert_eq!(kits.len(), 2, "{kits:?}");
         assert_eq!(kits[1].dir, workspace_kit);
+    }
+
+    #[test]
+    #[serial]
+    fn discover_for_worker_finds_config_kits_but_none_from_the_process_cwd() {
+        let config = TestConfigDirGuard::new("kits-worker");
+        let config_kit = write_kit(&paths::kits_dir(&config.path), "a", VALID_MIXIN);
+
+        let kits = discover_for_worker().unwrap();
+
+        assert_single(&kits, &config_kit, "a", "config");
+    }
+
+    #[test]
+    #[serial]
+    fn a_discovered_kit_reports_the_capabilities_it_declares() {
+        let config = TestConfigDirGuard::new("kits-declares");
+        write_kit(&paths::kits_dir(&config.path), "a", VALID_MIXIN);
+
+        let kits = discover_for_worker().unwrap();
+
+        assert!(kits[0].declares(kit::CAP_NETWORK_POLICY));
+        assert!(!kits[0].declares(kit::CAP_CREDENTIAL));
     }
 }

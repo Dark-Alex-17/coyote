@@ -1,3 +1,4 @@
+use super::line_editor_reading;
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyModifiers};
 use std::{
@@ -113,7 +114,8 @@ pub struct DrainOutcome {
 }
 
 /// Drains queued terminal events until an abort key is seen; `timeout` applies
-/// to the first poll only.
+/// to the first poll only. Stands down while the line editor reads, leaving
+/// its keys, Ctrl-C included, in the queue for it.
 #[expect(
     clippy::disallowed_methods,
     reason = "polled by the spinner and the REPL stream painter, both replaced under the TUI"
@@ -124,7 +126,7 @@ pub fn drain_terminal_events(
 ) -> Result<DrainOutcome> {
     let mut outcome = DrainOutcome::default();
     let mut timeout = timeout;
-    while !outcome.aborted && event::poll(timeout)? {
+    while !outcome.aborted && !line_editor_reading() && event::poll(timeout)? {
         timeout = Duration::ZERO;
         classify_event(&event::read()?, abort_signal, &mut outcome);
     }
@@ -156,7 +158,9 @@ pub fn poll_abort_signal(abort_signal: &AbortSignal) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::LineEditorGuard;
     use crossterm::event::KeyEvent;
+    use serial_test::serial;
 
     #[tokio::test]
     async fn wait_user_interrupt_returns_promptly_on_preset_session_signal() {
@@ -186,6 +190,24 @@ mod tests {
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> Event {
         Event::Key(KeyEvent::new(code, modifiers))
+    }
+
+    #[test]
+    #[serial]
+    fn drain_terminal_events_stands_down_while_the_line_editor_reads() {
+        let signal = create_abort_signal();
+        let _keyboard = LineEditorGuard::hold();
+
+        let started = std::time::Instant::now();
+        let outcome = drain_terminal_events(&signal, Duration::from_secs(5))
+            .expect("a held line editor leaves crossterm untouched");
+
+        assert_eq!(outcome, DrainOutcome::default());
+        assert!(!signal.aborted());
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "returned without waiting on a poll"
+        );
     }
 
     #[test]

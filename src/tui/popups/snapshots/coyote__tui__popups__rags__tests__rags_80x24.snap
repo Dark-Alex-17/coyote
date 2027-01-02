@@ -1,0 +1,28 @@
+---
+source: src/tui/popups/rags.rs
+expression: screen
+---
+"                                                                                "
+" ┌ RAGs ────────────────────────────────────────────────────── .rag · Alt+O g ┐ "
+" │     RAG             Docs Embedding model                                   │ "
+" │     + Start a temp…      .rag                                              │ "
+" │ ▸ ● project-docs      12 openai:text-embedding-3-small                     │ "
+" │     api-reference     48 openai:text-embedding-3-small                     │ "
+" │     handbook           6 local:nomic-embed-text                            │ "
+" │                                                                            │ "
+" │                                                                            │ "
+" │                                                                            │ "
+" │                                                                            │ "
+" │                                                                            │ "
+" │                                                                            │ "
+" │                                                                            │ "
+" │                                                                            │ "
+" │                                                                            │ "
+" │                                                                            │ "
+" │                                                                            │ "
+" │                                                                            │ "
+" │                                                                            │ "
+" │                                                                            │ "
+" │ 3 RAGs · 'project-docs' active                                             │ "
+" └ ↑↓ move  / filter  Enter open  c to composer  ? keys  Esc close ───────────┘ "
+"                                                                                "

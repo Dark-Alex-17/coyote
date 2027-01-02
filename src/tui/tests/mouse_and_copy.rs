@@ -101,6 +101,23 @@ fn a_drag_over_tool_output_copies_it_without_the_indent() {
     assert_eq!(harness.app.composer_text(), "");
 }
 
+/// A drag over a reply's open reasoning copies the header and the
+/// reasoning without the fold arrow or the indent, as over a tool row.
+#[test]
+fn a_drag_over_open_reasoning_copies_it_without_the_arrow_or_indent() {
+    let mut harness = Harness::standalone(80, 24);
+    replied(&mut harness, "<think>\nweighing it\n</think>\n\nthe answer");
+    harness.app.handle_key(ctrl(KeyCode::Up));
+    harness.press(KeyCode::Enter);
+    harness.draw();
+    let header = row_with(&harness, "Thinking");
+    let body = row_with(&harness, "weighing it");
+    assert_eq!(
+        left_drag(&mut harness, (0, header), (9, body)),
+        selected("Thinking\nweighing")
+    );
+}
+
 /// A draft in the composer, drawn, with the row its first line sits on.
 fn drafted(harness: &mut Harness, draft: &str) -> u16 {
     harness.app.set_composer_text(draft);
@@ -838,20 +855,20 @@ fn under_no_color_a_selection_is_reversed() {
 }
 
 #[test]
-fn the_footer_names_no_mouse_mode_and_alt_m_toggles_the_rich_view() {
+fn the_footer_names_no_mouse_mode_and_alt_u_toggles_the_rich_view() {
     let mut harness = Harness::standalone(80, 24);
-    assert_eq!(harness.app.handle_key(alt_char('m')), None);
+    assert_eq!(harness.app.handle_key(alt_char('u')), None);
     assert!(!harness.app.renderer.rich);
     harness.app.handle_key(ctrl(KeyCode::Char('t')));
-    assert_eq!(harness.app.handle_key(alt_char('m')), None);
+    assert_eq!(harness.app.handle_key(alt_char('u')), None);
     assert!(
         !harness.app.renderer.rich,
-        "the transcript view keeps Alt+M"
+        "the transcript view keeps Alt+U"
     );
     harness
         .app
         .handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-    harness.app.handle_key(alt_char('m'));
+    harness.app.handle_key(alt_char('u'));
     assert!(harness.app.renderer.rich);
     let frame = harness.draw();
     assert!(!frame.contains("mouse"), "{frame}");

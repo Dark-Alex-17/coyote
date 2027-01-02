@@ -14,14 +14,14 @@ Enter
 Wait+Screen /back to the start\./
 Sleep 1500ms
 
-# Alt+M: the source, then the drawing again. In the source the box label
+# Alt+U: the source, then the drawing again. In the source the box label
 # sits in brackets, as A[Write code].
 Ctrl+]
-Type "m"
+Type "u"
 Wait+Screen /flowchart LR/
 Sleep 1500ms
 Ctrl+]
-Type "m"
+Type "u"
 Wait+Screen /[^\[]Write code/
 Sleep 1s
 
@@ -41,11 +41,11 @@ Sleep 1500ms
 Screenshot math.png
 Sleep 1s
 Ctrl+]
-Type "m"
+Type "u"
 Wait+Screen /\\sum_/
 Sleep 1500ms
 Ctrl+]
-Type "m"
+Type "u"
 Wait+Screen /∑/
 Sleep 1s
 

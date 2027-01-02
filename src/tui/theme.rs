@@ -4,6 +4,7 @@
 //! is loaded. Under `NO_COLOR` every style keeps its attributes and loses
 //! its colours.
 
+use super::composer_markdown::Mark;
 use crate::events::NoticeKind;
 use crate::render::MarkdownRender;
 use crate::utils::{tool_dim_color, tool_fn_color, tool_key_color};
@@ -36,13 +37,15 @@ const FOOTER_SEPARATOR: Color = Color::DarkGray;
 
 type Rgb = (u8, u8, u8);
 
-/// The regions' backgrounds and the faded text drawn over them.
+/// The regions' backgrounds and the faded text and separators drawn over
+/// them.
 struct Palette {
     base: Rgb,
     raised: Rgb,
     chrome: Rgb,
     faded: Rgb,
     selection: Rgb,
+    separator: Rgb,
 }
 
 /// One blue-grey hue; the light palette mirrors the dark one's lightness.
@@ -52,6 +55,7 @@ const DARK_PALETTE: Palette = Palette {
     chrome: (0x16, 0x19, 0x22),
     faded: (0x9a, 0xa5, 0xbf),
     selection: (0x3b, 0x4a, 0x6b),
+    separator: (0x5c, 0x63, 0x70),
 };
 const LIGHT_PALETTE: Palette = Palette {
     base: (0xec, 0xef, 0xf5),
@@ -59,6 +63,7 @@ const LIGHT_PALETTE: Palette = Palette {
     chrome: (0xf6, 0xf7, 0xfa),
     faded: (0x56, 0x60, 0x7a),
     selection: (0xc5, 0xd3, 0xec),
+    separator: (0x8a, 0x8f, 0x99),
 };
 
 /// The colours a sub-session's state is drawn in.
@@ -281,6 +286,7 @@ pub(super) fn heading_color(markdown: &MarkdownRender) -> Color {
 /// How the composer paints the markdown in a draft, in the colours the
 /// transcript shows the same markdown in, or the UI's own where the theme
 /// gives none.
+#[derive(Clone, Copy)]
 pub(super) struct ComposerMarkdown {
     /// Inline code and the text inside a fenced block.
     pub(super) code: Style,
@@ -316,6 +322,19 @@ impl ComposerMarkdown {
             list: DIM.patch(themed(markdown.list_bullet_color(), list_fallback)),
         }
     }
+
+    /// The style text marked `mark` is painted in.
+    pub(super) fn style(&self, mark: Mark) -> Style {
+        match mark {
+            Mark::Code => self.code,
+            Mark::Bold => self.bold,
+            Mark::Italic => self.italic,
+            Mark::Heading => self.heading,
+            Mark::Marker => self.marker,
+            Mark::Link => self.link,
+            Mark::List => self.list,
+        }
+    }
 }
 
 /// Every style the chrome draws with, built with the renderer so a theme
@@ -343,6 +362,8 @@ pub(super) struct Theme {
     pub(super) queued_text: Style,
     pub(super) todo_done: Style,
     pub(super) todo_open: Style,
+    /// Struck through, so a removed item reads as dropped, not done.
+    pub(super) todo_removed: Style,
     /// The key help's title and section headings, and the todo goal.
     pub(super) heading: Style,
     /// A question's text where its markdown sets no colour of its own,
@@ -363,6 +384,9 @@ pub(super) struct Theme {
     pub(super) surface_chrome: Style,
     /// Text that steps back from what is around it; dim under `NO_COLOR`.
     pub(super) faded: Style,
+    /// The thin rules and dividers inside a pop-up's body, quieter than
+    /// `rule`.
+    pub(super) separator: Style,
     /// The background across every row of a user's line, the composer's
     /// own, so the line reads as typed there.
     pub(super) user_prompt_tint: Style,
@@ -378,6 +402,21 @@ pub(super) struct Theme {
     pub(super) thread_running: Style,
     pub(super) thread_completed: Style,
     pub(super) thread_failed: Style,
+    /// A notice's kind wherever it is drawn: the toast, the list row and
+    /// the opened notice. A request waiting on the user, a finished job or
+    /// a mesh event (and a kind this version does not know), a message or
+    /// a reply, a failed job; mail syncs and connection changes
+    /// (`Propagation`, `Relay`) are drawn in `faded`.
+    pub(super) notice_attention: Style,
+    pub(super) notice_event: Style,
+    pub(super) notice_message: Style,
+    pub(super) notice_failed: Style,
+    /// The notification list's selection mark and the opened notice's
+    /// border.
+    pub(super) notice_frame: Style,
+    /// The dot that marks notices waiting on an answer, in the toast and
+    /// the footer.
+    pub(super) notice_needs_you: Style,
     /// Text selected with the mouse; reversed under `NO_COLOR`.
     pub(super) selection: Style,
     /// The welcome wordmark's colours, from the running thread colour on
@@ -435,6 +474,7 @@ impl Theme {
             queued_text: faded,
             todo_done: paint(DIM, TODO_DONE),
             todo_open: paint(Style::new(), TODO_OPEN),
+            todo_removed: paint(DIM.add_modifier(Modifier::CROSSED_OUT), TODO_DONE),
             heading: paint(BOLD, heading),
             question: paint(Style::new(), heading),
             option_highlight: paint(BOLD, HIGHLIGHT),
@@ -445,6 +485,7 @@ impl Theme {
             surface_raised: surface(palette.raised),
             surface_chrome: surface(palette.chrome),
             faded,
+            separator: thread(palette.separator),
             user_prompt_tint: surface(palette.raised),
             user_prompt_bar: thread(your_turn.accent),
             image_placeholder: paint(Style::new(), rgb(your_turn.accent)),
@@ -454,6 +495,12 @@ impl Theme {
             thread_running: thread(threads.running),
             thread_completed: thread(threads.completed),
             thread_failed: thread(threads.failed),
+            notice_attention: thread(threads.running),
+            notice_event: thread(threads.completed),
+            notice_message: thread(your_turn.accent),
+            notice_failed: thread(threads.failed),
+            notice_frame: thread(your_turn.accent),
+            notice_needs_you: paint(BOLD, rgb(threads.running)),
             selection: if no_color {
                 Style::new().add_modifier(Modifier::REVERSED)
             } else {
@@ -488,6 +535,46 @@ impl Theme {
             .expect("a plain renderer");
         Self::new(renderer.markdown_render(), no_color, false)
     }
+
+    /// The colour each design token is drawn in, by the field that carries
+    /// it; `None` under `NO_COLOR`. Ordinary text is drawn unstyled, so
+    /// `Text` is the terminal's own foreground under every theme.
+    pub(super) fn tokens(&self) -> [(Token, Option<Color>); 13] {
+        [
+            (Token::Base, self.surface_base.bg),
+            (Token::Raised, self.surface_raised.bg),
+            (Token::Chrome, self.surface_chrome.bg),
+            (Token::Text, Some(Color::Reset)),
+            (Token::Faded, self.faded.fg),
+            (Token::Selection, self.selection.bg),
+            (Token::Accent, self.your_turn.fg),
+            (Token::Soft, self.your_turn_soft.fg),
+            (Token::Orange, self.thread_running.fg),
+            (Token::Green, self.thread_completed.fg),
+            (Token::Red, self.thread_failed.fg),
+            (Token::Rule, self.rule.fg),
+            (Token::Separator, self.separator.fg),
+        ]
+    }
+}
+
+/// The design palette's colours, each drawn by a `Theme` field.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Token {
+    Base,
+    Raised,
+    Chrome,
+    Text,
+    Faded,
+    Selection,
+    Accent,
+    Soft,
+    Orange,
+    Green,
+    Red,
+    Rule,
+    Separator,
 }
 
 #[cfg(test)]
@@ -551,6 +638,55 @@ mod tests {
         }
     }
 
+    /// Every design token takes its side's value, and none at all under
+    /// `NO_COLOR` except text, which is the terminal's foreground always.
+    #[test]
+    fn every_token_takes_its_sides_colour_and_only_text_under_no_color() {
+        let rgb = Color::from_u32;
+        let dark = [
+            rgb(0x1e2230),
+            rgb(0x2a3042),
+            rgb(0x161922),
+            Color::Reset,
+            rgb(0x9aa5bf),
+            rgb(0x3b4a6b),
+            rgb(0x7aa2f7),
+            rgb(0x4f6390),
+            rgb(0xffa657),
+            rgb(0x7ee787),
+            rgb(0xff7b72),
+            Color::White,
+            rgb(0x5c6370),
+        ];
+        let light = [
+            rgb(0xeceff5),
+            rgb(0xdde2ec),
+            rgb(0xf6f7fa),
+            Color::Reset,
+            rgb(0x56607a),
+            rgb(0xc5d3ec),
+            rgb(0x2f5bb7),
+            rgb(0x8aa0cc),
+            rgb(0x9a4f00),
+            rgb(0x116329),
+            rgb(0xb3261e),
+            Color::Black,
+            rgb(0x8a8f99),
+        ];
+        let truecolor = renderer(true);
+        for (is_light, wanted) in [(false, dark), (true, light)] {
+            let theme = Theme::new(truecolor.markdown_render(), false, is_light);
+            for ((token, colour), wanted) in theme.tokens().into_iter().zip(wanted) {
+                assert_eq!(colour, Some(wanted), "{token:?}");
+            }
+            let plain = Theme::new(truecolor.markdown_render(), true, is_light);
+            for (token, colour) in plain.tokens() {
+                let wanted = (token == Token::Text).then_some(Color::Reset);
+                assert_eq!(colour, wanted, "{token:?}");
+            }
+        }
+    }
+
     /// The thread states take their side's colours, and none at all
     /// under `NO_COLOR`.
     #[test]
@@ -565,6 +701,7 @@ mod tests {
                 Style::new().fg(rgb(threads.completed))
             );
             assert_eq!(theme.thread_failed, Style::new().fg(rgb(threads.failed)));
+            assert_eq!(theme.notice_failed, theme.thread_failed);
             let plain = Theme::new(truecolor.markdown_render(), true, light);
             for style in [
                 plain.thread_running,
@@ -664,6 +801,7 @@ mod tests {
             (coloured.queued_header, plain.queued_header),
             (coloured.todo_done, plain.todo_done),
             (coloured.todo_open, plain.todo_open),
+            (coloured.todo_removed, plain.todo_removed),
             (coloured.heading, plain.heading),
             (coloured.question, plain.question),
             (coloured.option_highlight, plain.option_highlight),
@@ -672,6 +810,12 @@ mod tests {
             (coloured.user_prompt_tint, plain.user_prompt_tint),
             (coloured.user_prompt_bar, plain.user_prompt_bar),
             (coloured.image_placeholder, plain.image_placeholder),
+            (coloured.notice_attention, plain.notice_attention),
+            (coloured.notice_event, plain.notice_event),
+            (coloured.notice_message, plain.notice_message),
+            (coloured.notice_failed, plain.notice_failed),
+            (coloured.notice_frame, plain.notice_frame),
+            (coloured.notice_needs_you, plain.notice_needs_you),
         ];
         for (coloured, plain) in pairs {
             assert_eq!((plain.fg, plain.bg), (None, None), "{plain:?}");
@@ -707,6 +851,30 @@ mod tests {
         assert_eq!(plain.user_prompt_bar, Style::new());
         assert!(coloured.image_placeholder.fg.is_some());
         assert_eq!(plain.image_placeholder, Style::new());
+        for notice in [
+            coloured.notice_attention,
+            coloured.notice_event,
+            coloured.notice_message,
+            coloured.notice_failed,
+            coloured.notice_frame,
+            coloured.notice_needs_you,
+        ] {
+            assert!(notice.fg.is_some(), "{notice:?}");
+        }
+        assert_eq!(plain.notice_needs_you, BOLD);
+        assert_eq!(coloured.notice_failed, coloured.thread_failed);
+        assert_eq!(plain.notice_failed, plain.thread_failed);
+    }
+
+    #[test]
+    fn a_removed_todo_is_struck_through_with_or_without_colour() {
+        for no_color in [false, true] {
+            let removed = Theme::fallback(no_color).todo_removed;
+            assert!(
+                removed.add_modifier.contains(Modifier::CROSSED_OUT),
+                "{removed:?}"
+            );
+        }
     }
 
     /// The box waits on the user whenever no turn runs or a question is

@@ -12,10 +12,29 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 
 This will install `rustup`, `rustc` and `cargo`. For more information, refer to the [official Rust installation documentation](https://www.rust-lang.org/tools/install).
 
+### Cross-checking the Windows target from Linux
+
+The `cfg(windows)` code can be type-checked and linted from a Linux host through the gnu target.
+Add the target (`rustup target add x86_64-pc-windows-gnu`), install `mingw-w64` and `nasm`
+(`ring` assembles with `nasm`), and pass the big-object flag that `duckdb`'s bundled C++ needs to
+get past `file too big`:
+
+```shell
+CXXFLAGS_x86_64_pc_windows_gnu='-Wa,-mbig-obj' CFLAGS_x86_64_pc_windows_gnu='-Wa,-mbig-obj' \
+  cargo clippy --all-targets --target x86_64-pc-windows-gnu -- -D warnings
+```
+
+This compiles the Windows-only code and tests under clippy but does not run them, and it is the
+gnu ABI rather than the msvc one the release builds use, so it is a type check and nothing more.
+The msvc target cannot be built from Linux: its dependency build scripts need a C compiler that
+targets Windows. The `windows-latest` CI leg is where the msvc build and the Windows tests run.
+
 ## Commitizen
 [Commitizen](https://github.com/commitizen-tools/commitizen?tab=readme-ov-file) is a nifty tool that helps us write better commit messages. It ensures that our
 commits have a consistent style and makes it easier to generate CHANGELOGS. Additionally,
 Commitizen is used to run pre-commit checks to enforce style constraints.
+
+Commit subjects are ASCII (no em dashes, arrows or ellipses); the CHANGELOG is generated from them.
 
 To install `commitizen` and the `pre-commit` prerequisite, run the following command:
 
@@ -55,6 +74,10 @@ cz commit
 6. Push your code to a new branch named after the feature/bug/etc. you're adding. This will trigger pre-push hooks that 
    will run lint and test.
 7. Create a PR
+
+`src/doc_drift.rs` lints the project wiki against the source when pointed at a checkout of it:
+`COYOTE_WIKI_DIR=../coyote.wiki cargo test doc_drift`. Without the variable its wiki halves
+print `skipping:` and the repo-only checks still run.
 
 ### Running tests
 CI runs the suite with [cargo-nextest](https://nexte.st) in two steps:
@@ -110,17 +133,78 @@ both. Compare the two, and when the change is intended re-run that test with `IN
 reviewer once with `cargo install cargo-insta` and use `cargo insta review`) and commit the updated `.snap`. Never
 commit a `.snap.new` or a `.pending-snap`.
 
+### Sandbox dev kit for worker runs
+A sandboxed run (`coyote --sandbox`, and the worker's sandboxed profiles) does not use the host binary. The box runs
+the released image named on the `FROM darkalex17/coyote:v<version>` line of `assets/sbx-kit/coyote/coyote.dockerfile`,
+whose tag follows the crate version in `Cargo.toml`. The release workflow (`.github/workflows/release.yaml`) rewrites
+that tag and the `version` in `assets/sbx-kit/coyote/coyote.yaml` to the new version, and the release CI publishes the
+image. In-box behaviour that is not released yet, such as the hidden `--worker-run` run protocol, is missing from the
+box until a release image carries it.
+
+To run your own build in the box, build a dev kit and point `COYOTE_SANDBOX_KIT` at it. From the repo root, with Docker
+running (use `--platform linux/amd64` on an x86_64 host):
+
+```shell
+mkdir -p target/sbx-dev-kit/kit/coyote
+docker run --rm --platform linux/arm64 -v "$PWD":/src -w /src -e CARGO_TARGET_DIR=/src/target/sbx-dev-kit \
+  rust:1-trixie sh -c 'apt-get update && apt-get install -y cmake clang libclang-dev pkg-config libssl-dev \
+  && cargo build --locked --bin coyote --features rust-embed/debug-embed \
+  && objcopy --strip-debug target/sbx-dev-kit/debug/coyote target/sbx-dev-kit/kit/coyote/coyote'
+cp assets/sbx-kit/coyote/coyote.yaml assets/sbx-kit/coyote/coyote.dockerfile target/sbx-dev-kit/kit/coyote/
+echo 'COPY --chmod=0755 coyote /home/agent/.cargo/bin/coyote' >> target/sbx-dev-kit/kit/coyote/coyote.dockerfile
+export COYOTE_SANDBOX_KIT="$PWD/target/sbx-dev-kit/kit/coyote"
+cargo run -- --sandbox --sandbox-name coyote-dev --info </dev/null
+```
+
+The Linux build takes about ten minutes, and its own `CARGO_TARGET_DIR` keeps it from invalidating the host build.
+A debug build without `--features rust-embed/debug-embed` reads its assets from the build host's source path, which
+does not exist in the box.
+Stripping the debug info takes the binary from well over a gigabyte to a few hundred megabytes. The kit dir must be
+named `coyote`, because the loader expects exactly one `<dirname>.yaml` beside a `<dirname>.dockerfile`. The dev
+dockerfile is the shipped one plus a `COPY` of your binary over the released one, so it cannot drift from the shipped
+kit. Give `COYOTE_SANDBOX_KIT` an absolute path; Coyote refuses one that does not exist or is not a valid workload
+kit. The first `--sandbox` run builds the box from the kit, which takes a couple of minutes, without a prompt. Run the
+host side from the same checkout (`cargo run --`, as above) so both ends speak the same protocol.
+
+`coyote --version` cannot tell a dev build from a release: both print the crate version. To check which build the
+box runs, compare the binary hashes; the two must match:
+
+```shell
+shasum -a 256 target/sbx-dev-kit/kit/coyote/coyote
+sbx exec coyote-dev sha256sum /home/agent/.cargo/bin/coyote
+```
+
+To check that the box speaks the host's run protocol, ask its coyote for the protocol version. A build that has the
+`--worker-run` entry point prints its run protocol version, which must equal the host's; a build that predates it
+does not answer the probe, which means the box lacks the run protocol:
+
+```shell
+sbx exec coyote-dev coyote --worker-run=probe
+```
+
+The tests that start a worker run its profiles in real boxes, and the worker-run launch tests run in boxes they create,
+so they need `sbx` signed in and a dev kit. With both in place, run them like this:
+
+```shell
+COYOTE_SANDBOX_KIT="$PWD/target/sbx-dev-kit/kit/coyote" COYOTE_TEST_REQUIRE_SBX=1 cargo test --test worker_task_e2e --test worker_binary --test worker_run_binary
+```
+
+Without `sbx`, a signed-in daemon or `COYOTE_SANDBOX_KIT`, those tests print why and skip; `COYOTE_TEST_REQUIRE_SBX`
+turns the skip into a failure. The first boxed test builds the box image from the kit, which takes a few minutes, and
+each test removes the boxes it created when it ends.
+
 ### Recording the docs media
-The TUI screenshots and gifs in the wiki and the README hero image are recorded by one script:
+The TUI and REPL screenshots and gifs in the wiki and the README hero image are recorded by one script:
 
 ```shell
 scripts/record-demos/record.sh --wiki ../coyote.wiki          # every tape
 scripts/record-demos/record.sh --wiki ../coyote.wiki palette  # just one
 ```
 
-It needs [vhs](https://github.com/charmbracelet/vhs), `ttyd`, `ffmpeg`, `gifsicle` and `python3` on your `PATH`, and the
-release binary from `cargo build --release`. The `agents--sql` and `agents--conversation-starters` tapes also need
-`sqlite3`, the `rag--git-loader` and `macros--macros` tapes need `git`, and the `tools--prompt-modal` tape needs `jq`.
+It needs [vhs](https://github.com/charmbracelet/vhs), `ttyd`, `ffmpeg`, `gifsicle` and `python3` (3.9 or newer) on your
+`PATH`, and the release binary from `cargo build --release`. The `agents--sql` and `agents--conversation-starters`
+tapes also need `sqlite3`, the `rag--git-loader` and `macros--macros` tapes need `git`, and the `tools--prompt-modal`
+tape needs `jq`.
 Each tape in `scripts/record-demos/tapes/` replays a scripted model from `scripts/record-demos/scenarios/` in a
 throwaway config dir. Coyote starts under `env -i` and gets only `PATH`, `HOME`, `TERM`, `LANG`, `LC_ALL`, `TZ`,
 `SHELL`, `EDITOR`, `VISUAL`, `COYOTE_CONFIG_DIR` and `COYOTE_CACHE_DIR`, all set by the script. Its `PATH` is the demo
@@ -153,10 +237,38 @@ leave `/tmp/demo` or the lock (`coyote-record-demos.<uid>.lock` under `$TMPDIR`,
 whichever is in the way, and once no recording is running you can delete it. The tapes with `copy` in their name run
 `.copy`, which overwrites your clipboard; only on macOS is a text clipboard put back afterwards.
 
+A mesh tape films the mesh with a second, scripted Coyote session as the other side. Its scenario has a `peer` object
+with the peer's display `name` and `session` (both default to `ben`), optional `replies` for a mock model of the peer's
+own, in the same shape as the tape's, and its `steps`: `{"send": "<line>"}` waits for the prompt, then types the line
+and Enter; `{"expect": "<regex>", "timeout_s": N}` waits for the regex in what the peer printed, and its named groups
+fill `{name}` in later lines; `{"until": "<line>", "expect": "<regex>", "timeout_s": N}` types the line again every 2
+seconds until its output matches. The filmed session's display name is `ada`. The script writes the mesh block of both
+sessions' configs, so a mesh tape's scenario may not set `mesh:` in its own `config`. `scripts/record-demos/mesh_peer.py`
+enters the peer's session and runs `.mesh on --yes` before the first step, runs the steps while vhs films, and keeps
+the peer on the mesh until the tape ends. The peer joins
+before the filmed session, so the filmed session hears it only once the peer announces again: when a tape needs the
+filmed session to see the peer, the peer's steps wait until `.mesh people list` shows the filmed session, then run
+`.mesh off --yes` and `.mesh on --yes`. Mesh tapes need `rnsd` on your `PATH`; `bash scripts/mesh-relay.sh
+--no-service` installs it. The script runs a private rnsd for each
+mesh tape, on free loopback ports and with no interfaces, so nothing from the real mesh or your network can show. Use
+demo names only, such as `ada`, `ben` or `chloe`. The tape fails if the peer did not finish its steps, and the peer's
+log is leak-scanned like the log of the filmed session.
+
+A tape whose scenario's `peer` object has `"mode": "worker"`, such as `mesh--work-task`, starts a hidden
+`coyote --worker` instead, and that worker runs each task in an sbx box. It needs `sbx` on your `PATH` and signed in
+(`sbx ls` must work), and `COYOTE_SANDBOX_KIT` set to the absolute path of a dev kit built from your tree, as described
+above, so the box runs the same code as the release binary. The worker reaches sbx through a wrapper in
+`/tmp/demo/bin` that puts back your `HOME` and `TMPDIR`. The demo model listens on `0.0.0.0` for such a tape, because a
+box reaches the host only as `host.docker.internal`; the worker gets its own copy of the config that names the model
+there, while the filmed session still uses `127.0.0.1`. Afterwards the script removes the `coyote-work-*` boxes the tape
+created and leaves every other box alone; the tape fails if `sbx ls` still lists one of them.
+
 A tape's name picks where its images go. A tape named `<area>--<name>`, such as `agents--sql`, shows a feature of another
 wiki page, so its files land next to that page's REPL images as `images/<area>/tui-<file>`. `<area>` is the image
 folder, not the page name: `agents--todo-system` is shown on the TODO System page, and `sessions--sessions` on both the
-Sessions and REPL pages. Every other tape writes to `images/tui/`. The wiki lint suites run with
+Sessions and REPL pages. A tape named `<area>--<name>--repl`, such as `runs--new-run--repl`, films the REPL twin of
+`<area>--<name>` with `coyote-demo --repl` and writes `images/<area>/<file>`, with no `tui-` prefix. Every other tape
+writes to `images/tui/`. The wiki lint suites run with
 `env COYOTE_WIKI_DIR=<wiki dir> cargo test --test tui_wiki_docs`, and the check that the TUI page's Keys table matches
 the key help runs with `env COYOTE_WIKI_DIR=<wiki dir> cargo test --bin coyote keys::`. The recording setup itself (every
 tape has a scenario, the README hero, the leak checks in `scripts/record-demos/leak_scan.sh`, and every recorded image is
@@ -185,7 +297,56 @@ Then, you can run workflows locally without having to commit and see if the GitH
 act -W .github/workflows/release.yml --input_type bump=minor
 ```
 
- ## Authorship Policy
+## Dependency policy
+
+### No git dependencies at merge
+
+A branch may carry a git dependency while it is in development, and only when it is pinned to an
+exact `rev` (never a branch or a tag). **No branch may be merged to `main` while the resolved
+dependency graph contains a git source.** Before merging, this must succeed (POSIX shell):
+
+```shell
+meta=$(cargo metadata --format-version 1 --locked) && ! printf '%s' "$meta" | grep -q '"source":"git+'
+```
+
+The gate is judged by exit status, never by output. Written as a bare pipe into `grep` it would
+print nothing both when the graph is clean and when `cargo metadata` fails, and an unresolvable
+git dependency is exactly what makes it fail. `--locked` keeps the gate from rewriting the
+lockfile it is auditing.
+
+You do not have to remember to run it. The `Merge Gates` job in
+[ci.yaml](.github/workflows/ci.yaml) runs the same check on every pull request and fails the run
+while a git source is in the graph, so the gate holds whether or not anyone ticks the box in the
+pull request template. A development branch that still carries its `rev` pin will show that job
+red on purpose; the red clears when the pin is replaced, not by editing the job. The checklist
+item and this section are the explanation, CI is the enforcement.
+
+A literal `grep` over `Cargo.toml` is not good enough. It is sensitive to whitespace and quoting,
+and it sees only the root manifest: a git source reached through a dependency's own manifest, or
+a `[patch]` declared in `.cargo/config.toml`, never appears there. The gate is on the resolved
+graph rather than on `cargo publish` succeeding because the two are not the same test: `cargo
+publish` rejects a dependency with a `git` key and no `version` key, but one carrying both
+publishes happily and then resolves against the registry, which is the silent-downgrade case.
+
+### The Reticulum transport fork
+
+The Reticulum transport crate Coyote depends on is our fork,
+[`coyote-rns-transport`](https://github.com/Dark-Alex-17/coyote-rns-transport). Patches to it
+live in that repository and are published to crates.io, never as `vendor/` copies or a
+`[patch.crates-io]` table: `cargo install coyote-ai` installs from the published package, which
+carries neither. `lxmf-wire` and `reticulum-rs-core` stay upstream. A new upstream release is a
+rebase and republish in the fork, then a version bump here. The fork moves on its own semver
+line, so its version need not match `lxmf-wire`'s; what ties the two mesh crates is that both
+depend on the one `reticulum-rs-core` the lock resolves.
+
+### License texts
+
+A dependency under a license whose text this repository does not already ship brings that text
+with it; the shipped ones are `LICENSE`, `LICENSE-MIT`, `LICENSE-GPL-2.0` and
+`LICENSE-BSD-3-Clause`. [NOTICE](./NOTICE) records which dependency each covers and what remains
+open.
+
+## Authorship Policy
 
 All code in this repository is written and reviewed by humans, or AI-generated where explicitly disclosed.
 AI-generated code (e.g., Copilot, ChatGPT, Claude, etc.) is permitted only when explicitly disclosed and

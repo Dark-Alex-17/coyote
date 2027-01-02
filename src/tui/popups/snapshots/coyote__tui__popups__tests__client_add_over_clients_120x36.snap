@@ -1,0 +1,40 @@
+---
+source: src/tui/popups/tests.rs
+expression: "rows.join(\"\\n\")"
+---
+                                                                                                                        
+ ┌ Clients ──────────────────────────────────────────────────────────────────────────────────────── .client · Alt+O c ┐ 
+ │   Client     Provider          ┌ Add a client: provider ───────────── .client add ┐ ured                           │ 
+ │                                │                                                  │                                │ 
+ │                                │ / type to filter                                 │                                │ 
+ │                                │ ▸ openai                                         │                                │ 
+ │                                │   openai-compatible                              │                                │ 
+ │                                │   gemini                                         │                                │ 
+ │                                │   claude                                         │                                │ 
+ │                                │   cohere                                         │                                │ 
+ │                                │   azure-openai                                   │                                │ 
+ │                                │   vertexai                                       │                                │ 
+ │                                │   bedrock                                        │                                │ 
+ │                                │   ai21                                           │                                │ 
+ │                                │   cloudflare                                     │                                │ 
+ │                                │   deepinfra                                      │                                │ 
+ │                                │   deepseek                                       │                                │ 
+ │                                │   ernie                                          │                                │ 
+ │                                │   github                                         │                                │ 
+ │                                │   groq                                           │                                │ 
+ │                                │   hunyuan                                        │                                │ 
+ │                                │   minimax                                        │                                │ 
+ │                                │   mistral                                        │                                │ 
+ │                                │   moonshot                                       │                                │ 
+ │                                │                                                  │ ────────────────────────────── │ 
+ │ 0 clients                      └ type to filter  ↑↓ move  Enter next  Esc cancel ─┘  (.client add)                 │ 
+ └ ↑↓ move  / filter  c to composer  ? keys  Esc close ───────────────────────────────────────────────────────────────┘ 
+                                                                                                                        
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Enter next  Esc cancel                                                                                                  
+───────────────────────────────────────────────────────────────────────────────────────────────────────────── your turn 
+ Type a prompt or a .command; Enter sends                                                                               
+                                                                                                                        
+                                                                                                                        
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+openai:test-model . no session . agents 0 . jobs 0

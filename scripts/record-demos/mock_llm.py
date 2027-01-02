@@ -26,6 +26,11 @@ with "repeat": true stays available after use. `delay_ms` holds the answer
 back before the first byte, and `pace_ms` (default 20) spaces the word-sized
 chunks of a streamed text reply.
 
+A reply with a `capture` regex fits only a request where the regex is found
+in the text of some message, and `{captured}` in its tool-call arguments is
+replaced with what the regex matched. That lets a scripted tool call pass on
+a value the run made up, such as the handle of a steer.
+
 The log gets a `request` and a `reply` line per chat request. A request no
 reply fits is answered with a fixed fallback text and logged as
 `reply <FALLBACK>`, and on SIGTERM every reply that was never used is logged
@@ -37,7 +42,10 @@ config.yaml, where its top-level keys replace the same keys of the shared
 config; this server ignores it, and any other top-level key, such as a
 "note" explaining the scenario.
 
-Usage: mock_llm.py --scenario <file> --port-file <file> [--log <file>]
+It listens on 127.0.0.1 unless --host names another address; record.sh
+passes 0.0.0.0 when a worker box must reach it as host.docker.internal.
+
+Usage: mock_llm.py --scenario <file> --port-file <file> [--log <file>] [--host <addr>]
 """
 
 import argparse
@@ -48,6 +56,7 @@ import math
 import os
 import re
 import signal
+import socketserver
 import sys
 import threading
 import time
@@ -79,14 +88,27 @@ class Scenario:
         if role != "tool":
             text = content_text(last_with_role(messages, "user").get("content"))
         key = "match_tool" if role == "tool" else "match"
+        everything = "\n".join(content_text(message.get("content")) for message in messages)
         with self.lock:
             for i, reply in enumerate(self.replies):
                 if self.available(i) and key in reply and reply[key] in text:
-                    return self.take(i)
+                    captured = self.captured(reply, everything)
+                    if captured is not None:
+                        return self.take(i), captured
             for i, reply in enumerate(self.replies):
                 if self.available(i) and "match" not in reply and "match_tool" not in reply:
-                    return self.take(i)
-        return None
+                    captured = self.captured(reply, everything)
+                    if captured is not None:
+                        return self.take(i), captured
+        return None, None
+
+    @staticmethod
+    def captured(reply, text):
+        """What the reply's `capture` regex matched in `text`, "" without one, None when it finds nothing."""
+        if "capture" not in reply:
+            return ""
+        found = re.search(reply["capture"], text)
+        return found.group(0) if found else None
 
     def available(self, i):
         return not self.used[i] or self.replies[i].get("repeat")
@@ -100,12 +122,14 @@ class Scenario:
         with self.lock:
             return [reply for reply, used in zip(self.replies, self.used) if not used]
 
-    def tool_calls(self, reply):
+    def tool_calls(self, reply, captured=""):
         calls = []
         for call in reply.get("tool_calls", []):
             arguments = call.get("arguments", {})
             if not isinstance(arguments, str):
                 arguments = json.dumps(arguments)
+            # The arguments are JSON, so the value goes in escaped as a JSON string's insides.
+            arguments = arguments.replace("{captured}", json.dumps(captured)[1:-1])
             with self.lock:
                 call_id = f"call_{next(self.call_ids)}"
             calls.append(
@@ -196,12 +220,12 @@ class Handler(BaseHTTPRequestHandler):
         if embeddings:
             self.send_embeddings(body)
             return
-        reply = self.scenario.pick(body.get("messages", []))
+        reply, captured = self.scenario.pick(body.get("messages", []))
         self.log_body(body, reply)
         if reply is None:
             reply = {"text": FALLBACK_TEXT}
         time.sleep(reply.get("delay_ms", 0) / 1000)
-        calls = self.scenario.tool_calls(reply)
+        calls = self.scenario.tool_calls(reply, captured or "")
         if body.get("stream") is True:
             self.send_stream(reply, calls)
         else:
@@ -287,18 +311,30 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
 
+class LoopbackServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer without the reverse lookup HTTPServer.server_bind
+    does for its server_name, which no handler here reads. On macOS that
+    lookup of 127.0.0.1 can stall for seconds, past record.sh's wait for the
+    port file."""
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--scenario", required=True)
     parser.add_argument("--port-file", required=True)
     parser.add_argument("--log")
+    parser.add_argument("--host", default="127.0.0.1")
     args = parser.parse_args()
 
     Handler.scenario = Scenario(args.scenario)
     if args.log:
         Handler.log_file = open(args.log, "a", buffering=1, encoding="utf-8")
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = LoopbackServer((args.host, 0), Handler)
     server.daemon_threads = True
     with open(args.port_file + ".part", "w", encoding="utf-8") as f:
         f.write(str(server.server_address[1]))

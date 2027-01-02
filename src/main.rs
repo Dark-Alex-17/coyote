@@ -2,25 +2,35 @@ mod acp;
 mod cli;
 mod client;
 mod config;
+#[cfg(test)]
+mod doc_drift;
 mod events;
 mod function;
 mod graph;
 mod hooks;
+#[cfg(test)]
+mod hygiene_pins;
 mod rag;
 mod render;
 mod repl;
+mod runs;
 #[macro_use]
 mod utils;
 mod mcp;
+mod mesh;
 mod parsers;
 mod prompt;
 mod sandbox;
+#[cfg(test)]
+mod source_scan;
 mod supervisor;
 #[cfg(test)]
 mod testing;
 mod tui;
 mod turn;
 mod vault;
+mod worker;
+mod worker_run;
 
 #[macro_use]
 extern crate log;
@@ -32,12 +42,13 @@ use crate::client::{
     list_models, oauth,
 };
 use crate::config::add_client::add_client_cli;
+use crate::config::headless_mesh::{HeadlessMesh, StopCause, headless_stop_budget};
 use crate::config::instructions::WORKSPACE_INSTRUCTIONS_FILE_NAME;
 use crate::config::{
-    Agent, AppConfig, AppState, CODE_ROLE, Config, EXPLAIN_SHELL_ROLE, Input, MemoryScope,
-    RenderMode, RequestContext, SHELL_ROLE, TEMP_SESSION_NAME, WorkingMode, ensure_parent_exists,
-    install_builtins, list_agents, load_env_file, macro_execute, maybe_spawn_models_refresh,
-    sync_models,
+    Agent, AgentListing, AppConfig, AppState, CODE_ROLE, Config, EXPLAIN_SHELL_ROLE, Input,
+    MemoryScope, RenderMode, RequestContext, RunStats, SHELL_ROLE, TEMP_SESSION_NAME, WorkingMode,
+    ensure_parent_exists, install_builtins, list_agents_for_humans, load_env_file, macro_execute,
+    maybe_spawn_models_refresh, publish_mesh_snapshot, register_envoy_source, sync_models,
 };
 use crate::config::{memory, memory_migrate, paths};
 use crate::events::Origin;
@@ -46,10 +57,13 @@ use crate::mcp::oauth::{
     McpTokenStatus, ProxyTokenStatus, is_safe_mcp_server_name, mcp_token_for_proxy,
 };
 use crate::mcp::{McpMissingSecrets, McpServer, load_mcp_servers};
+use crate::mesh::snapshot::TurnState;
 use crate::prompt::{InquirePrompter, Prompter};
 use crate::render::{prompt_theme, render_error};
 use crate::repl::{EXIT_HOOK_DRAIN_TIMEOUT, Repl, TurnBracket, sweep_stale_pasted_images};
+use crate::tui::job_kill_grace;
 use crate::turn::{SilentSink, TurnDriver, TurnMode};
+use crate::utils::termination::Termination;
 use crate::utils::*;
 use crate::vault::Vault;
 use anyhow::{Context, Result, anyhow, bail};
@@ -66,17 +80,26 @@ use log4rs::append::rolling_file::policy::compound::trigger::size::SizeTrigger;
 use log4rs::config::{Appender, Logger, Root};
 use log4rs::encode::pattern::PatternEncoder;
 use oauth::OAuthProvider;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
+use std::pin::pin;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use std::{env, fs, process, sync::Arc};
 
 const MAIN_STACK_SIZE: usize = 16 * 1024 * 1024;
 /// The name of the thread `main` hands the runtime to; the UI's panic
 /// echo recognises the main thread by it.
 pub(crate) const MAIN_THREAD_NAME: &str = "main";
+/// Recognised before clap parses, so the daemon starts without the CLI's
+/// completion and config setup.
+const RUNS_DAEMON_FLAG: &str = "--runs-daemon";
+const RUNS_EXEC_FLAG: &str = "--runs-exec";
+
+fn first_arg_is(flag: &str) -> bool {
+    env::args_os().nth(1).as_deref() == Some(OsStr::new(flag))
+}
 
 /// Bootstraps the async entry point on a dedicated thread with an explicit
 /// large stack instead of `#[tokio::main]`, which would poll the root
@@ -90,27 +113,77 @@ pub(crate) const MAIN_THREAD_NAME: &str = "main";
 /// thread without re-invoking the panic hook, keeping panic output and the
 /// exit code identical to the direct arrangement.
 fn main() -> Result<()> {
+    rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .expect("no rustls crypto provider is installed before main");
+    if first_arg_is(RUNS_DAEMON_FLAG) {
+        // SAFETY: no other thread exists yet; the runtime is built below.
+        // The daemon's tracing layer reads it to keep colour codes out of
+        // its log file.
+        unsafe { env::set_var("NO_COLOR", "1") };
+    }
+    load_env_file()?;
+    let raw_args: Vec<OsString> = env::args_os().skip(1).collect();
+    let worker_run = if first_arg_is(RUNS_DAEMON_FLAG) || first_arg_is(RUNS_EXEC_FLAG) {
+        None
+    } else {
+        // Ahead of the completer and the envoy source: a probe must leave the config and
+        // cache dirs untouched.
+        worker_run::split_worker_run_args(&raw_args).unwrap_or_else(|err| exit_usage_error(&err))
+    };
+    if worker_run
+        .as_ref()
+        .is_some_and(|run| run.invocation.stage() == worker_run::protocol::WorkerRunStage::Exec)
+    {
+        function::clear_inherited_auto_approval();
+    }
     std::thread::Builder::new()
         .name(MAIN_THREAD_NAME.into())
         .stack_size(MAIN_STACK_SIZE)
-        .spawn(|| {
+        .spawn(move || {
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .thread_stack_size(MAIN_STACK_SIZE)
                 .build()
                 .expect("failed to build the tokio runtime")
-                .block_on(async_main())
+                .block_on(async_main(raw_args, worker_run))
         })
         .expect("failed to spawn the main bootstrap thread")
         .join()
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
-async fn async_main() -> Result<()> {
-    load_env_file()?;
+async fn async_main(
+    raw_args: Vec<OsString>,
+    worker_run: Option<worker_run::WorkerRunArgs>,
+) -> Result<()> {
+    if first_arg_is(RUNS_DAEMON_FLAG) {
+        return runs::engine::daemon::run_daemon().await;
+    }
+    if first_arg_is(RUNS_EXEC_FLAG) {
+        let code = runs::exec::run_exec().await?;
+        process::exit(code);
+    }
+    if let Some(worker_run) = worker_run {
+        if let Some(id) = worker_run.run_child_of {
+            runs::exec::mark_run_child(id);
+        }
+        mark_worker_run_stage(worker_run.invocation.stage());
+        if matches!(
+            worker_run.invocation,
+            worker_run::protocol::WorkerRunInvocation::Launch(_)
+        ) {
+            setup_logger(true)?;
+        }
+        let line = worker_run::run(&worker_run.invocation).await?;
+        if !line.is_empty() {
+            println!("{line}");
+        }
+        return Ok(());
+    }
     CompleteEnv::with_factory(Cli::command).complete();
+    let _envoy_dir = register_envoy_source();
 
-    let raw_args: Vec<OsString> = env::args_os().skip(1).collect();
     if let Some(invocation) = sandbox::split_sandbox_args(&raw_args)? {
         setup_logger(true)?;
         let code = sandbox::launch(invocation)?;
@@ -122,8 +195,28 @@ async fn async_main() -> Result<()> {
         return Ok(());
     }
 
-    let cli = Cli::parse();
+    let program = env::args_os()
+        .next()
+        .unwrap_or_else(|| OsString::from("coyote"));
+    let cli = Cli::try_parse()
+        .and_then(|cli| cli.desugar_command_as(&program))
+        .unwrap_or_else(|mut err| {
+            cli::add_prompt_quoting_tip(&mut err, raw_args.first().map(OsString::as_os_str));
+            err.exit()
+        });
     reject_unsplit_sandbox(&cli)?;
+    if cli.runs_daemon {
+        bail!("{RUNS_DAEMON_FLAG} must be the first argument");
+    }
+    if cli.runs_exec {
+        bail!("{RUNS_EXEC_FLAG} must be the first argument");
+    }
+    if let Err(err) = reject_misplaced_worker_run(&cli) {
+        exit_usage_error(&err);
+    }
+    if let Some(id) = cli.runs_child_of {
+        runs::exec::mark_run_child(id);
+    }
 
     if let Some(server) = cli.mcp_oauth_token.as_deref() {
         return print_mcp_oauth_token(server).await;
@@ -146,12 +239,21 @@ async fn async_main() -> Result<()> {
         return Ok(());
     }
 
-    let text = if cli.acp_server || cli.memory_migrate.is_some() || cli.add_client {
+    if let Some(code) = runs::cli::handle(&cli).await {
+        if code != 0 {
+            let _ = io::stdout().flush();
+            let _ = io::stderr().flush();
+            config::envoy::exit_process(code);
+        }
+        return Ok(());
+    }
+
+    let text = if cli.acp_server || cli.worker || cli.memory_migrate.is_some() || cli.add_client {
         None
     } else {
         cli.text()?
     };
-    let working_mode = if !cli.acp_server && text.is_none() && cli.file.is_empty() {
+    let working_mode = if !cli.acp_server && !cli.worker && text.is_none() && cli.file.is_empty() {
         WorkingMode::Repl
     } else {
         WorkingMode::Cmd
@@ -175,6 +277,12 @@ async fn async_main() -> Result<()> {
         if cli.acp_server {
             ACP_SERVER.store(true, Ordering::SeqCst);
         }
+    }
+    // Headless without setting AUTO_CONFIRM: unless the operator opted in with
+    // AUTO_CONFIRM, a question the worker meets is refused rather than answered yes on
+    // the operator's behalf.
+    if cli.worker {
+        HEADLESS.store(true, Ordering::SeqCst);
     }
 
     if cli.json {
@@ -213,15 +321,19 @@ async fn async_main() -> Result<()> {
     let inspection_only =
         (readout_flag || vault_inspect || mcp_inspect) && cli.agent.is_none() && cli.role.is_none();
 
-    let log_path = setup_logger(cli.acp_server)?;
+    let log_path = setup_logger(cli.acp_server || cli.worker)?;
 
     if run_cli_flag(&cli, inspection_only, mcp_inspect, vault_inspect).await? {
         return Ok(());
     }
 
     let abort_signal = create_abort_signal();
-    let start_mcp_servers = cli.agent.is_none() && cli.role.is_none();
-    let cfg = Config::load_with_interpolation(info_flag, readout_flag).await?;
+    let start_mcp_servers = cli.agent.is_none() && cli.role.is_none() && !cli.worker;
+    let mut cfg = Config::load_with_interpolation(info_flag, readout_flag).await?;
+    // Before `from_config*`, which refuses `mesh.enabled` without function calling.
+    if cli.no_mesh {
+        cfg.mesh.enabled = false;
+    }
     let mut app_config = if readout_flag {
         AppConfig::from_config_lenient(cfg)?
     } else {
@@ -254,6 +366,16 @@ async fn async_main() -> Result<()> {
         .await?,
     );
     let mut ctx = RequestContext::bootstrap(app_state, working_mode, info_flag)?;
+    if cli.worker {
+        let code = match worker::run_worker(ctx).await {
+            Ok(()) => 0,
+            Err(err) => {
+                render_error(err);
+                1
+            }
+        };
+        config::envoy::exit_process(code);
+    }
     let app_config = Arc::clone(&ctx.app.config);
     if !inspection_only {
         ctx.bootstrap_tools(&app_config, start_mcp_servers, abort_signal.clone())
@@ -273,7 +395,7 @@ async fn async_main() -> Result<()> {
 
     if let Err(err) = run(ctx, cli, text, abort_signal).await {
         render_error(err);
-        process::exit(1);
+        config::envoy::exit_process(1);
     }
     Ok(())
 }
@@ -378,7 +500,14 @@ async fn run_cli_flag(
         let prompter = InquirePrompter::new(Arc::default());
         let (client_name, provider) =
             resolve_oauth_client(client_arg.as_deref(), &app_config.clients, &prompter)?;
-        oauth::run_oauth_flow(&*provider, &client_name, &prompter, &Origin::detached()).await?;
+        oauth::run_oauth_flow(
+            &*provider,
+            &client_name,
+            &prompter,
+            &Origin::detached(),
+            &create_abort_signal(),
+        )
+        .await?;
         return Ok(true);
     }
 
@@ -410,11 +539,10 @@ async fn run_cli_flag(
         mcp::oauth::run_mcp_oauth_flow(
             server_name,
             url,
-            spec.oauth.as_ref().and_then(|o| o.client_id.as_deref()),
-            spec.oauth.as_ref().and_then(|o| o.callback_port),
-            spec.oauth.as_ref().and_then(|o| o.redirect_host.as_deref()),
+            spec.oauth.as_ref(),
             &prompter,
             &Origin::detached(),
+            &create_abort_signal(),
         )
         .await?;
         println!("Authentication saved. '{server_name}' is now available for use.");
@@ -462,15 +590,6 @@ async fn run_cli_flag(
     Ok(false)
 }
 
-fn update_app_config(ctx: &mut RequestContext, update: impl FnOnce(&mut AppConfig)) {
-    let mut app_config = (*ctx.app.config).clone();
-    update(&mut app_config);
-
-    let mut app_state = (*ctx.app).clone();
-    app_state.config = Arc::new(app_config);
-    ctx.app = Arc::new(app_state);
-}
-
 async fn run(
     mut ctx: RequestContext,
     cli: Cli,
@@ -497,7 +616,11 @@ async fn run(
         return Ok(());
     }
     if cli.list_agents {
-        let agents = list_agents().join("\n");
+        let agents = list_agents_for_humans()
+            .iter()
+            .map(AgentListing::list_line)
+            .collect::<Vec<_>>()
+            .join("\n");
         println!("{agents}");
         return Ok(());
     }
@@ -538,7 +661,7 @@ async fn run(
     }
 
     if cli.dry_run {
-        update_app_config(&mut ctx, |app| app.dry_run = true);
+        ctx.update_app_config(|app| app.dry_run = true);
     }
 
     if let Some(agent) = &cli.agent {
@@ -620,20 +743,20 @@ async fn run(
         ctx.set_model_on_role_like(app.as_ref(), model_id)?;
     }
     if cli.no_stream {
-        update_app_config(&mut ctx, |app| app.stream = false);
+        ctx.update_app_config(|app| app.stream = false);
     }
     if cli.raw_markdown {
-        update_app_config(&mut ctx, |app| app.raw_markdown = true);
+        ctx.update_app_config(|app| app.raw_markdown = true);
     }
     if cli.no_memory {
-        update_app_config(&mut ctx, |app| app.memory = Some(false));
+        ctx.update_app_config(|app| app.memory = Some(false));
     }
     if cli.no_workspace_instructions {
-        update_app_config(&mut ctx, |app| app.workspace_instructions = Some(false));
+        ctx.update_app_config(|app| app.workspace_instructions = Some(false));
     }
     if !cli.workspace_instructions_file.is_empty() {
         let files = cli.workspace_instructions_file.clone();
-        update_app_config(&mut ctx, |app| {
+        ctx.update_app_config(|app| {
             app.workspace_instructions_files = Some(files);
         });
     }
@@ -710,8 +833,10 @@ async fn run(
     }
     if let Some(name) = &cli.macro_name {
         ctx.top_level_agent_started();
+        publish_mesh_snapshot(&ctx, TurnState::working_now());
         let result = macro_execute(&mut ctx, name, text.as_deref(), abort_signal.clone()).await;
         ctx.cancel_background_tasks();
+        publish_mesh_snapshot(&ctx, TurnState::idle_now());
         ctx.top_level_agent_finished(result.as_ref().err(), Some(&abort_signal));
         hooks::drain_pending(EXIT_HOOK_DRAIN_TIMEOUT).await;
         return result;
@@ -720,11 +845,13 @@ async fn run(
         // Dispatch committed: open the top-level agent bracket only now,
         // past every inspection-flag early return above.
         ctx.top_level_agent_started();
+        publish_mesh_snapshot(&ctx, TurnState::working_now());
         let result = async {
             let input = create_input(&ctx, text, &cli.file, abort_signal.clone()).await?;
             shell_execute(&mut ctx, &SHELL, input, abort_signal.clone()).await
         }
         .await;
+        publish_mesh_snapshot(&ctx, TurnState::idle_now());
         ctx.top_level_agent_finished(result.as_ref().err(), Some(&abort_signal));
         hooks::drain_pending(EXIT_HOOK_DRAIN_TIMEOUT).await;
         return result;
@@ -743,7 +870,9 @@ async fn run(
     if cli.acp_server {
         ctx.render_mode = RenderMode::Silent;
         ctx.ui = Arc::new(SilentSink);
-        return acp::run_acp_server(ctx, abort_signal).await;
+        let result = acp::run_acp_server(ctx, abort_signal).await;
+        hooks::drain_pending(EXIT_HOOK_DRAIN_TIMEOUT).await;
+        return result;
     }
 
     // Dispatch committed (headless directive or REPL): open the top-level
@@ -751,29 +880,47 @@ async fn run(
     // above. The ACP server stays unbracketed deliberately. The headless
     // arm closes the bracket below; the REPL closes it at teardown (or on
     // an interactive agent switch).
-    ctx.top_level_agent_started();
+    let (run_stats, mesh) = begin_run(&mut ctx, !is_repl);
     match is_repl {
         false => {
+            // Armed only around a mesh, which has a farewell to send: arming replaces the
+            // default disposition of TERM, HUP and INT on unix (ctrl_c and ctrl_break on
+            // Windows), and a run without a node keeps dying the old way.
+            let mut termination = mesh.as_ref().and_then(|_| {
+                Termination::arm()
+                    .map_err(|err| warn!("Failed to arm the termination signals: {err}"))
+                    .ok()
+            });
+            let signal = async {
+                match termination.as_mut() {
+                    Some(termination) => termination.recv().await,
+                    None => std::future::pending().await,
+                }
+            };
             let json_report = json_output();
             if json_report {
                 ctx.render_mode = RenderMode::Silent;
             }
-            let run_stats = json_report.then(|| ctx.begin_run_stats());
             let started_at = Instant::now();
             let model = ctx.current_model().id();
             let session_id = ctx.session.as_ref().map(|s| s.name().to_string());
-            let result = async {
+            publish_mesh_snapshot(&ctx, TurnState::working_now());
+            let turn = async {
                 let mut input = create_input(&ctx, text, &cli.file, abort_signal.clone()).await?;
                 input.use_embeddings(abort_signal.clone()).await?;
                 start_directive(&mut ctx, input, cli.code, abort_signal.clone()).await
-            }
-            .await;
+            };
+            // The aborted turn gets what the kill grace leaves after the mesh's stop budget.
+            let abort_wait = job_kill_grace().saturating_sub(headless_stop_budget());
+            let (result, cause) = run_until_signal(turn, signal, &abort_signal, abort_wait).await;
             let elapsed = started_at.elapsed();
-            ctx.top_level_agent_finished(result.as_ref().err(), Some(&abort_signal));
+            publish_mesh_snapshot(&ctx, TurnState::idle_now());
+            let result = end_one_shot_run(&mut ctx, mesh, cause, result, &abort_signal).await;
             hooks::drain_pending(EXIT_HOOK_DRAIN_TIMEOUT).await;
-            if let Some(stats) = run_stats {
-                cli::json_output::emit(&result, model, session_id, &stats, elapsed);
+            if json_report {
+                cli::json_output::emit(&result, model, session_id, &run_stats, elapsed);
             }
+            runs::exec::write_run_usage(&run_stats.snapshot());
             result.map(|_| ())
         }
         true => {
@@ -809,6 +956,66 @@ async fn start_directive(
     bracket.finish(ctx, &abort_signal, result)
 }
 
+/// Opens the top-level agent bracket before a one-shot run starts its mesh, so
+/// `agent.started` fires before `mesh.started`. The REPL starts its mesh itself.
+fn begin_run(ctx: &mut RequestContext, one_shot: bool) -> (Arc<RunStats>, Option<HeadlessMesh>) {
+    ctx.top_level_agent_started();
+    let run_stats = ctx.begin_run_stats();
+    let mesh = one_shot.then(|| HeadlessMesh::begin(ctx)).flatten();
+    (run_stats, mesh)
+}
+
+/// Stops the mesh, saves the session when the turn succeeded, then closes the
+/// top-level agent bracket, so `mesh.stopped` fires before `agent.completed`.
+async fn end_one_shot_run<T>(
+    ctx: &mut RequestContext,
+    mesh: Option<HeadlessMesh>,
+    cause: StopCause,
+    result: Result<T>,
+    abort_signal: &AbortSignal,
+) -> Result<T> {
+    if let Some(mesh) = mesh {
+        mesh.finish(ctx, cause).await;
+    }
+    let result = match cause {
+        // A turn that still finished inside the abort wait was asked to stop, so the
+        // run ends as an aborted turn and saves nothing.
+        StopCause::Signal => result.and_then(|_| Err(aborted_turn())),
+        // After the mesh's stop, so an instance id a late join minted is saved with
+        // the session.
+        StopCause::EndOfRun => result.and_then(|outcome| ctx.exit_session().map(|()| outcome)),
+    };
+    ctx.top_level_agent_finished(result.as_ref().err(), Some(abort_signal));
+    result
+}
+
+fn aborted_turn() -> anyhow::Error {
+    anyhow!("Aborted.")
+}
+
+/// Runs `work` to its end unless `signal` resolves first. Then the work is aborted
+/// the way Ctrl-C aborts it and gets `abort_wait` to end through its own error path;
+/// past that it is dropped, so a turn deaf to the abort cannot hold the exit.
+async fn run_until_signal<T>(
+    work: impl Future<Output = Result<T>>,
+    signal: impl Future<Output = ()>,
+    abort_signal: &AbortSignal,
+    abort_wait: Duration,
+) -> (Result<T>, StopCause) {
+    let mut work = pin!(work);
+    tokio::select! {
+        biased;
+        result = &mut work => (result, StopCause::EndOfRun),
+        () = signal => {
+            abort_signal.set_ctrlc();
+            let result = tokio::time::timeout(abort_wait, work)
+                .await
+                .unwrap_or_else(|_| Err(aborted_turn()));
+            (result, StopCause::Signal)
+        }
+    }
+}
+
 async fn start_directive_inner(
     ctx: &mut RequestContext,
     input: Input,
@@ -831,9 +1038,7 @@ async fn start_directive_inner(
         .as_ref()
         .map(|message| message.output.clone())
         .unwrap_or_default();
-    let outcome = DirectiveOutcome::new(ctx, output);
-    ctx.exit_session()?;
-    Ok(outcome)
+    Ok(DirectiveOutcome::new(ctx, output))
 }
 
 /// One model call as a headless directive makes it: build the client, run
@@ -903,7 +1108,7 @@ async fn shell_execute(
                     }
                     ctx.top_level_agent_finished(None, None);
                     hooks::drain_pending(EXIT_HOOK_DRAIN_TIMEOUT).await;
-                    process::exit(code);
+                    config::envoy::exit_process(code);
                 }
                 'r' => {
                     let revision = Text::new("Enter your revision:").prompt()?;
@@ -999,6 +1204,33 @@ fn reject_unsplit_sandbox(cli: &Cli) -> Result<()> {
     Ok(())
 }
 
+fn reject_misplaced_worker_run(cli: &Cli) -> Result<()> {
+    if let Some(arg) = cli
+        .prompt_args()
+        .iter()
+        .find(|arg| worker_run::is_worker_flag(OsStr::new(arg)))
+    {
+        bail!("{arg} is a worker-run argument; --worker-run=<stage> must be the first argument");
+    }
+
+    Ok(())
+}
+
+fn mark_worker_run_stage(stage: worker_run::protocol::WorkerRunStage) {
+    WORKER_RUN_EXEC.store(
+        stage == worker_run::protocol::WorkerRunStage::Exec,
+        Ordering::SeqCst,
+    );
+}
+
+/// Exits 2, the status clap gives a usage error, for argv refused outside clap.
+fn exit_usage_error(err: &anyhow::Error) -> ! {
+    eprintln!("error: {err:#}");
+    let _ = io::stdout().flush();
+    let _ = io::stderr().flush();
+    config::envoy::exit_process(2);
+}
+
 /// sbx's credential command captures stdout as the bearer token, so nothing
 /// else may be written there.
 async fn print_mcp_oauth_token(server: &str) -> Result<()> {
@@ -1072,7 +1304,7 @@ fn setup_logger(console_to_stderr: bool) -> Result<Option<PathBuf>> {
                 .into_owned();
             let trigger = SizeTrigger::new(10 * 1024 * 1024);
             let roller = FixedWindowRoller::builder()
-                .build(&archive_pattern, 5)
+                .build(&archive_pattern, paths::LOG_ARCHIVE_COUNT)
                 .unwrap();
             let policy = CompoundPolicy::new(Box::new(trigger), Box::new(roller));
 
@@ -1143,8 +1375,8 @@ fn init_console_logger(
 /// OAuth-capable one, or a pick between several. The pick, and the
 /// no-terminal refusal naming `--authenticate <CLIENT_NAME>` as its
 /// remedy, is reached from the CLI alone: the REPL's `.authenticate`
-/// always names the current model's client, so under it `explicit` is
-/// never `None`.
+/// names either the client it was given or the current model's, so under
+/// it `explicit` is never `None`.
 fn resolve_oauth_client(
     explicit: Option<&str>,
     clients: &[ClientConfig],
@@ -1309,6 +1541,207 @@ mod tests {
         let cli = Cli::try_parse_from(["coyote", "hi"]).unwrap();
 
         reject_unsplit_sandbox(&cli).unwrap();
+    }
+
+    #[test]
+    fn a_worker_run_flag_after_the_first_argument_is_refused() {
+        for args in [
+            &["coyote", "hi", "--worker-run=probe"][..],
+            &["coyote", "-a", "r", "--worker-task", "t1"],
+            &["coyote", "--headless", "hi", "--worker-run=launch"],
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+
+            let err = reject_misplaced_worker_run(&cli).unwrap_err().to_string();
+
+            assert!(
+                err.contains("must be the first argument"),
+                "{args:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn worker_run_words_inside_a_prompt_are_not_refused() {
+        let cli = Cli::try_parse_from(["coyote", "mention --worker-run here"]).unwrap();
+
+        reject_misplaced_worker_run(&cli).unwrap();
+    }
+
+    /// `mesh.stopped` fires as a spawned hook task, so an exit path that
+    /// returns without draining can let the runtime shut down before the
+    /// hook's child process starts.
+    #[test]
+    fn the_acp_server_exit_path_drains_pending_hooks_before_returning() {
+        let main = include_str!("main.rs").replace("\r\n", "\n");
+        let main = &main[..main.find("\n#[cfg(test)]\nmod tests").unwrap()];
+        let start = main.find("\n    if cli.acp_server {\n").unwrap();
+        let branch = &main[start..];
+        let branch = &branch[..branch.find("\n    }\n").unwrap()];
+
+        let served = branch
+            .find("let result = acp::run_acp_server(")
+            .unwrap_or_else(|| panic!("the ACP branch keeps the server's result:\n{branch}"));
+        let drained = branch
+            .find("hooks::drain_pending(EXIT_HOOK_DRAIN_TIMEOUT).await;")
+            .unwrap_or_else(|| panic!("the ACP branch drains pending hooks:\n{branch}"));
+        let returned = branch
+            .find("return result;")
+            .unwrap_or_else(|| panic!("the ACP branch returns the server's result:\n{branch}"));
+        assert!(served < drained && drained < returned, "{branch}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_until_signal_without_a_signal_is_an_end_of_run() {
+        let abort = create_abort_signal();
+
+        let (result, cause) = run_until_signal(
+            async { Ok("reply") },
+            std::future::pending(),
+            &abort,
+            Duration::from_secs(1),
+        )
+        .await;
+
+        assert_eq!(result.unwrap(), "reply");
+        assert_eq!(cause, StopCause::EndOfRun);
+        assert!(!abort.aborted());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_until_signal_aborts_the_work_and_keeps_its_error() {
+        let abort = create_abort_signal();
+        let work = async {
+            wait_abort_signal(&abort).await;
+            Err::<(), _>(anyhow!("the turn saw the abort"))
+        };
+
+        let (result, cause) =
+            run_until_signal(work, async {}, &abort, Duration::from_secs(1)).await;
+
+        assert_eq!(result.unwrap_err().to_string(), "the turn saw the abort");
+        assert_eq!(cause, StopCause::Signal);
+        assert!(abort.aborted_ctrlc());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_until_signal_gives_up_on_work_deaf_to_the_abort() {
+        let abort = create_abort_signal();
+        let started = tokio::time::Instant::now();
+
+        let (result, cause) = run_until_signal(
+            std::future::pending::<Result<()>>(),
+            async {},
+            &abort,
+            Duration::from_secs(1),
+        )
+        .await;
+
+        assert_eq!(result.unwrap_err().to_string(), "Aborted.");
+        assert_eq!(cause, StopCause::Signal);
+        assert_eq!(started.elapsed(), Duration::from_secs(1));
+    }
+
+    #[cfg(unix)]
+    const ONE_SHOT_AGENT: &str = "one-shot-agent";
+
+    /// Runs a one-shot bracket whose mesh joins through a loopback relay and returns
+    /// the run's result with every bus event published meanwhile, in firing order.
+    #[cfg(unix)]
+    async fn bracket_a_joined_run(
+        cause: StopCause,
+        result: Result<&'static str>,
+    ) -> (Result<&'static str>, Vec<crate::events::Event>) {
+        use crate::config::{AgentConfig, MeshConfig, Session};
+        use crate::mesh::test_support::{loopback_relay, rnsd_config};
+
+        let _guard = crate::testing::TestConfigDirGuard::new("main-end-one-shot");
+        let _capture = crate::repl::mesh::capture::install();
+        let (addr, relay, _) = loopback_relay().await;
+        let mut app = AppState::test_default();
+        app.config = Arc::new(AppConfig {
+            mesh: MeshConfig {
+                enabled: true,
+                ..rnsd_config(addr.port())
+            },
+            function_calling_support: true,
+            ..(*app.config).clone()
+        });
+        let mut ctx = RequestContext::new(Arc::new(app), WorkingMode::Cmd);
+        let mut session = Session::default();
+        session.set_name("end-one-shot".to_string());
+        ctx.session = Some(session);
+        ctx.agent = Some(Agent::test_new(AgentConfig {
+            name: ONE_SHOT_AGENT.to_string(),
+            ..AgentConfig::default()
+        }));
+        let bus = crate::events::RecordingSink::install();
+
+        let (_, mesh) = begin_run(&mut ctx, true);
+        assert!(mesh.is_some(), "the mesh starts for the session");
+        ctx.app.mesh.await_join(Duration::from_secs(30)).await;
+        let result = end_one_shot_run(&mut ctx, mesh, cause, result, &create_abort_signal()).await;
+
+        relay.abort();
+        (result, bus.drain())
+    }
+
+    /// Asserts the bracket's hook firing order: agent.started, mesh.started,
+    /// mesh.stopped, agent.completed.
+    #[cfg(unix)]
+    fn assert_the_mesh_runs_inside_the_agent_bracket(events: &[crate::events::Event]) {
+        use crate::events::Event;
+
+        let top_level = format!("top-{ONE_SHOT_AGENT}-");
+        let position = |wanted: &dyn Fn(&Event) -> bool| {
+            events
+                .iter()
+                .position(wanted)
+                .unwrap_or_else(|| panic!("every bracket event fires: {events:?}"))
+        };
+        let mesh_hook = |hook: hooks::HookEvent| move |event: &Event| matches!(event, Event::Hook { event, .. } if *event == hook);
+        let order = [
+            position(
+                &|event| matches!(event, Event::AgentStarted { agent_id, .. } if agent_id.starts_with(&top_level)),
+            ),
+            position(&mesh_hook(hooks::HookEvent::MeshStarted)),
+            position(&mesh_hook(hooks::HookEvent::MeshStopped)),
+            position(
+                &|event| matches!(event, Event::AgentFinished { agent_id, .. } if agent_id.starts_with(&top_level)),
+            ),
+        ];
+        assert!(order.is_sorted(), "{order:?} in {events:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn one_shot_run_brackets_the_mesh_inside_the_agent() {
+        let (result, events) = bracket_a_joined_run(StopCause::EndOfRun, Ok("reply")).await;
+
+        assert_eq!(result.unwrap(), "reply");
+        assert_the_mesh_runs_inside_the_agent_bracket(&events);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn one_shot_run_after_a_signal_keeps_the_order_and_the_error() {
+        let (result, events) =
+            bracket_a_joined_run(StopCause::Signal, Err(anyhow!("the turn was aborted"))).await;
+
+        assert_eq!(result.unwrap_err().to_string(), "the turn was aborted");
+        assert_the_mesh_runs_inside_the_agent_bracket(&events);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn one_shot_run_that_finishes_after_a_signal_still_ends_aborted() {
+        let (result, events) = bracket_a_joined_run(StopCause::Signal, Ok("reply")).await;
+
+        assert_eq!(result.unwrap_err().to_string(), "Aborted.");
+        assert_the_mesh_runs_inside_the_agent_bracket(&events);
     }
 
     #[tokio::test]
@@ -1488,5 +1921,19 @@ mod tests {
                 assert!(!err.contains("tok-dots..name"), "{err}");
             }
         });
+    }
+
+    #[test]
+    #[serial]
+    fn only_the_exec_stage_marks_the_process_as_a_worker_run() {
+        use crate::worker_run::protocol::WorkerRunStage;
+        let _marker = crate::testing::AtomicFlagGuard::set(&WORKER_RUN_EXEC, false);
+
+        mark_worker_run_stage(WorkerRunStage::Exec);
+        assert!(worker_run_exec());
+        for stage in [WorkerRunStage::Launch, WorkerRunStage::Probe] {
+            mark_worker_run_stage(stage);
+            assert!(!worker_run_exec(), "{}", stage.as_str());
+        }
     }
 }

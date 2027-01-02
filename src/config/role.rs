@@ -3,10 +3,9 @@ use super::*;
 use crate::client::structured_output::StructuredOutputSpec;
 use crate::client::{Message, MessageContent, MessageRole, Model};
 use crate::config::builtin_manifest;
-use crate::config::conflict::{self, InstallMode, StickyMode};
+use crate::config::conflict::{self, ConflictRun, InstallMode};
 use crate::function::write_file_atomic;
 use crate::hooks::HooksMap;
-use crate::prompt::Prompter;
 
 use anyhow::Result;
 use fancy_regex::Regex;
@@ -201,10 +200,9 @@ impl Role {
     /// reconciles ones a release stopped shipping. This is the only builtin
     /// install machinery roles have: general role installation deliberately
     /// does not exist (builtin roles load straight from the embed).
-    pub fn install_builtin_role_hooks(
+    pub(crate) fn install_builtin_role_hooks(
         mode: InstallMode,
-        sticky: &mut StickyMode,
-        prompter: &dyn Prompter,
+        run: &mut ConflictRun<'_>,
     ) -> Result<()> {
         let shipped: Vec<(String, String)> = RolesAsset::iter()
             .filter_map(|file| {
@@ -219,13 +217,7 @@ impl Role {
             })
             .collect();
 
-        install_and_reconcile_role_hooks(
-            &paths::roles_dir().join("hooks"),
-            &shipped,
-            mode,
-            sticky,
-            prompter,
-        )
+        install_and_reconcile_role_hooks(&paths::roles_dir().join("hooks"), &shipped, mode, run)
     }
 
     pub fn has_args(&self) -> bool {
@@ -680,8 +672,7 @@ pub(crate) fn install_and_reconcile_role_hooks(
     dir: &Path,
     shipped: &[(String, String)],
     mode: InstallMode,
-    sticky: &mut StickyMode,
-    prompter: &dyn Prompter,
+    run: &mut ConflictRun<'_>,
 ) -> Result<()> {
     if !shipped.is_empty() {
         info!("Installing built-in role hooks in {}", dir.display());
@@ -689,8 +680,7 @@ pub(crate) fn install_and_reconcile_role_hooks(
     let mut written = BTreeSet::new();
     for (name, content) in shipped {
         let path = dir.join(name);
-        if path.exists()
-            && !conflict::should_replace_existing(&path, content, "roles", mode, sticky, prompter)?
+        if path.exists() && !conflict::should_replace_existing(&path, content, "roles", mode, run)?
         {
             debug!(
                 "Role hook file already exists, skipping: {}",
@@ -722,7 +712,12 @@ pub(crate) fn install_and_reconcile_role_hooks(
 mod tests {
     use super::*;
     use crate::client::{ImageUrl, MessageContentPart};
+    use crate::config::conflict::NonInteractive;
     use crate::config::conflict::prompt_script::Scripted;
+
+    fn no_memory() -> ConflictRun<'static> {
+        ConflictRun::without_memory(NonInteractive::Keep, &Scripted)
+    }
 
     #[test]
     fn role_front_matter_cannot_set_structured_output() {
@@ -1143,8 +1138,7 @@ Input 1
             &dir,
             &fixture(&[("a.sh", "#!/bin/sh\n")]),
             InstallMode::Skip,
-            &mut StickyMode::None,
-            &Scripted,
+            &mut no_memory(),
         )
         .unwrap();
 
@@ -1185,8 +1179,7 @@ Input 1
             &dir,
             &fixture(&[("README.md", "docs\n"), ("run.sh", "#!/bin/sh\n")]),
             InstallMode::Skip,
-            &mut StickyMode::None,
-            &Scripted,
+            &mut no_memory(),
         )
         .unwrap();
 
@@ -1214,31 +1207,19 @@ Input 1
         create_dir_all(&dir).unwrap();
         fs::write(dir.join("a.sh"), "SENTINEL").unwrap();
 
-        install_and_reconcile_role_hooks(
-            &dir,
-            &shipped,
-            InstallMode::Skip,
-            &mut StickyMode::None,
-            &Scripted,
-        )
-        .unwrap();
+        install_and_reconcile_role_hooks(&dir, &shipped, InstallMode::Skip, &mut no_memory())
+            .unwrap();
         assert_eq!(read_to_string(dir.join("a.sh")).unwrap(), "SENTINEL");
 
-        install_and_reconcile_role_hooks(
-            &dir,
-            &shipped,
-            InstallMode::Force,
-            &mut StickyMode::None,
-            &Scripted,
-        )
-        .unwrap();
+        install_and_reconcile_role_hooks(&dir, &shipped, InstallMode::Force, &mut no_memory())
+            .unwrap();
         assert_eq!(read_to_string(dir.join("a.sh")).unwrap(), "new content\n");
         let _ = fs::remove_dir_all(dir.parent().unwrap());
     }
 
     #[test]
     #[serial_test::serial]
-    fn role_hooks_prompt_mode_asks_per_conflict_and_honors_sticky() {
+    fn role_hooks_prompt_mode_asks_per_conflict_and_honors_a_blanket_answer() {
         use crate::config::conflict::prompt_script;
 
         let dir = hooks_fixture_dir("role-hooks-prompt-");
@@ -1247,39 +1228,23 @@ Input 1
         fs::write(dir.join("a.sh"), "local a").unwrap();
         fs::write(dir.join("b.sh"), "local b").unwrap();
 
-        // First conflict answered per-file, second by the sticky replace-all.
+        // First conflict answered per-file, second by the replace-all.
         let script = prompt_script::install(&["replace-all"]);
-        let mut sticky = StickyMode::None;
-        install_and_reconcile_role_hooks(
-            &dir,
-            &shipped,
-            InstallMode::Prompt,
-            &mut sticky,
-            &prompt_script::Scripted,
-        )
-        .unwrap();
+        let mut run = no_memory();
+        install_and_reconcile_role_hooks(&dir, &shipped, InstallMode::Prompt, &mut run).unwrap();
         assert_eq!(prompt_script::prompts_asked(), 1);
         assert_eq!(read_to_string(dir.join("a.sh")).unwrap(), "new content\n");
         assert_eq!(read_to_string(dir.join("b.sh")).unwrap(), "new content\n");
-        assert_eq!(sticky, StickyMode::ReplaceAll);
         drop(script);
 
-        // A sticky mode carried in from an earlier location suppresses all
-        // prompting: `--install-builtins hooks` shares one sticky scope
+        // A blanket answer carried in from an earlier location suppresses all
+        // prompting: `--install-builtins hooks` shares one run
         // across the global, role, and agent hook locations.
         fs::write(dir.join("a.sh"), "local again").unwrap();
         let script = prompt_script::install(&[]);
-        let mut sticky = StickyMode::KeepAll;
-        install_and_reconcile_role_hooks(
-            &dir,
-            &shipped,
-            InstallMode::Prompt,
-            &mut sticky,
-            &prompt_script::Scripted,
-        )
-        .unwrap();
+        install_and_reconcile_role_hooks(&dir, &shipped, InstallMode::Prompt, &mut run).unwrap();
         assert_eq!(prompt_script::prompts_asked(), 0);
-        assert_eq!(read_to_string(dir.join("a.sh")).unwrap(), "local again");
+        assert_eq!(read_to_string(dir.join("a.sh")).unwrap(), "new content\n");
         drop(script);
         let _ = fs::remove_dir_all(dir.parent().unwrap());
     }
@@ -1292,8 +1257,7 @@ Input 1
             &dir,
             &fixture(&[("keep.sh", "#!/bin/sh\n"), ("drop.sh", "#!/bin/sh\n")]),
             InstallMode::Skip,
-            &mut StickyMode::None,
-            &Scripted,
+            &mut no_memory(),
         )
         .unwrap();
         fs::write(dir.join("user.sh"), "user-owned").unwrap();
@@ -1302,8 +1266,7 @@ Input 1
             &dir,
             &fixture(&[("keep.sh", "#!/bin/sh\n")]),
             InstallMode::Skip,
-            &mut StickyMode::None,
-            &Scripted,
+            &mut no_memory(),
         )
         .unwrap();
 
@@ -1330,8 +1293,7 @@ Input 1
             &dir,
             &fixture(&[("a.sh", "#!/bin/sh\n")]),
             InstallMode::Skip,
-            &mut StickyMode::None,
-            &Scripted,
+            &mut no_memory(),
         )
         .unwrap();
         assert!(
@@ -1339,14 +1301,7 @@ Input 1
             "a skipped pre-existing file must not be claimed by the manifest"
         );
 
-        install_and_reconcile_role_hooks(
-            &dir,
-            &[],
-            InstallMode::Skip,
-            &mut StickyMode::None,
-            &Scripted,
-        )
-        .unwrap();
+        install_and_reconcile_role_hooks(&dir, &[], InstallMode::Skip, &mut no_memory()).unwrap();
         assert_eq!(
             read_to_string(dir.join("a.sh")).unwrap(),
             "user-owned",
@@ -1359,14 +1314,7 @@ Input 1
     fn role_hooks_empty_shipped_set_creates_nothing() {
         let dir = hooks_fixture_dir("role-hooks-empty-");
 
-        install_and_reconcile_role_hooks(
-            &dir,
-            &[],
-            InstallMode::Skip,
-            &mut StickyMode::None,
-            &Scripted,
-        )
-        .unwrap();
+        install_and_reconcile_role_hooks(&dir, &[], InstallMode::Skip, &mut no_memory()).unwrap();
 
         assert!(!dir.exists(), "an empty shipped set must not create hooks/");
         let _ = fs::remove_dir_all(dir.parent().unwrap());

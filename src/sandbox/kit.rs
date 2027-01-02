@@ -336,11 +336,7 @@ impl KitDir {
     }
 
     pub(crate) fn capabilities(&self) -> impl Iterator<Item = &Value> {
-        self.doc
-            .get("capabilities")
-            .and_then(Value::as_sequence)
-            .into_iter()
-            .flatten()
+        capabilities_of(&self.doc)
     }
 
     /// A credential with no `phase` is injected at runtime only.
@@ -406,6 +402,13 @@ fn describe_first_line(line: &str) -> String {
 
 pub(crate) fn cap_type(entry: &Value) -> Option<&str> {
     entry.get("type").and_then(Value::as_str)
+}
+
+pub(crate) fn capabilities_of(doc: &Value) -> impl Iterator<Item = &Value> {
+    doc.get("capabilities")
+        .and_then(Value::as_sequence)
+        .into_iter()
+        .flatten()
 }
 
 fn allow_list<'a>(config: Option<&'a Value>, phase: &str) -> Option<&'a Value> {
@@ -1003,7 +1006,7 @@ mod shipped_kits {
     use super::tests::{TempRoot, kit_dir};
     use super::*;
     use crate::sandbox::mcp_credentials::{
-        CredentialSource, CredentialSpec, render_mixin_yaml, secret_service_id,
+        CredentialSource, CredentialSpec, MixinExtras, render_mixin_yaml, secret_service_id,
     };
     use crate::sandbox::mixins::DiscoveredKit;
     use crate::sandbox::preflight;
@@ -1324,7 +1327,7 @@ mod shipped_kits {
         assert_eq!(types, [CAP_NETWORK_POLICY]);
 
         let allow = runtime_allow(&kit);
-        assert_eq!(allow.len(), 19);
+        assert_eq!(allow.len(), 18);
         assert!(allow.contains(&"export.arxiv.org:80".to_string()));
         assert!(
             only(&kit, CAP_NETWORK_POLICY)
@@ -1337,7 +1340,7 @@ mod shipped_kits {
             kit.summary(),
             KitSummary {
                 install_hooks: 0,
-                runtime_allow: 19,
+                runtime_allow: 18,
                 install_allow: 0,
             }
         );
@@ -1440,7 +1443,7 @@ mod shipped_kits {
             custom_allow_entries: vec![],
             servers: vec!["s".to_string()],
         };
-        let yaml = render_mixin_yaml(&[spec], &[]).unwrap();
+        let yaml = render_mixin_yaml(&[spec], &[], &MixinExtras::default()).unwrap();
         let generated = load(&kit_dir(root.path(), MCP_MIXIN_NAME, &yaml)).unwrap();
         let secret_names =
             BTreeMap::from([(secret_service_id(secret_name), secret_name.to_string())]);

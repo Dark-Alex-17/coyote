@@ -8,11 +8,14 @@ use super::skill::Skill;
 use anyhow::{Result, anyhow, bail};
 use std::collections::{BTreeSet, HashSet};
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct SkillPolicy {
     pub skills_enabled: bool,
     pub enabled: HashSet<String>,
     pub compatible_enabled: BTreeSet<String>,
+    /// Whether an `enabled_skills` or `visible_skills` list bounds `enabled`,
+    /// rather than every installed skill.
+    pub explicit_allowlist: bool,
 }
 
 impl SkillPolicy {
@@ -74,6 +77,7 @@ impl SkillPolicy {
             .visible_skills
             .as_ref()
             .map(|v| v.iter().cloned().collect());
+        let mut explicit_allowlist = visible.is_some();
 
         let enabled_raw: Option<Vec<String>> = session
             .and_then(|s| s.enabled_skills().map(|v| v.to_vec()))
@@ -83,6 +87,7 @@ impl SkillPolicy {
 
         let enabled: HashSet<String> = match enabled_raw {
             Some(explicit) => {
+                explicit_allowlist = true;
                 let set: HashSet<String> = explicit.into_iter().collect();
                 for name in &set {
                     paths::validate_skill_name(name).map_err(|e| {
@@ -128,11 +133,20 @@ impl SkillPolicy {
             skills_enabled,
             enabled,
             compatible_enabled,
+            explicit_allowlist,
         })
     }
 
     pub fn allows(&self, name: &str) -> bool {
         self.skills_enabled && self.enabled.contains(name)
+    }
+
+    /// Whether the tools of every allowed skill are declared before any is
+    /// loaded, so a load leaves the request's tool list untouched. Without an
+    /// allowlist the union could span every installed skill, so a load
+    /// rewrites the list once instead.
+    pub fn declares_skill_tools_up_front(&self) -> bool {
+        self.skills_enabled && self.explicit_allowlist
     }
 }
 

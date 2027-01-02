@@ -5,6 +5,8 @@ pub mod fake_llm;
 #[allow(dead_code)]
 pub mod pty;
 #[allow(dead_code)]
+pub mod runs;
+#[allow(dead_code)]
 pub mod source_scan;
 #[allow(dead_code)]
 pub mod tui_harness;

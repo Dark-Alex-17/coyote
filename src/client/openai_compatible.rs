@@ -80,7 +80,7 @@ impl Client for OpenAICompatibleClient {
         &self,
         client: &ReqwestClient,
         data: &EmbeddingsData,
-    ) -> Result<EmbeddingsOutput> {
+    ) -> Result<EmbeddingsResponse> {
         let request_data = prepare_embeddings(self, client, data).await?;
         let builder = self.request_builder(client, request_data);
         
@@ -91,7 +91,7 @@ impl Client for OpenAICompatibleClient {
         &self,
         client: &ReqwestClient,
         data: &RerankData,
-    ) -> Result<RerankOutput> {
+    ) -> Result<RerankResponse> {
         let request_data = prepare_rerank(self, client, data).await?;
         let builder = self.request_builder(client, request_data);
         
@@ -226,13 +226,24 @@ fn get_api_base_ext(self_: &OpenAICompatibleClient) -> Result<String> {
     Ok(api_base.trim_end_matches('/').to_string())
 }
 
-pub async fn generic_rerank(builder: RequestBuilder, _model: &Model) -> Result<RerankOutput> {
+pub async fn generic_rerank(builder: RequestBuilder, _model: &Model) -> Result<RerankResponse> {
     let res = builder.send().await?;
     let status = res.status();
-    let mut data: Value = res.json().await?;
+    let headers = res.headers().clone();
+    let data: Value = res.json().await?;
     if !status.is_success() {
-        catch_error(&data, status.as_u16())?;
+        catch_error_with_headers(&data, status.as_u16(), &headers)?;
     }
+    parse_generic_rerank(data)
+}
+
+fn parse_generic_rerank(mut data: Value) -> Result<RerankResponse> {
+    let usage = data["usage"]["total_tokens"]
+        .as_u64()
+        .map(|input| TokenUsage {
+            input_tokens: Some(input),
+            ..Default::default()
+        });
     if data.get("results").is_none()
         && data.get("data").is_some()
         && let Some(data_obj) = data.as_object_mut()
@@ -242,7 +253,10 @@ pub async fn generic_rerank(builder: RequestBuilder, _model: &Model) -> Result<R
     }
     let res_body: GenericRerankResBody =
         serde_json::from_value(data).context("Invalid rerank data")?;
-    Ok(res_body.results)
+    Ok(RerankResponse {
+        results: res_body.results,
+        usage,
+    })
 }
 
 #[derive(Deserialize)]
@@ -296,6 +310,26 @@ mod tests {
     }
 
     #[test]
+    fn rerank_parse_reported_usage() {
+        let voyage = parse_generic_rerank(json!({
+            "data": [{ "index": 1 }, { "index": 0 }],
+            "usage": { "total_tokens": 42 },
+        }))
+        .unwrap();
+        let indexes: Vec<usize> = voyage.results.iter().map(|r| r.index).collect();
+        assert_eq!(indexes, vec![1, 0]);
+        assert_eq!(voyage.usage.unwrap().input_tokens, Some(42));
+
+        let cohere = parse_generic_rerank(json!({
+            "results": [{ "index": 0 }],
+            "meta": { "billed_units": { "search_units": 1 } },
+        }))
+        .unwrap();
+        assert_eq!(cohere.results.len(), 1);
+        assert_eq!(cohere.usage, None);
+    }
+
+    #[test]
     fn native_structured_output_dialect_is_openai_strict() {
         let client = make_client(OpenAICompatibleConfig::default());
 
@@ -333,6 +367,9 @@ mod tests {
             stream,
             prompt_cache_ttl: None,
             structured_output: None,
+            cache_leading_user_block: false,
+            history_uses_default_ttl: false,
+            forbid_tool_calls: false,
         };
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -352,6 +389,32 @@ mod tests {
 
         let config: OpenAICompatibleConfig = serde_yaml::from_str("wire_api: chat").unwrap();
         assert_eq!(config.wire_api, Some(WireApi::Chat));
+    }
+
+    #[test]
+    fn forbid_tool_calls_leaves_both_wire_bodies_unchanged() {
+        for wire in [WireApi::Chat, WireApi::Responses] {
+            let client = make_client(compat_config(Some(wire)));
+            let body = |forbid| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(prepare_chat_completions(
+                        &client,
+                        &ReqwestClient::new(),
+                        tools_data(forbid),
+                    ))
+                    .unwrap()
+                    .0
+                    .body
+            };
+
+            let forced = body(true);
+            assert_eq!(forced, body(false), "{wire:?}");
+            assert!(forced.get("tool_choice").is_none(), "{forced}");
+            assert!(forced["tools"].is_array(), "{forced}");
+        }
     }
 
     #[test]

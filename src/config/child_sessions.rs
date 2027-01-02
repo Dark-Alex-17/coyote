@@ -9,7 +9,7 @@ use crate::utils::fs::{
     EXCLUSIVE_LOCK_WAIT, ExclusiveLock, create_private_dir_all, refuse_symlinked_dir,
     write_private_atomic,
 };
-use crate::utils::process::ProcessStamp;
+use crate::utils::process::{ProcessStamp, alive_or_start_unknown, lookup_start_time};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use log::{debug, info, warn};
@@ -433,8 +433,13 @@ pub(crate) fn note_parent_saved_at(
 /// A session whose uid is not the root's says nothing about the root. A
 /// root whose identity file cannot be read is kept whole. The decision is
 /// made under the root lock and the lock is let go before the directory
-/// is removed, since the lock file lives inside it.
-pub(crate) fn settle_parent_exit(root: &ChildSessionRoot, session: Option<&Session>) {
+/// is removed, since the lock file lives inside it. `save_default` is the
+/// config's `save_session`, which a session without its own follows.
+pub(crate) fn settle_parent_exit(
+    root: &ChildSessionRoot,
+    session: Option<&Session>,
+    save_default: Option<bool>,
+) {
     let dir = root.dir();
     let uid = match root {
         ChildSessionRoot::Proc { .. } => {
@@ -447,7 +452,7 @@ pub(crate) fn settle_parent_exit(root: &ChildSessionRoot, session: Option<&Sessi
         return;
     }
     let owner = session.filter(|session| session.uid() == Some(uid));
-    if owner.map(Session::effective_save_session) == Some(Some(false)) {
+    if owner.map(|session| session.resolved_save_session(save_default)) == Some(Some(false)) {
         remove_dir(&dir, "session is not saved");
         return;
     }
@@ -720,10 +725,17 @@ impl SweepAction {
         match self {
             Self::Keep => None,
             Self::Remove(reason) => Some(reason),
-            Self::RemoveIfDead(stamp, reason) => (stamp.pid == 0
-                || !(alive.contains(&stamp)
-                    || (stamp.start == 0 && ProcessStamp::pid_exists(stamp.pid))))
-            .then_some(reason),
+            Self::RemoveIfDead(stamp, reason) if stamp.pid == 0 => Some(reason),
+            Self::RemoveIfDead(stamp, reason) => {
+                let start = if alive.contains(&stamp) {
+                    Some(stamp.start)
+                } else if stamp.start == 0 {
+                    lookup_start_time(stamp.pid)
+                } else {
+                    None
+                };
+                (!alive_or_start_unknown(stamp, start)).then_some(reason)
+            }
         }
     }
 }
@@ -2522,7 +2534,7 @@ updated_at: 2026-01-02T03:04:05Z
                 .count()
         };
 
-        settle_parent_exit(&root, None);
+        settle_parent_exit(&root, None, None);
         assert!(
             logged("sess_new_0123456789ab")
                 && logged("created after the last save")
@@ -2532,13 +2544,13 @@ updated_at: 2026-01-02T03:04:05Z
         );
 
         let before_second = own_lines();
-        settle_parent_exit(&root, None);
+        settle_parent_exit(&root, None, None);
         assert_eq!(own_lines(), before_second);
 
         let mut declined = Session::default();
         declined.set_uid(Some(uid));
         declined.set_save_session(Some(false));
-        settle_parent_exit(&root, Some(&declined));
+        settle_parent_exit(&root, Some(&declined), None);
         assert!(!root.dir().exists());
         assert!(
             logged("Removed child session directory") && logged("session is not saved"),
@@ -2643,7 +2655,7 @@ updated_at: 2026-01-02T03:04:05Z
             fixture_stamp().start
         );
 
-        settle_parent_exit(&root, None);
+        settle_parent_exit(&root, None, None);
 
         assert!(!root.dir().exists());
         assert!(
@@ -2667,7 +2679,7 @@ updated_at: 2026-01-02T03:04:05Z
         fs::create_dir_all(root.dir().parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(&target, root.dir()).unwrap();
 
-        settle_parent_exit(&root, None);
+        settle_parent_exit(&root, None, None);
 
         assert!(
             fs::symlink_metadata(root.dir())
@@ -2689,7 +2701,7 @@ updated_at: 2026-01-02T03:04:05Z
         let target = symlinked_uid_root(&cache, &root, &parent);
         let root_bytes = fs::read(target.join("root.yaml")).unwrap();
 
-        settle_parent_exit(&root, None);
+        settle_parent_exit(&root, None, None);
 
         assert_symlinked_uid_root_untouched(&root, &target, &root_bytes);
     }
@@ -2742,7 +2754,7 @@ updated_at: 2026-01-02T03:04:05Z
             planted.extend([sidecar, planted_session, planted_meta]);
         }
 
-        settle_parent_exit(&root, None);
+        settle_parent_exit(&root, None, None);
 
         for path in &planted {
             assert!(path.is_file(), "{}", path.display());
@@ -2759,7 +2771,7 @@ updated_at: 2026-01-02T03:04:05Z
         root.ensure_dir(&record).unwrap();
         write_child(&root, "sess_a_0123456789ab", -10);
 
-        settle_parent_exit(&root, None);
+        settle_parent_exit(&root, None, None);
 
         assert!(!root.dir().exists());
     }
@@ -2781,7 +2793,7 @@ updated_at: 2026-01-02T03:04:05Z
         write_child(&root, "sess_newer_0123456789ab", 20);
         let root_bytes = fs::read(root.root_file()).unwrap();
 
-        settle_parent_exit(&root, None);
+        settle_parent_exit(&root, None, None);
 
         assert!(child_present(&root, "sess_old_0123456789ab"));
         assert!(child_present(&root, "sess_same_0123456789ab"));
@@ -2802,7 +2814,7 @@ updated_at: 2026-01-02T03:04:05Z
         write_child(&root, "sess_old_0123456789ab", -10);
         write_child(&root, "sess_new_0123456789ab", 10);
 
-        settle_parent_exit(&root, None);
+        settle_parent_exit(&root, None, None);
 
         assert!(root.dir().is_dir());
         assert!(root.root_file().is_file());
@@ -2819,7 +2831,7 @@ updated_at: 2026-01-02T03:04:05Z
         write_child(&root, "sess_new_0123456789ab", 10);
         fs::write(root.root_file(), "not: [valid").unwrap();
 
-        settle_parent_exit(&root, None);
+        settle_parent_exit(&root, None, None);
 
         assert!(root.dir().is_dir());
         assert!(child_present(&root, "sess_new_0123456789ab"));
@@ -2839,8 +2851,29 @@ updated_at: 2026-01-02T03:04:05Z
         session.set_uid(Some(uid));
         session.set_save_session(Some(false));
 
-        settle_parent_exit(&root, Some(&session));
+        settle_parent_exit(&root, Some(&session), None);
 
+        assert!(!root.dir().exists());
+    }
+
+    #[test]
+    #[serial]
+    fn settle_parent_exit_follows_the_config_for_a_session_without_its_own_setting() {
+        let cache = CacheDirGuard::new("child-sessions-settle-config-declined");
+        let uid = Uuid::new_v4();
+        let root = ChildSessionRoot::Uid(uid);
+        let mut record = fixture_root();
+        record.parent_paths = vec![fs::canonicalize(parent_file(&cache, "kept.yaml")).unwrap()];
+        root.ensure_dir(&record).unwrap();
+        write_child(&root, "sess_old_0123456789ab", -10);
+        let mut session = Session::default();
+        session.set_uid(Some(uid));
+        assert_eq!(session.save_session(), None);
+
+        settle_parent_exit(&root, Some(&session), None);
+        assert!(root.dir().is_dir());
+
+        settle_parent_exit(&root, Some(&session), Some(false));
         assert!(!root.dir().exists());
     }
 
@@ -2857,7 +2890,7 @@ updated_at: 2026-01-02T03:04:05Z
         session.set_uid(Some(Uuid::new_v4()));
         session.set_save_session(Some(false));
 
-        settle_parent_exit(&root, Some(&session));
+        settle_parent_exit(&root, Some(&session), None);
 
         assert!(root.dir().is_dir());
         assert!(child_present(&root, "sess_old_0123456789ab"));
@@ -2876,7 +2909,7 @@ updated_at: 2026-01-02T03:04:05Z
         let mut session = Session::default();
         session.set_save_session(Some(true));
 
-        settle_parent_exit(&root, Some(&session));
+        settle_parent_exit(&root, Some(&session), None);
 
         assert!(child_present(&root, "sess_old_0123456789ab"));
         assert!(!child_present(&root, "sess_new_0123456789ab"));
@@ -3600,8 +3633,7 @@ updated_at: 2026-01-02T03:04:05Z
     #[test]
     #[serial]
     fn sweep_looks_the_process_table_up_once_for_every_candidate() {
-        use crate::utils::process::ALIVE_SET_CALLS;
-        use std::sync::atomic::Ordering;
+        use crate::utils::process::alive_set_calls;
 
         let _guard = TestConfigDirGuard::new("child-sessions-sweep-one-lookup");
         let current = ProcessStamp::current();
@@ -3610,9 +3642,9 @@ updated_at: 2026-01-02T03:04:05Z
         let proc_dir = ChildSessionRoot::from_stamp(current).dir();
         fs::create_dir_all(&proc_dir).unwrap();
 
-        let before = ALIVE_SET_CALLS.load(Ordering::SeqCst);
+        let before = alive_set_calls();
         sweep_orphans();
-        let during = ALIVE_SET_CALLS.load(Ordering::SeqCst) - before;
+        let during = alive_set_calls() - before;
 
         assert_eq!(during, 1);
         assert!(first.is_dir());
@@ -3622,13 +3654,9 @@ updated_at: 2026-01-02T03:04:05Z
         fs::remove_dir_all(&first).unwrap();
         fs::remove_dir_all(&second).unwrap();
         fs::remove_dir_all(&proc_dir).unwrap();
-        let before = ALIVE_SET_CALLS.load(Ordering::SeqCst);
+        let before = alive_set_calls();
         sweep_orphans();
-        assert_eq!(
-            ALIVE_SET_CALLS.load(Ordering::SeqCst) - before,
-            0,
-            "no candidate, no lookup"
-        );
+        assert_eq!(alive_set_calls() - before, 0, "no candidate, no lookup");
     }
 
     /// A `root.yaml` holding bytes that are not UTF-8 is no identity anyone
@@ -3703,6 +3731,7 @@ updated_at: 2026-01-02T03:04:05Z
             assert!(!body.contains(".is_alive("), "{head}");
             assert!(!body.contains(".is_alive_or_start_unknown("), "{head}");
             assert!(!body.contains("pid_exists("), "{head}");
+            assert!(!body.contains("lookup_start_time("), "{head}");
         }
         assert!(fn_body("\nfn remove_unless_adopted(").contains(".is_alive_or_start_unknown("));
         let reason = {
@@ -3710,15 +3739,30 @@ updated_at: 2026-01-02T03:04:05Z
             let body = &production[start..];
             &body[..body.find("\n    }\n").unwrap()]
         };
-        assert!(reason.contains("pid_exists("));
-        assert!(reason.contains("stamp.pid == 0"));
+        let lookup = reason.find("lookup_start_time(stamp.pid)").unwrap();
+        assert_eq!(reason.matches("lookup_start_time(").count(), 1, "{reason}");
+        assert!(
+            reason.find("alive.contains(&stamp)").unwrap() < lookup
+                && reason.find("stamp.start == 0").unwrap() < lookup,
+            "only a start-0 stamp missing from the alive set is looked up on its own: {reason}"
+        );
+        assert!(
+            reason.find("stamp.pid == 0").unwrap() < lookup,
+            "the pid-0 refusal stays in reason, ahead of any lookup: {reason}"
+        );
+        assert!(
+            reason.contains("alive_or_start_unknown(stamp, start)"),
+            "reason applies the shared start-unknown rule: {reason}"
+        );
         assert!(!reason.contains(".is_alive("));
         assert!(!reason.contains(".is_alive_or_start_unknown("));
+        assert!(!reason.contains("pid_exists("));
         assert_eq!(
             fn_body("\nfn sweep_orphans_with(")
                 .matches("alive_set(")
                 .count(),
-            1
+            1,
+            "a sweep pass costs one process-table refresh"
         );
         assert_eq!(production.matches("alive_set(").count(), 1);
     }
@@ -3736,16 +3780,19 @@ updated_at: 2026-01-02T03:04:05Z
     }
 
     /// Every caller that must not act on a possibly live process asks
-    /// `is_alive_or_start_unknown`; the sweep's batched check is the one
-    /// place that spells the start-0 fallback out, so it can reuse the
-    /// alive set for the exact half.
+    /// `is_alive_or_start_unknown`, or `alive_or_start_unknown` with a start
+    /// time it looked up itself, so the start-0 fallback is spelled out once.
     #[test]
-    fn the_start_unknown_fallback_is_spelled_out_only_in_the_sweep() {
-        let retired = concat!("pid_start == 0 && ", "ProcessStamp::pid_exists(meta.pid)");
-        let prescribed = concat!(
-            "stamp.start == 0 && ",
-            "ProcessStamp::pid_exists(stamp.pid)"
-        );
+    fn the_start_unknown_fallback_is_spelled_out_only_in_alive_or_start_unknown() {
+        let retired = [
+            concat!("pid_start == 0 && ", "ProcessStamp::pid_exists(meta.pid)"),
+            concat!(
+                "stamp.start == 0 && ",
+                "ProcessStamp::pid_exists(stamp.pid)"
+            ),
+            concat!("self.start == 0 && ", "Self::pid_exists(self.pid)"),
+        ];
+        let prescribed = concat!("stamp.start == 0 && ", "start.is_some()");
         let mut sources = Vec::new();
         rust_sources_under(
             Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src")),
@@ -3753,14 +3800,20 @@ updated_at: 2026-01-02T03:04:05Z
         );
 
         for (path, text) in &sources {
-            assert!(!text.contains(retired), "{}", path.display());
+            for retired in retired {
+                assert!(!text.contains(retired), "{}: {retired}", path.display());
+            }
         }
         let sites: Vec<_> = sources
             .iter()
             .flat_map(|(path, text)| text.matches(prescribed).map(move |_| path))
             .collect();
-        assert_eq!(sites.len(), 1, "{sites:?}");
-        assert!(sites[0].ends_with("child_sessions.rs"), "{sites:?}");
+        assert_eq!(
+            sites.len(),
+            1,
+            "the start-0 fallback has one home: {sites:?}"
+        );
+        assert!(sites[0].ends_with("utils/process.rs"), "{sites:?}");
     }
 
     /// A regular file at a root's path is not a root: settling it neither
@@ -3774,7 +3827,7 @@ updated_at: 2026-01-02T03:04:05Z
         fs::create_dir_all(sessions_root()).unwrap();
         fs::write(root.dir(), "in the way\n").unwrap();
 
-        settle_parent_exit(&root, None);
+        settle_parent_exit(&root, None, None);
 
         assert_eq!(fs::read_to_string(root.dir()).unwrap(), "in the way\n");
         let dir_text = root.dir().display().to_string();
@@ -3967,7 +4020,7 @@ updated_at: 2026-01-02T03:04:05Z
         root.ensure_dir(&record).unwrap();
         let held = hold_root_lock(&root);
 
-        with_short_root_lock_wait(|| settle_parent_exit(&root, None));
+        with_short_root_lock_wait(|| settle_parent_exit(&root, None, None));
 
         assert!(root.dir().is_dir());
         assert!(
@@ -3980,7 +4033,7 @@ updated_at: 2026-01-02T03:04:05Z
             warn_snapshot()
         );
         drop(held);
-        settle_parent_exit(&root, None);
+        settle_parent_exit(&root, None, None);
         assert!(!root.dir().exists());
     }
 
@@ -3995,7 +4048,7 @@ updated_at: 2026-01-02T03:04:05Z
         let root = ChildSessionRoot::Uid(uid);
         let parent = uid_yaml(&cache, "parent.yaml", uid);
 
-        settle_parent_exit(&root, None);
+        settle_parent_exit(&root, None, None);
         unlink_parent_yaml(&parent).unwrap();
 
         assert!(!parent.exists());
@@ -4033,7 +4086,7 @@ updated_at: 2026-01-02T03:04:05Z
         let proc_dir = ChildSessionRoot::from_stamp(dead).dir();
         fs::create_dir_all(&proc_dir).unwrap();
 
-        settle_parent_exit(&settled, None);
+        settle_parent_exit(&settled, None, None);
         unlink_parent_yaml(&parent).unwrap();
         sweep_orphans();
 

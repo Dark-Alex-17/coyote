@@ -56,12 +56,6 @@ pub(super) fn window_start(highlight: usize, height: usize) -> usize {
     highlight.saturating_sub(height.saturating_sub(1))
 }
 
-pub(super) fn toggle_fold(folds: &mut HashSet<String>, key: &str) {
-    if !folds.remove(key) {
-        folds.insert(key.to_string());
-    }
-}
-
 /// Which colour a row's state is drawn in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum StatusClass {

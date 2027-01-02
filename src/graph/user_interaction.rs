@@ -2,8 +2,8 @@ use super::state::StateManager;
 use super::types::{ApprovalNode, InputNode};
 use crate::config::RequestContext;
 use crate::function::user_interaction::{
-    HEADLESS_GUIDANCE, USER_FUNCTION_PREFIX, emit_headless_default, handle_user_tool,
-    headless_without_acp,
+    HEADLESS_GUIDANCE, USER_FUNCTION_PREFIX, deny_in_worker_run, emit_headless_default,
+    handle_user_tool, headless_without_acp,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use parking_lot::Mutex;
@@ -72,6 +72,7 @@ impl ApprovalNodeExecutor {
         let question = state_manager
             .interpolate(&node.question)
             .context("Failed to interpolate approval question")?;
+        deny_in_worker_run(&question)?;
 
         let choice = if headless_without_acp() {
             let choice = headless_approval_choice(node_id, node, &question, guard)?;
@@ -142,6 +143,7 @@ impl InputNodeExecutor {
         guard: &HeadlessAnswerGuard,
     ) -> Result<String> {
         let question = build_input_question(node, state_manager)?;
+        deny_in_worker_run(&question)?;
 
         let input_text = if headless_without_acp() {
             guard.record_node(node_id)?;
@@ -313,8 +315,10 @@ mod tests {
     use super::super::types::*;
     use super::*;
     use crate::config::{AppState, WorkingMode};
-    use crate::function::user_interaction::HeadlessModeGuard;
     use crate::function::user_interaction::headless_capture::take_captured_headless_lines;
+    use crate::function::user_interaction::{
+        HeadlessModeGuard, WorkerRunGuard, worker_denied_question,
+    };
     use crate::supervisor::escalation::EscalationQueue;
     use serde_json::json;
     use serial_test::serial;
@@ -389,6 +393,63 @@ mod tests {
             take_captured_headless_lines(),
             vec![r#"[headless-default] node=gate type=approval answer="yes""#]
         );
+    }
+
+    /// Under a worker run an approval node takes no default even with headless set:
+    /// it records its question, writes no state and fails, ending the run.
+    #[tokio::test]
+    #[serial]
+    async fn a_worker_run_approval_records_the_question_and_takes_no_default() {
+        let _worker = WorkerRunGuard::set(true);
+        let _mode = HeadlessModeGuard::set(true, false);
+        take_captured_headless_lines();
+        let mut node = approval(&["yes", "no"], &[("yes", "deploy")], "clarify");
+        node.question = "ship {{target}}?".into();
+        node.state_updates = capture_into("decision", CHOICE_KEY);
+        let mut state = manager_with(&[("target", json!("prod"))]);
+
+        let err = ApprovalNodeExecutor::execute(
+            "gate",
+            &node,
+            &mut state,
+            &mut test_ctx(),
+            &HeadlessAnswerGuard::default(),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            err.to_string().starts_with("The worker run stopped"),
+            "{err:#}"
+        );
+        assert_eq!(worker_denied_question().as_deref(), Some("ship prod?"));
+        assert_eq!(state.state().get("decision"), None);
+        assert!(take_captured_headless_lines().is_empty());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_worker_run_input_node_records_the_question_and_takes_no_default() {
+        let _worker = WorkerRunGuard::set(true);
+        let _mode = HeadlessModeGuard::set(true, false);
+        take_captured_headless_lines();
+        let mut node = input("which region?");
+        node.default = Some("eu".into());
+        node.state_updates = capture_into("region", INPUT_KEY);
+        let mut state = manager_with(&[]);
+
+        let err = run_headless_input(&node, &mut state).await.unwrap_err();
+
+        assert!(
+            err.to_string().starts_with("The worker run stopped"),
+            "{err:#}"
+        );
+        assert_eq!(
+            worker_denied_question().as_deref(),
+            Some("which region? [default: eu]")
+        );
+        assert_eq!(state.state().get("region"), None);
+        assert!(take_captured_headless_lines().is_empty());
     }
 
     #[test]

@@ -23,7 +23,9 @@
 //! `src/config/request_context.rs`, the clap flag names in `src/cli/mod.rs`,
 //! the generated kit name in `src/sandbox/mcp_credentials.rs`, the override env
 //! var in `src/config/paths.rs` (through `get_env_name` in `src/utils/mod.rs`
-//! and the binary name in `Cargo.toml`) and the shipped kits under `assets/`.
+//! and the binary name in `Cargo.toml`), the mesh warnings in
+//! `src/sandbox/mesh.rs` and `src/config/mesh_config.rs`, and the shipped kits
+//! under `assets/`.
 //! The literal scraper reads plain `"..."` strings only: a `"` inside a line
 //! comment, a `'"'` char or a raw string in a scraped body would desync it, so
 //! keep those out of the bodies named here.
@@ -431,10 +433,10 @@ fn argv_blocks_match_the_create_and_run_builders() {
             .collect()
     };
     let create = flags("fn build_create_args(");
-    assert_eq!(create, ["create", "--name", "--kit", "--kit", "."]);
+    assert_eq!(create, ["create", "--name", "--kit", "--kit"]);
     // The positional operands sit between the flags: the opening vec! carries
-    // the name and the base kit right after `--name`, and the `.` is the last
-    // push, which is the shape the page's create line spells.
+    // the name and the base kit right after `--name`, and the workspace is the
+    // last push, which is the shape the page's create line spells.
     let create_body = fn_body(&src(&["sandbox", "mod.rs"]), "fn build_create_args(");
     // Folded and stripped of the bracket spacing rustfmt's layout adds, so the
     // pin reads the operand order whether the vec! spans one line or five.
@@ -446,8 +448,12 @@ fn argv_blocks_match_the_create_and_run_builders() {
         "build_create_args opens with create, --name, the name and the base kit"
     );
     assert!(
-        flat(&create_body).ends_with("args.push(\".\".to_string()); Ok(args)"),
-        "the trailing `.` is the last operand build_create_args pushes"
+        flat(&create_body).ends_with("args.push(workspace_str.to_string()); Ok(args)"),
+        "the workspace is the last operand build_create_args pushes"
+    );
+    assert!(
+        flat(&fn_body(&source, "pub fn launch(")).contains("Path::new(\".\"), )?;"),
+        "launch creates the sandbox over the current directory, the `.` the page spells"
     );
     let run = flags("fn run_args(");
     assert_eq!(run, ["run", "--name"]);
@@ -457,8 +463,8 @@ fn argv_blocks_match_the_create_and_run_builders() {
         const_str(&src(&["sandbox", "mcp_credentials.rs"]), "MCP_MIXIN_NAME")
     );
     let create_line = format!(
-        "sbx {} {} <NAME> <base-kit-dir> {} <kit-dir> ... {} {generated} {}",
-        create[0], create[1], create[2], create[3], create[4]
+        "sbx {} {} <NAME> <base-kit-dir> {} <kit-dir> ... {} {generated} .",
+        create[0], create[1], create[2], create[3]
     );
     let run_line = format!("sbx {} {} <NAME>", run[0], run[1]);
 
@@ -822,7 +828,9 @@ fn usage_probe_launch_steps_follow_the_order_of_launch() {
     let order = [
         "ensure_sbx_installed()",
         "resolve_kit_path()",
-        "plan_mcp_mixin()",
+        "mesh::plan(",
+        "plan_generated_mixin(",
+        "launch_warnings(",
         "sandbox_exists(",
         "check_composition(",
         "Vault::init(",
@@ -866,6 +874,7 @@ fn usage_probe_launch_steps_follow_the_order_of_launch() {
     let page_order = [
         "sbx version",
         &cache_base,
+        "host rnsd",
         "sbx ls",
         "composition checks",
         "before any secret is registered",
@@ -888,6 +897,35 @@ fn usage_probe_launch_steps_follow_the_order_of_launch() {
             "`coyote --info` prints the cache root as {info_row}"
         )),
         "the steps block names the --info row"
+    );
+}
+
+/// The mesh section quotes the launch warnings as `src/sandbox/mesh.rs` spells
+/// the text around their placeholders.
+#[test]
+fn mesh_section_quotes_the_sandbox_mesh_warnings() {
+    let mesh = src(&["sandbox", "mesh.rs"]);
+    let port_zero = const_str(&src(&["config", "mesh_config.rs"]), "RNSD_PORT_ZERO");
+    let needles = [
+        const_str(&mesh, "ABSTRACT_SOCKET_SKIP_LEAD"),
+        format!("Warning: {port_zero}"),
+        const_str(&mesh, "UNREACHABLE_LEAD"),
+        const_str(&mesh, "UNREACHABLE_FIX"),
+        const_str(&mesh, "UNREACHABLE_TAIL"),
+        const_str(&mesh, "TCP_INSTANCE_FIX"),
+    ]
+    .map(|needle| needle.trim().to_string());
+
+    let Some(wiki) = wiki_dir() else { return };
+    let page = read(wiki.join(PAGE));
+    let mesh_section = flat(&section(&page, "## Mesh inside a sandbox"));
+    let missing: Vec<&String> = needles
+        .iter()
+        .filter(|needle| !mesh_section.contains(needle.as_str()))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "the mesh section does not quote these warning pieces: {missing:#?}"
     );
 }
 
@@ -1403,7 +1441,6 @@ fn usage_probe_built_in_kit_bullets_describe_the_kits_they_name() {
         ("perplexity", "perplexity"),
         ("tavily", "tavily"),
         ("twilio", "twilio"),
-        ("github mcp", "githubcopilot"),
         ("atlassian mcp", "atlassian"),
         ("ddg-search mcp", "duckduckgo"),
         ("npm registry", "npmjs"),
@@ -1874,11 +1911,93 @@ fn usage_probe_unattended_page_runs_headless_through_the_sandbox_flag() {
     );
 }
 
+/// The subcommand names clap derives from `enum CommandGroup` in
+/// `src/cli/commands/mod.rs`: an explicit `#[command(name = "...")]`, or the
+/// variant name in kebab-case.
+fn command_names() -> Vec<String> {
+    let commands = src(&["cli", "commands", "mod.rs"]);
+    let start = commands
+        .find("enum CommandGroup {")
+        .expect("the CLI declares enum CommandGroup");
+    let body = &commands[start..];
+    let body = &body[body.find('{').unwrap() + 1..body.find("\n}").expect("a closed enum")];
+    let mut names = Vec::new();
+    let mut explicit = None;
+    for line in body.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with("//") {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("#[command(") {
+            if let Some(name) = rest.split("name = \"").nth(1) {
+                explicit = Some(name[..name.find('"').expect("a closed name")].to_string());
+            }
+            continue;
+        }
+        if line.starts_with("#[") {
+            continue;
+        }
+        let variant: String = line
+            .chars()
+            .take_while(char::is_ascii_alphanumeric)
+            .collect();
+        let kebab = variant
+            .chars()
+            .enumerate()
+            .fold(String::new(), |mut out, (i, c)| {
+                if c.is_ascii_uppercase() && i > 0 {
+                    out.push('-');
+                }
+                out.push(c.to_ascii_lowercase());
+                out
+            });
+        names.push(explicit.take().unwrap_or(kebab));
+    }
+    names
+}
+
+/// Whether `next`, the text right after `coyote --sandbox `, starts with a
+/// flag or a whole subcommand name rather than a positional sandbox name.
+fn sandbox_follower_ok(next: &str, names: &[String]) -> bool {
+    let next = next.trim_start_matches('[');
+    if next.starts_with('-') {
+        return true;
+    }
+    let word: String = next
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    names.contains(&word)
+}
+
+#[test]
+fn sandbox_follower_accepts_flags_and_subcommands_only() {
+    let names = command_names();
+    for expected in ["vault", "mcp", "runs"] {
+        assert!(
+            names.iter().any(|name| name == expected),
+            "{expected} is a subcommand: {names:?}"
+        );
+    }
+    let needle = format!("coyote {} ", clap_long("sandbox"));
+    let ok = |usage: &str| {
+        let next = usage.strip_prefix(&needle).expect("a sandbox usage line");
+        sandbox_follower_ok(next, &names)
+    };
+    assert!(ok(&format!("{needle}--sandbox-name x")));
+    assert!(ok(&format!("{needle}[--sandbox-name NAME]")));
+    assert!(ok(&format!("{needle}runs submit")));
+    assert!(!ok(&format!("{needle}my-box ...")));
+    assert!(!ok(&format!("{needle}runsx submit")));
+    assert!(!ok(&format!("{needle}runs-box submit")));
+}
+
 /// `--sandbox` takes no value, so a word right after it on any page is the
-/// retired positional sandbox name.
+/// retired positional sandbox name, unless it is a flag or a subcommand name
+/// (`coyote --sandbox runs submit`).
 #[test]
 fn usage_probe_no_page_passes_the_sandbox_name_positionally() {
     let sandbox = clap_long("sandbox");
+    let names = command_names();
 
     let Some(wiki) = wiki_dir() else { return };
     let needle = format!("coyote {sandbox} ");
@@ -1886,9 +2005,8 @@ fn usage_probe_no_page_passes_the_sandbox_name_positionally() {
         let file = path.file_name().unwrap().to_string_lossy().into_owned();
         for line in read(&path).lines() {
             for (at, _) in line.match_indices(&needle) {
-                let next = line[at + needle.len()..].trim_start_matches('[');
                 assert!(
-                    next.starts_with('-'),
+                    sandbox_follower_ok(&line[at + needle.len()..], &names),
                     "{file} passes a positional sandbox name: {line}"
                 );
             }
@@ -2211,8 +2329,9 @@ fn usage_probe_bundles_audit_recipe_finds_every_kit_file_and_names_real_grants()
 /// `Unattended-Mode.md` quiets a sandboxed headless run through the config
 /// dir's `.env`, and `Clients.md` says the sandbox image sets `IS_SANDBOX=1`.
 /// Both lean on the base kit dockerfile's `ENV` line and on `load_env_file`
-/// being the first thing `async_main` does with an unconditional `set_var`
-/// (an `.env` entry must beat the image's own `COYOTE_LOG_LEVEL=INFO`).
+/// running in `main` before the worker-run parse, the runtime and anything
+/// that reads the environment, with an unconditional `set_var` (an `.env`
+/// entry must beat the image's own `COYOTE_LOG_LEVEL=INFO`).
 #[test]
 fn usage_probe_env_route_and_is_sandbox_claims_match_the_image_and_the_loader() {
     let (_, env) = base_kit_env();
@@ -2233,15 +2352,31 @@ fn usage_probe_env_route_and_is_sandbox_claims_match_the_image_and_the_loader() 
     );
     let env_path = format!("{config_dir}/{env_file_name}");
     let main = src(&["main.rs"]);
-    let first_statement = fn_body(&main, "async fn async_main(")
-        .lines()
-        .nth(1)
-        .map(str::trim)
-        .unwrap_or_default()
-        .to_string();
-    assert_eq!(
-        first_statement, "load_env_file()?;",
-        "the env file is loaded before anything else"
+    let main_fn = fn_body(&main, "fn main() -> Result<()>");
+    let position = |needle: &str| {
+        main_fn
+            .find(needle)
+            .unwrap_or_else(|| panic!("main calls {needle}"))
+    };
+    let load = position("load_env_file()?;");
+    for later in [
+        "split_worker_run_args(",
+        "clear_inherited_auto_approval(",
+        "std::thread::Builder::new()",
+    ] {
+        assert!(
+            load < position(later),
+            "the env file is loaded before {later}"
+        );
+    }
+    let before_load = &main_fn[..load];
+    assert!(
+        !before_load.contains("env::var(") && !before_load.contains("setup_logger("),
+        "nothing reads the environment before the env file is loaded"
+    );
+    assert!(
+        !fn_body(&main, "async fn async_main(").contains("load_env_file"),
+        "the env file is loaded once, in main"
     );
     let loader = fn_body(&src(&["config", "mod.rs"]), "pub fn load_env_file(");
     assert!(

@@ -29,9 +29,20 @@ main() {
     # UTF-8 source files >=128KiB when a multibyte character straddles an
     # internal read-buffer boundary, silently returning zero matches. This tool
     # only searches text, so always force text mode.
-    local grep_args=(-nH --color=never --binary-files=text)
+    # --devices=skip: opening a FIFO or a device blocks grep forever.
+    local grep_args=(-nH --color=never --binary-files=text --devices=skip)
 
     if [[ -d "$search_path" ]]; then
+        # pwd -P resolves `/.` and symlinks, which a string compare against
+        # `/` would miss. It keeps a leading `//`, which POSIX leaves
+        # implementation-defined and every supported system treats as `/`.
+        local resolved
+        resolved=$(CDPATH='' cd -- "$search_path" && pwd -P) || resolved=""
+        if [[ "$resolved" == "/" || "$resolved" == "//" ]]; then
+            echo "Error: refusing to search the whole filesystem ($search_path is /). Pass --path a project directory instead." >> "$LLM_OUTPUT"
+            return 0
+        fi
+
         # Use -r (not -R) so symlinks to directories are NOT followed - this avoids
         # infinite loops on pathological symlink cycles (e.g. `ln -s . loop`).
         grep_args+=(-r)

@@ -139,6 +139,13 @@ pub(super) struct Transcript {
     /// focuses and selects. The pager, the exit dump and undo still read
     /// every cell.
     floors: Vec<usize>,
+    /// Whether a reply's reasoning starts open, for replies pushed from
+    /// now on.
+    auto_expand_thinking: bool,
+    /// Thinking a provider reported apart from the reply's text. The next
+    /// reply cell opened takes it as its leading think span; what no reply
+    /// claims becomes a cell of its own when the round's text ends.
+    pending_thinking: String,
 }
 
 impl Transcript {
@@ -163,6 +170,47 @@ impl Transcript {
             laid_out: Vec::new(),
             full_output_bytes: 0,
             floors: Vec::new(),
+            auto_expand_thinking: false,
+            pending_thinking: String::new(),
+        }
+    }
+
+    pub(super) fn set_auto_expand_thinking(&mut self, open: bool) {
+        self.auto_expand_thinking = open;
+    }
+
+    pub(super) fn stage_thinking(&mut self, text: &str) {
+        if !self.pending_thinking.is_empty() {
+            self.pending_thinking.push_str("\n\n");
+        }
+        self.pending_thinking.push_str(text.trim());
+    }
+
+    fn take_thinking_span(&mut self) -> String {
+        if self.pending_thinking.is_empty() {
+            return String::new();
+        }
+        think_span(&std::mem::take(&mut self.pending_thinking))
+    }
+
+    /// The think span the reply's first streamed cell opens with, so final
+    /// text that arrives without it keeps the reasoning streamed above it.
+    fn streamed_thinking_span(&self) -> String {
+        let first = self.stream_parts.first().copied().or(self.stream);
+        match first.and_then(|index| self.cells.get(index)) {
+            Some(Cell::Assistant { source, .. }) => cells::leading_thinking(source, true)
+                .map(think_span)
+                .unwrap_or_default(),
+            _ => String::new(),
+        }
+    }
+
+    /// Gives staged thinking no reply claimed a cell of its own, so it
+    /// stays above what the round does next.
+    pub(super) fn flush_thinking(&mut self) {
+        let span = self.take_thinking_span();
+        if !span.is_empty() {
+            self.push(Cell::assistant(span, true));
         }
     }
 
@@ -282,9 +330,16 @@ impl Transcript {
     }
 
     /// Appends a cell. The greeting gives way to the first real entry,
-    /// whatever brings it: a submitted line or a notice.
-    pub(super) fn push(&mut self, cell: Cell) {
+    /// whatever brings it: a submitted line or a notice. A reply's
+    /// reasoning starts open or folded as `auto_expand_thinking` says.
+    pub(super) fn push(&mut self, mut cell: Cell) {
         self.clear_welcome();
+        if let Cell::Assistant {
+            thinking_expanded, ..
+        } = &mut cell
+        {
+            *thinking_expanded = self.auto_expand_thinking;
+        }
         if self.offset_from_bottom > 0 {
             self.unseen += 1;
         }
@@ -371,8 +426,10 @@ impl Transcript {
     /// Opens the next part of a cut reply with what the cut carried and
     /// held back, followed by `delta`.
     fn open_carried_stream(&mut self, delta: &str) {
-        let source =
-            std::mem::take(&mut self.stream_carry) + &std::mem::take(&mut self.stream_held) + delta;
+        let source = self.take_thinking_span()
+            + &std::mem::take(&mut self.stream_carry)
+            + &std::mem::take(&mut self.stream_held)
+            + delta;
         self.open_stream(Cell::assistant(source, false));
     }
 
@@ -426,14 +483,31 @@ impl Transcript {
     /// cells a command cut off go, and the text takes the open cell, or a
     /// cell of its own at the end when none is open.
     pub(super) fn finish_stream(&mut self, text: String) {
+        // Staged reasoning and the reply's own leading span become one span,
+        // since only a leading span renders as a fold.
+        let text = match cells::leading_thinking(&text, true) {
+            Some(inline) if !self.pending_thinking.is_empty() => {
+                self.stage_thinking(inline);
+                cells::without_think_spans(&text, true).to_string()
+            }
+            _ => text,
+        };
+        let staged = self.take_thinking_span();
+        let lead = if staged.is_empty() && cells::leading_thinking(&text, true).is_none() {
+            self.streamed_thinking_span()
+        } else {
+            staged
+        };
         for index in std::mem::take(&mut self.stream_parts).into_iter().rev() {
             self.remove(index);
         }
+        let text = lead + &text;
         match self.close_stream() {
             Some(Cell::Assistant {
                 source,
                 done,
                 cache,
+                ..
             }) => {
                 *source = text;
                 *done = true;
@@ -670,15 +744,18 @@ impl Transcript {
             return;
         }
         let row = row - self.last_area.y;
-        let Some(index) = self
+        let Some((index, cell_row)) = self
             .last_layout
             .iter()
             .find(|span| span.first_row <= row && row < span.first_row + span.rows)
-            .map(|span| span.cell)
+            .map(|span| (span.cell, span.from + usize::from(row - span.first_row)))
         else {
             return;
         };
-        if self.cells.get(index).is_some_and(Cell::collapsible)
+        if self
+            .cells
+            .get(index)
+            .is_some_and(|cell| cell.folds_at(cell_row))
             && let Some(cell) = self.touch(index)
         {
             cell.toggle();
@@ -1348,6 +1425,10 @@ impl Transcript {
             })?;
         self.cell_mut(index)?.output_for("")
     }
+}
+
+fn think_span(thinking: &str) -> String {
+    format!("<think>{thinking}</think>\n\n")
 }
 
 /// The offset that moves the view the least it has to for line `header`
@@ -2402,6 +2483,71 @@ mod tests {
             Some(1),
             "a click outside the area did something"
         );
+    }
+
+    fn thinking_open(cell: &Cell) -> bool {
+        matches!(
+            cell,
+            Cell::Assistant {
+                thinking_expanded: true,
+                ..
+            }
+        )
+    }
+
+    /// A reply's reasoning takes the focus and folds like a tool row: a
+    /// click on its header opens and closes it, a click on the reply's
+    /// own text does nothing, and Enter on the focus flips it.
+    #[test]
+    fn a_replys_reasoning_folds_by_click_and_focus() {
+        let (mut transcript, mut renderer) = transcript();
+        transcript.push(Cell::user("hi"));
+        transcript.push(Cell::assistant(
+            "<think>weighing</think>the answer".to_string(),
+            true,
+        ));
+        transcript.view(Rect::new(0, 0, 40, 10), &mut renderer);
+        // The user line, a blank, the header, a blank, then the answer.
+        transcript.click(5, 4);
+        assert_eq!(transcript.focus, None);
+        assert!(!thinking_open(&transcript.cells()[1]));
+        transcript.click(5, 2);
+        assert_eq!(transcript.focus, Some(1));
+        assert!(thinking_open(&transcript.cells()[1]));
+        let view = transcript.view(Rect::new(0, 0, 40, 10), &mut renderer);
+        assert!(rows(&view).iter().any(|row| row.contains("weighing")));
+        transcript.click(5, 2);
+        assert!(!thinking_open(&transcript.cells()[1]));
+
+        transcript.clear_focus();
+        transcript.focus_prev();
+        assert_eq!(transcript.focus, Some(1));
+        transcript.toggle_focused();
+        assert!(thinking_open(&transcript.cells()[1]));
+    }
+
+    /// With `auto_expand_thinking` on, the reasoning of a streamed reply
+    /// and of one read back from history starts open; off, it starts
+    /// folded.
+    #[test]
+    fn auto_expand_thinking_opens_streamed_and_restored_reasoning() {
+        for open in [false, true] {
+            let (mut transcript, _) = transcript();
+            transcript.set_auto_expand_thinking(open);
+            transcript.stream_delta("<think>weigh");
+            transcript.stream_delta("ing</think>answer");
+            transcript.finish_stream("<think>weighing</think>answer".to_string());
+            transcript.push_history(vec![ChildEntry::Assistant(
+                "<think>earlier</think>reply".to_string(),
+            )]);
+            let replies: Vec<bool> = transcript
+                .cells()
+                .iter()
+                .filter(|cell| matches!(cell, Cell::Assistant { .. }))
+                .map(thinking_open)
+                .collect();
+            assert_eq!(replies, [open, open]);
+        }
     }
 
     /// Streams `before`, cuts the reply, streams `after`, and returns the

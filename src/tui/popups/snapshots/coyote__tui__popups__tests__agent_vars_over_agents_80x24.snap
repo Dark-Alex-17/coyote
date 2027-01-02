@@ -1,0 +1,28 @@
+---
+source: src/tui/popups/tests.rs
+expression: "rows.join(\"\\n\")"
+---
+                                                                                
+ ┌ Agents ────────────────────────────────────────────────── .agent · Alt+O a ┐ 
+  ┌ Start writer: new session ────────────────────────────── .agent writer … ┐  
+  │                                                                          │  
+  │ Session name      ▸ ▏(none: don't save)                                  │  
+  │                                                                          │  
+  │ Variables                                                                │  
+  │ audience *                                                               │  
+  │                                                                          │  
+  │ tone                friendly                                             │  
+  │                     default friendly                                     │  
+  │                                                                          │  
+  └ Tab next  Shift+Tab back  Ctrl+S start  Esc back ────────────────────────┘  
+ │ 0 agents                                                                   │ 
+ └ ↑↓ move  / filter  Enter open  c to composer  ? keys  Esc close ───────────┘ 
+                                                                                
+────────────────────────────────────────────────────────────────────────────────
+Ctrl+S start  Esc back                                                          
+───────────────────────────────────────────────────────────────────── your turn 
+ Type a prompt or a .command; Enter sends                                       
+                                                                                
+                                                                                
+────────────────────────────────────────────────────────────────────────────────
+openai:test-model . no session . agents 0 . jobs 0

@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+#[cfg(unix)]
+use std::{fs, io, path::Path};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
 /// A (pid, start time) pair identifying one incarnation of an OS process.
@@ -33,26 +35,28 @@ impl ProcessStamp {
     /// it and the orphan sweep keeps it, through
     /// [`Self::is_alive_or_start_unknown`], since the process under that pid
     /// may be the live child.
+    #[cfg(test)]
     pub(crate) fn is_alive(&self) -> bool {
         lookup_start_time(self.pid) == Some(self.start)
     }
 
-    /// True when [`Self::is_alive`] holds, or when the stamp was recorded
+    /// True when the `is_alive` rule holds, or when the stamp was recorded
     /// with `start` 0 and its pid is still in use. A start-0 stamp under a
     /// live pid cannot be told from the process that wrote it, so callers
     /// that would destroy or overwrite its state treat it as possibly alive.
     /// Pid 0 is never ours on any host, including hosts that list it with a
-    /// start time of 0 (where [`Self::is_alive`] holds for it): no process
+    /// start time of 0 (where the `is_alive` rule holds for it): no process
     /// that wrote a stamp ran as pid 0, and it is what a record missing its
     /// pid field reads as.
     pub(crate) fn is_alive_or_start_unknown(&self) -> bool {
-        self.pid != 0 && (self.is_alive() || (self.start == 0 && Self::pid_exists(self.pid)))
+        self.pid != 0 && alive_or_start_unknown(*self, lookup_start_time(self.pid))
     }
 
     /// True when sysinfo lists a process under this pid, whatever its start
     /// time. Unlike [`Self::is_alive`] this cannot tell the original process
     /// from one that inherited the pid; it answers only whether the pid is
     /// in use.
+    #[cfg(test)]
     pub(crate) fn pid_exists(pid: u32) -> bool {
         lookup_start_time(pid).is_some()
     }
@@ -61,22 +65,7 @@ impl ProcessStamp {
     /// rule, decided with one process-table refresh instead of one per
     /// stamp. An empty slice asks sysinfo nothing.
     pub(crate) fn alive_set(stamps: &[ProcessStamp]) -> HashSet<ProcessStamp> {
-        if stamps.is_empty() {
-            return HashSet::new();
-        }
-        #[cfg(test)]
-        ALIVE_SET_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let pids: HashSet<Pid> = stamps
-            .iter()
-            .map(|stamp| Pid::from_u32(stamp.pid))
-            .collect();
-        let pids: Vec<Pid> = pids.into_iter().collect();
-        let mut sys = System::new();
-        sys.refresh_processes_specifics(
-            ProcessesToUpdate::Some(&pids),
-            true,
-            ProcessRefreshKind::nothing(),
-        );
+        let sys = Self::refreshed(stamps);
         stamps
             .iter()
             .copied()
@@ -87,15 +76,71 @@ impl ProcessStamp {
             })
             .collect()
     }
+
+    /// The subset of `stamps` that hold by the `is_alive_or_start_unknown`
+    /// rule, decided on the same single refresh as [`Self::alive_set`].
+    pub(crate) fn alive_or_start_unknown_set(stamps: &[ProcessStamp]) -> HashSet<ProcessStamp> {
+        let sys = Self::refreshed(stamps);
+        stamps
+            .iter()
+            .copied()
+            .filter(|stamp| {
+                let start = sys
+                    .process(Pid::from_u32(stamp.pid))
+                    .map(|p| p.start_time());
+                alive_or_start_unknown(*stamp, start)
+            })
+            .collect()
+    }
+
+    /// One process-table refresh covering the pids in `stamps`; an empty
+    /// slice asks sysinfo nothing.
+    fn refreshed(stamps: &[ProcessStamp]) -> System {
+        let mut sys = System::new();
+        if stamps.is_empty() {
+            return sys;
+        }
+        #[cfg(test)]
+        ALIVE_SET_CALLS.with(|calls| calls.set(calls.get() + 1));
+        let pids: HashSet<Pid> = stamps
+            .iter()
+            .map(|stamp| Pid::from_u32(stamp.pid))
+            .collect();
+        let pids: Vec<Pid> = pids.into_iter().collect();
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&pids),
+            true,
+            ProcessRefreshKind::nothing(),
+        );
+        sys
+    }
 }
 
-/// How many process-table refreshes `alive_set` has spent in this process,
-/// so a test can pin how many one caller costs.
 #[cfg(test)]
-pub(crate) static ALIVE_SET_CALLS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+thread_local! {
+    /// How many process-table refreshes `alive_set` has spent on this thread,
+    /// so a test can pin how many one caller costs. Counted per thread because
+    /// the mesh instance registry refreshes on every read, and tests running
+    /// beside the one counting read it. The code being counted must therefore run
+    /// on the calling thread, not on a spawned one.
+    static ALIVE_SET_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
-fn lookup_start_time(pid: u32) -> Option<u64> {
+#[cfg(test)]
+pub(crate) fn alive_set_calls() -> usize {
+    ALIVE_SET_CALLS.with(std::cell::Cell::get)
+}
+
+/// The `is_alive_or_start_unknown` rule for `stamp`, given `start`, the start
+/// time the process table reports for `stamp.pid` (`None`: no such process).
+/// Callers choose how `start` is looked up, so a batched caller can decide
+/// many stamps on one refresh.
+pub(crate) fn alive_or_start_unknown(stamp: ProcessStamp, start: Option<u64>) -> bool {
+    stamp.pid != 0 && (start == Some(stamp.start) || (stamp.start == 0 && start.is_some()))
+}
+
+/// The start time sysinfo reports for `pid`, on a refresh of that pid alone.
+pub(crate) fn lookup_start_time(pid: u32) -> Option<u64> {
     let pid = Pid::from_u32(pid);
     let mut sys = System::new();
     sys.refresh_processes_specifics(
@@ -106,10 +151,46 @@ fn lookup_start_time(pid: u32) -> Option<u64> {
     sys.process(pid).map(|p| p.start_time())
 }
 
+/// Whether a process may still run under `pid`. Any failure to probe counts
+/// as alive, so a caller that deletes what a dead pid leaves behind never
+/// does so on doubt. `ps` rather than sysinfo answers when procfs is absent:
+/// on macOS sysinfo omits processes it may not inspect (other users',
+/// zombies) that `ps -p` still lists, and it cannot report a failed probe.
+#[cfg(unix)]
+pub(crate) fn pid_maybe_alive(pid: u32) -> bool {
+    if let Some(alive) = pid_maybe_alive_via_proc(Path::new("/proc"), pid) {
+        return alive;
+    }
+    pid_maybe_alive_via_ps("ps", pid)
+}
+
+#[cfg(unix)]
+fn pid_maybe_alive_via_ps(program: &str, pid: u32) -> bool {
+    match std::process::Command::new(program)
+        .args(["-p", &pid.to_string(), "-o", "pid="])
+        .output()
+    {
+        Ok(output) => output.status.success() && !output.stdout.is_empty(),
+        Err(_) => true,
+    }
+}
+
+/// `None` unless procfs is mounted at `proc_root` (its `self` entry exists):
+/// in a sandbox without /proc every pid would otherwise look dead.
+#[cfg(unix)]
+fn pid_maybe_alive_via_proc(proc_root: &Path, pid: u32) -> Option<bool> {
+    if !cfg!(target_os = "linux") || !proc_root.join("self").exists() {
+        return None;
+    }
+    match fs::metadata(proc_root.join(pid.to_string())) {
+        Ok(_) => Some(true),
+        Err(err) => Some(err.kind() != io::ErrorKind::NotFound),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serial_test::serial;
 
     #[test]
     fn current_process_is_alive() {
@@ -135,9 +216,7 @@ mod tests {
         assert!(!stale.is_alive());
     }
 
-    /// Serial with the sweep tests that count `alive_set` calls.
     #[test]
-    #[serial]
     fn alive_set_keeps_only_the_live_self() {
         let current = ProcessStamp::current();
         let dead = ProcessStamp {
@@ -167,7 +246,6 @@ mod tests {
     }
 
     #[test]
-    #[serial]
     fn alive_set_of_nothing_is_empty() {
         assert!(ProcessStamp::alive_set(&[]).is_empty());
     }
@@ -235,6 +313,77 @@ mod tests {
             start: current.start + 1,
         };
         assert!(!recycled.is_alive_or_start_unknown());
+    }
+
+    #[test]
+    fn alive_or_start_unknown_decides_on_the_looked_up_start() {
+        let known = ProcessStamp { pid: 42, start: 7 };
+        let unknown = ProcessStamp { pid: 42, start: 0 };
+        assert!(alive_or_start_unknown(known, Some(7)));
+        assert!(!alive_or_start_unknown(known, Some(8)), "a reused pid");
+        assert!(!alive_or_start_unknown(known, None));
+        assert!(alive_or_start_unknown(unknown, Some(8)));
+        assert!(alive_or_start_unknown(unknown, Some(0)));
+        assert!(!alive_or_start_unknown(unknown, None));
+        for start in [None, Some(0), Some(7)] {
+            for stamp_start in [0, 7] {
+                let stamp = ProcessStamp {
+                    pid: 0,
+                    start: stamp_start,
+                };
+                assert!(!alive_or_start_unknown(stamp, start), "{stamp:?} {start:?}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proc_probe_is_trusted_only_when_procfs_is_mounted() {
+        let root = crate::utils::temp_file("-proc-probe-", "");
+        fs::create_dir_all(root.join("123")).unwrap();
+        assert_eq!(pid_maybe_alive_via_proc(&root, 123), None);
+        assert_eq!(pid_maybe_alive_via_proc(&root, 456), None);
+        if cfg!(target_os = "linux") {
+            fs::create_dir_all(root.join("self")).unwrap();
+            assert_eq!(pid_maybe_alive_via_proc(&root, 123), Some(true));
+            assert_eq!(pid_maybe_alive_via_proc(&root, 456), Some(false));
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_proc_entry_that_fails_to_stat_for_another_reason_counts_as_alive() {
+        let root = crate::utils::temp_file("-proc-probe-", "");
+        fs::create_dir_all(root.join("self")).unwrap();
+        let looping = root.join("123");
+        std::os::unix::fs::symlink(&looping, &looping).unwrap();
+        let err = fs::metadata(&looping).unwrap_err();
+        assert_ne!(err.kind(), io::ErrorKind::NotFound, "{err}");
+        if cfg!(target_os = "linux") {
+            assert_eq!(
+                pid_maybe_alive_via_proc(&root, 123),
+                Some(true),
+                "a probe error other than NotFound is doubt, and doubt is alive"
+            );
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_ps_that_cannot_be_spawned_counts_as_alive() {
+        assert!(
+            pid_maybe_alive_via_ps("coyote-no-such-ps-program", u32::MAX - 1),
+            "a failed spawn is doubt, and doubt is alive"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pid_maybe_alive_tracks_the_process_table() {
+        assert!(pid_maybe_alive(std::process::id()));
+        assert!(!pid_maybe_alive(u32::MAX - 1));
     }
 
     #[test]

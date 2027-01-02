@@ -1,0 +1,28 @@
+---
+source: src/tui/popups/tests.rs
+expression: "rows.join(\"\\n\")"
+---
+Loading...                                                                      
+                                                                                
+                                                                                
+        ┌──────────────────────────────────────────────────────────────┐        
+        │                                                              │        
+        │ Which provider does 'work' use?                              │        
+        │                                                              │        
+        │ > openai                                                     │        
+        │   claude                                                     │        
+        │   gemini                                                     │        
+        │                                                              │        
+        └ Up/Down choose  Enter answer  Esc cancel ────────────────────┘        
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+────────────────────────────────────────────────────────────────────────────────
+⠋ Working . 0s                                                                  
+────────────────────────────────────────────────────────────────────────────────
+ Type a prompt or a .command; Enter sends                                       
+                                                                                
+                                                                                
+────────────────────────────────────────────────────────────────────────────────
+openai:test-model . no session . agents 0 . jobs 0

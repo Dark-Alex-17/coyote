@@ -1,3 +1,14 @@
+## Unreleased
+
+### Feat
+
+- **mesh**: envoy conversation memory per (sender identity, sending destination, thread): `mesh.envoy_memory.*` (on by default; `enabled: false` turns it off) remembers a trusted peer's turns and the node's replies so a follow-up in the same thread is answered in context; `.mesh memory forget <identity|all> [thread]` wipes it, `.mesh status`/`.mesh info` report it, and `.mesh untrust --identity`/`.mesh block` say what they forget
+- **mesh**: names of people and their sessions live in a new `people:` section of `mesh/trust.yaml`, kept apart from every trust decision: the labels an earlier file kept on its identity and destination records move there when the file is loaded and are written there on the next change, revoking or blocking keeps them and forgetting erases them. A Coyote from before this change refuses a trust list that has a `people:` section; to go back to one, remove that section, which drops the names (the records keep no copy)
+
+### Fix
+
+- **mesh**: the farewell bulletin a leaving node sends carries `content` exactly `leaving` (was `leaving the mesh`), as SCOPE-MSG-043 requires; receivers still recognise a farewell by its `fields.presence` alone
+
 ## v0.10.3 (2026-09-15)
 
 ### Feat
@@ -9,21 +20,21 @@
 - added support for input/output token cache cost tracking
 - Support persisting paused todo lists to sessions so users can exit and resume paused todo sessions; Also fixed a bug so todo list pausing is only supported when being used in a session since it typically requires multi-turn communication
 - Support token caching to reduce LLM costs in Anthropic models (not typically handled automatically by APIs)
-- **TASK-030**: callers escalate on GAUNTLET_REVIEW_INCOMPLETE instead of findings-routing
-- **TASK-032**: review-gauntlet incomplete-review machine line + ×N attempt details
-- **TASK-029**: review-gauntlet fault-only lane re-run loop
-- **TASK-028**: escalation_timeout 0 waits indefinitely and is the default
+- callers escalate on GAUNTLET_REVIEW_INCOMPLETE instead of findings-routing
+- review-gauntlet incomplete-review machine line + xN attempt details
+- review-gauntlet fault-only lane re-run loop
+- escalation_timeout 0 waits indefinitely and is the default
 - **graph**: stream llm-node completions so node timeout governs long generations
-- **TASK-023**: deep-research hardening — fail-safe scripts, fault fallbacks, pipeline notes
-- **TASK-020**: finding-verifier + step-runner fail-closed hardening
-- **TASK-019**: code-reviewer fail-closed review pipeline
-- **TASK-018**: review-gauntlet lane degradation + verification passthrough
-- **TASK-017**: adversary execution evidence + fail-closed routing
-- **TASK-016**: engine + test fixes from the Phase-1 re-review
-- **TASK-011**: traverse agent fallback edges in map peer-discovery BFS
-- **TASK-010**: add max_attempts to read-only agent lanes in bundled graphs
-- **TASK-009**: add fallback routing to agent nodes
-- **TASK-008**: add shared transient matcher and retry support to agent nodes
+- deep-research hardening: fail-safe scripts, fault fallbacks, pipeline notes
+- finding-verifier + step-runner fail-closed hardening
+- code-reviewer fail-closed review pipeline
+- review-gauntlet lane degradation + verification passthrough
+- adversary execution evidence + fail-closed routing
+- engine and test fixes from a re-review
+- traverse agent fallback edges in map peer-discovery BFS
+- add max_attempts to read-only agent lanes in bundled graphs
+- add fallback routing to agent nodes
+- add shared transient matcher and retry support to agent nodes
 - Fixed graph agents with new agent variable passing functionality
 - **graph**: warn when a declared variable is shadowed by an initial_state key
 - **agents**: advertise declared agent variables in agent__list_available
@@ -57,9 +68,9 @@
 
 - empty tool results can't cause errors in bedrock, claude, openai, or vertexai clients anymore
 - proper support for reasoning/thinking in bedrock models
-- **TASK-032**: enforce incomplete⇒BLOCKED structurally; anchor adversary degraded detection
-- **TASK-028**: pin example-doc wording; make not-found escalation hint match queue semantics
-- **TASK-028**: pin global-template exclusion, tighten timeout boundary test, reword stale hint
+- enforce incomplete=>BLOCKED structurally; anchor adversary degraded detection
+- pin example-doc wording; make not-found escalation hint match queue semantics
+- pin global-template exclusion, tighten timeout boundary test, reword stale hint
 - **adversary**: red verification runs block CONFORMS; re-derive timeout envelope; robust runner
 - **review-suite**: detect nested finding-verifier faults; harden render/fault markers
 - **review-gauntlet**: summary-line critical count, nested-fault hook, fail-closed lane fallback
@@ -72,11 +83,11 @@
 - **adversary**: fail closed on PIPELINE-FAULT evidence regardless of status; pin bail-chain and validator shape
 - **adversary**: fail closed per criterion when check_criterion dies
 - **engine**: carry full error chain in llm node fault text
-- **TASK-020**: skip POSIX bash script tests on Windows
-- **TASK-020**: surface step-runner LLM-fault captures where the fallback lands
-- **TASK-019**: carry PIPELINE-FAULT prefix through verdict.py's crash guard
-- **TASK-018**: harden verdict_gate fault routing and widen default_lanes fallback
-- **TASK-017**: bound run_checks runtime and fail-close its node-level death
+- skip POSIX bash script tests on Windows
+- surface step-runner LLM-fault captures where the fallback lands
+- carry PIPELINE-FAULT prefix through verdict.py's crash guard
+- harden verdict_gate fault routing and widen default_lanes fallback
+- bound run_checks runtime and fail-close its node-level death
 - **tests**: collision-proof parser test temp files to deflake macOS CI
 - Don't infinitely compress a session once it passes a threshold when the threshold is close to the max token count
 - fix spinner ctrl-c early exit not clearing message and restoring cursor
@@ -167,11 +178,11 @@
 - updated coyote installation scripts to detect when gnu is installable
 - upgraded to v2 mixin schema
 - improved first-time run experience and included a templated configuration file that now has comments like the config.example.yaml so users don't have to go to the repo to see all the knobs
-- **TASK-005**: carry the quality bar through sisyphus and architect
-- **TASK-004**: reviewer routing — code-reviewer quality-bar resolution, domain linter pass, surface-skill routing, rigor folding; file-reviewer surface-skill whitelist + convention/correctness marker
-- **TASK-003**: add surface skills batch B — worker-review, iac-review, migration-review, cicd-review
-- **TASK-002**: add surface skills batch A — rest-api-review, cli-review, library-review
-- **TASK-001**: add rigor/surfaces declaration layer to planning skills
+- carry the quality bar through sisyphus and architect
+- reviewer routing: code-reviewer quality-bar resolution, domain linter pass, surface-skill routing, rigor folding; file-reviewer surface-skill whitelist + convention/correctness marker
+- add surface skills batch B: worker-review, iac-review, migration-review, cicd-review
+- add surface skills batch A: rest-api-review, cli-review, library-review
+- add rigor/surfaces declaration layer to planning skills
 - **repl**: color .info mcp-server verdicts and complete only running servers
 - **cli**: rename mcp_config asset category to mcp-config with snake_case alias
 - create a new probe agent to probe code verifications using usage-pattern testing

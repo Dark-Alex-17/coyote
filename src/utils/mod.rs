@@ -3,10 +3,14 @@ mod clipboard;
 mod command;
 mod crypto;
 mod cursor_sync;
+#[cfg(unix)]
+pub(crate) mod dir_fd;
 pub(crate) mod fs;
+mod glob;
 mod html_to_md;
 mod image_prep;
 mod input;
+mod line_editor;
 mod loader;
 mod logs;
 pub mod native;
@@ -14,9 +18,14 @@ mod path;
 pub(crate) mod process;
 mod render_prompt;
 mod request;
+pub(crate) mod spill;
 mod spinner;
 mod task_cancel_guard;
+pub(crate) mod termination;
+pub(crate) mod untrusted_content;
 mod variables;
+#[cfg(windows)]
+pub(crate) mod windows_acl;
 
 pub use self::abort_signal::*;
 pub use self::clipboard::{
@@ -25,9 +34,11 @@ pub use self::clipboard::{
 pub use self::command::*;
 pub use self::crypto::*;
 pub use self::cursor_sync::*;
+pub(crate) use self::glob::glob_matches;
 pub use self::html_to_md::*;
 pub use self::image_prep::*;
 pub use self::input::*;
+pub use self::line_editor::{LineEditorGuard, line_editor_reading};
 pub use self::loader::*;
 pub use self::logs::*;
 pub use self::path::*;
@@ -58,6 +69,7 @@ pub static CODE_BLOCK_RE: LazyLock<Regex> =
 pub static THINK_TAG_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)^\s*<think>.*?</think>(\s*|$)").unwrap());
 pub static IS_STDOUT_TERMINAL: LazyLock<bool> = LazyLock::new(|| io::stdout().is_terminal());
+pub static IS_STDERR_TERMINAL: LazyLock<bool> = LazyLock::new(|| io::stderr().is_terminal());
 pub static SHOW_TOOL_CALLS: LazyLock<bool> = LazyLock::new(|| {
     env::var(get_env_name("show_tool_calls"))
         .ok()
@@ -67,9 +79,16 @@ pub static SHOW_TOOL_CALLS: LazyLock<bool> = LazyLock::new(|| {
 pub static HEADLESS: AtomicBool = AtomicBool::new(false);
 pub static ACP_SERVER: AtomicBool = AtomicBool::new(false);
 pub static JSON_OUTPUT: AtomicBool = AtomicBool::new(false);
+/// Set for the in-box exec stage of a worker run: the process keeps off the mesh,
+/// declares no memory, RAG or mesh tools, and no user can answer a question.
+pub static WORKER_RUN_EXEC: AtomicBool = AtomicBool::new(false);
 
 pub fn json_output() -> bool {
     JSON_OUTPUT.load(Ordering::SeqCst)
+}
+
+pub fn worker_run_exec() -> bool {
+    WORKER_RUN_EXEC.load(Ordering::SeqCst)
 }
 
 /// Where a human-facing line goes. Under `--json` stdout carries only the
@@ -136,13 +155,14 @@ pub fn drain_acp_permissions() -> Vec<Value> {
         .map(|mut q| q.drain(..).collect())
         .unwrap_or_default()
 }
-pub static NO_COLOR: LazyLock<bool> = LazyLock::new(|| {
+pub static NO_COLOR: LazyLock<bool> = LazyLock::new(|| no_color_env_set() || !*IS_STDOUT_TERMINAL);
+
+pub fn no_color_env_set() -> bool {
     env::var("NO_COLOR")
         .ok()
         .and_then(|v| parse_bool(&v))
         .unwrap_or_default()
-        || !*IS_STDOUT_TERMINAL
-});
+}
 
 static TOOL_DIM_COLOR: OnceLock<Color> = OnceLock::new();
 static TOOL_FN_COLOR: OnceLock<Color> = OnceLock::new();
@@ -220,7 +240,8 @@ pub fn drain_stale_tty_input() {
     // answers in its place, so this branch guards the next caller.
     // A piped stdin does not stop the drain: crossterm then reads keys from
     // /dev/tty, which is where the inquire widget reads its answer too.
-    if crate::tui::active() || !*IS_STDOUT_TERMINAL {
+    // The REPL's line editor owns both the queue and raw mode while it reads.
+    if stale_drain_stands_down(*IS_STDOUT_TERMINAL) {
         return;
     }
 
@@ -241,6 +262,10 @@ pub fn drain_stale_tty_input() {
     }
 
     let _ = crossterm::terminal::disable_raw_mode();
+}
+
+fn stale_drain_stands_down(stdout_is_terminal: bool) -> bool {
+    crate::tui::active() || line_editor_reading() || !stdout_is_terminal
 }
 
 pub fn estimate_token_length(text: &str) -> usize {
@@ -285,14 +310,23 @@ where
 }
 
 pub fn pretty_error(err: &anyhow::Error) -> String {
+    pretty_error_with(err, |link| link.to_string())
+}
+
+/// `pretty_error` with each link of the chain spelled by `show`.
+pub fn pretty_error_with(
+    err: &anyhow::Error,
+    show: impl Fn(&(dyn std::error::Error + 'static)) -> String,
+) -> String {
     let mut output = vec![];
-    output.push(format!("Error: {err}"));
-    let causes: Vec<_> = err.chain().skip(1).collect();
+    let mut links = err.chain().map(show);
+    output.push(format!("Error: {}", links.next().unwrap_or_default()));
+    let causes: Vec<_> = links.collect();
     let causes_len = causes.len();
     if causes_len > 0 {
         output.push("\nCaused by:".to_string());
         if causes_len == 1 {
-            output.push(format!("    {}", indent_text(causes[0], 4).trim()));
+            output.push(format!("    {}", indent_text(&causes[0], 4).trim()));
         } else {
             for (i, cause) in causes.into_iter().enumerate() {
                 output.push(format!("{i:5}: {}", indent_text(cause, 7).trim()));
@@ -313,6 +347,23 @@ pub fn indent_text<T: ToString>(s: T, size: usize) -> String {
 
 pub fn error_text(input: &str) -> String {
     color_text(input, Color::Red)
+}
+
+/// `error_text` for text going to stderr, keyed on stderr being a terminal rather than
+/// stdout, so a redirected stdout does not strip the colour and a redirected stderr
+/// does not get escape codes.
+pub fn stderr_error_text(input: &str) -> String {
+    if !colour_for_stderr(*IS_STDERR_TERMINAL, no_color_env_set()) {
+        return input.to_string();
+    }
+    nu_ansi_term::Style::new()
+        .fg(Color::Red)
+        .paint(input)
+        .to_string()
+}
+
+fn colour_for_stderr(is_tty: bool, no_color: bool) -> bool {
+    is_tty && !no_color
 }
 
 pub fn warning_text(input: &str) -> String {
@@ -348,11 +399,17 @@ pub fn cyan_bold_text(input: &str) -> String {
     if *NO_COLOR {
         return input.to_string();
     }
-    nu_ansi_term::Style::new()
-        .fg(tool_fn_color())
-        .bold()
-        .paint(input)
-        .to_string()
+    tool_name_text_forced(input)
+}
+
+/// `cyan_bold_text` without the `NO_COLOR` gate, for a caller that settled colour itself.
+pub(crate) fn tool_name_text_forced(input: &str) -> String {
+    tool_name_style().paint(input).to_string()
+}
+
+/// The style `tool_name_text_forced` paints with.
+pub(crate) fn tool_name_style() -> nu_ansi_term::Style {
+    nu_ansi_term::Style::new().fg(tool_fn_color()).bold()
 }
 
 pub fn replay_label_text(input: &str) -> String {
@@ -437,6 +494,45 @@ pub fn decode_bin<T: serde::de::DeserializeOwned>(data: &[u8]) -> Result<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serial_test::serial;
+
+    #[test]
+    #[serial]
+    fn the_stale_drain_stands_down_while_the_line_editor_reads() {
+        let _keyboard = LineEditorGuard::hold();
+        assert!(stale_drain_stands_down(true));
+    }
+
+    #[test]
+    #[serial]
+    fn the_stale_drain_runs_on_a_terminal_nothing_else_owns() {
+        let _shell = crate::tui::OwnerGuard::shell_for_test();
+        assert!(!line_editor_reading());
+        assert!(!stale_drain_stands_down(true));
+    }
+
+    #[test]
+    #[serial]
+    fn the_stale_drain_stands_down_under_the_tui() {
+        let _tui = crate::tui::OwnerGuard::tui_for_test();
+        assert!(stale_drain_stands_down(true));
+    }
+
+    #[test]
+    #[serial]
+    fn the_stale_drain_stands_down_off_a_terminal() {
+        let _shell = crate::tui::OwnerGuard::shell_for_test();
+        assert!(!line_editor_reading());
+        assert!(stale_drain_stands_down(false));
+    }
+
+    #[test]
+    fn stderr_colour_needs_a_terminal_and_no_opt_out() {
+        assert!(colour_for_stderr(true, false));
+        assert!(!colour_for_stderr(true, true));
+        assert!(!colour_for_stderr(false, false));
+        assert!(!colour_for_stderr(false, true));
+    }
 
     #[test]
     fn sinks_are_stdout_without_json_and_the_requested_sink_under_it() {

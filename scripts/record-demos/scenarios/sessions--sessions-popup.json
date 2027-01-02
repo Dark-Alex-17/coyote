@@ -1,0 +1,14 @@
+{
+  "replies": [
+    {
+      "match": "in Spanish",
+      "pace_ms": 10,
+      "text": "The most common way to say \"thank you\" in Spanish is **gracias**."
+    },
+    {
+      "match": "release steps",
+      "pace_ms": 10,
+      "text": "1. Run the tests.\n2. Update the changelog.\n3. Tag the release and publish."
+    }
+  ]
+}

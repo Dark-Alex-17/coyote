@@ -1,0 +1,28 @@
+---
+source: src/tui/popups/kit/form.rs
+expression: text(&terminal)
+---
+"                                                                                "
+"  ┌ Add an MCP server ────────────────────────────────── /mcp add ─ 14-23/23 ┐  "
+"  │                                                                          │  "
+"  │                     + add                                                │  "
+"  │                                                                          │  "
+"  │ OAuth (optional)                                                         │  "
+"  │ Client ID           (dynamic registration)                               │  "
+"  │                                                                          │  "
+"  │ Client secret       {{NAME}} or blank                                    │  "
+"  │                                                                          ┃  "
+"  │ Callback port       (any free port)                                      ┃  "
+"  │                                                                          ┃  "
+"  │ Redirect host     ▸ ▏127.0.0.1                                           ┃  "
+"  │                                                                          │  "
+"  └ Tab next  ⇧Tab back  Ctrl+S save  Esc cancel ────────────────────────────┘  "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "

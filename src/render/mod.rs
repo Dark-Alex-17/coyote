@@ -12,8 +12,12 @@ pub use self::markdown::{MarkdownRender, RenderOptions};
 pub(crate) use self::markdown::{SOFT_BREAK_SPACE, SOFT_BREAK_WORD, broke_at_space};
 use self::stream::{markdown_stream, raw_stream};
 
-use crate::utils::{AbortSignal, IS_STDOUT_TERMINAL, error_text, pretty_error};
-use crate::{client::SseEvent, config::AppConfig};
+use crate::mesh::notify::command_error_text;
+use crate::utils::{AbortSignal, IS_STDOUT_TERMINAL, pretty_error, stderr_error_text};
+use crate::{
+    client::SseEvent,
+    config::{AppConfig, CommandPrefix},
+};
 
 use anyhow::Result;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -54,5 +58,12 @@ async fn drain_silently(
 }
 
 pub fn render_error(err: anyhow::Error) {
-    eprintln!("{}", error_text(&pretty_error(&err)));
+    eprintln!("{}", stderr_error_text(&pretty_error(&err)));
+}
+
+/// `render_error` for an error a REPL command raised. A `.mesh` error, marked by
+/// `MeshVerbError`, shows its command hints in `prefix`, the way the human types them;
+/// any other error is rendered as `render_error` would.
+pub fn render_command_error(err: anyhow::Error, prefix: CommandPrefix) {
+    eprintln!("{}", stderr_error_text(&command_error_text(&err, prefix)));
 }

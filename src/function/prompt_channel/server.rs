@@ -208,7 +208,7 @@ impl Server {
 /// never reads would otherwise hold the drop hostage. Lines still queued
 /// are lost; the tool they were for is gone. A stalled client holds the
 /// delivery thread only for the tool's lifetime: the tool's death closes
-/// the client handle, which fails the flush the thread is parked in. Each
+/// the client handle, which fails the write the thread is parked in. Each
 /// acceptor is parked on its own listening instance, so each gets a wake.
 #[cfg(windows)]
 impl Drop for Server {
@@ -447,9 +447,8 @@ mod win {
         GetTokenInformation, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_SHARE_NONE, FlushFileBuffers,
-        OPEN_EXISTING, PIPE_ACCESS_OUTBOUND, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
-        WriteFile,
+        CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_SHARE_NONE, OPEN_EXISTING,
+        PIPE_ACCESS_OUTBOUND, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, WriteFile,
     };
     use windows_sys::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
@@ -457,7 +456,10 @@ mod win {
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-    const OUT_BUFFER: u32 = 64 * 1024;
+    /// No outbound buffer, so a write completes only as the client reads.
+    /// Buffered bytes are discarded without error when a client closes
+    /// unread, and a flush afterwards still reports success.
+    const OUT_QUOTA: u32 = 0;
 
     pub(super) fn wide(text: &str) -> Vec<u16> {
         OsStr::new(text)
@@ -605,7 +607,7 @@ mod win {
                 open_mode,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 PIPE_UNLIMITED_INSTANCES,
-                OUT_BUFFER,
+                OUT_QUOTA,
                 0,
                 0,
                 attributes,
@@ -671,12 +673,14 @@ mod win {
     }
 
     /// Writes `line` and returns once the client has read every byte of
-    /// it, so the line is known to have arrived before it leaves the
-    /// queue. The helpers read a byte at a time up to the newline, so the
-    /// flush does not wait on bytes the client will never ask for. A client
-    /// that closes before reading makes the write or the flush fail, which
+    /// it: the pipe buffers nothing, so the write itself completes only as
+    /// the client reads, and the line is known to have arrived before it
+    /// leaves the queue. The helpers read a byte at a time up to the
+    /// newline, so the write does not wait on bytes the client will never
+    /// ask for. A client that closes before reading fails the write, which
     /// is what keeps the line at the front of the queue for the next one;
-    /// `each_reopen_of_the_pipe_receives_the_next_queued_line` pins it.
+    /// `a_client_that_closes_without_reading_leaves_the_line_for_the_next`
+    /// pins it.
     pub(super) fn deliver(pipe: &OwnedHandle, line: &[u8]) -> io::Result<()> {
         let mut rest = line;
         while !rest.is_empty() {
@@ -700,10 +704,6 @@ mod win {
                 return Err(io::ErrorKind::WriteZero.into());
             }
             rest = &rest[written as usize..];
-        }
-        // SAFETY: `pipe` is a live named-pipe server handle.
-        if unsafe { FlushFileBuffers(pipe.as_raw_handle()) } == 0 {
-            return Err(io::Error::last_os_error());
         }
         Ok(())
     }

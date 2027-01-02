@@ -1,0 +1,7 @@
+---
+source: src/tui/popups/tests.rs
+expression: "rows.join(\"\\n\")"
+---
+filesystem                                                                                                              
+                                                                                                                        
+✗ No MCP server named 'filesystem'

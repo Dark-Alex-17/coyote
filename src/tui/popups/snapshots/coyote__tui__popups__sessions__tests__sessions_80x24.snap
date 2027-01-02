@@ -1,0 +1,28 @@
+---
+source: src/tui/popups/sessions.rs
+expression: narrow
+---
+"                                                                                "
+" ┌ Sessions ────────────────────────────────────────────── .session · Alt+O s ┐ "
+" │     Session                                 Scope     Agent       Changed  │ "
+" │ ▸   + Start a temporary session                                  .session  │ "
+" │ ── Today ───────────────────────────────────────────────────────────────── │ "
+" │     parser-fix                              workspace -                1h  │ "
+" │     release-checklist                       global    -                3h  │ "
+" │ ── This week ───────────────────────────────────────────────────────────── │ "
+" │     launch-blog                             global    writer           3d  │ "
+" │     flaky-config-test                       workspace -                4d  │ "
+" │ ── Older ───────────────────────────────────────────────────────────────── │ "
+" │     q3-planning                             global    -               35d  │ "
+" │                                                                            │ "
+" │ sorted by last change · s by name                                          │ "
+" └ ↑↓ move  / filter  Enter open  c to composer  ? keys  Esc close ───────────┘ "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "

@@ -1,0 +1,22 @@
+{
+  "note": "seed-runs finishes the two reviews runs and leaves triage streaming slowly until the tape ends, with two nightly runs queued behind it. The last reply answers the rerun of the parser review.",
+  "replies": [
+    {
+      "match": "Review the parser changes",
+      "text": "The parser changes look good. Headings and list items are split correctly, and the new tests cover empty input."
+    },
+    {
+      "match": "Review the table renderer",
+      "text": "The table renderer is fine. One nit: long cells could wrap instead of being cut off."
+    },
+    {
+      "match": "Triage the open issues",
+      "pace_ms": 150,
+      "text": "Going through the open issues one at a time.\n\nIssue 12, crash on an empty notes file: confirmed, the parser assumes at least one line. Labelled bug and high priority.\n\nIssue 15, tables lose their alignment in narrow terminals: confirmed, the renderer pads to a fixed width. Labelled bug.\n\nIssue 18, export to PDF: a feature request with a clear use case. Labelled enhancement and left for the next milestone.\n\nIssue 21, sync conflicts are hard to find: the conflict files are kept, but nothing points at them. Labelled enhancement, with a note to print the conflict paths after a sync.\n\nIssue 23, the install guide skips the init step on Windows: confirmed, the docs only show the Unix shell. Labelled docs and good first issue.\n\nIssue 24, a request for nested lists: the parser treats indented items as text today. Labelled enhancement and linked to issue 12, since both touch the same code.\n\nIssue 26, slow startup with thousands of notes: needs a profile before anyone guesses. Labelled needs-info, asking the reporter for the note count and the platform.\n\nIssue 27, duplicate of issue 15. Closed with a link.\n\nIssue 29, a typo in the help text for the export command. Labelled docs and good first issue.\n\nIssue 31, the release archive for ARM Macs is missing: confirmed, the release workflow builds only one target. Labelled bug and release.\n\nThat leaves four bugs, three enhancements, two docs fixes and one question waiting on the reporter. The crash on an empty file should go first, then the table alignment, since both are small and users hit them every day."
+    },
+    {
+      "match": "Review the parser changes",
+      "text": "Still good on a second look. The parser handles every case the tests cover."
+    }
+  ]
+}

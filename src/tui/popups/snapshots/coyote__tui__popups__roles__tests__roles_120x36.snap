@@ -1,0 +1,40 @@
+---
+source: src/tui/popups/roles.rs
+expression: "rows.join(\"\\n\")"
+---
+                                                                                                                        
+ ┌ Roles ──────────────────────────────────────────────────────────────────────────────────────────── .role · Alt+O r ┐ 
+ │     Role            Model                    Prompt              │ reviewer                                        │ 
+ │ ── Yours ─────────────────────────────────────────────────────── │ ~/.config/coyote/roles/reviewer.md              │ 
+ │ ▸   reviewer        claude:claude-sonnet-4   You review diffs …  │                                                 │ 
+ │     writer          gemini:gemini-2.5-pro    You write clear u…  │ Settings                                        │ 
+ │     sql             (current model)          Answer with one S…  │ model          claude:claude-sonnet-4           │ 
+ │ ── Built-in ──────────────────────────────────────────────────── │ temperature    0.2                              │ 
+ │     shell           (current model)          Turn the request …  │ tools          fs_read, execute_command         │ 
+ │     code            (current model)          Reply with code o…  │                                                 │ 
+ │                                                                  │ Prompt                                          │ 
+ │                                                                  │ You review diffs for correctness first, then    │ 
+ │                                                                  │ readability. Quote the line you mean, and say   │ 
+ │                                                                  │ why it m…                                       │ 
+ │                                                                  │                                                 │ 
+ │                                                                  │                                                 │ 
+ │                                                                  │                                                 │ 
+ │                                                                  │                                                 │ 
+ │                                                                  │                                                 │ 
+ │                                                                  │                                                 │ 
+ │                                                                  │                                                 │ 
+ │                                                                  │                                                 │ 
+ │                                                                  │ ─────────────────────────────────────────────── │ 
+ │                                                                  │ Enter    use (.role reviewer)                   │ 
+ │                                                                  │ n        new role (name, then $EDITOR)          │ 
+ │ 5 roles · none active                                            │ D        delete (.delete role)                  │ 
+ └ ↑↓ move  / filter  Enter use  c to composer  ? keys  Esc close ────────────────────────────────────────────────────┘ 
+                                                                                                                        
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+↑↓ move  / filter  Enter use  c to composer  ? keys  Esc close                                                          
+───────────────────────────────────────────────────────────────────────────────────────────────────────────── your turn 
+ Type a prompt or a .command; Enter sends                                                                               
+                                                                                                                        
+                                                                                                                        
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+openai:gpt-4.1 . no session . agents 0 . jobs 0

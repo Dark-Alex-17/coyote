@@ -29,6 +29,7 @@ pub struct JsonUsage {
     pub output_tokens: Option<u64>,
     pub cache_read_input_tokens: Option<u64>,
     pub cache_creation_input_tokens: Option<u64>,
+    pub tool_calls: u64,
 }
 
 impl JsonResult {
@@ -62,6 +63,7 @@ impl JsonResult {
                 output_tokens: stats.output_tokens,
                 cache_read_input_tokens: stats.cache_read_input_tokens,
                 cache_creation_input_tokens: stats.cache_creation_input_tokens,
+                tool_calls: stats.tool_calls,
             },
             total_cost_usd: stats.total_cost_usd,
         }
@@ -144,6 +146,7 @@ mod tests {
             cache_read_input_tokens: None,
             cache_creation_input_tokens: None,
             total_cost_usd: None,
+            tool_calls: 3,
         };
 
         let report = JsonResult::new(
@@ -156,7 +159,7 @@ mod tests {
 
         assert_eq!(
             serde_json::to_string(&report).unwrap(),
-            r#"{"result":"hello","is_error":false,"error":null,"model":"openai:gpt-4o","session_id":null,"num_turns":2,"duration_ms":1234,"usage":{"input_tokens":10,"output_tokens":4,"cache_read_input_tokens":null,"cache_creation_input_tokens":null},"total_cost_usd":null}"#
+            r#"{"result":"hello","is_error":false,"error":null,"model":"openai:gpt-4o","session_id":null,"num_turns":2,"duration_ms":1234,"usage":{"input_tokens":10,"output_tokens":4,"cache_read_input_tokens":null,"cache_creation_input_tokens":null,"tool_calls":3},"total_cost_usd":null}"#
         );
     }
 
@@ -218,7 +221,7 @@ mod tests {
 
         assert_eq!(
             serde_json::to_string(&report).unwrap(),
-            r#"{"result":null,"is_error":true,"error":"boom","model":"stub:m","session_id":"s","num_turns":1,"duration_ms":0,"usage":{"input_tokens":null,"output_tokens":null,"cache_read_input_tokens":null,"cache_creation_input_tokens":null},"total_cost_usd":0.0}"#
+            r#"{"result":null,"is_error":true,"error":"boom","model":"stub:m","session_id":"s","num_turns":1,"duration_ms":0,"usage":{"input_tokens":null,"output_tokens":null,"cache_read_input_tokens":null,"cache_creation_input_tokens":null,"tool_calls":0},"total_cost_usd":0.0}"#
         );
     }
 
