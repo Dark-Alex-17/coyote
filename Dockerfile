@@ -97,6 +97,8 @@ COPY --chmod=0755 scripts/docker-entrypoint.sh /usr/local/bin/coyote-entrypoint
 # Left to COPY, /opt/coyote would be created with the file mode and uid 1000 could not traverse it.
 RUN install -d -m 0755 /opt/coyote
 COPY --chmod=0644 scripts/reticulum.config.tmpl /opt/coyote/reticulum.config.tmpl
+RUN install -d -m 0755 /opt/coyote/rnsd-guard
+COPY --chmod=0644 scripts/rnsd-guard/sitecustomize.py /opt/coyote/rnsd-guard/sitecustomize.py
 
 FROM scratch
 
