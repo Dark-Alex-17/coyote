@@ -1,9 +1,11 @@
 //! The document inside the viewer's sandboxed frame, rendered by kind.
 
+use super::bundle;
 use super::shell::{escape_html, inner_document_prefix};
 use crate::artifacts::Kind;
 use crate::artifacts::manifest::VerifiedArtifact;
 use crate::render::MarkdownRender;
+use anyhow::Result;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use comrak::adapters::{SyntaxHighlightMeta, SyntaxHighlighterAdapter};
@@ -41,9 +43,11 @@ const STYLE_PROPERTIES: [&str; 5] = [
     "text-decoration",
 ];
 
-pub(super) fn document(artifact: &VerifiedArtifact) -> String {
+pub(super) fn document(artifact: &VerifiedArtifact) -> Result<String> {
     let manifest = artifact.manifest();
-    let entry = artifact.file(manifest.entry()).unwrap_or_default();
+    let entry = artifact
+        .file(manifest.entry())
+        .expect("a checked manifest lists its entry among its files");
     let body = match artifact.kind() {
         Kind::Markdown => page(&markdown(&String::from_utf8_lossy(entry))),
         Kind::Code => {
@@ -54,9 +58,9 @@ pub(super) fn document(artifact: &VerifiedArtifact) -> String {
             page(&code(&String::from_utf8_lossy(entry), &hints))
         }
         Kind::Svg => svg(entry, manifest.title()),
-        Kind::Html => without_doctype(&String::from_utf8_lossy(entry)).to_string(),
+        Kind::Html => bundle::inline(without_doctype(&String::from_utf8_lossy(entry)), artifact)?,
     };
-    format!("{}{body}", inner_document_prefix())
+    Ok(format!("{}{body}", inner_document_prefix()))
 }
 
 /// `html` without one leading DOCTYPE (after an optional BOM and ASCII whitespace), so

@@ -7,6 +7,7 @@
 //!   own/<id>/v<N>/f<K>                   file K of that manifest
 //!   received/<peer>/<id>/offer.json      the peer's latest offer
 //!   received/<peer>/<id>/v<N>/...        at most one fetched copy, shaped like own/
+//!   view/<hex>.html                      viewer pages, pruned after a day
 //! ```
 //!
 //! Every name on disk is generated: a logical file name lives only inside manifest.json,
@@ -29,7 +30,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -45,6 +46,7 @@ const JSON_MAX_BYTES: u64 = 64 * 1024;
 const STALE_TEMP_VERSION_AGE: Duration = Duration::from_secs(60 * 60);
 const OWN: &str = "own";
 const RECEIVED: &str = "received";
+const VIEW: &str = "view";
 const MANIFEST_FILE: &str = "manifest.json";
 const META_FILE: &str = "meta.json";
 const OFFER_FILE: &str = "offer.json";
@@ -146,8 +148,16 @@ fn check_offer(offer: &Offer) -> Result<(), ManifestRule> {
     Ok(())
 }
 
-/// Opened `create_new` and 0600 on unix, so nothing already at `path` is written through.
 fn create_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    create_private_file_with(path, |file| file.write_all(bytes))
+}
+
+/// Opened `create_new` and 0600 on unix, so nothing already at `path` is written through.
+/// When `write` or the sync fails the file this call created is removed again.
+pub(super) fn create_private_file_with(
+    path: &Path,
+    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> Result<()> {
     let mut open = fs::OpenOptions::new();
     open.write(true).create_new(true);
     #[cfg(unix)]
@@ -158,9 +168,18 @@ fn create_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = open
         .open(path)
         .with_context(|| format!("Failed to write '{}'", path.display()))?;
-    file.write_all(bytes)
-        .and_then(|()| file.sync_all())
-        .with_context(|| format!("Failed to write '{}'", path.display()))
+    let written = write(&mut file).and_then(|()| file.sync_all());
+    if written.is_err() {
+        // Windows cannot remove a file that is still open.
+        drop(file);
+        if let Err(err) = fs::remove_file(path) {
+            log::warn!(
+                "Could not remove the partly written '{}': {err}",
+                path.display()
+            );
+        }
+    }
+    written.with_context(|| format!("Failed to write '{}'", path.display()))
 }
 
 /// Unlike `create_private_dir`, fails when anything already sits at `dir`, so a version
@@ -237,6 +256,11 @@ impl Store {
         create_private_dir(&path)?;
         self.ensure_contained(&path, segments)?;
         Ok(path)
+    }
+
+    /// Where viewer pages are written, created owner-only when missing.
+    pub(crate) fn view_dir(&self) -> Result<PathBuf> {
+        self.prepare_dir(&[VIEW.to_string()])
     }
 
     /// The file at `segments`, refused once it holds more than `limit` bytes so a planted
@@ -1299,6 +1323,56 @@ mod tests {
         assert!(received.record_offer(offer(&id, 2, TIME)).is_err());
         assert!(received.load(&id).is_err());
         assert_empty(&target);
+    }
+
+    #[test]
+    fn the_view_dir_is_a_private_dir_under_the_root() {
+        let tmp = TempDir::new("artifacts-view-dir");
+        let store = store(&tmp);
+        let dir = store.view_dir().unwrap();
+        assert_eq!(dir, store.root.join(VIEW));
+        assert!(dir.is_dir());
+        #[cfg(unix)]
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(store.view_dir().unwrap(), dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_view_dir_is_refused() {
+        let tmp = TempDir::new("artifacts-symlink-view");
+        let store = store(&tmp);
+        let target = tmp.path.join("target");
+        fs::create_dir_all(&target).unwrap();
+        fs::create_dir_all(&store.root).unwrap();
+        std::os::unix::fs::symlink(&target, store.root.join(VIEW)).unwrap();
+
+        assert!(store.view_dir().is_err());
+        assert_empty(&target);
+    }
+
+    #[test]
+    fn a_private_file_whose_write_fails_is_removed() {
+        let tmp = TempDir::new("artifacts-partial-file");
+        fs::create_dir_all(&tmp.path).unwrap();
+        let path = tmp.path.join("page.html");
+        let err = create_private_file_with(&path, |file| {
+            file.write_all(b"<p>half")?;
+            Err(io::Error::other("disk full"))
+        })
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("disk full"), "{err:#}");
+        assert!(fs::symlink_metadata(&path).is_err());
+    }
+
+    #[test]
+    fn a_private_file_never_removes_what_was_already_there() {
+        let tmp = TempDir::new("artifacts-existing-file");
+        fs::create_dir_all(&tmp.path).unwrap();
+        let path = tmp.path.join("page.html");
+        fs::write(&path, "theirs").unwrap();
+        assert!(create_private_file(&path, b"ours").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "theirs");
     }
 
     #[test]
