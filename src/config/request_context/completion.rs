@@ -633,3 +633,6 @@ impl RequestContext {
         fuzzy_filter(values, |v| v.0.as_str(), filter)
     }
 }
+
+#[cfg(test)]
+mod tests;
