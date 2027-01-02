@@ -29,8 +29,9 @@ use super::bin::Dirs;
 pub const EXPECT_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// Upper bound on the wait for a mesh join line (`Joined the mesh as ...`). The join
-/// waits on the local Reticulum transport and its first announce, which on a loaded
-/// macOS CI runner has run past [`EXPECT_TIMEOUT`].
+/// waits for its first announce's proof-of-work stamp, whose grind takes a random time
+/// that a debug build allows up to 120 s, and on a loaded macOS CI runner has run past
+/// [`EXPECT_TIMEOUT`].
 #[cfg(unix)]
 pub const JOIN_TIMEOUT: Duration = Duration::from_secs(180);
 

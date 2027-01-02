@@ -253,8 +253,14 @@ pub(crate) const REKEY_GRACE: Duration = Duration::from_secs(5);
 /// send: a destination's first announce waits on its stamp being ground locally before
 /// it goes out, which a debug build or a busy host can stretch past a few seconds. An
 /// announce that runs out of it is dropped with its stamp half ground; nothing finishes
-/// it later.
-pub(crate) const ANNOUNCE_STAMP_GRACE: Duration = Duration::from_secs(30);
+/// it later. The grind's length is random, and a debug build on a loaded CI host (the
+/// pty tests run several nodes grinding at once) has run past 30 s, so a build with
+/// debug assertions allows 120 s.
+pub(crate) const ANNOUNCE_STAMP_GRACE: Duration = if cfg!(debug_assertions) {
+    Duration::from_secs(120)
+} else {
+    Duration::from_secs(30)
+};
 /// How long a request the user typed waits on the path request sent to a peer that had
 /// gone and left no path, capped by the request's link timeout. A peer that is back
 /// answers within a second or so, and a typed command should not fail for want of a

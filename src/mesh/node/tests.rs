@@ -18630,11 +18630,13 @@ fn the_rekey_sweeps_and_carries_on_one_reading_of_the_clock() {
 }
 
 /// Every announce bounded by `ANNOUNCE_STAMP_GRACE` names it as the budget it ran out
-/// of. No seam holds the real transport's announce for 30 s, so the pin is on the shape:
-/// each timeout message formats `ANNOUNCE_STAMP_GRACE.as_secs()` and nothing else.
+/// of. No seam holds the real transport's announce for the whole grace, so the pin is on
+/// the shape: each timeout message formats `ANNOUNCE_STAMP_GRACE.as_secs()` and nothing
+/// else. A release build allows 30 s; one with debug assertions, as tests run, 120 s.
 #[test]
 fn the_announce_timeouts_print_the_announce_stamp_grace() {
-    assert_eq!(ANNOUNCE_STAMP_GRACE, Duration::from_secs(30));
+    let expected = if cfg!(debug_assertions) { 120 } else { 30 };
+    assert_eq!(ANNOUNCE_STAMP_GRACE, Duration::from_secs(expected));
     let code = node_module_code();
     let roots: Vec<&Path> = code.iter().map(|(path, _)| path.as_path()).collect();
     let restart = "\"The mesh transport did not show session address {} online within {}s; run `.mesh off` and then `.mesh on` to restart the mesh\"";
