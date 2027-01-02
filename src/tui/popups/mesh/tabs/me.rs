@@ -17,9 +17,10 @@ use crate::config::{RequestContext, SteeringSource};
 use crate::repl::mesh::{
     Consent, CoreOutcome, ForgetReach, ForgetScope, INVITE_NO_LABEL, NO_OPEN_INVITES, Verb,
     asked_text, brief_core, brief_mode_apply, brief_note_core, confirmed, invite_cancel_core,
-    invite_expires_text, invite_made_text, invite_trusts_text, memory_forget_confirm,
-    memory_forget_core, model_steering_hint_text, rotate_identity_confirm, rotate_identity_core,
-    show_config_core, status_objective_core, steering_autonomous_apply, steering_switch_apply,
+    invite_expires_text, invite_made_text, invite_trusts_text, meant_as_code,
+    memory_forget_confirm, memory_forget_core, model_steering_hint_text, rotate_identity_confirm,
+    rotate_identity_core, show_config_core, status_objective_core, steering_autonomous_apply,
+    steering_switch_apply,
 };
 use crate::tui::cells::age_text;
 use crate::tui::popups::kit::actions::command_line;
@@ -88,9 +89,6 @@ const CANCEL_NOTE: &str =
     "Its code stops working. Someone who already answered it stays as they are.";
 const CANCEL_LINE: &str = ".mesh invite cancel";
 const SAME_AS: &str = "Same as ";
-/// How every invite code starts; `.mesh invite cancel` reads a word
-/// starting so as a code, never as a label.
-const CODE_HEAD: &str = "mesh-";
 /// The columns the cancel box takes on a 120-column screen, kept as its
 /// share of any other.
 const CANCEL_SHARE: u16 = 76;
@@ -1155,9 +1153,7 @@ fn cancel_word(invite: &Invite, all: &[Invite]) -> String {
             !label.is_empty()
                 && *label == label.trim()
                 && printable(label) == *label
-                && !label
-                    .get(..CODE_HEAD.len())
-                    .is_some_and(|head| head.eq_ignore_ascii_case(CODE_HEAD))
+                && !meant_as_code(label)
                 && named(label) == 1
         })
         .map_or_else(|| invite.id.clone(), str::to_string)
@@ -2966,6 +2962,20 @@ mod tests {
             PopupOutcome::Run(PopupJob::Call(_))
         ));
         assert!(state.modal.is_none());
+    }
+
+    #[test]
+    fn a_n_and_x_off_the_invites_row_are_refused_with_highlight_invites() {
+        let view = fixtures::invites_view();
+        let row = me_key(MeRow::Card);
+        for verb in [Verb::InviteAccept, Verb::InviteCreate, Verb::InviteCancel] {
+            let spec = actions()
+                .iter()
+                .find(|spec| spec.verb == Some(verb))
+                .unwrap_or_else(|| panic!("no action runs {verb:?}"));
+            let action = spec.to_action(&target(&view, &row), &CX);
+            assert_eq!(action.disabled.as_deref(), Some(NOT_INVITES), "{verb:?}");
+        }
     }
 
     #[test]

@@ -71,7 +71,6 @@ pub(crate) use doctor::summary_line;
 #[cfg(test)]
 pub(crate) use invite::ADDRESS_UNREADABLE;
 pub(crate) use invite::INVITE_EXCHANGE;
-pub(crate) use invite::lifetime_text;
 use invite::*;
 #[cfg(test)]
 pub(crate) use invite::{INVITE_CANCELLED, INVITE_NOT_FOUND};
@@ -82,6 +81,7 @@ pub(crate) use invite::{
 };
 pub(crate) use invite::{SESSION_INVITE_TRUSTS, USER_INVITE_TRUSTS};
 pub(crate) use invite::{invite_accept_confirm, invite_accept_core, invite_create_core};
+pub(crate) use invite::{lifetime_text, meant_as_code};
 pub(crate) use network::{
     CHOOSE_QUESTION, Candidates, EMPTY_LIST, FindChoice, LOOKING_UP, MAX_PICKS, PICK_FOR_ME,
     PICK_FROM_ALL, PICK_UP_TO_THREE, PRIVACY_NOTICE, RemoveAsk, RemoveChoice, WRITE_QUESTION,

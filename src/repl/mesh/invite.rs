@@ -283,7 +283,9 @@ pub(crate) fn invite_cancel_core(cx: &CoreCx<'_>, word: &str) -> Result<CoreOutc
     }
 }
 
-fn meant_as_code(text: &str) -> bool {
+/// Whether `text` starts the way every invite code does, so cancel reads
+/// it as a code and never as a label.
+pub(crate) fn meant_as_code(text: &str) -> bool {
     text.get(.."mesh-".len())
         .is_some_and(|head| head.eq_ignore_ascii_case("mesh-"))
 }
