@@ -14,7 +14,7 @@ expression: screen
 "  │ ! The mesh is on: run .mesh off, then .mesh on, to apply connection      │  "
 "R │   changes.                                                               │  "
 "  └ j rejoin now  Esc later ─────────────────────────────────────────────────┘  "
-" │                                                                            │ "
+" │   User ID                                                                  │ "
 " │                                                                            │ "
 " └ Tab next tab  ↑↓ move  Enter open  Space actions  ? keys  Esc close ───────┘ "
 "                                                                                "
