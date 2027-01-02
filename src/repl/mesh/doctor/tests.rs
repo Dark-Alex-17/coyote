@@ -18,12 +18,7 @@ fn check(
     detail: &str,
     step: Option<&'static str>,
 ) -> Check {
-    Check {
-        status,
-        what,
-        detail: detail.to_string(),
-        next_step: step,
-    }
+    Check::new(status, what, detail.to_string(), step)
 }
 
 fn local(checks: Vec<Check>) -> String {
@@ -117,6 +112,37 @@ fn a_mixed_report_puts_each_next_step_under_its_check() {
   FAIL  mesh on: the mesh is off
         next step: join with `.mesh on`, or set `mesh.enabled`
 Summary: 1 failed, 1 to look at, 1 passed."
+    );
+}
+
+#[test]
+fn a_command_prints_on_its_own_line_under_the_next_step() {
+    let text = local(vec![
+        Check {
+            command: Some("launchctl kickstart -k gui/501/com.example.svc".to_string()),
+            ..check(
+                CheckStatus::Fail,
+                "connection to the mesh service",
+                "the mesh service isn't running on this machine",
+                Some("start the mesh service"),
+            )
+        },
+        check(
+            CheckStatus::Warn,
+            "sessions seen",
+            "no other session seen yet; working alone is fine",
+            Some("check that the other session is on the same network and has the mesh on"),
+        ),
+    ]);
+    assert_eq!(
+        text,
+        "Checking this session's mesh:
+  FAIL  connection to the mesh service: the mesh service isn't running on this machine
+        next step: start the mesh service
+        run: launchctl kickstart -k gui/501/com.example.svc
+  warn  sessions seen: no other session seen yet; working alone is fine
+        next step: check that the other session is on the same network and has the mesh on
+Summary: 1 failed, 1 to look at, 0 passed."
     );
 }
 

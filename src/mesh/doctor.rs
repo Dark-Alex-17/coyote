@@ -40,6 +40,26 @@ pub(crate) struct Check {
     pub what: &'static str,
     pub detail: String,
     pub next_step: Option<&'static str>,
+    /// Machine text the user pastes at a shell, shown under the next step. It stays out
+    /// of the glossary because it must name programs exactly.
+    pub command: Option<String>,
+}
+
+impl Check {
+    pub(crate) fn new(
+        status: CheckStatus,
+        what: &'static str,
+        detail: String,
+        next_step: Option<&'static str>,
+    ) -> Check {
+        Check {
+            status,
+            what,
+            detail,
+            next_step,
+            command: None,
+        }
+    }
 }
 
 /// The checks in the order they ran. When the mesh is not running, the first is the only
@@ -146,12 +166,7 @@ pub(crate) fn diagnose(facts: &LocalFacts) -> DoctorReport {
 }
 
 fn ok(what: &'static str, detail: String) -> Check {
-    Check {
-        status: CheckStatus::Ok,
-        what,
-        detail,
-        next_step: None,
-    }
+    Check::new(CheckStatus::Ok, what, detail, None)
 }
 
 fn mesh_off(enabled_in_config: bool) -> Check {
@@ -166,12 +181,12 @@ fn mesh_off(enabled_in_config: bool) -> Check {
             "join with `.mesh on`, or set `mesh.enabled`",
         )
     };
-    Check {
-        status: CheckStatus::Fail,
-        what: "mesh on",
-        detail: detail.to_string(),
-        next_step: Some(next_step),
-    }
+    Check::new(
+        CheckStatus::Fail,
+        "mesh on",
+        detail.to_string(),
+        Some(next_step),
+    )
 }
 
 const CONNECTION: &str = "connection to the mesh service";
@@ -213,24 +228,19 @@ fn connection(interfaces: &[InterfaceStatus]) -> Check {
             "wait a moment and check again",
         )
     };
-    Check {
-        status,
-        what: CONNECTION,
-        detail: detail.to_string(),
-        next_step: Some(next_step),
-    }
+    Check::new(status, CONNECTION, detail.to_string(), Some(next_step))
 }
 
 const SERVICE_REPORT: &str = "what the mesh service last reported";
 
 fn service_report(reading: Option<RnsdReading>) -> Check {
     let Some(reading) = reading else {
-        return Check {
-            status: CheckStatus::Warn,
-            what: SERVICE_REPORT,
-            detail: "the mesh service has not answered yet".to_string(),
-            next_step: None,
-        };
+        return Check::new(
+            CheckStatus::Warn,
+            SERVICE_REPORT,
+            "the mesh service has not answered yet".to_string(),
+            None,
+        );
     };
     if !reading.relay_online {
         let alone = match reading.lan {
@@ -243,12 +253,7 @@ fn service_report(reading: Option<RnsdReading>) -> Check {
             Some(LanReading::Count(_)) => None,
         };
         if let Some(detail) = alone {
-            return Check {
-                status: CheckStatus::Warn,
-                what: SERVICE_REPORT,
-                detail: detail.to_string(),
-                next_step: None,
-            };
+            return Check::new(CheckStatus::Warn, SERVICE_REPORT, detail.to_string(), None);
         }
     }
     let network = match reading.lan {
@@ -277,29 +282,29 @@ fn wider_network(wider: &WiderNetwork) -> Check {
             WIDER_NETWORK,
             format!("connected through {}", quoted_names(names)),
         ),
-        WiderNetwork::OnlyThis => Check {
-            status: CheckStatus::Ok,
-            what: WIDER_NETWORK,
-            detail: "only this network; Coyote has not added a public entry".to_string(),
-            next_step: Some("run `.mesh network find` to reach sessions beyond this network"),
-        },
-        WiderNetwork::NoneConnected { added } => Check {
-            status: CheckStatus::Warn,
-            what: WIDER_NETWORK,
-            detail: format!(
+        WiderNetwork::OnlyThis => Check::new(
+            CheckStatus::Ok,
+            WIDER_NETWORK,
+            "only this network; Coyote has not added a public entry".to_string(),
+            Some("run `.mesh network find` to reach sessions beyond this network"),
+        ),
+        WiderNetwork::NoneConnected { added } => Check::new(
+            CheckStatus::Warn,
+            WIDER_NETWORK,
+            format!(
                 "{} added, none connected",
                 plural(*added, "public entry", "public entries")
             ),
-            next_step: Some(
+            Some(
                 "`.mesh network list` shows each one; an entry may be down or a firewall may block it",
             ),
-        },
-        WiderNetwork::NotKnown => Check {
-            status: CheckStatus::Warn,
-            what: WIDER_NETWORK,
-            detail: "the mesh service did not answer, so Coyote cannot tell".to_string(),
-            next_step: None,
-        },
+        ),
+        WiderNetwork::NotKnown => Check::new(
+            CheckStatus::Warn,
+            WIDER_NETWORK,
+            "the mesh service did not answer, so Coyote cannot tell".to_string(),
+            None,
+        ),
     }
 }
 
@@ -312,14 +317,14 @@ fn old_bundled_list(bundled_list: Option<(SystemTime, u64)>) -> Option<Check> {
     let (fetched, days) = bundled_list.filter(|(_, days)| *days > BUNDLED_LIST_MAX_DAYS)?;
     let stamp = rfc3339_utc(fetched);
     let from = &stamp[..10];
-    Some(Check {
-        status: CheckStatus::Warn,
-        what: BUNDLED_LIST,
-        detail: format!(
+    Some(Check::new(
+        CheckStatus::Warn,
+        BUNDLED_LIST,
+        format!(
             "from {from}, {days} days old; when directory.rns.recipes does not answer, find offers entries that may be gone"
         ),
-        next_step: Some("update Coyote for a newer list"),
-    })
+        Some("update Coyote for a newer list"),
+    ))
 }
 
 const SESSIONS: &str = "sessions seen";
@@ -331,12 +336,12 @@ fn sessions_seen(count: usize) -> Check {
             format!("{} seen", plural(count, "session", "sessions")),
         );
     }
-    Check {
-        status: CheckStatus::Warn,
-        what: SESSIONS,
-        detail: "no other session seen yet; working alone is fine".to_string(),
-        next_step: Some("check that the other session is on the same network and has the mesh on"),
-    }
+    Check::new(
+        CheckStatus::Warn,
+        SESSIONS,
+        "no other session seen yet; working alone is fine".to_string(),
+        Some("check that the other session is on the same network and has the mesh on"),
+    )
 }
 
 const MAILBOX: &str = "mailbox server";
@@ -361,12 +366,12 @@ fn mailbox(facts: MailboxFacts) -> Check {
         } else {
             format!("{missing} of {configured} chosen mailbox servers not seen yet")
         };
-        return Check {
-            status: CheckStatus::Warn,
-            what: MAILBOX,
+        return Check::new(
+            CheckStatus::Warn,
+            MAILBOX,
             detail,
-            next_step: Some("check the addresses in `mesh.propagation_nodes`"),
-        };
+            Some("check the addresses in `mesh.propagation_nodes`"),
+        );
     }
     if seen_current > 0 {
         return ok(
@@ -377,13 +382,13 @@ fn mailbox(facts: MailboxFacts) -> Check {
             ),
         );
     }
-    Check {
-        status: CheckStatus::Warn,
-        what: MAILBOX,
-        detail: "no mailbox server seen; messages to people who are offline can't be held for them"
+    Check::new(
+        CheckStatus::Warn,
+        MAILBOX,
+        "no mailbox server seen; messages to people who are offline can't be held for them"
             .to_string(),
-        next_step: Some("add one to `mesh.propagation_nodes`"),
-    }
+        Some("add one to `mesh.propagation_nodes`"),
+    )
 }
 
 /// Everything `diagnose_person` judges about one other session.
@@ -528,12 +533,12 @@ const TRUST: &str = "trust";
 
 fn trust(row: Option<&RowFacts>) -> Check {
     let Some(row) = row else {
-        return Check {
-            status: CheckStatus::Warn,
-            what: TRUST,
-            detail: "not seen yet, so their trust can't be checked".to_string(),
-            next_step: None,
-        };
+        return Check::new(
+            CheckStatus::Warn,
+            TRUST,
+            "not seen yet, so their trust can't be checked".to_string(),
+            None,
+        );
     };
     let (detail, next_step) = match (row.trust.decision, row.trust.rule, row.standing) {
         (Decision::Allow, _, _) => return ok(TRUST, "you trust them".to_string()),
@@ -574,24 +579,24 @@ fn trust(row: Option<&RowFacts>) -> Check {
             "trust them with `.mesh access trust session <who>`",
         ),
     };
-    Check {
-        status: CheckStatus::Fail,
-        what: TRUST,
-        detail: detail.to_string(),
-        next_step: Some(next_step),
-    }
+    Check::new(
+        CheckStatus::Fail,
+        TRUST,
+        detail.to_string(),
+        Some(next_step),
+    )
 }
 
 const LAST_SEEN: &str = "last seen";
 
 fn last_seen(row: Option<&RowFacts>) -> Check {
     let Some(row) = row else {
-        return Check {
-            status: CheckStatus::Fail,
-            what: LAST_SEEN,
-            detail: "they have not been seen on this network".to_string(),
-            next_step: Some("check that they are on the same network and have the mesh on"),
-        };
+        return Check::new(
+            CheckStatus::Fail,
+            LAST_SEEN,
+            "they have not been seen on this network".to_string(),
+            Some("check that they are on the same network and have the mesh on"),
+        );
     };
     let ago = elapsed_text(row.seen_ago);
     let detail = if row.left {
@@ -601,24 +606,19 @@ fn last_seen(row: Option<&RowFacts>) -> Check {
     } else {
         return ok(LAST_SEEN, format!("last seen {ago}"));
     };
-    Check {
-        status: CheckStatus::Warn,
-        what: LAST_SEEN,
-        detail,
-        next_step: None,
-    }
+    Check::new(CheckStatus::Warn, LAST_SEEN, detail, None)
 }
 
 const COYOTE_VERSION_CHECK: &str = "Coyote version";
 
 fn coyote_version(row: Option<&RowFacts>) -> Check {
     let Some(row) = row else {
-        return Check {
-            status: CheckStatus::Warn,
-            what: COYOTE_VERSION_CHECK,
-            detail: "not seen yet, so their version can't be checked".to_string(),
-            next_step: None,
-        };
+        return Check::new(
+            CheckStatus::Warn,
+            COYOTE_VERSION_CHECK,
+            "not seen yet, so their version can't be checked".to_string(),
+            None,
+        );
     };
     let Compatibility::Incompatible { found } = row.compatibility else {
         return ok(
@@ -636,14 +636,14 @@ fn coyote_version(row: Option<&RowFacts>) -> Check {
     } else {
         "ask them to update their Coyote; theirs is older"
     };
-    Check {
-        status: CheckStatus::Fail,
-        what: COYOTE_VERSION_CHECK,
-        detail: format!(
+    Check::new(
+        CheckStatus::Fail,
+        COYOTE_VERSION_CHECK,
+        format!(
             "their Coyote speaks mesh protocol {found} and yours speaks {ours}, so nothing can be sent to them"
         ),
-        next_step: Some(next_step),
-    }
+        Some(next_step),
+    )
 }
 
 const REACHABLE: &str = "reachable";
@@ -652,12 +652,12 @@ fn reachable(path_known: bool) -> Check {
     if path_known {
         return ok(REACHABLE, "a route to them is known".to_string());
     }
-    Check {
-        status: CheckStatus::Warn,
-        what: REACHABLE,
-        detail: "no route to them is known right now".to_string(),
-        next_step: Some("wait until they are seen online, then check again"),
-    }
+    Check::new(
+        CheckStatus::Warn,
+        REACHABLE,
+        "no route to them is known right now".to_string(),
+        Some("wait until they are seen online, then check again"),
+    )
 }
 
 const LAST_CONNECTION: &str = "last connection";
@@ -705,12 +705,7 @@ fn last_connection(
             (!incompatible).then_some("one of you needs to update Coyote"),
         ),
     };
-    Check {
-        status: CheckStatus::Warn,
-        what: LAST_CONNECTION,
-        detail,
-        next_step,
-    }
+    Check::new(CheckStatus::Warn, LAST_CONNECTION, detail, next_step)
 }
 
 const REFUSED_YOU: &str = "did they refuse you";
@@ -726,21 +721,20 @@ fn refused_you(refused_us: bool, last_refused: bool, awaiting_reply: bool) -> Ch
         );
     }
     if last_refused {
-        return Check {
-            status: CheckStatus::Warn,
-            what: REFUSED_YOU,
-            detail: "they also refused or did not answer a request for their status card"
-                .to_string(),
-            next_step: None,
-        };
+        return Check::new(
+            CheckStatus::Warn,
+            REFUSED_YOU,
+            "they also refused or did not answer a request for their status card".to_string(),
+            None,
+        );
     }
-    Check {
-        status: CheckStatus::Warn,
-        what: REFUSED_YOU,
-        detail: "they refused or did not answer a request for their status card; they may not have trusted you yet"
+    Check::new(
+        CheckStatus::Warn,
+        REFUSED_YOU,
+        "they refused or did not answer a request for their status card; they may not have trusted you yet"
             .to_string(),
-        next_step: (!awaiting_reply).then_some(ASK_FOR_TRUST),
-    }
+        (!awaiting_reply).then_some(ASK_FOR_TRUST),
+    )
 }
 
 /// How to get a reply code to a session that has not accepted it: doctor's step, and the
@@ -767,13 +761,13 @@ pub(crate) fn reply_code_refused_tail() -> String {
 
 /// `with_step` is false when the last connection check already gives the reply code step.
 fn awaiting_reply(with_step: bool) -> Check {
-    Check {
-        status: CheckStatus::Warn,
-        what: "reply code",
-        detail: "waiting for them to accept your reply code; it clears once you message or check on them"
+    Check::new(
+        CheckStatus::Warn,
+        "reply code",
+        "waiting for them to accept your reply code; it clears once you message or check on them"
             .to_string(),
-        next_step: with_step.then_some(REPLY_CODE_AGAIN),
-    }
+        with_step.then_some(REPLY_CODE_AGAIN),
+    )
 }
 
 #[cfg(test)]
@@ -1151,12 +1145,12 @@ mod tests {
             });
             assert_eq!(
                 report.checks,
-                vec![Check {
-                    status: CheckStatus::Fail,
-                    what: "mesh on",
-                    detail: detail.to_string(),
-                    next_step: Some(next_step),
-                }]
+                vec![Check::new(
+                    CheckStatus::Fail,
+                    "mesh on",
+                    detail.to_string(),
+                    Some(next_step),
+                )]
             );
         }
     }
@@ -1828,6 +1822,8 @@ mod tests {
     #[test]
     fn every_built_sentence_keeps_to_the_glossary() {
         for check in every_check() {
+            // `command` is skipped: it is machine text the user pastes at a shell and must
+            // name programs exactly, so it may hold a retired term such as `rnsd`.
             for text in [
                 Some(check.what),
                 Some(check.detail.as_str()),
@@ -1863,12 +1859,12 @@ mod tests {
         );
         assert_eq!(
             wider_with(WiderNetwork::OnlyThis),
-            Check {
-                status: CheckStatus::Ok,
-                what: WIDER_NETWORK,
-                detail: "only this network; Coyote has not added a public entry".to_string(),
-                next_step: Some("run `.mesh network find` to reach sessions beyond this network"),
-            }
+            Check::new(
+                CheckStatus::Ok,
+                WIDER_NETWORK,
+                "only this network; Coyote has not added a public entry".to_string(),
+                Some("run `.mesh network find` to reach sessions beyond this network"),
+            )
         );
     }
 
@@ -1883,22 +1879,17 @@ mod tests {
         ] {
             assert_eq!(
                 wider_with(WiderNetwork::NoneConnected { added }),
-                Check {
-                    status: CheckStatus::Warn,
-                    what: WIDER_NETWORK,
-                    detail: detail.to_string(),
-                    next_step: step,
-                }
+                Check::new(CheckStatus::Warn, WIDER_NETWORK, detail.to_string(), step)
             );
         }
         assert_eq!(
             wider_with(WiderNetwork::NotKnown),
-            Check {
-                status: CheckStatus::Warn,
-                what: WIDER_NETWORK,
-                detail: "the mesh service did not answer, so Coyote cannot tell".to_string(),
-                next_step: None,
-            }
+            Check::new(
+                CheckStatus::Warn,
+                WIDER_NETWORK,
+                "the mesh service did not answer, so Coyote cannot tell".to_string(),
+                None,
+            )
         );
     }
 
@@ -1921,12 +1912,12 @@ mod tests {
         let checks = report(Some((fetched, 181)));
         assert_eq!(
             checks[4],
-            Check {
-                status: CheckStatus::Warn,
-                what: BUNDLED_LIST,
-                detail: "from 2024-10-04, 181 days old; when directory.rns.recipes does not answer, find offers entries that may be gone".to_string(),
-                next_step: Some("update Coyote for a newer list"),
-            }
+            Check::new(
+                CheckStatus::Warn,
+                BUNDLED_LIST,
+                "from 2024-10-04, 181 days old; when directory.rns.recipes does not answer, find offers entries that may be gone".to_string(),
+                Some("update Coyote for a newer list"),
+            )
         );
         assert_eq!(checks[3].what, WIDER_NETWORK);
     }

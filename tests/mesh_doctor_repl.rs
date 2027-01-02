@@ -189,7 +189,13 @@ fn run(session: &mut Target, line: &str) -> Printed {
 }
 
 fn retired_terms_in(text: &str) -> Vec<&'static str> {
-    let lower = text.to_ascii_lowercase();
+    // A pasteable `run:` command must name programs exactly, so it is not held to the glossary.
+    let lower = text
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("run: "))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .to_ascii_lowercase();
     RETIRED
         .iter()
         .copied()
