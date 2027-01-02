@@ -744,3 +744,6 @@ pub fn context_label(vars: &HashMap<&str, String>) -> Option<String> {
     }
     (!label.is_empty()).then_some(label)
 }
+
+#[cfg(test)]
+mod tests;
