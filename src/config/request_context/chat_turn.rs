@@ -508,3 +508,6 @@ pub struct ToolLoopCheckpoint {
     pub committed_results: usize,
     pub committed_tokens: usize,
 }
+
+#[cfg(test)]
+mod tests;
