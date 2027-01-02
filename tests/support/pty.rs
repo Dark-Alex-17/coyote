@@ -228,8 +228,13 @@ pub fn wait_for_match(session: &mut Target, pattern: &str) -> (Vec<u8>, Vec<u8>)
                     |err| format!("unknown ({err})"),
                     |status| format!("{status:?}"),
                 );
+                let stuck = if join {
+                    stuck_join_report(&session.get_process().pid().to_string())
+                } else {
+                    String::new()
+                };
                 panic!(
-                    "waiting for {pattern:?}: {err}\nREPL process: {status}\nread before it: {:?}\npending: {pending:?}",
+                    "waiting for {pattern:?}: {err}\nREPL process: {status}\nread before it: {:?}\npending: {pending:?}{stuck}",
                     strip_escapes(&before)
                 )
             });
@@ -248,6 +253,51 @@ pub fn wait_for_match(session: &mut Target, pattern: &str) -> (Vec<u8>, Vec<u8>)
         }
         return (before, involved[split..].to_vec());
     }
+}
+
+/// What a REPL that never printed its mesh join line was doing: the tail of its own
+/// log file, found among its open files, and on macOS a sample of every thread's
+/// stack (the head of the call graph). Each part is left out when its tool is missing or fails.
+#[cfg(unix)]
+fn stuck_join_report(pid: &str) -> String {
+    let run = |program: &str, args: &[&str]| {
+        Command::new(program)
+            .args(args)
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let tail = |text: &str, lines: usize| {
+        let all: Vec<&str> = text.lines().collect();
+        all[all.len().saturating_sub(lines)..].join("\n")
+    };
+    let mut report = String::new();
+    let log = run("lsof", &["-Fn", "-p", pid]).and_then(|open| {
+        open.lines()
+            .filter_map(|line| line.strip_prefix('n'))
+            .find(|path| path.ends_with(".log"))
+            .map(str::to_string)
+    });
+    if let Some(text) = log
+        .as_deref()
+        .and_then(|path| fs::read_to_string(path).ok())
+    {
+        report.push_str(&format!(
+            "\n--- last lines of {}\n{}",
+            log.unwrap_or_default(),
+            tail(&text, 120)
+        ));
+    }
+    if cfg!(target_os = "macos")
+        && let Some(sample) = run("sample", &[pid, "2", "-mayDie"])
+    {
+        // The call graph leads; the binary image list after it only names libraries.
+        let graph = sample.split("Binary Images:").next().unwrap_or_default();
+        let head: Vec<&str> = graph.lines().take(600).collect();
+        report.push_str(&format!("\n--- sample of pid {pid}\n{}", head.join("\n")));
+    }
+    report
 }
 
 /// The escape-stripped text of the row `matched` landed on: everything after
