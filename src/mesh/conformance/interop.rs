@@ -4,6 +4,8 @@
 //! the reference is the TCP server and transport node, this crate's runtime dials it as a
 //! `TcpClient`, the production relay topology.
 
+mod rnsd_guard;
+
 use crate::config::envoy::EnvoySource;
 use crate::config::mesh_config::{DEFAULT_INLINE_MAX_BYTES, MeshConfig, MeshRnsd};
 use crate::config::reserved_agents::BuiltinSourceGuard;
@@ -580,7 +582,6 @@ enum InstanceTransport {
     /// loopback TCP everywhere else.
     Default,
     /// Loopback TCP on every host, asked for with `shared_instance_type = tcp`.
-    #[expect(dead_code, reason = "constructed by the relay regression tests")] // TASK-2023
     Tcp,
 }
 
@@ -589,7 +590,6 @@ enum RnsdStderr {
     Inherit,
     /// Into a buffer `Rnsd::stderr_text` reads. The pipe is drained as rnsd writes, so a
     /// full pipe never blocks it.
-    #[expect(dead_code, reason = "constructed by the relay regression tests")] // TASK-2023
     Capture,
 }
 
@@ -798,7 +798,6 @@ impl Rnsd {
 
     /// Everything rnsd has written to stderr so far, across respawns; empty unless
     /// spawned with `RnsdStderr::Capture`.
-    #[expect(dead_code, reason = "read by the relay regression tests")] // TASK-2023
     fn stderr_text(&self) -> String {
         self.stderr
             .as_ref()
