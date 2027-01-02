@@ -1072,6 +1072,9 @@ pub(super) fn all_tool_names(ctx: &RequestContext) -> Vec<String> {
 pub(super) const GRAPH_SESSION_BLOCK: &str =
     "session:\n  chat:\n    instructions: Answer about the last run.\n";
 
+/// An agent gates the global hooks; this admits them all.
+pub(super) const ADMIT_GLOBAL_HOOKS: &str = "global_hooks:\n  - \"*\"\n";
+
 /// A graph agent whose end node echoes `initial_prompt`, carrying
 /// `extra` (a session block, hook admission) verbatim.
 pub(super) fn write_graph_agent(name: &str, extra: &str) {
@@ -1464,6 +1467,9 @@ fn run_code_reviewer_script_raw_env(
         )
     })
 }
+
+pub(super) const REVIEW_DIFF_FLAGS: &str =
+    "--no-color --no-ext-diff --no-textconv --no-relative --src-prefix=a/ --dst-prefix=b/";
 
 pub(super) fn run_fv_script(script: &str, state: &serde_json::Value) -> serde_json::Value {
     run_fv_script_raw(script, &state.to_string())
