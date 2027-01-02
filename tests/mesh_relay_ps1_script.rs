@@ -1480,6 +1480,78 @@ fn the_dry_run_prints_the_whole_plan_and_creates_nothing() {
     ps1_rows("the_dry_run_prints_the_whole_plan_and_creates_nothing");
 }
 
+const GUARD_DIR_REFUSED: &str =
+    "a_guard_dir_the_scheduled_task_cannot_carry_exits_2_before_writing_anything";
+
+/// A dry run with `COYOTE_CONFIG_DIR` set to `dir`, which the refusal must name. The
+/// join to `mesh\rnsd-guard` is left out of the needle: off Windows it takes a `/`.
+const fn guard_dir_row(
+    name: &'static str,
+    dir: &'static [(&'static str, &'static str)],
+    named: &'static [&'static str],
+) -> RelayCase {
+    RelayCase {
+        test: GUARD_DIR_REFUSED,
+        name,
+        flags_ps1: Ps1Flags::Mapped(&["-DryRun"]),
+        env: dir,
+        exit: 2,
+        stderr_substrings: named,
+        stdout_absent: &["Dry run: nothing will be written"],
+        entries: Entries::Unchanged,
+        ..BLANK
+    }
+}
+
+/// PYTHONPATH splits on `;`, and cmd.exe reads `"`, `%` and `&` in the Scheduled Task's
+/// command line as syntax, so a coyote config dir holding one is refused with exit 2
+/// before anything is written, on a dry run too.
+#[test]
+fn a_guard_dir_the_scheduled_task_cannot_carry_exits_2_before_writing_anything() {
+    const REASON: &str = ", and the Scheduled Task cannot carry a path holding a semicolon, a double quote, a percent sign or an ampersand; set COYOTE_CONFIG_DIR to a directory without them";
+    static ROWS: [RelayCase; 4] = [
+        guard_dir_row(
+            "guard-dir-semicolon",
+            &[("COYOTE_CONFIG_DIR", "{home}/co;yote")],
+            &[
+                "[coyote-mesh] Error: the mesh service guard would live in {home}/co;yote",
+                REASON,
+            ],
+        ),
+        guard_dir_row(
+            "guard-dir-quote",
+            &[("COYOTE_CONFIG_DIR", "{home}/co\"yote")],
+            &[
+                "[coyote-mesh] Error: the mesh service guard would live in {home}/co\"yote",
+                REASON,
+            ],
+        ),
+        guard_dir_row(
+            "guard-dir-percent",
+            &[("COYOTE_CONFIG_DIR", "{home}/co%yote")],
+            &[
+                "[coyote-mesh] Error: the mesh service guard would live in {home}/co%yote",
+                REASON,
+            ],
+        ),
+        guard_dir_row(
+            "guard-dir-ampersand",
+            &[("COYOTE_CONFIG_DIR", "{home}/co&yote")],
+            &[
+                "[coyote-mesh] Error: the mesh service guard would live in {home}/co&yote",
+                REASON,
+            ],
+        ),
+    ];
+    let Some(pwsh) = support::script::pwsh() else {
+        eprintln!("skipping: no pwsh on PATH");
+        return;
+    };
+    for row in &ROWS {
+        run_case(&pwsh, row);
+    }
+}
+
 /// The heartbeat comment reaches the config the ps1 writes, and its dry-run plan, byte
 /// for byte as the rendered `scripts/reticulum.config.tmpl` carries it, right under
 /// `enable_transport = True`; and neither output sets an announce-rate key.

@@ -267,6 +267,10 @@ fn the_service_definitions_the_scripts_write_parse_to_their_config_dir() {
         .strip_suffix('"')
         .unwrap()
         .replace("$script:RnsdCmd", "C:\\Users\\Ada\\bin\\rnsd.cmd")
+        .replace(
+            "$script:GuardDir",
+            "C:\\Users\\Ada\\AppData\\Roaming\\coyote\\mesh\\rnsd-guard",
+        )
         .replace("$script:RnsDir", WINDOWS_DIR)
         .replace("$script:LogFile", "C:\\Users\\Ada\\rnsd.log")
         .replace("`\"", "\"");

@@ -197,6 +197,22 @@ fn the_windows_script_carries_the_scheduled_task_and_readiness_contract() {
             "every native failure must stop the script",
         ),
         ("Set-StrictMode -Version Latest", "strict mode"),
+        (
+            "set `\"PYTHONPATH=$script:GuardDir`\" && ",
+            "the task's cmd.exe line must put the guard dir on PYTHONPATH before it runs rnsd",
+        ),
+        (
+            "[IO.File]::ReadAllText($script:GuardFile) -ceq $guard",
+            "the guard file is compared with the text this run would write",
+        ),
+        (
+            "Write-TextFile -Path $script:GuardFile -Text $guard",
+            "a guard that differs is written atomically",
+        ),
+        (
+            "if ($script:GuardDir -match '[;\"%&]') {",
+            "a guard dir that PYTHONPATH or the cmd.exe line cannot carry is refused",
+        ),
     ] {
         assert!(ps1.contains(token), "mesh-relay.ps1 lacks {token:?}: {why}");
     }
@@ -1282,8 +1298,9 @@ fn sync_embedded_block(
     fs::write(script, updated).unwrap_or_else(|e| panic!("write {}: {e}", script.display()));
 }
 
-/// mesh-relay.sh carries the rnsd guard itself, since it runs piped from curl without
-/// the rest of the tree; the copy is generated from the one canonical file.
+/// mesh-relay.sh and mesh-relay.ps1 carry the rnsd guard themselves, since each runs
+/// piped from curl or iwr without the rest of the tree; both copies are generated from
+/// the one canonical file.
 #[test]
 fn the_embedded_rnsd_guard_is_the_canonical_file() {
     let canonical = read(scripts_dir().join("rnsd-guard").join("sitecustomize.py"));
@@ -1301,6 +1318,13 @@ fn the_embedded_rnsd_guard_is_the_canonical_file() {
         &scripts_dir().join("mesh-relay.sh"),
         "cat <<'COYOTE_RNSD_GUARD'",
         "COYOTE_RNSD_GUARD",
+        RNSD_GUARD_HEADER,
+        &canonical,
+    );
+    sync_embedded_block(
+        &scripts_dir().join("mesh-relay.ps1"),
+        "$script:RnsdGuardText = @'",
+        "'@",
         RNSD_GUARD_HEADER,
         &canonical,
     );
