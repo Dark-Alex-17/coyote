@@ -7,18 +7,24 @@
 //! it on the blocking path it takes on macOS and Windows, which Linux otherwise avoids.
 //! `flood.py` is both the client that floods rnsd with announces and the one that
 //! listens for the marker announced after the flood.
+//!
+//! rnsd's RPC loop serves one control client at a time and waits on it forever, so a
+//! client that connects and sends nothing leaves every later RPC call unanswered; the
+//! guard gives RPC connections a receive timeout. The RPC tests run rnsd without the
+//! epoll shim, on its default instance transport.
 
 use super::{InstanceTransport, LINK_TIMEOUT, POLL, Rnsd, RnsdStderr, require_reference};
 use crate::mesh::test_support::TempDir;
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::Ipv4Addr;
+use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
-use tokio::net::{TcpSocket, TcpStream};
+use tokio::net::{TcpSocket, TcpStream, UnixStream};
 use tokio::time::sleep;
 
 const FLOOD: &str = concat!(
@@ -33,6 +39,10 @@ const GUARD: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/rnsd-guard");
 
 /// Mirrors `SEND_TIMEOUT` in scripts/rnsd-guard/sitecustomize.py.
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+/// Mirrors `CONTROL_RECV_TIMEOUT` in scripts/rnsd-guard/sitecustomize.py.
+const CONTROL_RECV_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the unguarded rnsd must leave RPC unanswered to count as stalled.
+const STALL_WINDOW: Duration = Duration::from_secs(10);
 /// Announces in the flood, with margin over what fills the stalled client's receive
 /// buffer and rnsd's send buffer to it. Linux autotunes loopback socket buffers up to
 /// megabytes, so this is sized for Linux rather than macOS.
@@ -227,6 +237,53 @@ async fn stalled_client(port: u16) -> TcpStream {
         .unwrap_or_else(|err| panic!("connect to 127.0.0.1:{port}: {err}"))
 }
 
+/// rnsd on its default instance transport and a connection to its RPC listener that
+/// sends nothing. `None` when the suite is not switched on.
+async fn silent_control_client(
+    tag: &str,
+    pythonpath_prefix: Vec<PathBuf>,
+    stderr: RnsdStderr,
+) -> Option<(Rnsd, OwnedFd)> {
+    let (instance, entry) = Rnsd::instance(InstanceTransport::Default);
+    let config = format!(
+        "[reticulum]\nenable_transport = Yes\nshare_instance = Yes\n{instance}[logging]\nloglevel = 6\n[interfaces]\n"
+    );
+    // Connected only after spawn_with, which waits for an RPC call to be answered.
+    let rnsd = Rnsd::spawn_with(tag, &config, entry, pythonpath_prefix, stderr).await?;
+    let entry = rnsd.entry();
+    let client = match entry.port {
+        Some(_) => {
+            let port = control_port(&instance);
+            let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+                .await
+                .unwrap_or_else(|err| panic!("connect to 127.0.0.1:{port}: {err}"));
+            OwnedFd::from(stream.into_std().unwrap())
+        }
+        // tokio connects a path that starts with a NUL byte to the abstract socket of
+        // that name, which rnsd's RPC listener binds on Linux.
+        None => {
+            let path = format!("\0rns/{}/rpc", entry.instance());
+            let stream = UnixStream::connect(&path)
+                .await
+                .unwrap_or_else(|err| panic!("connect to {path:?}: {err}"));
+            OwnedFd::from(stream.into_std().unwrap())
+        }
+    };
+    Some((rnsd, client))
+}
+
+/// Whether an RPC call to `rnsd` is answered within `window`.
+async fn rpc_answers_within(rnsd: &Rnsd, window: Duration) -> bool {
+    let deadline = Instant::now() + window;
+    while Instant::now() < deadline {
+        if rnsd.rpc_answers().await {
+            return true;
+        }
+        sleep(POLL).await;
+    }
+    false
+}
+
 /// A client that never reads wedges an rnsd without the guard: once its socket buffers
 /// fill, rnsd blocks relaying the flood to it and relays nothing else, so a marker
 /// announced after the flood does not reach the observer. Once the client goes, the
@@ -291,5 +348,63 @@ async fn the_guard_drops_a_client_that_never_reads() {
 
     drop(flooded.stalled);
     let status = flooded.rnsd.terminate();
+    assert!(status.success(), "rnsd exited {status} on SIGTERM");
+}
+
+/// A control client that connects and sends nothing stalls an rnsd without the guard:
+/// no later RPC call is answered while it stays. Should a newer RNS stop stalling, this
+/// fails, and the guard's receive timeout can go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs COYOTE_MESH_INTEROP=1 and scripts/mesh-interop/setup.sh"] // owned by the Mesh Interop CI job (ci.yaml)
+async fn an_unguarded_rnsd_stops_answering_behind_a_silent_control_client() {
+    let Some((mut rnsd, silent)) = silent_control_client(
+        "interop-rnsd-rpc-unguarded",
+        Vec::new(),
+        RnsdStderr::Inherit,
+    )
+    .await
+    else {
+        return;
+    };
+
+    assert!(
+        !rpc_answers_within(&rnsd, STALL_WINDOW).await,
+        "an unguarded rnsd answered RPC past a control client that sends nothing"
+    );
+
+    drop(silent);
+    let status = rnsd.terminate();
+    assert!(status.success(), "rnsd exited {status} on SIGTERM");
+}
+
+/// With the guard loaded, rnsd drops a control client that sends nothing for the receive
+/// timeout, logs it, and answers RPC again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs COYOTE_MESH_INTEROP=1 and scripts/mesh-interop/setup.sh"] // owned by the Mesh Interop CI job (ci.yaml)
+async fn the_guard_drops_a_silent_control_client() {
+    let Some((mut rnsd, silent)) = silent_control_client(
+        "interop-rnsd-rpc-guarded",
+        vec![PathBuf::from(GUARD)],
+        RnsdStderr::Capture,
+    )
+    .await
+    else {
+        return;
+    };
+
+    let within = CONTROL_RECV_TIMEOUT + Duration::from_secs(5);
+    assert!(
+        rpc_answers_within(&rnsd, within).await,
+        "the guarded rnsd did not answer RPC within {within:?} of a silent control client"
+    );
+    let dropped = "[coyote-rnsd-guard] dropped control client";
+    let stderr = rnsd.stderr_text();
+    assert!(
+        stderr.contains(dropped),
+        "rnsd's stderr lacks {dropped:?}:\n{stderr}"
+    );
+
+    drop(silent);
+    let status = rnsd.terminate();
     assert!(status.success(), "rnsd exited {status} on SIGTERM");
 }
