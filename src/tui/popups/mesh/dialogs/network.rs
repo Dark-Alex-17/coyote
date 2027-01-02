@@ -331,7 +331,6 @@ fn restart_job(offer: RestartOffer) -> CoreJob {
 
 /// The find dialog, open on the lookup of the public entries, and the job
 /// that looks them up.
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1983: Me tab opens it"))]
 pub(in crate::tui::popups::mesh) fn open_find() -> (OpenModal, PopupOutcome) {
     find_with(&SYSTEM, Slot::default())
 }

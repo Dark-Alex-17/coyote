@@ -4,6 +4,7 @@ use super::super::actions::{ActionSpec, Target};
 use super::super::dialogs::{Modal, answer};
 use super::super::tabs::{self, Enter};
 use super::super::test_support::{CX, draw_state, loaded, open_on, press, select, state_of};
+use super::super::tests::settings_config;
 use super::super::view::MessageId;
 use super::super::views::VIEWS;
 use super::super::{RowKey, STRIP, Tab, fixtures, tree};
@@ -12,6 +13,7 @@ use crate::tui::Command;
 use crate::tui::popups::PopupOutcome;
 use crate::tui::popups::run::PopupJob;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use serial_test::serial;
 use std::collections::HashSet;
 
 /// Why no action of the area's tables runs a verb.
@@ -139,8 +141,10 @@ fn exclusion(verb: Verb) -> Option<Excluded> {
         | Verb::InviteAccept => None,
         Verb::On => Some(Excluded::OffPage),
         Verb::Session => Some(Excluded::NotOnScreen),
-        Verb::Setup
-        | Verb::Connect
+        Verb::Setup => Some(Excluded::ReplOnly(
+            "the first-run walkthrough; the screen edits settings from Me ▸ Settings", // debris-exempt: the screen's own path to the form
+        )),
+        Verb::Connect
         | Verb::Doctor
         | Verb::NetworkFind
         | Verb::NetworkList
@@ -346,6 +350,39 @@ fn the_off_page_join_key_runs_the_on_verb() {
         .app
         .handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
     assert_eq!(join, Some(Command::RunLine(typed_head("", "on"))));
+}
+
+/// The dialog the off page's key `c` opens, and what the key hands back.
+fn off_page_key(c: char) -> (Option<Modal>, Option<Command>) {
+    let mut harness = open_on(120, 36, fixtures::off());
+    let command = harness
+        .app
+        .handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    let opened = state_of(&mut harness).modal.as_ref().map(|open| open.kind);
+    (opened, command)
+}
+
+#[test]
+fn the_off_page_health_key_opens_the_check_and_runs_it() {
+    let (opened, command) = off_page_key('h');
+    assert_eq!(opened, Some(Modal::Health));
+    assert!(matches!(command, Some(Command::RunPopup(_))), "{command:?}");
+}
+
+#[test]
+#[serial]
+fn the_off_page_settings_key_opens_the_settings_form() {
+    let _config = settings_config("coverage-off-page-settings");
+    let (opened, command) = off_page_key('S');
+    assert_eq!(opened, Some(Modal::Settings));
+    assert_eq!(command, None);
+}
+
+#[test]
+fn the_off_page_public_nodes_key_opens_the_finder_and_looks_them_up() {
+    let (opened, command) = off_page_key('p');
+    assert_eq!(opened, Some(Modal::NetworkFind));
+    assert!(matches!(command, Some(Command::RunPopup(_))), "{command:?}");
 }
 
 #[test]

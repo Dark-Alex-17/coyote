@@ -85,7 +85,16 @@ const ON_HINTS: HintLadder = &[
     ],
     &["Tab next tab", "Space actions", "Esc close"],
 ];
-const OFF_HINTS: HintLadder = &[&["j join", "Esc close"]];
+const OFF_HINTS: HintLadder = &[
+    &[
+        "j join",
+        "S settings",
+        "p public nodes",
+        "h health check",
+        "Esc close",
+    ],
+    &["j join", "S settings", "p nodes", "h health", "Esc close"],
+];
 const DIALOG_HINTS: HintLadder = &[&["Enter choose", "Esc close"]];
 const SCROLL: &str = "↑↓ scroll"; // debris-exempt: the arrows are the keys
 /// The hint row while the reading pane has the keys and a section `d` opens.
@@ -344,6 +353,12 @@ impl State {
             }
             return match key {
                 PopupKey::Act('j') => PopupOutcome::Leave(command_line(off::JOIN)),
+                PopupKey::Act('h') => self.open_local_check(cx),
+                PopupKey::Act('S') => {
+                    self.open_settings_form(cx);
+                    PopupOutcome::None
+                }
+                PopupKey::Act('p') => self.open_public_find(cx),
                 PopupKey::Esc if self.clear_status() => PopupOutcome::None,
                 PopupKey::Esc => PopupOutcome::Close,
                 _ => PopupOutcome::None,
@@ -610,7 +625,7 @@ impl State {
                 status::draw_status(row, buf, banner, theme);
             }
             if !on {
-                off::render(below, buf, theme);
+                off::render(below, buf, data.view.enabled_in_config, theme);
                 return None;
             }
             Some(below)
@@ -1278,8 +1293,10 @@ mod tests {
     use super::test_support::{CX, draw_state, loaded, open_on, press, select, state_of};
     use super::view::RequestKind;
     use super::*;
-    use crate::config::{AppConfig, AppState, CommandPrefix, WorkingMode};
-    use crate::repl::mesh::CoreOutcome;
+    use crate::config::{AppConfig, AppState, CommandPrefix, WorkingMode, paths};
+    use crate::repl::mesh::{CoreOutcome, OFF_LINE_LEAD, OFF_LINE_OFF, OFF_LINE_TAIL};
+    use crate::sandbox::SANDBOX_ENV_FLAG;
+    use crate::testing::{EnvVarGuard, TestConfigDirGuard};
     use crate::tui::FooterInfo;
     use crate::tui::keys::OverlayKind;
     use crate::tui::tests::Harness;
@@ -1287,6 +1304,7 @@ mod tests {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use serial_test::serial;
     use std::sync::Arc;
 
     fn harness_under(command_prefix: CommandPrefix) -> Harness {
@@ -1387,13 +1405,15 @@ mod tests {
 
     #[test]
     fn the_mesh_off_screen_snapshots() {
-        for (width, height) in [(120, 36), (80, 24)] {
-            let mut harness = open_on(width, height, fixtures::off());
+        for (width, height) in OFF_SIZES {
+            let mut harness = open_on(width, height, off_view(false));
             insta::assert_snapshot!(format!("mesh_off_{width}x{height}"), harness.draw());
             insta::assert_snapshot!(
                 format!("mesh_off_tokens_{width}x{height}"),
                 token_screen(&mut harness, width, height)
             );
+            let mut harness = open_on(width, height, off_view(true));
+            insta::assert_snapshot!(format!("mesh_off_enabled_{width}x{height}"), harness.draw());
         }
     }
 
@@ -1442,12 +1462,6 @@ mod tests {
             state.on_key(PopupKey::Esc, &CX),
             PopupOutcome::Close
         ));
-        for key in ['S', 'p', 'h'] {
-            assert!(matches!(
-                state.on_key(PopupKey::Act(key), &CX),
-                PopupOutcome::None
-            ));
-        }
     }
 
     #[test]
@@ -2448,9 +2462,11 @@ mod tests {
 
     /// The off page reports a pane with no list, so a bare `j` reaches it
     /// through the real key path and joins, while the Down arrow moves
-    /// nothing and leaves the area open.
+    /// nothing and leaves the area open; each dialog key opens its dialog.
     #[test]
+    #[serial]
     fn on_the_off_page_j_joins_through_the_keys_and_down_does_not() {
+        let _config = settings_config("off-page-hint-keys");
         for key in hint_keys(OFF_HINTS) {
             let mut harness = open_on(120, 36, fixtures::off());
             assert_eq!(state_of(&mut harness).pane(), PopupPane::Page);
@@ -2476,6 +2492,12 @@ mod tests {
                     press(&mut harness, KeyCode::Esc);
                     assert_eq!(harness.app.top_popup(), None);
                 }
+                "h" | "S" | "p" => {
+                    let c = key.chars().next().unwrap_or_default();
+                    press(&mut harness, KeyCode::Char(c));
+                    assert_eq!(harness.app.top_popup(), Some(PopupId::Mesh));
+                    assert_eq!(opened(state_of(&mut harness)), Some(dialog_of(c)), "{key}");
+                }
                 key => panic!("no test presses {key}"),
             }
         }
@@ -2493,7 +2515,9 @@ mod tests {
 
     /// The off page's keys, sent as the keys the pop-up is handed.
     #[test]
+    #[serial]
     fn every_key_the_off_hints_name_does_what_it_says() {
+        let _config = settings_config("off-page-keys");
         for key in hint_keys(OFF_HINTS) {
             let mut state = loaded(fixtures::off());
             match key {
@@ -2505,39 +2529,46 @@ mod tests {
                     state.on_key(PopupKey::Act('j'), &CX),
                     PopupOutcome::Leave(_)
                 )),
+                "h" | "p" => {
+                    let c = key.chars().next().unwrap_or_default();
+                    let outcome = state.on_key(PopupKey::Act(c), &CX);
+                    assert!(matches!(outcome, PopupOutcome::Run(_)), "{key}");
+                    assert_eq!(opened(&state), Some(dialog_of(c)), "{key}");
+                }
+                "S" => {
+                    let outcome = state.on_key(PopupKey::Act('S'), &CX);
+                    assert!(matches!(outcome, PopupOutcome::None));
+                    assert_eq!(opened(&state), Some(Modal::Settings));
+                }
                 key => panic!("no test presses {key}"),
             }
         }
     }
 
-    /// The setup, public nodes and health check keys run nothing and no
-    /// hint or action names them, on the mesh or off it.
+    /// On the mesh the setup, public nodes and health check keys run nothing
+    /// and no hint or action names them.
     #[test]
-    fn the_setup_nodes_and_health_keys_are_inert_on_and_off() {
+    fn the_setup_nodes_and_health_keys_are_inert_on_the_mesh() {
         let inert = ['S', 'p', 'h'];
-        for ladder in [ON_HINTS, OFF_HINTS] {
-            for key in hint_keys(ladder) {
-                assert!(!inert.iter().any(|c| key == c.to_string()), "{key}");
-            }
+        for key in hint_keys(ON_HINTS) {
+            assert!(!inert.iter().any(|c| key == c.to_string()), "{key}");
         }
-        for view in [fixtures::off(), fixtures::view()] {
-            let mut state = loaded(view);
-            draw_state(&state);
-            for c in inert {
-                assert!(
-                    state
-                        .action_specs()
-                        .iter()
-                        .all(|spec| spec.key != c.to_string())
-                );
-                assert!(state.actions.fire(PopupKey::Act(c)).is_none());
-                assert!(matches!(
-                    state.on_key(PopupKey::Act(c), &CX),
-                    PopupOutcome::None
-                ));
-                assert!(state.modal.is_none());
-                assert!(!state.menu);
-            }
+        let mut state = loaded(fixtures::view());
+        draw_state(&state);
+        for c in inert {
+            assert!(
+                state
+                    .action_specs()
+                    .iter()
+                    .all(|spec| spec.key != c.to_string())
+            );
+            assert!(state.actions.fire(PopupKey::Act(c)).is_none());
+            assert!(matches!(
+                state.on_key(PopupKey::Act(c), &CX),
+                PopupOutcome::None
+            ));
+            assert!(state.modal.is_none());
+            assert!(!state.menu);
         }
     }
 
@@ -2549,6 +2580,190 @@ mod tests {
             assert_eq!(state.tab, Tab::Inbox);
             assert_eq!(state.tabs.active(), 0);
         }
+    }
+
+    const OFF_SIZES: [(u16, u16); 3] = [(80, 24), (120, 36), (160, 48)];
+
+    /// The off page's view with config.yaml's `mesh.enabled` as given.
+    fn off_view(enabled_in_config: bool) -> MeshView {
+        MeshView {
+            enabled_in_config,
+            ..fixtures::off()
+        }
+    }
+
+    fn opened(state: &State) -> Option<Modal> {
+        state.modal.as_ref().map(|open| open.kind)
+    }
+
+    /// The dialog each of the off page's dialog keys opens.
+    fn dialog_of(key: char) -> Modal {
+        match key {
+            'h' => Modal::Health,
+            'p' => Modal::NetworkFind,
+            _ => Modal::Settings,
+        }
+    }
+
+    /// config.yaml with a `mesh:` block in a config dir of its own, which
+    /// the settings form opens on while the guards live.
+    pub(super) fn settings_config(name: &str) -> (TestConfigDirGuard, EnvVarGuard) {
+        let dir = TestConfigDirGuard::new(name);
+        let text = "model: openai:gpt-4o\nmesh:\n  display_name: Alex\n  person_name: Alex\n";
+        std::fs::write(paths::config_file(), text).unwrap();
+        (dir, EnvVarGuard::unset(SANDBOX_ENV_FLAG))
+    }
+
+    /// The words inside the frame's side borders in reading order, so a line
+    /// wrapped onto the next row reads whole.
+    fn framed_words(screen: &str) -> String {
+        let border = '│'; // debris-exempt: the frame's drawn border
+        let inside: Vec<&str> = screen
+            .lines()
+            .filter_map(|row| {
+                let start = row.find(border)? + border.len_utf8();
+                let end = row.rfind(border)?;
+                row.get(start..end)
+            })
+            .collect();
+        inside
+            .join(" ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// At every size the off page keeps its heading, its first line, each
+    /// key's bullet and every hint key. While config.yaml starts the mesh,
+    /// the first line is the health check's finding and its next step.
+    #[test]
+    fn the_off_page_keeps_its_heading_first_line_and_keys_at_every_size() {
+        let heading = format!("{OFF_LINE_LEAD}{OFF_LINE_OFF}");
+        let joins = OFF_LINE_TAIL.replace('`', "");
+        for (width, height) in OFF_SIZES {
+            for enabled in [false, true] {
+                let at = format!("{width}x{height}, enabled {enabled}");
+                let mut harness = open_on(width, height, off_view(enabled));
+                let screen = harness.draw();
+                let words = framed_words(&screen);
+                assert!(words.contains(&heading), "{at}: {screen}");
+                let set_to_start = words.contains("is set to start but is not running")
+                    && words.contains("run .mesh on");
+                assert_eq!(words.contains(&joins), !enabled, "{at}: {screen}");
+                assert_eq!(set_to_start, enabled, "{at}: {screen}");
+                for key in ["j", "S", "p", "h"] {
+                    let bullet = format!("{} {key} ", glyphs::BULLET);
+                    assert!(screen.contains(&bullet), "{at} {key}: {screen}");
+                }
+                let border = screen
+                    .lines()
+                    .find(|row| row.contains('└')) // debris-exempt: the border is drawn
+                    .unwrap_or_else(|| panic!("{at}: no bottom border:\n{screen}"));
+                for key in hint_keys(OFF_HINTS) {
+                    assert!(border.contains(&format!("{key} ")), "{at} {key}: {border}");
+                }
+            }
+        }
+    }
+
+    /// Each of the off page's dialog keys opens its dialog over the page at
+    /// every size, with the dialog's title shown, and closing it leaves the
+    /// page as it was. The finder takes no keys while its lookup runs, so
+    /// there Esc reaches it as the app's interrupt: a cancelled result,
+    /// whose word on the status line the page's own Esc then clears.
+    #[test]
+    #[serial]
+    fn the_off_page_dialogs_open_over_the_page_and_esc_returns_to_it() {
+        let _config = settings_config("off-page-dialogs");
+        for (width, height) in OFF_SIZES {
+            for c in ['h', 'S', 'p'] {
+                let at = format!("{width}x{height} {c}");
+                let mut harness = open_on(width, height, fixtures::off());
+                let page = harness.draw();
+                press(&mut harness, KeyCode::Char(c));
+                let screen = harness.draw();
+                assert_eq!(opened(state_of(&mut harness)), Some(dialog_of(c)), "{at}");
+                assert_ne!(screen, page, "{at}");
+                assert!(screen.contains(dialog_of(c).title()), "{at}: {screen}");
+                if (width, height) == (120, 36) {
+                    let name = format!("{:?}", dialog_of(c)).to_lowercase();
+                    insta::assert_snapshot!(format!("mesh_off_dialog_{name}_120x36"), screen);
+                }
+                if c == 'p' {
+                    state_of(&mut harness).on_result(cancelled());
+                }
+                press(&mut harness, KeyCode::Esc);
+                assert_eq!(opened(state_of(&mut harness)), None, "{at}");
+                assert_eq!(state_of(&mut harness).pane(), PopupPane::Page, "{at}");
+                assert_eq!(harness.draw(), page, "{at}");
+            }
+        }
+    }
+
+    fn cancelled() -> RunResult {
+        RunResult {
+            output: String::new(),
+            error: None,
+            cancelled: true,
+        }
+    }
+
+    /// The health check's box shows the check running with its keys at every
+    /// size, and `r` runs it again.
+    #[test]
+    fn the_off_page_health_check_shows_the_check_and_r_runs_it_again() {
+        for (width, height) in OFF_SIZES {
+            let at = format!("{width}x{height}");
+            let mut harness = open_on(width, height, fixtures::off());
+            press(&mut harness, KeyCode::Char('h'));
+            let screen = harness.draw();
+            for shown in [
+                Modal::Health.title(),
+                "Checking...",
+                "r run again",
+                "Esc close",
+            ] {
+                assert!(screen.contains(shown), "{at} {shown}: {screen}");
+            }
+            let state = state_of(&mut harness);
+            state.on_result(cancelled());
+            assert_eq!(opened(state), Some(Modal::Health), "{at}");
+            assert!(matches!(
+                state.on_key(PopupKey::Act('r'), &CX),
+                PopupOutcome::Run(_)
+            ));
+        }
+    }
+
+    /// When config.yaml cannot be edited, `S` opens nothing and the status
+    /// line says why, as `.mesh setup` refuses; Esc clears it, then closes.
+    #[test]
+    #[serial]
+    fn on_the_off_page_s_shows_why_the_settings_cannot_open() {
+        let _dir = TestConfigDirGuard::new("off-page-settings-refused");
+        let _sandbox = EnvVarGuard::set(SANDBOX_ENV_FLAG, "1");
+        let refusal = dialogs::settings::open_settings()
+            .err()
+            .expect("a sandbox refuses the settings");
+        let mut state = loaded(fixtures::off());
+        assert!(matches!(
+            state.on_key(PopupKey::Act('S'), &CX),
+            PopupOutcome::None
+        ));
+        assert_eq!(opened(&state), None);
+        let banner = Banner {
+            kind: BannerKind::Error,
+            paragraphs: vec![refusal],
+        };
+        assert_eq!(state.banner, Some(banner));
+        assert!(matches!(
+            state.on_key(PopupKey::Esc, &CX),
+            PopupOutcome::None
+        ));
+        assert!(matches!(
+            state.on_key(PopupKey::Esc, &CX),
+            PopupOutcome::Close
+        ));
     }
 
     #[test]

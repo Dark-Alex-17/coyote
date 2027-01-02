@@ -13,16 +13,6 @@ use crate::tui::tests::Harness;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serial_test::serial;
 
-/// Words of the entries the screen does not offer.
-const UNOFFERED: [&str; 6] = [
-    "setup",
-    "Setup",
-    "public nodes",
-    "Public nodes",
-    "health check",
-    "Health check",
-];
-
 fn key(harness: &mut Harness, code: KeyCode, modifiers: KeyModifiers) -> Option<Command> {
     let command = harness.app.handle_key(KeyEvent::new(code, modifiers));
     harness.draw();
@@ -49,9 +39,6 @@ fn on_the_off_page_only_a_bare_j_joins() {
             (KeyCode::Char('J'), KeyModifiers::SHIFT),
             (KeyCode::Up, KeyModifiers::NONE),
             (KeyCode::Down, KeyModifiers::NONE),
-            (KeyCode::Char('S'), KeyModifiers::SHIFT),
-            (KeyCode::Char('p'), KeyModifiers::NONE),
-            (KeyCode::Char('h'), KeyModifiers::NONE),
         ] {
             let command = key(&mut harness, code, modifiers);
             assert_eq!(command, None, "{width}x{height} {code:?}");
@@ -72,29 +59,30 @@ fn on_the_off_page_only_a_bare_j_joins() {
     }
 }
 
-/// The off page offers `j join` and `Esc close` and no other action, at
-/// 120x36 and at 80x24, with the main status hint shown
-/// in full below the area.
+/// The off page names each of its keys under the heading and in its hint
+/// row, at 120x36 and at 80x24, with the main status hint shown in full
+/// below the area; Space opens no action menu over it.
 #[test]
 #[serial]
-fn the_off_page_names_only_join_and_close_at_both_sizes() {
+fn the_off_page_names_its_keys_at_both_sizes() {
     for (width, height) in [(120, 36), (80, 24)] {
         let mut harness = open_on(width, height, fixtures::off());
         let screen = harness.draw();
         let border = hint_border(&screen);
-        assert!(border.contains("j join"), "{border}");
-        assert!(border.contains("Esc close"), "{border}");
-        assert!(screen.contains("You're not on the mesh"), "{screen}");
+        for hint in [
+            "j join",
+            "S settings",
+            "p public nodes",
+            "h health check",
+            "Esc close",
+        ] {
+            assert!(border.contains(hint), "{hint}: {border}");
+        }
+        assert!(screen.contains("Mesh is off"), "{screen}");
         assert!(screen.contains(".mesh on"), "{screen}");
         assert!(screen.contains(STATUS_HINT), "{screen}");
-        for word in UNOFFERED {
-            assert!(!screen.contains(word), "{word}:\n{screen}");
-        }
         key(&mut harness, KeyCode::Char(' '), KeyModifiers::NONE);
-        let screen = harness.draw();
-        for word in UNOFFERED {
-            assert!(!screen.contains(word), "after Space, {word}:\n{screen}");
-        }
+        assert_eq!(harness.draw(), screen, "{width}x{height}");
     }
 }
 

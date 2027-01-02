@@ -114,7 +114,6 @@ fn actions() -> &'static [ActionSpec] {
 
 /// Opens the settings form on config.yaml as it is now, or says why it
 /// cannot, as `.mesh setup` refuses before it asks.
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1983: a screen opens it"))]
 pub(in crate::tui::popups::mesh) fn open_settings() -> Result<OpenModal, String> {
     let flow = SettingsFlow::open().map_err(|err| err.to_string())?;
     Ok(OpenModal {

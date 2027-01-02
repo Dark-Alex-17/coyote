@@ -5,6 +5,7 @@ use crate::config::mesh_pins::MeshPinStore;
 use crate::config::{AppConfig, AppState};
 use crate::mesh::card::{CardSource, STATE_IDLE, STATE_WORKING, StatusCard, StatusHandler};
 pub(crate) use crate::mesh::doctor::WIDER_NETWORK;
+pub(crate) use crate::mesh::doctor::{LocalFacts, diagnose};
 pub(crate) use crate::mesh::hex_lower;
 pub(crate) use crate::mesh::human_size;
 use crate::mesh::inbox::{StagedFile, StagedFiles};
