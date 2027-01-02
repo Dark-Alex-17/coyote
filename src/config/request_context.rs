@@ -16,15 +16,13 @@ use super::skill_registry::{
     AgentToolGate, SkillRegistry, skill_instructions_block, strip_skill_blocks,
 };
 use super::todo_state::TodoState;
-use super::tool_scope::{
-    McpPromptCompletion, McpRuntime, ToolScope, format_prompt_arguments, sanitize_display_text,
-};
+use super::tool_scope::{McpRuntime, ToolScope, sanitize_display_text};
 use super::usage_ledger::UsagePurpose;
 use super::{
     Agent, AgentVariables, AppConfig, AppState, AssetCategory, CREATE_TITLE_ROLE, ChatText,
-    CommandPrefix, Input, InstallFilter, LastMessage, MacroAllowlistLevel, MacroSource, MacroState,
-    ResolvedMacro, Role, RoleLike, SESSIONS_DIR_NAME, SUMMARIZATION_PROMPT, SUMMARY_CONTEXT_PROMPT,
-    TEMP_SESSION_NAME, WorkingMode, bundles, ensure_parent_exists, list_agents_for_humans, paths,
+    CommandPrefix, Input, InstallFilter, LastMessage, MacroState, Role, RoleLike,
+    SESSIONS_DIR_NAME, SUMMARIZATION_PROMPT, SUMMARY_CONTEXT_PROMPT, TEMP_SESSION_NAME,
+    WorkingMode, ensure_parent_exists, list_agents_for_humans, paths,
 };
 use crate::client::native_format::NativeFormatState;
 use crate::client::{
@@ -34,10 +32,10 @@ use crate::client::{
 use crate::events::{AgentOutcome, Event, Origin};
 use crate::function::{
     Functions, ToolCall, ToolCallTracker, ToolResult, jobs::DEFAULT_MAX_CONCURRENT_JOBS,
-    skill::report_withheld_tools, todo::TodoAccess, undeclared_mcp_server_error,
+    skill::report_withheld_tools, todo::TodoAccess,
 };
 use crate::graph::route::Branch;
-use crate::mcp::{CatalogItem, McpMissingSecrets, McpServersConfig};
+use crate::mcp::McpServersConfig;
 use crate::mesh::MeshSlot;
 use crate::mesh::steering::{SteerHandle, SteerNotice};
 use crate::prompt::{
@@ -53,7 +51,6 @@ use crate::utils::{
     AbortSignal, OutputSink, edit_file, estimate_token_length, fuzzy_filter, temp_file,
     worker_run_exec,
 };
-use comfy_table::{ContentArrangement, Table, presets::UTF8_FULL};
 use serde::Serialize;
 
 use super::install_remote::DEFAULT_GIT_HOST;
@@ -61,7 +58,6 @@ use super::macros::Macro;
 use crate::graph;
 use crate::hooks::{self, HookEvent};
 use anyhow::{Context, Error, Result, anyhow, bail};
-use colored::Colorize;
 use hooks::{RagSyncHooks, SessionDeletedHooks};
 use indexmap::IndexMap;
 use indoc::formatdoc;
@@ -69,7 +65,7 @@ use log::warn;
 use parking_lot::RwLock;
 use rand::distr::{Alphanumeric, SampleString};
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::fs::{read_dir, remove_dir_all, remove_file};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -79,6 +75,7 @@ use std::{fs, slice};
 
 mod chat_turn;
 mod config_edit;
+mod listings;
 mod overview_agents;
 mod overview_mcp;
 mod overview_models;
@@ -94,6 +91,8 @@ mod steering;
 mod tool_scope;
 mod tool_toggles;
 mod usage_render;
+
+pub(crate) use listings::asset_table;
 
 pub use roles_model::should_inject_skill_instructions;
 
@@ -382,64 +381,6 @@ fn ensure_reasoning_effort_supported(agent: &Agent) -> Result<()> {
     Ok(())
 }
 
-fn asset_names_listing(kind: &str, names: &[String]) -> String {
-    if names.is_empty() {
-        return format!("No {kind} found.\n");
-    }
-
-    let mut header: Vec<char> = kind.chars().collect();
-    header[0] = header[0].to_ascii_uppercase();
-    let header: String = header.into_iter().collect();
-
-    let mut out = format!("{header}:\n");
-    for name in names {
-        out.push_str(&format!("  • {name}\n"));
-    }
-
-    out
-}
-
-pub(crate) fn asset_table(header: &[&str]) -> Table {
-    fitted_table(header, crate::tui::table_width())
-}
-
-/// A listing table; with a `width`, long cells wrap so the table fits it.
-fn fitted_table(header: &[&str], width: Option<u16>) -> Table {
-    let mut table = Table::new();
-    table.load_preset(UTF8_FULL);
-    table.set_content_arrangement(ContentArrangement::Dynamic);
-    if let Some(width) = width {
-        table.set_width(width);
-    }
-    table.set_header(header.to_vec());
-    table
-}
-
-// Never empty: the built-ins are always listed after the user agents.
-fn agents_table_rows() -> Vec<[String; 2]> {
-    list_agents_for_humans()
-        .into_iter()
-        .map(|listing| {
-            let help = listing.help_text();
-            [listing.name, help]
-        })
-        .collect()
-}
-
-fn mcp_prompt_rows(items: &[CatalogItem]) -> Vec<[String; 4]> {
-    items
-        .iter()
-        .map(|item| {
-            [
-                item.server.clone(),
-                item.name.clone(),
-                item.description.clone(),
-                format_prompt_arguments(item.arguments.as_deref().unwrap_or_default()),
-            ]
-        })
-        .collect()
-}
-
 fn complete_skills_with_descriptions(names: Vec<String>) -> Vec<(String, Option<String>)> {
     names
         .into_iter()
@@ -486,27 +427,6 @@ const SET_COMPLETION_KEYS: [&str; 31] = [
     "tui_command_hints",
     "tui_mesh_card_refresh_minutes",
 ];
-
-fn macro_state_display(
-    row: &ResolvedMacro,
-    lock_owner: impl Fn(MacroAllowlistLevel) -> String,
-) -> String {
-    match &row.state {
-        MacroState::Enabled => "enabled".to_string(),
-        MacroState::DisabledRuntime => "disabled (runtime)".to_string(),
-        MacroState::Locked { level } => format!("locked ({} enabled_macros)", lock_owner(*level)),
-        MacroState::Missing => "missing".to_string(),
-        MacroState::ShadowedBuiltin => "shadowed (built-in)".to_string(),
-        MacroState::Invalid { reason } => format!("invalid ({reason})"),
-    }
-}
-
-fn macro_source_display(source: Option<MacroSource>) -> String {
-    match source {
-        Some(source) => source.to_string(),
-        None => "-".to_string(),
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RenderMode {
@@ -1177,262 +1097,6 @@ impl RequestContext {
             #[cfg(test)]
             test_summary_fetch: parent.test_summary_fetch.clone(),
         }
-    }
-
-    /// What `.list <kind>` prints.
-    pub fn assets_listing(&self, kind: &str) -> Result<String> {
-        match kind {
-            "roles" => Ok(asset_names_listing("roles", &paths::list_roles(true))),
-            "sessions" => {
-                let rows = self.session_list_rows();
-                if rows.is_empty() {
-                    return Ok("No sessions found.\n".to_string());
-                }
-
-                let mut table = asset_table(&["name", "scope", "state"]);
-                for (name, scope, shadowed) in &rows {
-                    let scope = scope.to_string();
-                    let state = if *shadowed { "shadowed" } else { "-" };
-                    table.add_row(vec![name.as_str(), &scope, state]);
-                }
-
-                Ok(format!("Sessions:\n{table}\n"))
-            }
-            "rags" => Ok(asset_names_listing("RAGs", &paths::list_rags())),
-            "macros" => {
-                let policy = self.macro_policy();
-                if policy.macros.is_empty() {
-                    return Ok("No macros found.\n".to_string());
-                }
-
-                let mut table =
-                    asset_table(&["name", "source", "isolated", "state", "description"]);
-
-                for row in &policy.macros {
-                    let source = macro_source_display(row.source);
-                    let isolated = match row.isolated {
-                        Some(true) => "yes",
-                        Some(false) => "no",
-                        None => "-",
-                    };
-                    let state = macro_state_display(row, |level| self.macro_lock_owner(level));
-                    let description = row.description.as_deref().unwrap_or_default();
-                    table.add_row(vec![
-                        row.name.as_str(),
-                        &source,
-                        isolated,
-                        &state,
-                        description,
-                    ]);
-                }
-
-                Ok(format!("Macros:\n{table}\n"))
-            }
-            "agents" => {
-                let mut table = asset_table(&["name", "description"]);
-                for row in agents_table_rows() {
-                    table.add_row(row.to_vec());
-                }
-
-                Ok(format!("Agents:\n{table}\n"))
-            }
-            "skills" => {
-                let policy = SkillPolicy::effective(
-                    &self.app.config,
-                    self.role.as_ref(),
-                    self.agent.as_ref(),
-                    self.session.as_ref(),
-                )?;
-
-                if !policy.skills_enabled {
-                    bail!("Skills are disabled in this context");
-                }
-
-                let visible_names: Vec<String> = match self.app.config.visible_skills.as_deref() {
-                    Some(list) => list.to_vec(),
-                    None => paths::list_skills(),
-                };
-
-                let mut entries = Vec::new();
-                for name in visible_names {
-                    if !policy.compatible_enabled.contains(&name) {
-                        continue;
-                    }
-                    let skill = match Skill::load(&name) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            warn!("Failed to open skill '{name}' for listing: {e}");
-                            continue;
-                        }
-                    };
-
-                    let loaded = self.skill_registry.is_loaded(skill.name());
-                    entries.push((
-                        skill.name().to_string(),
-                        skill.description().to_string(),
-                        loaded,
-                    ));
-                }
-
-                if entries.is_empty() {
-                    return Ok("No skills found.\n".to_string());
-                }
-
-                let mut table = asset_table(&["loaded", "name", "description"]);
-                for (name, description, loaded) in entries {
-                    let marker = if loaded {
-                        "✓".green().bold().to_string()
-                    } else {
-                        "✗".red().bold().to_string()
-                    };
-                    table.add_row(vec![marker, name, description]);
-                }
-
-                Ok(format!("Skills:\n{table}\n"))
-            }
-            "tools" => {
-                let mut names = self.concrete_tool_names();
-                let aliases: Vec<String> = self
-                    .app
-                    .config
-                    .mapping_tools
-                    .iter()
-                    .filter(|(_, expansion)| {
-                        expansion
-                            .split(',')
-                            .map(str::trim)
-                            .any(|v| names.iter().any(|p| p.as_str() == v))
-                    })
-                    .map(|(k, _)| k.clone())
-                    .collect();
-                names.extend(aliases);
-                names.sort_unstable();
-                names.dedup();
-
-                let active: HashSet<String> = if self.app.config.function_calling_support {
-                    let (role, _) = self.extract_role_impl(&self.app.config, false)?;
-                    match self.select_functions(&role) {
-                        None => HashSet::new(),
-                        Some(functions) => functions.iter().map(|f| f.name.clone()).collect(),
-                    }
-                } else {
-                    HashSet::new()
-                };
-
-                if names.is_empty() {
-                    return Ok("No tools found.\n".to_string());
-                }
-
-                let mut out = String::from("Tools:\n");
-                for name in &names {
-                    let marker = if active.contains(name.as_str()) {
-                        "✓".green().bold().to_string()
-                    } else {
-                        "✗".red().bold().to_string()
-                    };
-                    out.push_str(&format!("  {marker} {name}\n"));
-                }
-                Ok(out)
-            }
-            "mcp-servers" => Ok(self
-                .mcp_servers_listing()
-                .unwrap_or_else(|| "No MCP servers found.\n".to_string())),
-            "bundles" => bundles::installed_bundles_listing(),
-            _ => bail!(
-                "Unknown kind '{kind}'. Valid kinds: roles, sessions, agents, rags, macros, skills, prompts, tools, mcp-servers, bundles"
-            ),
-        }
-    }
-
-    fn mcp_server_is_filtered(&self, name: &str) -> bool {
-        let filters = &self.tool_scope.mcp_runtime.tool_filters;
-        let has_layers = |id: &str| filters.get(id).is_some_and(|f| f.layers().next().is_some());
-        has_layers(name)
-            || expand_mcp_server_alias(&self.app.config.mapping_mcp_servers, name)
-                .iter()
-                .any(|id| has_layers(id))
-    }
-
-    pub(crate) fn mcp_missing_secrets_message(&self, server: &str, secrets: &[String]) -> String {
-        self.render_hints(&McpMissingSecrets::new(server, secrets).to_string())
-            .into_owned()
-    }
-
-    fn blocked_server_warning_lines(
-        &self,
-        app: &AppConfig,
-        mcp_config: &McpServersConfig,
-        enabled_mcp_servers: &[String],
-    ) -> Vec<String> {
-        blocked_requested_ids(app, mcp_config, enabled_mcp_servers)
-            .into_iter()
-            .map(|(id, secrets)| {
-                format!(
-                    "Warning: {}",
-                    self.mcp_missing_secrets_message(&id, &secrets)
-                )
-            })
-            .collect()
-    }
-
-    pub fn mcp_servers_listing(&self) -> Option<String> {
-        let mut names: Vec<String> = vec![];
-        if let Some(mcp_config) = &self.app.mcp_config {
-            names.extend(configured_mcp_server_ids(mcp_config));
-        }
-        names.extend(
-            self.app
-                .config
-                .mapping_mcp_servers
-                .keys()
-                .map(|v| v.to_string()),
-        );
-        names.sort_unstable();
-        names.dedup();
-
-        if names.is_empty() {
-            return None;
-        }
-
-        let enabled: Option<Vec<String>> = if self.agent_accepting_mcp_additions().is_some() {
-            self.agent_effective_mcp_servers()
-        } else if let Some(session) = &self.session {
-            session.enabled_mcp_servers()
-        } else if let Some(role) = &self.role {
-            role.enabled_mcp_servers()
-        } else {
-            self.app.config.enabled_mcp_servers.clone()
-        };
-        let skill_mcps = self.skill_mcp_servers();
-
-        let mut out = String::from("MCP servers:\n");
-        for name in &names {
-            let active = skill_mcps.contains(name.as_str())
-                || matches!(&enabled, Some(list) if list.iter().any(|s| s.trim() == "all") || self.mcp_list_covers(list, name));
-            let marker = if active {
-                "✓".green().bold().to_string()
-            } else {
-                "✗".red().bold().to_string()
-            };
-            let mut tag = if self.mcp_server_is_filtered(name) {
-                " [filtered]"
-            } else {
-                ""
-            }
-            .to_string();
-            if let Some(secrets) = self
-                .app
-                .mcp_config
-                .as_ref()
-                .and_then(|config| config.blocked.get(name))
-            {
-                let missing = McpMissingSecrets::new(name, secrets);
-                tag.push_str(&format!(" ({})", missing.missing_tag()));
-            }
-            out.push_str(&format!("  {marker} {name}{tag}\n"));
-        }
-
-        Some(out)
     }
 
     pub fn delete(&self, kind: &str) -> Result<()> {
@@ -2945,64 +2609,6 @@ impl RequestContext {
             .map(|(value, description)| (value, description, None))
             .collect();
         fuzzy_filter(values, |v| v.0.as_str(), filter)
-    }
-
-    pub(crate) fn skill_mcp_servers(&self) -> BTreeSet<String> {
-        let agent_gate = self.agent_tool_gate(&self.app.config);
-        self.skill_registry.loaded_mcp_servers(agent_gate.as_ref())
-    }
-
-    /// A server the user added to a top-level agent, on the session or in
-    /// memory, stays usable even when the agent does not declare it, as does
-    /// one the session enables under any other agent; anything else (in
-    /// practice a skill grant) is refused.
-    pub(crate) fn mcp_server_refusal(&self, server: &str) -> Option<String> {
-        let gate = self.agent_tool_gate(&self.app.config)?;
-        if gate.allows_mcp_server(server) {
-            return None;
-        }
-        if self.agent_accepting_mcp_additions().is_none()
-            && let Some(list) = self
-                .session
-                .as_ref()
-                .and_then(|session| session.enabled_mcp_servers())
-            && (list.iter().any(|item| item.trim() == "all") || self.mcp_list_covers(&list, server))
-        {
-            return None;
-        }
-        Some(undeclared_mcp_server_error(server, gate.agent_name()))
-    }
-
-    pub fn mcp_prompt_completion(&self, args: &[&str]) -> McpPromptCompletion {
-        let app = self.app.config.as_ref();
-        let enabled_ids = match &self.app.mcp_config {
-            Some(mcp_config) => {
-                let mut servers = self
-                    .enabled_mcp_servers_for_current_scope(app, true)
-                    .unwrap_or_default();
-                servers.extend(self.skill_mcp_servers());
-                expand_enabled_mcp_server_ids(app, mcp_config, &servers)
-            }
-            None => vec![],
-        };
-        self.tool_scope
-            .mcp_runtime
-            .prompt_completion(&enabled_ids, args)
-    }
-
-    /// What `.list prompts` prints.
-    pub async fn mcp_prompts_listing(&self) -> String {
-        let items = self.tool_scope.mcp_runtime.prompt_catalog().await;
-        if items.is_empty() {
-            return "No prompts found.\n".to_string();
-        }
-
-        let mut table = asset_table(&["server", "name", "description", "args"]);
-        for row in mcp_prompt_rows(&items) {
-            table.add_row(row.to_vec());
-        }
-
-        format!("Prompts:\n{table}\n")
     }
 
     pub async fn use_role(
@@ -6958,12 +6564,16 @@ mod tests {
     use crate::client::UsageEstimate;
     use crate::client::{MessageContentPart, ModelData};
     use crate::config::LEFT_PROMPT;
+    use crate::config::MacroAllowlistLevel;
+    use crate::config::MacroSource;
     use crate::config::RESERVED_MACRO_NAMES;
+    use crate::config::ResolvedMacro;
     use crate::config::StateFlags;
     use crate::config::TEMP_ROLE_NAME;
     use crate::config::UiKind;
     use crate::config::UiMode;
     use crate::config::agent::AgentConfig;
+    use crate::config::bundles;
     use crate::config::bundles::BundleStore;
     use crate::config::child_sessions::ChildMeta;
     use crate::config::child_sessions::RootFile;
@@ -6984,6 +6594,11 @@ mod tests {
     use crate::config::request_context::chat_turn::TOOL_LOOP_CHECKPOINT_MIN_TOKENS;
     use crate::config::request_context::chat_turn::chat_agent_mismatch_warning;
     use crate::config::request_context::config_edit::toggled_enabled_macros;
+    use crate::config::request_context::listings::agents_table_rows;
+    use crate::config::request_context::listings::fitted_table;
+    use crate::config::request_context::listings::macro_source_display;
+    use crate::config::request_context::listings::macro_state_display;
+    use crate::config::request_context::listings::mcp_prompt_rows;
     use crate::config::request_context::roles_model::MemoryConfig;
     use crate::config::request_context::roles_model::memory_section_notice;
     use crate::config::request_context::roles_model::system_prompt_share_warning;
@@ -7016,6 +6631,7 @@ mod tests {
     use crate::function::{ToolCall, skill};
     use crate::graph::{GraphRunResult, LastRun};
     use crate::hooks::{HookDef, HooksMap, test_sink};
+    use crate::mcp::CatalogItem;
     use crate::mcp::is_mcp_meta_function;
     use crate::mcp::{
         ConnectedServer, McpServer, McpServerFeatures, McpServersConfig, McpTransportType,
@@ -7046,6 +6662,7 @@ mod tests {
     use rmcp::service::RunningService;
     use serde_json::json;
     use serial_test::serial;
+    use std::collections::BTreeSet;
     use std::collections::HashMap;
     use std::fs::read_to_string;
     use std::fs::{create_dir_all, remove_dir_all, write};
