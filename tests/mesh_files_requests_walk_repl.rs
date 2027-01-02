@@ -16,6 +16,8 @@
 //! - `Skip` leaves the request listed and moves on; Esc stops the walk and leaves every
 //!   request listed. Neither tells the asker anything nor writes the shares file.
 //! - No question uses words outside the owner glossary ("knock").
+//! - Every request the asker files names the owner as `<user> / <session>` in its
+//!   progress and result lines.
 //!
 //! The two nodes meet on an in-process Reticulum transport node this test owns, bound
 //! to an ephemeral loopback port, so nothing outside the test is touched. Every wait is
@@ -45,6 +47,8 @@ use support::pty::{
     EXPECT_TIMEOUT, Probe, Target, answer_cursor_queries, spawn_repl, strip_escapes, wait_for_text,
 };
 
+/// How long a node may take to join the relay.
+const JOIN_TIMEOUT: Duration = Duration::from_secs(150);
 const DOWN: &str = "\x1b[B";
 const MENU_READY: &str = "type to filter";
 const OPTIONS: [&str; 4] = ["Grant once", "Grant standing", "Refuse", "Skip"];
@@ -135,10 +139,14 @@ impl Node {
             .env_remove("NO_COLOR")
             .current_dir(&probe.home_dir);
         let mut session = spawn_repl(cmd);
+        // Joining mines a stamp, which on a loaded CI runner can take longer than the
+        // default wait.
+        session.set_expect_timeout(Some(JOIN_TIMEOUT));
         let joined = wait_for_text(
             &mut session,
             &format!(r"Joined the mesh as you / {name} \([0-9a-f]{{8}}\)"),
         );
+        session.set_expect_timeout(Some(EXPECT_TIMEOUT));
         let at = joined.rfind('(').unwrap();
         let addr8 = joined[at + 1..at + 9].to_string();
         let mut node = Self {
@@ -265,6 +273,8 @@ fn pair() -> (Relay, Node, Node) {
 }
 
 /// The asker files a request for `path`; returns its id prefix as the asker saw it.
+/// Its progress and result lines name the owner as `<user> / <session>` (each a name,
+/// or its short hash when no name is known), not by the bare short address.
 fn ask(asker: &mut Node, owner: &Node, path: &str) -> String {
     let out = asker.run(
         &format!(
@@ -273,12 +283,35 @@ fn ask(asker: &mut Node, owner: &Node, path: &str) -> String {
         ),
         60,
     );
+    let asking = out
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("Asking "))
+        .unwrap_or_else(|| panic!("no progress line: {out}"));
+    let who = asking["Asking ".len()..]
+        .split(" for 1 path(s); Ctrl-C cancels")
+        .next()
+        .unwrap_or("");
+    assert!(
+        asking.contains(" for 1 path(s); Ctrl-C cancels"),
+        "{asking}"
+    );
+    let parts: Vec<&str> = who.split(" / ").collect();
+    assert!(
+        parts.len() == 2 && parts.iter().all(|p| !p.is_empty() && !p.contains(' ')),
+        "the progress line does not name <user> / <session>: {asking}"
+    );
     // The result line, not the echoed command: `request <id8> to <session>: pending`.
     let line = out
         .lines()
         .map(str::trim)
         .find(|line| line.starts_with("request ") && line.contains(": pending"))
         .unwrap_or_else(|| panic!("the request was not filed: {out}"));
+    let to = line.split_once(" to ").map(|(_, rest)| rest).unwrap_or("");
+    assert!(
+        to.starts_with(&format!("{who}: pending")),
+        "the result line does not name {who}: {line}"
+    );
     line.split_whitespace().nth(1).unwrap().to_string()
 }
 
@@ -559,54 +592,4 @@ fn the_listing_quotes_the_reason_and_the_walk_says_no_reason_before_asking() {
 
     owner.exit();
     asker.exit();
-}
-
-/// The asker's progress and result lines for a files request name the owner as
-/// `<user> / <session>` (each a name, or its short hash when no name is known), not by
-/// the bare short address.
-#[test]
-fn a_files_request_names_the_owner_by_user_and_session() {
-    let (_relay, mut owner, mut asker) = pair();
-    let out = asker.run(
-        &format!(
-            ".mesh files request {} src/once.rs --reason \"need it\" --yes",
-            owner.addr8
-        ),
-        60,
-    );
-    owner.exit();
-    asker.exit();
-
-    eprintln!("--- request\n{out}");
-    let asking = out
-        .lines()
-        .map(str::trim)
-        .find(|l| l.starts_with("Asking "))
-        .unwrap_or_else(|| panic!("no progress line: {out}"));
-    let who = asking["Asking ".len()..]
-        .split(" for 1 path(s); Ctrl-C cancels")
-        .next()
-        .unwrap_or("");
-    assert!(
-        asking.contains(" for 1 path(s); Ctrl-C cancels"),
-        "{asking}"
-    );
-    let parts: Vec<&str> = who.split(" / ").collect();
-    assert!(
-        parts.len() == 2 && parts.iter().all(|p| !p.is_empty() && !p.contains(' ')),
-        "the progress line does not name <user> / <session>: {asking}"
-    );
-    let result = out
-        .lines()
-        .map(str::trim)
-        .find(|l| l.starts_with("request ") && l.contains(": pending"))
-        .unwrap_or_else(|| panic!("the request was not filed: {out}"));
-    let to = result
-        .split_once(" to ")
-        .map(|(_, rest)| rest)
-        .unwrap_or("");
-    assert!(
-        to.starts_with(&format!("{who}: pending")),
-        "the result line does not name {who}: {result}"
-    );
 }
