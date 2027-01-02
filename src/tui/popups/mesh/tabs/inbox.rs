@@ -242,6 +242,7 @@ fn items(view: &MeshView) -> Vec<Item> {
                 .envoy_reply
                 .is_some()
                 .then_some(("envoy replied", Tone::Envoy)),
+            column: None,
             model_unread: received.model_unread,
         })
         .chain(requests::items(view).into_iter().map(|item| {

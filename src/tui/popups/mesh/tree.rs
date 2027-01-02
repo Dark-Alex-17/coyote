@@ -64,6 +64,20 @@ pub(crate) enum RowKey {
     Share(Option<usize>),
     /// A settled steer by its place in the view's settled steers.
     Steer(usize),
+    /// A task this session sent, by its place in the view's sent tasks.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "TASK-1999: the Tasks Sent tab lists it")
+    )]
+    SentTask(usize),
+    /// A task this machine's worker holds, by its place in the view's queue.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "TASK-2000: the Tasks Here tab lists it")
+    )]
+    HereTask(usize),
+    /// Whoever sent this machine's worker tasks; they need not be a known person.
+    HereRequester(UserId),
     Me(MeRow),
 }
 
@@ -142,6 +156,8 @@ impl Row {
                 | RowKey::Sent(_)
                 | RowKey::Downloaded(_)
                 | RowKey::Steer(_)
+                | RowKey::SentTask(_)
+                | RowKey::HereTask(_)
         );
         let mut parts = Vec::new();
         if !item {
@@ -256,6 +272,8 @@ pub(super) struct Item {
     pub(super) text: String,
     pub(super) tone: Tone,
     pub(super) tag: Option<(&'static str, Tone)>,
+    /// Faded words between the tag and the age.
+    pub(super) column: Option<String>,
     pub(super) model_unread: bool,
 }
 
@@ -328,16 +346,11 @@ pub(super) fn people_with(
             let session_depth = if standing == Standing::Me {
                 1
             } else {
-                let mut row = plain_row(
-                    RowKey::User {
-                        standing,
-                        id: person.id.clone(),
-                    },
-                    1,
-                    printable(&person.name),
-                    person.id.short().to_string(),
-                    &format!("{} {}", person.id.as_str(), standing_label(standing)),
-                );
+                let key = RowKey::User {
+                    standing,
+                    id: person.id.clone(),
+                };
+                let mut row = user_row(key, printable(&person.name), &person.id, standing);
                 if options.tags {
                     row.tag = user_tag(view, person, standing, sessions.len());
                 }
@@ -365,20 +378,92 @@ pub(super) fn people_with(
         if group.is_empty() {
             continue;
         }
-        rows.push(Row {
-            tone: Tone::Standing(standing),
-            ..plain_row(
-                RowKey::Group(standing),
-                0,
-                standing_label(standing).to_string(),
-                format!("({count})"),
-                standing_label(standing),
-            )
-        });
+        rows.push(group_row(standing, count));
         rows.extend(group);
     }
     count_descendants(&mut rows);
     Tree(rows)
+}
+
+/// `groups` of tasks under the person row of the requester each came from, by
+/// standing; the tag `requesters` gives a requester sits at their row's right
+/// edge. A requester the view does not list stands where the view puts an
+/// identity it does not list, named by their short id. A Here task's row is
+/// found by the id of the task its key points at in `view.tasks_here`.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "TASK-2000: the Tasks Here tab builds it")
+)]
+pub(super) fn people_by_requester(
+    view: &MeshView,
+    requesters: &[(UserId, Vec<Segment>)],
+    groups: &[(UserId, Vec<Item>)],
+    now: SystemTime,
+) -> Tree {
+    let task_id = |item: &Item| match item.key {
+        RowKey::HereTask(at) => (view.tasks_here.tasks.get(at)).map(|task| task.id.as_str()),
+        _ => None,
+    };
+    let mut rows = Vec::new();
+    for standing in STANDINGS {
+        let mut group = Vec::new();
+        let mut count = 0;
+        for (id, items) in groups {
+            let person = view.people.iter().find(|person| person.id == *id);
+            // Standing orders as `STANDINGS` does, so the least is the first any
+            // session holds.
+            let held = person
+                .and_then(|person| person.sessions.iter().map(|session| session.standing).min());
+            if held.unwrap_or(Standing::Untrusted) != standing {
+                continue;
+            }
+            let name =
+                person.map_or_else(|| id.short().to_string(), |person| printable(&person.name));
+            let mut row = user_row(RowKey::HereRequester(id.clone()), name, id, standing);
+            row.tag = requesters
+                .iter()
+                .find(|(requester, _)| requester == id)
+                .map(|(_, tag)| tag.clone())
+                .unwrap_or_default();
+            group.push(row);
+            count += items.len();
+            group.extend(items.iter().map(|item| match task_id(item) {
+                Some(id) => item_row_with_id(item, id, 2, now),
+                None => item_row(item, 2, now),
+            }));
+        }
+        if group.is_empty() {
+            continue;
+        }
+        rows.push(group_row(standing, count));
+        rows.extend(group);
+    }
+    count_descendants(&mut rows);
+    Tree(rows)
+}
+
+fn group_row(standing: Standing, count: usize) -> Row {
+    Row {
+        tone: Tone::Standing(standing),
+        ..plain_row(
+            RowKey::Group(standing),
+            0,
+            standing_label(standing).to_string(),
+            format!("({count})"),
+            standing_label(standing),
+        )
+    }
+}
+
+/// A person's row under a standing, `name` followed by their short id.
+fn user_row(key: RowKey, name: String, id: &UserId, standing: Standing) -> Row {
+    plain_row(
+        key,
+        1,
+        name,
+        id.short().to_string(),
+        &format!("{} {}", id.as_str(), standing_label(standing)),
+    )
 }
 
 fn standing_label(standing: Standing) -> &'static str {
@@ -550,13 +635,6 @@ fn session_row(session: &Session, standing: Standing, depth: usize, items: &[&It
 }
 
 fn item_row(item: &Item, depth: usize, now: SystemTime) -> Row {
-    let new = if item.new { glyphs::NEW } else { " " };
-    let mut tag: Vec<Segment> = Vec::new();
-    tag.extend(item.tag.map(|(text, tone)| (text.to_string(), tone)));
-    if item.model_unread {
-        tag.push((glyphs::MODEL_UNREAD.to_string(), Tone::Faded));
-    }
-    tag.push((age(item.at, now), Tone::Faded));
     let index;
     let id = match &item.key {
         RowKey::Received(id) | RowKey::Sent(id) | RowKey::Request(RequestKey::Inbound(id)) => {
@@ -564,13 +642,31 @@ fn item_row(item: &Item, depth: usize, now: SystemTime) -> Row {
         }
         RowKey::Request(RequestKey::Knock(session)) => session.as_str(),
         RowKey::Downloaded(id) => id.as_str(),
-        RowKey::Steer(at) => {
+        RowKey::Steer(at) | RowKey::SentTask(at) | RowKey::HereTask(at) => {
             index = at.to_string();
             index.as_str()
         }
         RowKey::Group(_) | RowKey::User { .. } | RowKey::Session(_) | RowKey::Me(_) => "",
-        RowKey::Share(_) => "",
+        RowKey::Share(_) | RowKey::HereRequester(_) => "",
     };
+    item_row_with_id(item, id, depth, now)
+}
+
+/// `item_row` with `id` as what the filter matches after the item's text, for a
+/// key whose index means nothing to the reader.
+fn item_row_with_id(item: &Item, id: &str, depth: usize, now: SystemTime) -> Row {
+    let new = if item.new { glyphs::NEW } else { " " };
+    let mut tag: Vec<Segment> = Vec::new();
+    tag.extend(item.tag.map(|(text, tone)| (text.to_string(), tone)));
+    tag.extend(
+        item.column
+            .iter()
+            .map(|column| (column.clone(), Tone::Faded)),
+    );
+    if item.model_unread {
+        tag.push((glyphs::MODEL_UNREAD.to_string(), Tone::Faded));
+    }
+    tag.push((age(item.at, now), Tone::Faded));
     // Every request's kind mark is in the attention colour, an open steer's
     // too, though the model holds it and its text is plain.
     let kind_tone = if item.tone == Tone::Attention || matches!(item.key, RowKey::Request(_)) {
@@ -922,6 +1018,7 @@ mod tests {
                 text: String::new(),
                 tone,
                 tag: None,
+                column: None,
                 model_unread: false,
             })
             .collect();
@@ -1372,6 +1469,139 @@ mod tests {
         assert_eq!(
             printable_lines(&format!("red\u{1b}[31m\u{7}\n{HIDDEN}")),
             ["red[31m", SHOWN]
+        );
+    }
+
+    fn task_item(key: RowKey) -> Item {
+        Item {
+            key,
+            session: SessionId::new(""),
+            at: now(),
+            new: false,
+            glyph: "*",
+            text: "Review PR 398".to_string(),
+            tone: Tone::Text,
+            tag: None,
+            column: None,
+            model_unread: false,
+        }
+    }
+
+    fn shape(tree: &Tree) -> Vec<(RowKey, usize, usize)> {
+        (tree.0.iter())
+            .map(|row| (row.key.clone(), row.depth, row.descendants))
+            .collect()
+    }
+
+    #[test]
+    fn tasks_here_sit_under_their_requester_under_the_requesters_standing() {
+        let (maki, stranger) = (user_id("Maki"), user_id("5a17c0de"));
+        let requesters = [
+            (maki.clone(), vec![("run limit 3".to_string(), Tone::Faded)]),
+            (stranger.clone(), Vec::new()),
+        ];
+        let groups = [
+            (stranger.clone(), vec![task_item(RowKey::HereTask(2))]),
+            (
+                maki.clone(),
+                vec![
+                    task_item(RowKey::HereTask(0)),
+                    task_item(RowKey::HereTask(1)),
+                ],
+            ),
+        ];
+        let tree = people_by_requester(&fixtures::view(), &requesters, &groups, now());
+        assert_eq!(
+            shape(&tree),
+            [
+                (RowKey::Group(Standing::Trusted), 0, 3),
+                (RowKey::HereRequester(maki.clone()), 1, 2),
+                (RowKey::HereTask(0), 2, 0),
+                (RowKey::HereTask(1), 2, 0),
+                (RowKey::Group(Standing::Untrusted), 0, 2),
+                (RowKey::HereRequester(stranger.clone()), 1, 1),
+                (RowKey::HereTask(2), 2, 0),
+            ]
+        );
+        let row = |key: RowKey| tree.row(tree.position(&key).unwrap());
+        assert_eq!(row(RowKey::Group(Standing::Trusted)).note, "(2)");
+        assert_eq!(row(RowKey::Group(Standing::Untrusted)).note, "(1)");
+        let known = row(RowKey::HereRequester(maki));
+        assert_eq!(
+            (known.text.as_str(), known.note.as_str()),
+            ("Maki", "3f9a1c2e")
+        );
+        assert_eq!(known.tag, [("run limit 3".to_string(), Tone::Faded)]);
+        let unknown = row(RowKey::HereRequester(stranger));
+        assert_eq!(unknown.text, "5a17c0de");
+        assert_eq!(unknown.line(false), format!("  {} 5a17c0de", glyphs::OPEN));
+        assert!(unknown.tag.is_empty());
+    }
+
+    #[test]
+    fn requesters_under_one_standing_keep_the_order_given() {
+        let groups = [
+            (user_id("Bea"), vec![task_item(RowKey::HereTask(0))]),
+            (user_id("Maki"), vec![task_item(RowKey::HereTask(1))]),
+        ];
+        let tree = people_by_requester(&fixtures::view(), &[], &groups, now());
+        let requesters: Vec<_> = (tree.0.iter())
+            .filter(|row| matches!(row.key, RowKey::HereRequester(_)))
+            .map(|row| row.text.as_str())
+            .collect();
+        assert_eq!(requesters, ["Bea", "Maki"]);
+    }
+
+    #[test]
+    fn a_here_tasks_row_is_found_by_its_task_id() {
+        let groups = [(user_id("Maki"), vec![task_item(RowKey::HereTask(1))])];
+        let tree = people_by_requester(&fixtures::work_view(), &[], &groups, now());
+        let row = tree.row(tree.position(&RowKey::HereTask(1)).unwrap());
+        assert_eq!(row.label, "Review PR 398 5e2b90c1");
+    }
+
+    #[test]
+    fn a_requesters_name_is_drawn_printable() {
+        let view = fixtures::view_with(|view| {
+            let maki = view.people.iter_mut().find(|person| person.name == "Maki");
+            maki.unwrap().name = "Ma\u{202e}ki\u{200b}".to_string();
+        });
+        let groups = [(user_id("Maki"), vec![task_item(RowKey::HereTask(0))])];
+        let tree = people_by_requester(&view, &[], &groups, now());
+        let row = tree.row(
+            tree.position(&RowKey::HereRequester(user_id("Maki")))
+                .unwrap(),
+        );
+        assert_eq!(row.text, "Maki");
+    }
+
+    #[test]
+    fn a_task_row_is_an_item_with_no_fold_mark() {
+        for key in [RowKey::SentTask(0), RowKey::HereTask(0)] {
+            let row = item_row(&task_item(key.clone()), 2, now());
+            assert_eq!(row.line(false), "      * Review PR 398", "{key:?}");
+            assert_eq!(row.label, "Review PR 398 0", "{key:?}");
+        }
+    }
+
+    #[test]
+    fn an_items_column_is_drawn_faded_between_its_tag_and_its_age() {
+        let item = Item {
+            at: now() - std::time::Duration::from_secs(120),
+            tag: Some(("needs you", Tone::Attention)),
+            column: Some("review-pr  running".to_string()),
+            ..task_item(RowKey::HereTask(0))
+        };
+        let text = |text: &str| text.to_string();
+        assert_eq!(
+            item_row(&item, 2, now()).tag,
+            [
+                (text("needs you"), Tone::Attention),
+                (text(" "), Tone::Text),
+                (text("review-pr  running"), Tone::Faded),
+                (text(" "), Tone::Text),
+                (text("2m"), Tone::Faded),
+            ]
         );
     }
 }

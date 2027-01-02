@@ -3,17 +3,20 @@
 use super::view::{
     Activity, AddedEntry, AnsweredBy, BudgetOverrides, Card, Disposition, DownloadId, Downloaded,
     EntryState, Envoy, EnvoyMemory, GrantFacts, Invite, InviteScope, KeptOut, Me, MeshView,
-    MessageId, MessageKind, Network, NetworkEntry, ParamDescriptor, ParamType, Person, PersonWork,
-    Presence, ProfileDescriptor, ProfileScope, Received, Repo, Request, RequestKey, RequestKind,
-    Sent, SentBy, SentKind, SentState, Session, SessionId, ShareKind, ShareLayer, ShareRule,
-    ShareWith, Shares, Standing, SteerProgress, SteerReview, Steering, SteeringView, ThisSession,
-    Todo, UserId, Why, WorkGrant, WorkOffer, WorkView, Worker, builtin_denies, parse_hash,
-    settings_of,
+    MessageId, MessageKind, Network, NetworkEntry, ParamDescriptor, ParamType, PeerKind,
+    PeerMessage, Person, PersonWork, Presence, ProfileDescriptor, ProfileScope, Received,
+    ReplyDisposition, Repo, Request, RequestKey, RequestKind, Sent, SentBy, SentKind, SentState,
+    Session, SessionId, ShareKind, ShareLayer, ShareRule, ShareWith, Shares, Standing,
+    SteerProgress, SteerReview, Steering, SteeringView, TaskSent, TaskState, TasksHere,
+    ThisSession, Todo, UserId, Why, WorkGrant, WorkOffer, WorkView, Worker, builtin_denies,
+    parse_hash, settings_of,
 };
 use crate::config::SteeringSource;
 use crate::config::mesh_config::{MeshBrief, MeshConfig};
 use crate::repl::mesh::WorkFacts;
-use crate::worker::owner::{CardListing, GrantRow, LiveLimit, ProfileRow};
+use crate::worker::owner::{
+    CardListing, GrantRow, LiveLimit, ProfileRow, QueueRow, RequesterLoad, UNLIMITED_GROUP_LIMIT,
+};
 use crate::worker::requester_group;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -24,7 +27,7 @@ pub(crate) const NOW_SECS: u64 = 1_797_948_000;
 
 /// Each user's identity hash; one shown in full on a screen is used whole, the rest
 /// repeat the eight characters the screens show.
-const USERS: [(&str, &str); 7] = [
+const USERS: [(&str, &str); 8] = [
     ("you", "6d3e8a14"),
     ("Maki", "3f9a1c2e"),
     ("Bea", "c41d77a0e9b3f21c6d08a5b7e4c19d32"),
@@ -32,10 +35,12 @@ const USERS: [(&str, &str); 7] = [
     ("9e04b1f7", "9e04b1f7"),
     ("b10c4ed0", "b10c4ed0"),
     ("Alex", "7d1a08e3"),
+    // Sends this node's worker tasks, though the view lists no session of theirs.
+    ("5a17c0de", "5a17c0de"),
 ];
 
 /// Each session's destination hash, padded the same way.
-const SESSIONS: [(&str, &str); 9] = [
+const SESSIONS: [(&str, &str); 10] = [
     ("parser-fix", "f0c3b7a2"),
     ("docs-rewrite", "d0c5e7b1"),
     ("ephemeris", "a71c04d2"),
@@ -45,6 +50,8 @@ const SESSIONS: [(&str, &str); 9] = [
     ("2d6c88e1", "2d6c88e1"),
     ("0bad5e55", "0bad5e55"),
     ("main", "9c2e51a7"),
+    // A session of Maki's the view no longer lists, which a sent task went to.
+    ("retired", "4e7a2c91"),
 ];
 
 pub(crate) fn now() -> SystemTime {
@@ -265,7 +272,10 @@ pub(crate) fn work_offer() -> WorkOffer {
 /// holds a grant for review-pr and run-tests whose run group allows 3 at once, and
 /// ephemeris's card offers Maki both; Jo holds a grant for review-pr that is inert
 /// because Jo's session is not trusted; nobody else holds one. Maki's review session
-/// answered with a card that offers no work.
+/// answered with a card that offers no work. This session sent tasks in every state,
+/// one to a session of Maki's the view no longer lists, and the worker here holds
+/// tasks in every queued or running state for Maki, Bea and a requester the view
+/// does not list.
 pub(crate) fn work_view() -> MeshView {
     view_with(|view| {
         let maki_grant = maki_work_grant();
@@ -353,7 +363,175 @@ pub(crate) fn work_view() -> MeshView {
                 });
             }
         }
+        view.tasks_sent = tasks_sent();
+        view.tasks_here = tasks_here();
     })
+}
+
+fn task_sent(id: &str, worker: &str, to: &str, state: TaskState, minutes: u64) -> TaskSent {
+    TaskSent {
+        id: id.to_string(),
+        worker: user_id(worker),
+        to: session_id(to),
+        profile: Some("review-pr".to_string()),
+        state,
+        sent_by: SentBy::Human,
+        at: ago(minutes),
+        question: String::new(),
+        reply: None,
+        last_notice: "-".to_string(),
+        reply_entry: None,
+        new: false,
+    }
+}
+
+/// What Maki's `session` answered to the task `task`.
+fn task_reply(
+    id: &str,
+    task: &str,
+    session: &str,
+    disposition: ReplyDisposition,
+    text: &str,
+) -> PeerMessage {
+    PeerMessage::fixture()
+        .with_message_id(id)
+        .with_kind(PeerKind::Reply)
+        .with_in_reply_to(Some(task.to_string()))
+        .with_disposition(Some(disposition))
+        .with_source_identity(user_id("Maki").as_str())
+        .with_source_destination(session_id(session).as_str())
+        .with_content(text)
+}
+
+/// Newest first, as the view holds them.
+fn tasks_sent() -> Vec<TaskSent> {
+    let long_reply =
+        std::iter::once("All 214 integration tests pass on fix/parser-ci.".to_string())
+            .chain((1..=30).map(|suite| format!("- suite {suite}: passed, no retries")))
+            .collect::<Vec<_>>()
+            .join("\n");
+    vec![
+        TaskSent {
+            question: "Look at the error handling in the retry path. The sleep-and-retry hides \
+                       the first error; say whether a fake clock is enough."
+                .to_string(),
+            last_notice: "ephemeris (Maki) accepted task 8c1f3e2a (fresh session, queued at \
+                          position 2)"
+                .to_string(),
+            ..task_sent("8c1f3e2a", "Maki", "ephemeris", TaskState::Accepted, 4)
+        },
+        TaskSent {
+            profile: Some("docs-build".to_string()),
+            sent_by: SentBy::Model,
+            question: "Check the docs build".to_string(),
+            ..task_sent("1f0d6b3c", "Bea", "laptop", TaskState::Sent, 20)
+        },
+        TaskSent {
+            profile: Some("run-tests".to_string()),
+            question: "Run the integration suite on fix/parser-ci".to_string(),
+            reply: Some(task_reply(
+                "r-6a2c9d40",
+                "6a2c9d40",
+                "ephemeris",
+                ReplyDisposition::Answered,
+                &long_reply,
+            )),
+            last_notice: "ephemeris (Maki) answered task 6a2c9d40".to_string(),
+            reply_entry: Some(MessageId::new("r-6a2c9d40")),
+            new: true,
+            ..task_sent("6a2c9d40", "Maki", "ephemeris", TaskState::Answered, 60)
+        },
+        TaskSent {
+            profile: None,
+            question: "Should the lexer keep tabs or expand them?".to_string(),
+            ..task_sent("b3e8017a", "Maki", "review", TaskState::Escalated, 120)
+        },
+        TaskSent {
+            question: "Review PR 398".to_string(),
+            reply: Some(task_reply(
+                "r-4d9e0b17",
+                "4d9e0b17",
+                "ephemeris",
+                ReplyDisposition::Failed,
+                "The run timed out after 20 minutes.",
+            )),
+            last_notice: "ephemeris (Maki) reports task 4d9e0b17 failed: the run timed out"
+                .to_string(),
+            reply_entry: Some(MessageId::new("r-4d9e0b17")),
+            ..task_sent("4d9e0b17", "Maki", "ephemeris", TaskState::Failed, 180)
+        },
+        TaskSent {
+            question: "Review PR 401".to_string(),
+            reply: Some(task_reply(
+                "r-e07c5a12",
+                "e07c5a12",
+                "review",
+                ReplyDisposition::Refused,
+                "This session takes no work.",
+            )),
+            last_notice: "review (Maki) refused task e07c5a12: this session takes no work"
+                .to_string(),
+            ..task_sent("e07c5a12", "Maki", "review", TaskState::Failed, 300)
+        },
+        TaskSent {
+            question: "Bisect the flaky lexer test".to_string(),
+            ..task_sent("9d41c7e5", "Maki", "retired", TaskState::Sent, 2 * 24 * 60)
+        },
+    ]
+}
+
+fn queue_row(
+    id: &str,
+    requester: &str,
+    profile: &str,
+    state: &'static str,
+    run_id: Option<u64>,
+) -> QueueRow {
+    QueueRow {
+        id: id.to_string(),
+        requester: user_id(requester).as_str().to_string(),
+        profile: profile.to_string(),
+        state,
+        run_id,
+        box_name: Some(format!("coyote-work-{}", id.repeat(3))),
+    }
+}
+
+fn requester_load(
+    name: &str,
+    queued: usize,
+    running: usize,
+    limit: Option<usize>,
+) -> RequesterLoad {
+    RequesterLoad {
+        identity: user_id(name).as_str().to_string(),
+        queued,
+        running,
+        limit,
+    }
+}
+
+fn tasks_here() -> TasksHere {
+    TasksHere {
+        tasks: vec![
+            queue_row("2b7e19f0", "Maki", "review-pr", "running", Some(1042)),
+            queue_row("5e2b90c1", "Maki", "run-tests", "submitted", Some(1043)),
+            queue_row("77ac04d9", "Maki", "review-pr", "accepted", None),
+            queue_row("a03f7d12", "Bea", "review-pr", "admitted", None),
+            queue_row(
+                "c5d2e8f1",
+                "5a17c0de",
+                "review-pr",
+                "cancelling",
+                Some(1040),
+            ),
+        ],
+        requesters: vec![
+            requester_load("Maki", 2, 1, Some(3)),
+            requester_load("Bea", 1, 0, None),
+            requester_load("5a17c0de", 0, 1, Some(UNLIMITED_GROUP_LIMIT)),
+        ],
+    }
 }
 
 /// `off()` with the config set to start the mesh, as after `.mesh off`.
@@ -1029,6 +1207,8 @@ mod tests {
     fn the_plain_fixture_takes_no_work() {
         let view = view();
         assert_eq!(view.work, WorkView::default());
+        assert!(view.tasks_sent.is_empty());
+        assert_eq!(view.tasks_here, TasksHere::default());
         let cards = view.people.iter().flat_map(|person| &person.sessions);
         assert!(
             cards
@@ -1116,6 +1296,140 @@ mod tests {
             holders,
             [("Maki", None), ("Jo", Some(Why::DestinationNotTrusted))]
         );
+    }
+
+    #[test]
+    fn the_work_fixture_sent_a_task_in_every_state_newest_first() {
+        let view = work_view();
+        let disposition = |task: &TaskSent| task.reply.as_ref().and_then(|reply| reply.disposition);
+        let states: Vec<_> = (view.tasks_sent.iter())
+            .map(|task| (task.id.as_str(), task.state, disposition(task)))
+            .collect();
+        assert_eq!(
+            states,
+            [
+                ("8c1f3e2a", TaskState::Accepted, None),
+                ("1f0d6b3c", TaskState::Sent, None),
+                (
+                    "6a2c9d40",
+                    TaskState::Answered,
+                    Some(ReplyDisposition::Answered)
+                ),
+                ("b3e8017a", TaskState::Escalated, None),
+                (
+                    "4d9e0b17",
+                    TaskState::Failed,
+                    Some(ReplyDisposition::Failed)
+                ),
+                (
+                    "e07c5a12",
+                    TaskState::Failed,
+                    Some(ReplyDisposition::Refused)
+                ),
+                ("9d41c7e5", TaskState::Sent, None),
+            ]
+        );
+        assert!(
+            view.tasks_sent
+                .windows(2)
+                .all(|pair| pair[0].at >= pair[1].at)
+        );
+    }
+
+    #[test]
+    fn the_work_fixture_accepted_task_holds_its_accepted_notice() {
+        let view = work_view();
+        let accepted = &view.tasks_sent[0];
+        assert_eq!(accepted.state, TaskState::Accepted);
+        assert_eq!(
+            accepted.last_notice,
+            "ephemeris (Maki) accepted task 8c1f3e2a (fresh session, queued at position 2)"
+        );
+        assert_eq!(minutes_before_now(accepted.at), 4);
+    }
+
+    #[test]
+    fn the_work_fixture_answered_task_holds_an_unread_reply_longer_than_a_pane() {
+        let view = work_view();
+        let answered = (view.tasks_sent.iter())
+            .find(|task| task.state == TaskState::Answered)
+            .unwrap();
+        let reply = answered.reply.as_ref().unwrap();
+        assert!(reply.content.lines().count() > 30, "{}", reply.content);
+        assert_eq!(
+            answered.reply_entry,
+            Some(MessageId::new(&reply.message_id))
+        );
+        assert!(answered.new);
+        let read: Vec<_> = (view.tasks_sent.iter())
+            .filter(|task| task.reply_entry.is_some() && !task.new)
+            .map(|task| task.id.as_str())
+            .collect();
+        assert_eq!(read, ["4d9e0b17"]);
+    }
+
+    #[test]
+    fn the_work_fixture_sent_one_task_to_a_session_the_view_does_not_list() {
+        let view = work_view();
+        let unlisted: Vec<_> = (view.tasks_sent.iter())
+            .filter(|task| view.session(&task.to).is_none())
+            .map(|task| (task.id.as_str(), &task.worker))
+            .collect();
+        assert_eq!(unlisted, [("9d41c7e5", &user_id("Maki"))]);
+        assert!(
+            view.people
+                .iter()
+                .any(|person| person.id == user_id("Maki"))
+        );
+    }
+
+    #[test]
+    fn the_work_fixture_queue_holds_a_task_in_every_queued_or_running_state() {
+        let view = work_view();
+        let rows: Vec<_> = (view.tasks_here.tasks.iter())
+            .map(|row| (row.state, row.run_id))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("running", Some(1042)),
+                ("submitted", Some(1043)),
+                ("accepted", None),
+                ("admitted", None),
+                ("cancelling", Some(1040)),
+            ]
+        );
+        assert!(
+            view.tasks_here
+                .tasks
+                .iter()
+                .all(|row| row.box_name.is_some())
+        );
+    }
+
+    #[test]
+    fn the_work_fixture_requesters_hold_each_kind_of_run_limit() {
+        let view = work_view();
+        let loads: Vec<_> = (view.tasks_here.requesters.iter())
+            .map(|load| (UserId::new(&load.identity), load.limit))
+            .collect();
+        assert_eq!(
+            loads,
+            [
+                (user_id("Maki"), Some(3)),
+                (user_id("Bea"), None),
+                (user_id("5a17c0de"), Some(UNLIMITED_GROUP_LIMIT)),
+            ]
+        );
+        let listed = |id: &UserId| view.people.iter().any(|person| person.id == *id);
+        assert!(listed(&user_id("Maki")) && listed(&user_id("Bea")));
+        assert!(!listed(&user_id("5a17c0de")));
+        for load in &view.tasks_here.requesters {
+            let tasks = (view.tasks_here.tasks.iter())
+                .filter(|row| row.requester == load.identity)
+                .count();
+            assert_eq!(tasks, load.queued + load.running, "{}", load.identity);
+        }
     }
 
     #[test]

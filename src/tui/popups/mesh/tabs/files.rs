@@ -294,6 +294,7 @@ fn downloads(view: &MeshView) -> Vec<Item> {
             text: printable(&file.path),
             tone: Tone::Text,
             tag: None,
+            column: None,
             model_unread: false,
         })
         .collect()

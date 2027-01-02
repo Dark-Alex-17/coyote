@@ -222,6 +222,7 @@ pub(super) fn items(view: &MeshView) -> Vec<Item> {
             }),
             tone: Tone::Attention,
             tag: Some(("needs you", Tone::Attention)),
+            column: None,
             model_unread: false,
         })
         .collect()
@@ -246,6 +247,7 @@ fn rows(view: &MeshView) -> Vec<Item> {
             }),
             tone: Tone::Attention,
             tag: None,
+            column: None,
             model_unread: false,
         })
         .collect()

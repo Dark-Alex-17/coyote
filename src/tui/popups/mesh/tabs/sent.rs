@@ -179,6 +179,7 @@ fn items(view: &MeshView) -> Vec<Item> {
             text: printable(&sent.text),
             tone: Tone::Text,
             tag: Some(tag(fate(view, sent), sent.sent_by)),
+            column: None,
             model_unread: false,
         })
         .collect()

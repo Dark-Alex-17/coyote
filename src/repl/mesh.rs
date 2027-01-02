@@ -88,6 +88,7 @@ pub(crate) use service_restart::{
     RESTART_QUESTION, RestartCheck, RestartOffer, declined_text, restart_core,
 };
 use task::*;
+pub(crate) use task::{SentTask, TaskState, sent_tasks};
 pub(crate) use work::WorkFacts;
 pub(crate) use work::work_facts;
 use work::*;

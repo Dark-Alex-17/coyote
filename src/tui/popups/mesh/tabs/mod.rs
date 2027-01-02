@@ -8,6 +8,8 @@ pub(super) mod requests;
 pub(super) mod sent;
 pub(super) mod shares;
 pub(super) mod steers;
+pub(super) mod tasks_here;
+pub(super) mod tasks_sent;
 
 use super::actions::{ActionSpec, Target};
 use super::dialogs::OpenModal;
@@ -141,6 +143,8 @@ pub(super) fn spec(tab: Tab) -> &'static TabSpec {
         Tab::Shares => &shares::SPEC,
         Tab::Me => &me::SPEC,
         Tab::Steers => &steers::SPEC,
+        Tab::TasksSent => &tasks_sent::SPEC,
+        Tab::TasksHere => &tasks_here::SPEC,
     }
 }
 
@@ -150,7 +154,7 @@ mod tests {
 
     #[test]
     fn each_tab_is_served_by_its_own_module() {
-        let specs: [(Tab, &TabSpec); 7] = [
+        let specs: [(Tab, &TabSpec); 9] = [
             (Tab::Inbox, &inbox::SPEC),
             (Tab::Sent, &sent::SPEC),
             (Tab::Requests, &requests::SPEC),
@@ -158,6 +162,8 @@ mod tests {
             (Tab::Files, &files::SPEC),
             (Tab::Shares, &shares::SPEC),
             (Tab::Me, &me::SPEC),
+            (Tab::TasksSent, &tasks_sent::SPEC),
+            (Tab::TasksHere, &tasks_here::SPEC),
         ];
         for (tab, own) in specs {
             assert!(std::ptr::eq(spec(tab), own), "{tab:?}");

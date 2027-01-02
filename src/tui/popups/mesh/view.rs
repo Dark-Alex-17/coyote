@@ -10,7 +10,8 @@ use crate::mesh::inbox::{StagedFile, StagedFiles};
 pub(crate) use crate::mesh::invites::InviteScope;
 use crate::mesh::knocks::KnockRecord;
 pub(crate) use crate::mesh::limits::PeerLimitConfig;
-use crate::mesh::message::{PeekedEntry, PeerKind, PeerMessage, PeerVia};
+use crate::mesh::message::{PeekedEntry, PeerVia};
+pub(crate) use crate::mesh::message::{PeerKind, PeerMessage};
 pub(crate) use crate::mesh::notify::NoticeText;
 pub(crate) use crate::mesh::pending::SentBy;
 use crate::mesh::pending::{
@@ -34,19 +35,26 @@ pub(crate) use crate::mesh::trust::parse_hash;
 use crate::mesh::trust::{IdentityStanding, TRUST_LABELS, Tier, trust_label};
 pub(crate) use crate::mesh::work::card::WorkOffer;
 use crate::mesh::work::requester::WORK_CAP;
-use crate::mesh::{MeshRuntime, MeshSlot, PeerRecord, listed_destination, parse_rfc3339, short};
+use crate::mesh::{
+    MeshPaths, MeshRuntime, MeshSlot, PeerRecord, listed_destination, parse_rfc3339, short,
+};
+pub(crate) use crate::repl::mesh::TaskState;
 use crate::repl::mesh::{
-    InviteRow, NetworkList, ShareMatches, WorkFacts, invite_list_rows, work_facts,
+    InviteRow, NetworkList, SentTask, ShareMatches, WorkFacts, invite_list_rows, sent_tasks,
+    work_facts,
 };
 use crate::runs::paths::RunsPaths;
 use crate::supervisor::mailbox::EnvelopePayload;
 use crate::worker::owner::{
-    GrantRow, LiveLimit, ProfileRow, grant_rows, person_live_limits, profile_rows,
+    GrantRow, LiveLimit, ProfileRow, QueueRow, QueueView, RequesterLoad, grant_rows,
+    person_live_limits, profile_rows, queue_view,
 };
 use crate::worker::requester_group;
 
 #[cfg(test)]
 pub(crate) use crate::mesh::doctor::AWAITING_REPLY;
+#[cfg(test)]
+pub(crate) use crate::mesh::message::Disposition as ReplyDisposition;
 #[cfg(test)]
 pub(crate) use crate::mesh::notify::MeshVerbError;
 #[cfg(all(test, unix))]
@@ -185,6 +193,12 @@ pub(crate) struct MeshView {
     pub(crate) network: Network,
     /// Why the public entries could not be read, when they could not.
     pub(crate) network_refusal: Option<String>,
+    /// Newest first; empty while the mesh is off.
+    pub(crate) tasks_sent: Vec<TaskSent>,
+    /// This machine's worker queue; empty while the mesh is off.
+    pub(crate) tasks_here: TasksHere,
+    /// Why the worker queue could not be read, when it could not.
+    pub(crate) tasks_here_refusal: Option<String>,
 }
 
 impl MeshView {
@@ -616,10 +630,39 @@ pub(crate) struct NetworkEntry {
     pub(crate) state: EntryState,
 }
 
+/// A task this session sent, as `.mesh task list` lists it; every text is raw.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct TaskSent {
+    pub(crate) id: String,
+    pub(crate) worker: UserId,
+    pub(crate) to: SessionId,
+    /// `None` for the worker's default profile.
+    pub(crate) profile: Option<String>,
+    pub(crate) state: TaskState,
+    pub(crate) sent_by: SentBy,
+    pub(crate) at: SystemTime,
+    pub(crate) question: String,
+    pub(crate) reply: Option<PeerMessage>,
+    /// The work notice for the worker's newest word on the task, else `-`.
+    pub(crate) last_notice: String,
+    /// The inbox entry the reply came in, while the inbox holds it; the inbox's
+    /// read mark is what clears `new`.
+    pub(crate) reply_entry: Option<MessageId>,
+    /// The reply is not yet shown to you.
+    pub(crate) new: bool,
+}
+
+/// The tasks this machine's worker holds, as `.mesh work queue` lists them.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct TasksHere {
+    pub(crate) tasks: Vec<QueueRow>,
+    pub(crate) requesters: Vec<RequesterLoad>,
+}
+
 /// Reads the mesh as it stands without changing it: no read mark moves and no
 /// store is pruned. The file reads run off the async runtime; the grant holders'
-/// run group limits are read after them. The public entries are left at their
-/// default; the area's `load` in mod.rs reads them.
+/// run group limits and the worker queue are read after them. The public entries
+/// are left at their default; the area's `load` in mod.rs reads them.
 pub(crate) async fn load(app: &AppState) -> anyhow::Result<MeshView> {
     let app = app.clone();
     let Some(runtime) = app.mesh.get() else {
@@ -632,10 +675,13 @@ pub(crate) async fn load(app: &AppState) -> anyhow::Result<MeshView> {
     let mut view = tokio::task::spawn_blocking(move || {
         let rows = listing(&runtime, peers, &routed);
         let view = on_view(&app.mesh, &runtime, &app.config, rows, SystemTime::now())?;
-        anyhow::Ok(with_invites(&app, view))
+        anyhow::Ok(with_tasks_sent(&app, with_invites(&app, view)))
     })
     .await??;
-    fill_live_limits(&mut view, &RunsPaths::resolve()).await;
+    let runs = RunsPaths::resolve();
+    fill_live_limits(&mut view, &runs).await;
+    (view.tasks_here, view.tasks_here_refusal) =
+        tasks_here_of(queue_view(&MeshPaths::from_env().cache_dir, &runs, None).await);
     Ok(view)
 }
 
@@ -659,6 +705,54 @@ async fn fill_live_limits(view: &mut MeshView, runs: &RunsPaths) {
 fn with_invites(app: &AppState, mut view: MeshView) -> MeshView {
     (view.invites, view.invites_refusal) = invites_of(invite_list_rows(app, SystemTime::now()));
     view
+}
+
+fn with_tasks_sent(app: &AppState, mut view: MeshView) -> MeshView {
+    let inbox = app.mesh.peer_inbox().peek();
+    view.tasks_sent = tasks_sent_of(sent_tasks(app), &inbox, SystemTime::now());
+    view
+}
+
+/// A send time that cannot be read stands at `now`, as a sent message's does.
+fn tasks_sent_of(tasks: Vec<SentTask>, inbox: &[PeekedEntry], now: SystemTime) -> Vec<TaskSent> {
+    tasks
+        .into_iter()
+        .map(|task| {
+            let (reply_entry, new) = task
+                .reply
+                .as_ref()
+                .and_then(|reply| {
+                    let entry = inbox.iter().find(|entry| match &entry.envelope.payload {
+                        EnvelopePayload::Peer(message) => message.message_id == reply.message_id,
+                        _ => false,
+                    })?;
+                    Some((MessageId::new(&reply.message_id), entry.new))
+                })
+                .unzip();
+            TaskSent {
+                reply_entry,
+                new: new.unwrap_or(false),
+                id: task.id,
+                worker: UserId::new(&task.worker_identity),
+                to: SessionId::new(&task.worker_destination),
+                profile: task.profile,
+                state: task.state,
+                sent_by: task.sent_by,
+                at: task.sent_at.time().unwrap_or(now),
+                question: task.question,
+                reply: task.reply,
+                last_notice: task.last_notice,
+            }
+        })
+        .collect()
+}
+
+/// A queue that cannot be read lists nothing; one with no store yet is empty.
+fn tasks_here_of(read: anyhow::Result<QueueView>) -> (TasksHere, Option<String>) {
+    match read {
+        Ok(QueueView { tasks, requesters }) => (TasksHere { tasks, requesters }, None),
+        Err(err) => (TasksHere::default(), Some(format!("{err:#}"))),
+    }
 }
 
 fn invites_of(rows: anyhow::Result<Vec<InviteRow>>) -> (Vec<Invite>, Option<String>) {
@@ -944,6 +1038,9 @@ fn on_view(
         invites_refusal: None,
         network: Network::default(),
         network_refusal: None,
+        tasks_sent: Vec::new(),
+        tasks_here: TasksHere::default(),
+        tasks_here_refusal: None,
     })
 }
 
@@ -1491,6 +1588,7 @@ mod tests {
     use crate::mesh::pending::PendingRecord;
     use crate::mesh::test_support::{TempDir, TrustList};
     use crate::mesh::work::fields::ProfileDescriptor;
+    use crate::mesh::work::queue::{WorkQueue, work_queue_dir};
     use crate::testing::TestConfigDirGuard;
     use crate::worker::owner::CardListing;
     use serial_test::serial;
@@ -1706,6 +1804,126 @@ mod tests {
             discovery: false,
         };
         assert_eq!(network_of(Ok(list)), (want, None));
+    }
+
+    fn sent_task(id: &str, reply: Option<&str>) -> SentTask {
+        SentTask {
+            id: id.to_string(),
+            worker_identity: "CD".repeat(16),
+            worker_destination: "AB".repeat(16),
+            profile: Some("review-pr".to_string()),
+            state: TaskState::Answered,
+            sent_by: SentBy::Model,
+            sent_at: Rfc3339::at(at(100)),
+            question: "fix the build".to_string(),
+            reply: reply.map(|reply| {
+                PeerMessage::fixture()
+                    .with_message_id(reply)
+                    .with_kind(PeerKind::Reply)
+                    .with_in_reply_to(Some(id.to_string()))
+                    .with_content("done")
+            }),
+            last_notice: "Maki answered task t1.".to_string(),
+        }
+    }
+
+    #[test]
+    fn tasks_sent_of_copies_each_task_with_its_ids_lowered() {
+        let task = sent_task("t1", Some("r1"));
+        let reply = task.reply.clone();
+        let want = TaskSent {
+            id: "t1".to_string(),
+            worker: UserId::new(&"cd".repeat(16)),
+            to: SessionId::new(&"ab".repeat(16)),
+            profile: Some("review-pr".to_string()),
+            state: TaskState::Answered,
+            sent_by: SentBy::Model,
+            at: at(100),
+            question: "fix the build".to_string(),
+            reply,
+            last_notice: "Maki answered task t1.".to_string(),
+            reply_entry: None,
+            new: false,
+        };
+        assert_eq!(tasks_sent_of(vec![task], &[], at(500)), [want]);
+    }
+
+    #[test]
+    fn tasks_sent_of_reads_a_send_time_it_cannot_parse_as_now() {
+        let task = SentTask {
+            sent_at: Rfc3339::from("yesterday"),
+            ..sent_task("t1", None)
+        };
+        assert_eq!(tasks_sent_of(vec![task], &[], at(500))[0].at, at(500));
+    }
+
+    #[test]
+    fn tasks_sent_of_finds_the_inbox_entry_of_each_reply_and_whether_it_is_new() {
+        let inbox = PeerInbox::default();
+        inbox.deliver(delivered("r-read", PeerKind::Reply));
+        inbox.read_for_human();
+        inbox.deliver(delivered("r-new", PeerKind::Reply));
+        let tasks = vec![
+            sent_task("t-read", Some("r-read")),
+            sent_task("t-new", Some("r-new")),
+            sent_task("t-gone", Some("r-gone")),
+            sent_task("t-open", None),
+        ];
+        let rows: Vec<_> = tasks_sent_of(tasks, &inbox.peek(), at(500))
+            .into_iter()
+            .map(|task| (task.id, task.reply_entry, task.new))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("t-read".to_string(), Some(MessageId::new("r-read")), false),
+                ("t-new".to_string(), Some(MessageId::new("r-new")), true),
+                ("t-gone".to_string(), None, false),
+                ("t-open".to_string(), None, false),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn tasks_here_of_reads_a_missing_queue_as_empty_and_keeps_why_one_is_unreadable() {
+        let tmp = TempDir::new("view-tasks-here");
+        let runs = RunsPaths::under(&tmp.path);
+        let read = tasks_here_of(queue_view(&tmp.path, &runs, None).await);
+        assert_eq!(read, (TasksHere::default(), None));
+
+        let dir = work_queue_dir(&tmp.path);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("queue.json"), "not json").unwrap();
+        let why = WorkQueue::open(&tmp.path).err().unwrap().to_string();
+        let read = tasks_here_of(queue_view(&tmp.path, &runs, None).await);
+        assert_eq!(read, (TasksHere::default(), Some(why)));
+    }
+
+    #[test]
+    fn tasks_here_of_carries_every_row_and_load() {
+        let row = QueueRow {
+            id: "t1".to_string(),
+            requester: "cd".repeat(16),
+            profile: "review-pr".to_string(),
+            state: "running",
+            run_id: Some(7),
+            box_name: None,
+        };
+        let load = RequesterLoad {
+            identity: "cd".repeat(16),
+            queued: 0,
+            running: 1,
+            limit: Some(2),
+        };
+        let view = QueueView {
+            tasks: vec![row.clone()],
+            requesters: vec![load.clone()],
+        };
+        let want = TasksHere {
+            tasks: vec![row],
+            requesters: vec![load],
+        };
+        assert_eq!(tasks_here_of(Ok(view)), (want, None));
     }
 
     fn delivered(id: &str, kind: PeerKind) -> PeerMessage {

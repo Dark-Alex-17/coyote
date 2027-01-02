@@ -204,6 +204,16 @@ enum Tab {
     Shares,
     Me,
     Steers,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "TASK-2005: the Tasks tab on the strip")
+    )]
+    TasksSent,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "TASK-2005: the Tasks tab on the strip")
+    )]
+    TasksHere,
 }
 
 pub(crate) struct State {
@@ -2435,6 +2445,7 @@ mod tests {
                 Tab::Files | Tab::Downloaded | Tab::Shares => 3,
                 Tab::Requests => 4,
                 Tab::Contacts | Tab::Me => 0,
+                Tab::TasksSent | Tab::TasksHere => 2,
             };
             // The hint row on the frame's foot names the same keys.
             let above_foot = screen.lines().filter(|row| !row.contains('└')); // debris-exempt: the drawn corner

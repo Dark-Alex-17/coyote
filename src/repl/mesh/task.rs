@@ -555,27 +555,11 @@ pub(crate) struct SentTask {
     pub(crate) worker_destination: String,
     pub(crate) profile: Option<String>,
     pub(crate) state: TaskState,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "TASK-1999: the Tasks Sent tab reads it")
-    )]
     pub(crate) sent_by: SentBy,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "TASK-1999: the Tasks Sent tab reads it")
-    )]
     pub(crate) sent_at: Rfc3339,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "TASK-1999: the Tasks Sent tab reads it")
-    )]
     pub(crate) question: String,
     pub(crate) reply: Option<PeerMessage>,
     /// The work notice for the worker's newest word on the task, else for the result it holds, else `-`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "TASK-1999: the Tasks Sent tab reads it")
-    )]
     pub(crate) last_notice: String,
 }
 

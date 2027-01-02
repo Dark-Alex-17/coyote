@@ -59,6 +59,7 @@ fn items(view: &MeshView) -> Vec<Item> {
             text: printable(&review.text),
             tone: Tone::Text,
             tag: Some(tag(review)),
+            column: None,
             model_unread: false,
         })
         .collect()
