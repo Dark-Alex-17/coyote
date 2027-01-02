@@ -89,16 +89,31 @@ pub(crate) enum ExtensionRule {
     /// Exactly one file under any name the file-name grammar allows.
     SingleAnyName,
     /// Up to `limits::MAX_FILES` files, each ending in one of `extensions`, and an entry
-    /// that ends in one of `entry`.
+    /// that ends in one of `entry`. Each extension is paired with its MIME type.
     Bundle {
-        extensions: &'static [&'static str],
+        extensions: &'static [(&'static str, &'static str)],
         entry: &'static [&'static str],
     },
 }
 
-const HTML_EXTENSIONS: &[&str] = &[
-    ".html", ".htm", ".css", ".js", ".mjs", ".json", ".svg", ".png", ".jpg", ".jpeg", ".gif",
-    ".webp", ".woff", ".woff2", ".txt",
+const JAVASCRIPT: &str = "text/javascript";
+const CSS: &str = "text/css";
+const HTML_FILE_TYPES: &[(&str, &str)] = &[
+    (".html", "text/html"),
+    (".htm", "text/html"),
+    (".css", CSS),
+    (".js", JAVASCRIPT),
+    (".mjs", JAVASCRIPT),
+    (".json", "application/json"),
+    (".svg", "image/svg+xml"),
+    (".png", "image/png"),
+    (".jpg", "image/jpeg"),
+    (".jpeg", "image/jpeg"),
+    (".gif", "image/gif"),
+    (".webp", "image/webp"),
+    (".woff", "font/woff"),
+    (".woff2", "font/woff2"),
+    (".txt", "text/plain"),
 ];
 const HTML_ENTRY_EXTENSIONS: &[&str] = &[".html", ".htm"];
 
@@ -113,10 +128,13 @@ impl fmt::Display for ContentRule {
 }
 
 fn ends_with_any(name: &str, extensions: &[&str]) -> bool {
-    let lower = name.to_ascii_lowercase();
     extensions
         .iter()
-        .any(|extension| lower.ends_with(extension))
+        .any(|extension| ends_with_extension(name, extension))
+}
+
+fn ends_with_extension(name: &str, extension: &str) -> bool {
+    name.to_ascii_lowercase().ends_with(extension)
 }
 
 impl ExtensionRule {
@@ -131,8 +149,27 @@ impl ExtensionRule {
         match self {
             Self::Single(extension) => ends_with_any(name, &[extension]),
             Self::SingleAnyName => true,
-            Self::Bundle { extensions, .. } => ends_with_any(name, extensions),
+            Self::Bundle { .. } => self.mime_of(name).is_some(),
         }
+    }
+
+    /// The MIME type of a bundle file named `name`; single-file kinds name none.
+    pub(crate) fn mime_of(self, name: &str) -> Option<&'static str> {
+        match self {
+            Self::Single(_) | Self::SingleAnyName => None,
+            Self::Bundle { extensions, .. } => extensions
+                .iter()
+                .find(|(extension, _)| ends_with_extension(name, extension))
+                .map(|(_, mime)| *mime),
+        }
+    }
+
+    pub(crate) fn is_script(self, name: &str) -> bool {
+        self.mime_of(name) == Some(JAVASCRIPT)
+    }
+
+    pub(crate) fn is_stylesheet(self, name: &str) -> bool {
+        self.mime_of(name) == Some(CSS)
     }
 
     pub(crate) fn allows_entry(self, name: &str) -> bool {
@@ -164,7 +201,7 @@ impl Kind {
             Kind::Markdown => ExtensionRule::Single(".md"),
             Kind::Code => ExtensionRule::SingleAnyName,
             Kind::Html => ExtensionRule::Bundle {
-                extensions: HTML_EXTENSIONS,
+                extensions: HTML_FILE_TYPES,
                 entry: HTML_ENTRY_EXTENSIONS,
             },
             Kind::Svg => ExtensionRule::Single(".svg"),
@@ -437,6 +474,53 @@ mod tests {
         assert!(!html.allows_file("run.exe"));
         assert!(html.allows_entry("Index.HTM"));
         assert!(!html.allows_entry("style.css"));
+    }
+
+    #[test]
+    fn every_bundle_extension_has_a_mime_type() {
+        for kind in Kind::ALL {
+            let rule = kind.extension_rule();
+            let ExtensionRule::Bundle { extensions, entry } = rule else {
+                assert_eq!(rule.mime_of("notes.md"), None, "{kind:?}");
+                continue;
+            };
+            for (extension, mime) in extensions {
+                assert!(!mime.is_empty(), "{extension}");
+                for name in [
+                    format!("a{extension}"),
+                    format!("A{}", extension.to_ascii_uppercase()),
+                ] {
+                    assert!(rule.allows_file(&name), "{name}");
+                    assert_eq!(rule.mime_of(&name), Some(*mime), "{name}");
+                }
+            }
+            for extension in entry {
+                assert!(
+                    rule.mime_of(&format!("index{extension}")).is_some(),
+                    "{extension}"
+                );
+            }
+            for name in ["run.exe", "notes.md", "archive.js.gz", "noextension"] {
+                assert!(!rule.allows_file(name), "{name}");
+                assert_eq!(rule.mime_of(name), None, "{name}");
+            }
+        }
+        let html = Kind::Html.extension_rule();
+        assert_eq!(html.mime_of("logo.PNG"), Some("image/png"));
+        assert_eq!(html.mime_of("app.mjs"), Some("text/javascript"));
+        assert_eq!(html.mime_of("font.woff2"), Some("font/woff2"));
+    }
+
+    #[test]
+    fn scripts_and_stylesheets_are_told_apart_by_extension() {
+        let html = Kind::Html.extension_rule();
+        assert!(html.is_script("app.JS") && html.is_script("app.mjs"));
+        assert!(html.is_stylesheet("style.Css"));
+        for name in ["logo.png", "data.json", "index.html"] {
+            assert!(!html.is_script(name) && !html.is_stylesheet(name), "{name}");
+        }
+        assert!(!html.is_script("style.css") && !html.is_stylesheet("app.js"));
+        assert!(!Kind::Code.extension_rule().is_script("app.js"));
     }
 
     #[test]

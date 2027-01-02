@@ -1,10 +1,12 @@
 //! Rendering an artifact into the sandboxed viewer.
 
+mod bundle;
 mod inner;
 mod shell;
 
 use super::hex_lower;
 use super::manifest::VerifiedArtifact;
+use super::store::{Store, create_private_file_with};
 use crate::utils::HEADLESS;
 use anyhow::{Context, Result, bail};
 use log::debug;
@@ -45,7 +47,7 @@ impl Provenance {
 }
 
 /// The complete viewer page for `artifact`.
-pub(crate) fn render(artifact: &VerifiedArtifact, provenance: &Provenance) -> String {
+pub(crate) fn render(artifact: &VerifiedArtifact, provenance: &Provenance) -> Result<String> {
     let manifest = artifact.manifest();
     let manifest_json =
         serde_json::to_vec(&manifest.to_raw()).expect("a manifest always serialises to JSON");
@@ -57,7 +59,7 @@ pub(crate) fn render(artifact: &VerifiedArtifact, provenance: &Provenance) -> St
         provenance,
         manifest_sha256: &manifest_sha256,
     };
-    shell::wrap(&inner::document(artifact), &header)
+    Ok(shell::wrap(&inner::document(artifact)?, &header))
 }
 
 /// A viewer page `prepare` wrote; only `prepare` builds one, so `launch` never opens
@@ -71,37 +73,20 @@ impl PreparedPage {
     }
 }
 
-/// Writes the viewer page to a fresh file under `<cache_root>/artifacts/view/`, first
-/// removing pages left there for more than a day.
+/// Writes the viewer page to a fresh file in the store's view directory, first removing
+/// pages left there for more than a day.
 pub(crate) fn prepare(
-    cache_root: &Path,
+    store: &Store,
     artifact: &VerifiedArtifact,
     provenance: &Provenance,
 ) -> Result<PreparedPage> {
-    let dir = cache_root.join("artifacts").join("view");
-    fs::create_dir_all(&dir).with_context(|| format!("Failed to create '{}'", dir.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
-            .with_context(|| format!("Failed to restrict '{}'", dir.display()))?;
-    }
+    let page = render(artifact, provenance)?;
+    let dir = store.view_dir()?;
     prune(&dir, SystemTime::now());
     let mut name = [0u8; NAME_BYTES];
     rand::rng().fill_bytes(&mut name);
     let path = dir.join(format!("{}.html", hex_lower(&name)));
-    let mut open = fs::OpenOptions::new();
-    open.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        open.mode(0o600);
-    }
-    let mut file = open
-        .open(&path)
-        .with_context(|| format!("Failed to write '{}'", path.display()))?;
-    file.write_all(render(artifact, provenance).as_bytes())
-        .with_context(|| format!("Failed to write '{}'", path.display()))?;
+    create_private_file_with(&path, |file| file.write_all(page.as_bytes()))?;
     Ok(PreparedPage(path))
 }
 
@@ -167,6 +152,21 @@ mod tests {
         title: &str,
         language: Option<&str>,
     ) -> VerifiedArtifact {
+        with_files(kind, entry, &[(entry, bytes)], title, language)
+    }
+
+    /// An html bundle whose entry is the first of `files`.
+    pub(super) fn bundle(files: &[(&str, &[u8])]) -> VerifiedArtifact {
+        with_files(Kind::Html, files[0].0, files, "Site", None)
+    }
+
+    fn with_files(
+        kind: Kind,
+        entry: &str,
+        files: &[(&str, &[u8])],
+        title: &str,
+        language: Option<&str>,
+    ) -> VerifiedArtifact {
         let raw = RawManifest {
             format: MANIFEST_FORMAT,
             id: "0123456789abcdef".to_string(),
@@ -175,16 +175,20 @@ mod tests {
             kind: kind.as_str().to_string(),
             language: language.map(str::to_string),
             entry: entry.to_string(),
-            files: vec![RawFile {
-                name: entry.to_string(),
-                size: bytes.len() as u64,
-                sha256: hex_lower(&Sha256::digest(bytes)),
-            }],
+            files: files
+                .iter()
+                .map(|(name, bytes)| RawFile {
+                    name: name.to_string(),
+                    size: bytes.len() as u64,
+                    sha256: hex_lower(&Sha256::digest(bytes)),
+                })
+                .collect(),
             created: TIME.to_string(),
             updated: TIME.to_string(),
         };
         let manifest = CheckedManifest::check(raw, &Origin::Local).unwrap();
-        VerifiedArtifact::verify(manifest, vec![bytes.to_vec()]).unwrap()
+        let bytes = files.iter().map(|(_, bytes)| bytes.to_vec()).collect();
+        VerifiedArtifact::verify(manifest, bytes).unwrap()
     }
 
     fn markdown(text: &str) -> VerifiedArtifact {
@@ -257,7 +261,7 @@ mod tests {
     #[test]
     fn every_kind_renders_one_frame_sandboxed_to_scripts_only() {
         for item in one_of_each() {
-            let page = render(&item, &Provenance::Own);
+            let page = render(&item, &Provenance::Own).unwrap();
             assert_eq!(page.matches("<iframe").count(), 1, "{:?}", item.kind());
             assert_eq!(page.matches("sandbox=").count(), 1, "{:?}", item.kind());
             assert!(page.contains(r#"sandbox="allow-scripts""#), "{page}");
@@ -272,7 +276,7 @@ mod tests {
     #[test]
     fn the_frame_document_starts_with_a_locked_down_policy() {
         for item in one_of_each() {
-            let document = srcdoc(&render(&item, &Provenance::Own));
+            let document = srcdoc(&render(&item, &Provenance::Own).unwrap());
             assert!(
                 document.starts_with(
                     r#"<!DOCTYPE html><meta http-equiv="Content-Security-Policy" content=""#
@@ -301,7 +305,7 @@ mod tests {
     #[test]
     fn the_shell_has_its_own_policy_and_no_script() {
         for item in one_of_each() {
-            let page = render(&item, &Provenance::Own);
+            let page = render(&item, &Provenance::Own).unwrap();
             assert!(
                 page.contains(r#"<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; script-src 'unsafe-inline'; frame-src 'self'">"#),
                 "{page}"
@@ -344,7 +348,7 @@ mod tests {
             ),
         ];
         for (markup, needle) in fixtures {
-            let page = render(&svg(markup), &Provenance::Own);
+            let page = render(&svg(markup), &Provenance::Own).unwrap();
             let document = srcdoc(&page);
             let image = format!(
                 r#"src="data:image/svg+xml;base64,{}""#,
@@ -365,7 +369,8 @@ mod tests {
                 "<script>alert(1)</script>\n\nHi <img src=x onerror=alert(1)> there\n\n[x](javascript:alert(1))\n",
             ),
             &Provenance::Own,
-        );
+        )
+        .unwrap();
         let document = srcdoc(&page).to_ascii_lowercase();
         for needle in ["<script", "onerror", "javascript:"] {
             assert!(!document.contains(needle), "{needle} in {document}");
@@ -374,10 +379,13 @@ mod tests {
 
     #[test]
     fn markdown_fences_are_highlighted_by_syntect() {
-        let document = srcdoc(&render(
-            &markdown("```rust\nfn main() { let x = 1; }\n```\n"),
-            &Provenance::Own,
-        ));
+        let document = srcdoc(
+            &render(
+                &markdown("```rust\nfn main() { let x = 1; }\n```\n"),
+                &Provenance::Own,
+            )
+            .unwrap(),
+        );
         assert!(
             document.contains(r#"<pre style="background-color:#"#),
             "{document}"
@@ -387,10 +395,15 @@ mod tests {
 
     #[test]
     fn markdown_renders_tables_task_lists_and_strikethrough() {
-        let document = srcdoc(&render(
-            &markdown("| a | b |\n|---|---|\n| 1 | 2 |\n\n- [x] done\n- [ ] open\n\n~~gone~~\n"),
-            &Provenance::Own,
-        ));
+        let document = srcdoc(
+            &render(
+                &markdown(
+                    "| a | b |\n|---|---|\n| 1 | 2 |\n\n- [x] done\n- [ ] open\n\n~~gone~~\n",
+                ),
+                &Provenance::Own,
+            )
+            .unwrap(),
+        );
         assert!(document.contains("<table>"), "{document}");
         assert!(document.contains("<th>a</th>"), "{document}");
         assert!(document.contains("<td>2</td>"), "{document}");
@@ -418,10 +431,10 @@ mod tests {
             None,
         );
         for item in [&by_language, &by_extension] {
-            let document = srcdoc(&render(item, &Provenance::Own));
+            let document = srcdoc(&render(item, &Provenance::Own).unwrap());
             assert!(document.contains(r#"<span style="color:#"#), "{document}");
         }
-        let document = srcdoc(&render(&plain, &Provenance::Own));
+        let document = srcdoc(&render(&plain, &Provenance::Own).unwrap());
         assert!(!document.contains("<script"), "{document}");
         assert!(
             document.contains("&lt;/pre&gt;&lt;script&gt;"),
@@ -439,16 +452,55 @@ mod tests {
             ("  <p>hi</p>", "  <p>hi</p>"),
         ];
         for (entry, body) in cases {
-            let document = srcdoc(&render(
-                &artifact(Kind::Html, "index.html", entry.as_bytes(), "Page", None),
-                &Provenance::Own,
-            ));
+            let document = srcdoc(
+                &render(
+                    &artifact(Kind::Html, "index.html", entry.as_bytes(), "Page", None),
+                    &Provenance::Own,
+                )
+                .unwrap(),
+            );
             assert_eq!(
                 document,
                 format!("{}{body}", shell::inner_document_prefix()),
                 "{entry:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_single_file_html_artifact_keeps_references_it_cannot_resolve() {
+        let entry = "<html><head><link rel=\"stylesheet\" href=\"style.css\"><script src=\"app.js\"></script></head>\n<body><img src=\"logo.png\" alt=x><p style=\"background:url(logo.png)\">hi</p></body></html>";
+        let document = srcdoc(
+            &render(
+                &artifact(Kind::Html, "index.html", entry.as_bytes(), "Page", None),
+                &Provenance::Own,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            document,
+            format!("{}{entry}", shell::inner_document_prefix())
+        );
+    }
+
+    #[test]
+    fn an_html_bundle_renders_as_one_inlined_document() {
+        let item = bundle(&[
+            (
+                "index.html",
+                b"<!DOCTYPE html><link rel=stylesheet href=style.css><script src=app.js></script>",
+            ),
+            ("style.css", b"p{color:red}"),
+            ("app.js", b"console.log(1)"),
+        ]);
+        let document = srcdoc(&render(&item, &Provenance::Own).unwrap());
+        assert_eq!(
+            document,
+            format!(
+                "{}<style>p{{color:red}}</style><script>console.log(1)</script>",
+                shell::inner_document_prefix()
+            )
+        );
     }
 
     #[test]
@@ -460,7 +512,7 @@ mod tests {
             r#"Fish <b>"fresh"</b>"#,
             None,
         );
-        let page = render(&item, &Provenance::Own);
+        let page = render(&item, &Provenance::Own).unwrap();
         let escaped = "Fish &lt;b&gt;&quot;fresh&quot;&lt;/b&gt;";
         assert!(
             page.contains(&format!("<title>{escaped}</title>")),
@@ -478,7 +530,8 @@ mod tests {
             &Provenance::Peer {
                 who: "alice".to_string(),
             },
-        );
+        )
+        .unwrap();
         assert!(
             peer.contains(&shell::escape_html(
                 "This artifact was made by alice's AI session and runs their code in an isolated frame; it is unverified."
@@ -486,7 +539,7 @@ mod tests {
             "{peer}"
         );
         assert!(peer.contains("<dd>alice</dd>"), "{peer}");
-        let own = render(&item, &Provenance::Own);
+        let own = render(&item, &Provenance::Own).unwrap();
         assert!(own.contains("made by your AI session"), "{own}");
         assert!(own.contains("<dd>you</dd>"), "{own}");
         let json = serde_json::to_vec(&item.manifest().to_raw()).unwrap();
@@ -503,7 +556,8 @@ mod tests {
             &Provenance::Peer {
                 who: r#"<i>"mallory"</i>"#.to_string(),
             },
-        );
+        )
+        .unwrap();
         let escaped = "&lt;i&gt;&quot;mallory&quot;&lt;/i&gt;";
         assert!(page.contains(&format!("<dd>{escaped}</dd>")), "{page}");
         assert!(
@@ -517,8 +571,9 @@ mod tests {
     #[test]
     fn prepare_writes_a_private_page_under_the_view_dir() {
         let scratch = ScratchDirGuard::new("artifact-view");
+        let store = Store::new(scratch.path.join("artifacts"));
         let item = markdown("hi");
-        let page = prepare(&scratch.path, &item, &Provenance::Own).unwrap();
+        let page = prepare(&store, &item, &Provenance::Own).unwrap();
         let path = page.path();
         let dir = scratch.path.join("artifacts").join("view");
         assert_eq!(path.parent().unwrap(), dir);
@@ -528,7 +583,7 @@ mod tests {
         assert!(stem.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
         assert_eq!(
             fs::read_to_string(path).unwrap(),
-            render(&item, &Provenance::Own)
+            render(&item, &Provenance::Own).unwrap()
         );
         #[cfg(unix)]
         {
@@ -538,7 +593,7 @@ mod tests {
             let dir_mode = fs::metadata(&dir).unwrap().permissions().mode();
             assert_eq!(dir_mode & 0o777, 0o700);
         }
-        let second = prepare(&scratch.path, &item, &Provenance::Own).unwrap();
+        let second = prepare(&store, &item, &Provenance::Own).unwrap();
         assert_ne!(path, second.path());
     }
 
@@ -573,7 +628,8 @@ mod tests {
             std::os::unix::fs::symlink(&outside, dir.join("link.html")).unwrap();
         }
 
-        let page = prepare(&scratch.path, &markdown("hi"), &Provenance::Own).unwrap();
+        let store = Store::new(scratch.path.join("artifacts"));
+        let page = prepare(&store, &markdown("hi"), &Provenance::Own).unwrap();
 
         assert!(!stale.exists());
         assert!(fresh.exists());
@@ -584,6 +640,21 @@ mod tests {
             assert!(outside.exists());
             assert!(fs::symlink_metadata(dir.join("link.html")).is_ok());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_refuses_a_symlinked_view_dir() {
+        let scratch = ScratchDirGuard::new("artifact-view-symlink");
+        let root = scratch.path.join("artifacts");
+        let target = scratch.path.join("target");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        std::os::unix::fs::symlink(&target, root.join("view")).unwrap();
+        let store = Store::new(root);
+
+        assert!(prepare(&store, &markdown("hi"), &Provenance::Own).is_err());
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
     }
 
     #[test]
