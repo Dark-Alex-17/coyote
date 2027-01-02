@@ -1,0 +1,40 @@
+---
+source: src/tui/popups/mesh/dialogs/connect.rs
+expression: token_screen(&mut harness)
+---
+a tttt ttt tttttt ttttt ttttttttttttt                                                                                   
+ a aaaa aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ff fff ffff ff ffffffffff a 
+ta  fffff oo   ffffffff oo   tttttttt   fffff   ff                                                                    a 
+ appppppppppppppppppppppppppaaaaaaaaaappppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppa 
+ta ffffff                                        f ffffff f  ttttttt                                                  a 
+taaaaaaaaaaaaaaaa g ttttttttt gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg pppppppppppppppa 
+ta a aa fff       g g ggggggg gggg gggggg g gggggg gggg gg ggg ggggg g ggggg ggggg gggggggg ggg ggg  g                a 
+ a     a tttttttt g gg gg ggggggg g ggg gggg gggg ggggggg gg gggggggg                                g                a 
+ a     g tttttttt g                                                                                  g                a 
+ aag ggggggg fff  g tttt ttttt ttttt                                                                 g                a 
+ta   f tttt fffff g                                                                                  g                a 
+ a       g tttttt g aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa                   g                a 
+ a       s tttttt g                                                                                  g                a 
+ a   f ttt ffffff g tttt tttt ttttt tttt tttt tt ttttttt ttttttt tttt ttt tttt tt ttttt tttt aaaaa   g                a 
+ a       f tttttt g aaaaaa aaaaaa aaaaaaaaaaaat ttt ttt ttttttt ttt tttt tt ttttttt ttttt tttt ttttt g                a 
+ a s sssss fff    g ttt ttttt ttttttt tttt ttt tttttt tttttt                                         g                a 
+ a   f tt fffffff g pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp g                a 
+ a       g tttttt g   ffff fff fffff fffff fff aaaaa aaaaaaa ffff fff ffff ffffff ffff fffff ff      g                a 
+ a f fffffffff ff g   fff fff                                                                        g                a 
+ a   f tttttttt   g f ffff  fffff ffff  fff ffff ggggggggggggggggggggggggggggggggggggggggggggggggggggg                a 
+ a       g tttttttt                                    ff f                                                           a 
+ a r rrrrrrr fff                                          f                                                           a 
+ a                                                        f                                                           a 
+ a                                                        f                                                           a 
+ a                                                        f                                                           a 
+ a                                                        f                                                           a 
+ a fff ffff fff  ff ffff  fffff ffff  f fffffff  f fffff  f ffffff  fffff fffffff  f ffff  fff fffff aaaaaaaaaaaaaaaaaa 
+                                                                                                                        
+uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu
+fffff f fffff ffff  f f ffff  fffff f fffffffffffff                                                                     
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa aaaa aaaa 
+ ffff f ffffff ff f fffffffff fffff fffff                                                                               
+                                                                                                                        
+                                                                                                                        
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+fffffffffffffffff p ff fffffff p ffffff f p ffff f

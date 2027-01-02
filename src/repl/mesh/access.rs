@@ -508,6 +508,7 @@ pub(crate) const CONNECT_SCOPES: [(&str, InviteScope); 2] = [
     (CONNECT_ONLY_SESSION, InviteScope::Session),
     (CONNECT_EVERY_SESSION, InviteScope::User),
 ];
+pub(crate) const CONNECT_REPLY_LEAD: &str = "Your reply code:";
 pub(crate) const CONNECT_WAITING: &str = "Send this reply code back to whoever invited you, for them to enter with `.mesh invite accept <reply-code>`. You are waiting for them to accept: until they enter it, their session does not answer yours.";
 pub(crate) const CONNECT_LOST_CODE: &str =
     "Lost the reply code? Run `.mesh connect` with the same invite code again to see it.";
@@ -624,7 +625,7 @@ impl Connected {
     /// What `.mesh connect` prints on stdout.
     pub(crate) fn text(&self) -> String {
         let mut lines = self.trust_lines.clone();
-        lines.push(format!("Your reply code: {}", self.reply));
+        lines.push(format!("{CONNECT_REPLY_LEAD} {}", self.reply));
         lines.push(CONNECT_WAITING.to_string());
         lines.push(CONNECT_LOST_CODE.to_string());
         lines.join("\n")

@@ -3,6 +3,7 @@
 pub(super) mod answer;
 pub(super) mod compose;
 pub(super) mod confirm;
+pub(super) mod connect;
 pub(super) mod grant;
 #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1953/1983/1982 open it"))]
 pub(super) mod health;
@@ -51,6 +52,9 @@ pub(super) enum Modal {
     InviteAccept,
     /// Editing the `mesh:` settings of config.yaml.
     Settings,
+    /// An invite code that trusts who sent it, then the reply code to send
+    /// back.
+    Connect,
 }
 
 impl Modal {
@@ -69,6 +73,7 @@ impl Modal {
             Modal::InviteCreate => "Invite someone",
             Modal::InviteAccept => "Accept a reply code",
             Modal::Settings => "Edit settings",
+            Modal::Connect => "Connect with a code",
         }
     }
 
@@ -85,6 +90,7 @@ impl Modal {
             Modal::NetworkFind | Modal::NetworkRemove => &network::SPEC,
             Modal::InviteCreate | Modal::InviteAccept => &invite::FLOW,
             Modal::Settings => &settings::SPEC,
+            Modal::Connect => &connect::FLOW,
         }
     }
 
@@ -104,7 +110,8 @@ impl Modal {
             | Modal::NetworkRemove
             | Modal::InviteCreate
             | Modal::InviteAccept
-            | Modal::Settings => None,
+            | Modal::Settings
+            | Modal::Connect => None,
         }
     }
 }
