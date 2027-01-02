@@ -771,3 +771,6 @@ pub(super) fn incorporate_last_exchange(
     input.clear_continuation();
     session.add_message(&input, &output)
 }
+
+#[cfg(test)]
+mod tests;
