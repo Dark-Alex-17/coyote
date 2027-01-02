@@ -1512,6 +1512,16 @@ fn the_image_dockerfile_installs_the_pinned_rns_under_tini() {
         "Dockerfile must create /opt/coyote with install -d: left to COPY it takes the file mode and uid 1000 cannot traverse it"
     );
     assert!(
+        dockerfile.contains("RUN install -d -m 0755 /opt/coyote/rnsd-guard\n"),
+        "Dockerfile must create /opt/coyote/rnsd-guard with install -d: left to COPY it takes the file mode and uid 1000 cannot traverse it"
+    );
+    assert!(
+        dockerfile.contains(
+            "COPY --chmod=0644 scripts/rnsd-guard/sitecustomize.py /opt/coyote/rnsd-guard/sitecustomize.py\n"
+        ),
+        "Dockerfile must bake the rnsd guard at /opt/coyote/rnsd-guard/sitecustomize.py, the directory the entrypoint puts on rnsd's PYTHONPATH"
+    );
+    assert!(
         !dockerfile.contains("PYTHONUNBUFFERED"),
         "PYTHONUNBUFFERED stays scoped to the rnsd child in the entrypoint, never an image-wide ENV"
     );
@@ -1592,6 +1602,10 @@ fn the_image_template_and_entrypoint_carry_the_rnsd_logging_contract() {
     assert!(
         entrypoint.contains(r#"{ sub(/\r$/, "") }"#),
         "docker-entrypoint.sh's awk program must strip a trailing CR from every line before the `#@if` markers are matched: a CRLF template would otherwise render every optional stanza unconditionally"
+    );
+    assert!(
+        entrypoint.contains("env -i HOME=\"$home\" PATH=\"$PATH\" PYTHONPATH=/opt/coyote/rnsd-guard PYTHONUNBUFFERED=1 setsid rnsd -vv"),
+        "docker-entrypoint.sh must put /opt/coyote/rnsd-guard on rnsd's PYTHONPATH inside the env -i: that is how rnsd imports the guard as sitecustomize, and env -i would drop it from anywhere else"
     );
     assert!(
         !entrypoint.contains("exec coyote"),

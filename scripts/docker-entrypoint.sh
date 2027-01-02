@@ -158,7 +158,9 @@ start_rnsd() {
   # process. `env` and `setsid` both exec in place: the `&` child shares this
   # script's process group and so is not a group leader, util-linux setsid
   # therefore calls setsid() without forking, and $! is rnsd's own pid.
-  env -i HOME="$home" PATH="$PATH" PYTHONUNBUFFERED=1 setsid rnsd -vv </dev/null >&2 &
+  # PYTHONPATH loads the guard baked at /opt/coyote/rnsd-guard as sitecustomize: it
+  # drops a client that stops reading instead of letting it stall every relay.
+  env -i HOME="$home" PATH="$PATH" PYTHONPATH=/opt/coyote/rnsd-guard PYTHONUNBUFFERED=1 setsid rnsd -vv </dev/null >&2 &
   rnsd_pid=$!
 }
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Smoke test for a built coyote image: proves the entrypoint contract (rnsd beside
-# the main command, TERM/INT delivered to the main command and not to rnsd,
-# exit-code passthrough, config rendering and its guards).
+# the main command with its socket guard loaded, TERM/INT delivered to the main
+# command and not to rnsd, exit-code passthrough, config rendering and its guards).
 #
 # Usage: image-smoke.sh <image>
 set -euo pipefail
@@ -84,6 +84,16 @@ ok "coyote --version: $version"
 wait_exec "$t" 'exec 3<>/dev/tcp/127.0.0.1/4242' \
   || fail_with_logs "$t" "127.0.0.1:4242 did not answer within 30 s"
 ok "rnsd listens on 127.0.0.1:4242"
+
+# 3b. rnsd imported the guard from /opt/coyote/rnsd-guard: it prints its `on:` line to
+#     rnsd's stderr, the container's, before rnsd opens any interface. `docker logs` is
+#     captured before grep for the pipefail reason given at step 8.
+rnsd_logs="$(docker logs "$t" 2>&1)"
+grep -qF '[coyote-rnsd-guard] on:' <<<"$rnsd_logs" \
+  || fail_with_logs "$t" "rnsd's stderr has no [coyote-rnsd-guard] on: line; the guard did not load"
+! grep -qF '[coyote-rnsd-guard] not active' <<<"$rnsd_logs" \
+  || fail_with_logs "$t" "the rnsd guard loaded but reported itself not active"
+ok "rnsd loaded the socket guard"
 
 # 4. Process model: tini is PID 1, rnsd and the main child are uid 1000, rnsd owns its session.
 ps_table="$(docker exec "$t" ps -eo pid,user,comm)"
