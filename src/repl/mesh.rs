@@ -8620,7 +8620,7 @@ mod tests {
             ),
             (
                 "doctor --help",
-                "384d79254f503c8f30feb6ea77d1849053768d27b640b0fa429c8a85fe88b87e",
+                "456afb560098d22adbe578376885562e33472a03ea0048e26274d583fab53251",
             ),
             (
                 "help --help",
