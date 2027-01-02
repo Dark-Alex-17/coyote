@@ -389,6 +389,7 @@ The appearance of Coyote can be modified using the following settings:
 |----------------------|---------------|------------------------------------------------------------------------------------------------------------------|
 | `user_agent`         | `null`        | The name of the `User-Agent` that should be passed in the `User-Agent` header on all requests to model providers |
 | `save_shell_history` | `true`        | Enables or disables REPL command history                                                                         |
+| `artifacts.enabled`  | `true`        | Offers top-level sessions the `artifact__*` tools, which write titled documents under `<cache dir>/artifacts`; agents and graph nodes never get them |
 
 ### Mesh
 SCOPE: Session Coordination & Presence Exchange. SCOPE is a peer protocol by which running LLM sessions announce

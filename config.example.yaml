@@ -527,6 +527,12 @@ mesh:
     autonomous_turns: false      # Default for whether a steer may start a turn on its own; a session's own setting always wins, and a session without
                                  # one follows this (default: false)
 
+# ---- Artifacts ----
+# Titled documents a model writes with the artifact__* tools, kept under <cache dir>/artifacts.
+# Only top-level sessions get the tools; agents and graph nodes never do.
+artifacts:
+  enabled: true                  # Offer the artifact__* tools to top-level sessions (default: true)
+
 # ---- Clients ----
 # See the [Clients documentation](https://github.com/Dark-Alex-17/coyote/wiki/Clients) for more details
 clients:

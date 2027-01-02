@@ -42,6 +42,7 @@ use crate::events::{self, AgentOutcome, Event, NoticeKind, Origin};
 use crate::function::{
     FunctionDeclaration, Functions, ToolCall, ToolCallTracker, ToolResult,
     agents::{AGENT_FUNCTION_PREFIX, is_spawn_tool},
+    artifacts::{ARTIFACT_FUNCTION_PREFIX, artifact_tools_available},
     is_withheld_from_worker_run,
     jobs::{DEFAULT_MAX_CONCURRENT_JOBS, JOB_FUNCTION_PREFIX, is_backgroundable_tool},
     memory::MEMORY_FUNCTION_PREFIX,
@@ -1130,6 +1131,9 @@ impl RequestContext {
         let mut functions = app.functions.clone();
         if working_mode.is_repl() {
             functions.append_user_interaction_functions();
+        }
+        if artifact_tools_available(&app.config) {
+            functions.append_artifact_functions();
         }
 
         if app.config.function_calling_support {
@@ -3783,6 +3787,7 @@ impl RequestContext {
                     && !v.name.starts_with("rag__")
                     && !v.name.starts_with("job__")
                     && !v.name.starts_with(MESH_FUNCTION_PREFIX)
+                    && !v.name.starts_with(ARTIFACT_FUNCTION_PREFIX)
             })
             .map(|v| v.name.clone())
             .collect()
@@ -5369,6 +5374,8 @@ impl RequestContext {
                     .iter()
                     .filter_map(|v| {
                         if !(self.in_graph_llm_node && v.name.starts_with(MESH_FUNCTION_PREFIX))
+                            && !((self.in_graph_llm_node || self.agent.is_some())
+                                && v.name.starts_with(ARTIFACT_FUNCTION_PREFIX))
                             && tool_names.contains(&v.name)
                         {
                             Some(v.clone())
@@ -5394,7 +5401,9 @@ impl RequestContext {
                             || v.name.starts_with(RAG_FUNCTION_PREFIX)
                             || v.name.starts_with(JOB_FUNCTION_PREFIX)
                             || (!self.in_graph_llm_node
-                                && v.name.starts_with(MESH_FUNCTION_PREFIX)))
+                                && v.name.starts_with(MESH_FUNCTION_PREFIX))
+                            || (!self.in_graph_llm_node
+                                && v.name.starts_with(ARTIFACT_FUNCTION_PREFIX)))
                             && !existing.contains(&v.name)
                     })
                     .cloned()
@@ -8166,6 +8175,9 @@ impl RequestContext {
         if self.agent.is_none() && mesh_tools_available(app, &self.app.mesh) {
             functions.append_mesh_functions();
         }
+        if self.agent.is_none() && artifact_tools_available(app) {
+            functions.append_artifact_functions();
+        }
 
         let tool_tracker = self.tool_scope.tool_tracker.clone();
         self.tool_scope = ToolScope {
@@ -8942,6 +8954,9 @@ impl RequestContext {
         }
         if mesh_tools_available(app, &self.app.mesh) {
             functions.append_mesh_functions();
+        }
+        if artifact_tools_available(app) {
+            functions.append_artifact_functions();
         }
         let tool_tracker = self.tool_scope.tool_tracker.clone();
         self.tool_scope = ToolScope {
@@ -21480,6 +21495,90 @@ mod tests {
         assert_eq!(selected, ALL_MESH_TOOLS);
     }
 
+    fn artifact_tool_names() -> Vec<String> {
+        crate::function::artifacts::artifact_function_declarations()
+            .into_iter()
+            .map(|f| f.name)
+            .collect()
+    }
+
+    fn selected_artifact_tools(ctx: &RequestContext, role: &Role) -> Vec<String> {
+        ctx.select_enabled_functions(role)
+            .into_iter()
+            .map(|f| f.name)
+            .filter(|name| name.starts_with(ARTIFACT_FUNCTION_PREFIX))
+            .collect()
+    }
+
+    #[test]
+    fn select_enabled_functions_passes_the_artifact_tools_through_by_default() {
+        let mut ctx = create_test_ctx();
+        ctx.tool_scope.functions.append_artifact_functions();
+
+        let selected: Vec<String> = ctx
+            .select_enabled_functions(&Role::new("r", "p"))
+            .into_iter()
+            .map(|f| f.name)
+            .collect();
+
+        assert_eq!(selected, artifact_tool_names());
+    }
+
+    #[test]
+    #[serial]
+    fn rebuild_tool_scope_and_exit_agent_offer_the_artifact_tools_only_while_enabled() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = RequestContext::new(app_state_with_mcp_config(false, &[]), WorkingMode::Repl);
+        let app = ctx.app.config.clone();
+        let abort = utils::create_abort_signal();
+        let role = Role::new("r", "p");
+
+        run_async(ctx.rebuild_tool_scope(&app, None, abort.clone())).unwrap();
+        assert_eq!(selected_artifact_tools(&ctx, &role), artifact_tool_names());
+
+        let disabled = AppConfig {
+            artifacts: crate::config::ArtifactsConfig { enabled: false },
+            ..(*app).clone()
+        };
+        run_async(ctx.rebuild_tool_scope(&disabled, None, abort)).unwrap();
+        assert!(selected_artifact_tools(&ctx, &role).is_empty());
+
+        ctx.exit_agent(&app).unwrap();
+        assert!(ctx.tool_scope.functions.contains("artifact__create"));
+        ctx.exit_agent(&disabled).unwrap();
+        assert!(!ctx.tool_scope.functions.contains("artifact__create"));
+    }
+
+    #[test]
+    #[serial]
+    fn an_agent_session_is_offered_no_artifact_tool() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = RequestContext::new(app_state_with_mcp_config(false, &[]), WorkingMode::Repl);
+        let app = ctx.app.config.clone();
+        ctx.agent = Some(Agent::test_new(AgentConfig {
+            name: "plain".into(),
+            ..Default::default()
+        }));
+
+        run_async(ctx.rebuild_tool_scope(&app, None, utils::create_abort_signal())).unwrap();
+        assert!(selected_artifact_tools(&ctx, &Role::new("r", "p")).is_empty());
+
+        // The top-level catalog can still carry them while an agent is active.
+        ctx.tool_scope.functions.append_artifact_functions();
+        assert!(selected_artifact_tools(&ctx, &Role::new("r", "p")).is_empty());
+        assert!(selected_artifact_tools(&ctx, &every_tool_role()).is_empty());
+    }
+
+    #[test]
+    fn a_graph_llm_node_is_offered_no_artifact_tool() {
+        let mut ctx = create_test_ctx();
+        ctx.tool_scope.functions.append_artifact_functions();
+        ctx.in_graph_llm_node = true;
+
+        assert!(selected_artifact_tools(&ctx, &Role::new("r", "p")).is_empty());
+        assert!(selected_artifact_tools(&ctx, &every_tool_role()).is_empty());
+    }
+
     #[test]
     fn before_chat_completion_refreshes_declared_function_names() {
         let mut ctx = create_test_ctx();
@@ -21623,6 +21722,7 @@ mod tests {
                 MEMORY_FUNCTION_PREFIX,
                 RAG_FUNCTION_PREFIX,
                 MESH_FUNCTION_PREFIX,
+                ARTIFACT_FUNCTION_PREFIX,
             ] {
                 if name.starts_with(prefix) {
                     families.insert(prefix);
@@ -21658,6 +21758,7 @@ mod tests {
             MEMORY_FUNCTION_PREFIX,
             RAG_FUNCTION_PREFIX,
             MESH_FUNCTION_PREFIX,
+            ARTIFACT_FUNCTION_PREFIX,
         ]);
 
         assert_eq!(withheld_families(scope_names(&ctx)), all);
@@ -21687,7 +21788,8 @@ mod tests {
         let bypassing = crate::function::memory::memory_function_declarations()
             .into_iter()
             .chain(crate::function::rag_query::rag_query_function_declarations())
-            .chain(crate::function::mesh::mesh_function_declarations());
+            .chain(crate::function::mesh::mesh_function_declarations())
+            .chain(crate::function::artifacts::artifact_function_declarations());
         for declaration in bypassing {
             ctx.tool_scope.functions.append_declaration(declaration);
         }

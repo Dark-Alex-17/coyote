@@ -3,7 +3,7 @@ use crate::hooks::HooksMap;
 use crate::render::{MarkdownRender, RenderOptions};
 use crate::utils::{IS_STDOUT_TERMINAL, NO_COLOR, decode_bin, drain_stale_tty_input, get_env_name};
 
-use super::{CommandPrefix, MeshConfig, RoundChains, RunsConfig, UiMode, paths};
+use super::{ArtifactsConfig, CommandPrefix, MeshConfig, RoundChains, RunsConfig, UiMode, paths};
 use anyhow::{Context, Result, anyhow, bail};
 use gman::providers::SupportedProvider;
 use indexmap::IndexMap;
@@ -64,6 +64,9 @@ pub struct AppConfig {
 
     #[serde(default)]
     pub runs: RunsConfig,
+
+    #[serde(default)]
+    pub artifacts: ArtifactsConfig,
 
     pub auto_continue: bool,
     pub max_auto_continues: usize,
@@ -192,6 +195,8 @@ impl Default for AppConfig {
             mesh: Default::default(),
 
             runs: Default::default(),
+
+            artifacts: Default::default(),
 
             auto_continue: false,
             max_auto_continues: 10,
@@ -322,6 +327,8 @@ impl AppConfig {
             mesh: config.mesh,
 
             runs: config.runs,
+
+            artifacts: config.artifacts,
 
             auto_continue: config.auto_continue,
             max_auto_continues: config.max_auto_continues,
