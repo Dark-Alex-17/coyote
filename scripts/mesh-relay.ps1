@@ -56,6 +56,211 @@ $StopWaitSeconds = 10
 # enable_transport. PowerShell's -match is case-insensitive.
 $TrueValue = '(yes|true|on|1)(\s|#|$)'
 
+# rnsd imports this as sitecustomize through PYTHONPATH; it drops a local client that
+# stops reading instead of letting it stall every relay.
+$script:RnsdGuardText = @'
+# generated from scripts/rnsd-guard/sitecustomize.py; edit that file, then UPDATE_GOLDENS=1 cargo test --test scripts_pins
+"""Socket timeouts for rnsd, loaded as sitecustomize through PYTHONPATH.
+
+rnsd writes to each local client with a blocking sendall while holding a transport
+lock, so a client that stops reading stalls every relay; its RPC loop serves one
+control client at a time and waits on it forever. This module gives every socket
+the process accepts a send timeout, and every RPC connection a receive timeout, so
+the stuck client is dropped instead. It then runs the next sitecustomize on sys.path.
+"""
+
+import errno
+import importlib.machinery
+import importlib.util
+import os
+import select
+import socket
+import struct
+import sys
+import time
+
+SEND_TIMEOUT = 10
+CONTROL_RECV_TIMEOUT = 5
+
+_WSAETIMEDOUT = 10060
+_TIMEOUT_ERRNOS = {errno.EAGAIN, errno.EWOULDBLOCK, _WSAETIMEDOUT}
+_DONTWAIT = getattr(socket, "MSG_DONTWAIT", 0)
+# macOS reports a socket writable once this much send buffer is free (SO_SNDLOWAT),
+# so a send no larger than this after a writable poll does not block there.
+_SEND_CHUNK = 2048
+
+
+def _log(message):
+    print(f"[coyote-rnsd-guard] {message}", file=sys.stderr, flush=True)
+
+
+def _timed_out(exc):
+    return (
+        isinstance(exc, (BlockingIOError, TimeoutError))
+        or exc.errno in _TIMEOUT_ERRNOS
+        or getattr(exc, "winerror", None) == _WSAETIMEDOUT
+    )
+
+
+def _describe(peer):
+    if isinstance(peer, tuple):
+        return f"{peer[0]}:{peer[1]}"
+    return "a local program"
+
+
+def _timeval(seconds):
+    if os.name == "nt":
+        return seconds * 1000
+    return struct.pack("ll", seconds, 0)
+
+
+def _set_timeout(sock, option, seconds):
+    sock.setsockopt(socket.SOL_SOCKET, option, _timeval(seconds))
+
+
+def _check_readback(option, seconds):
+    want = _timeval(seconds)
+    with socket.socket() as probe:
+        probe.setsockopt(socket.SOL_SOCKET, option, want)
+        if isinstance(want, int):
+            got = probe.getsockopt(socket.SOL_SOCKET, option)
+        else:
+            got = probe.getsockopt(socket.SOL_SOCKET, option, len(want))
+    if got != want:
+        raise OSError(f"socket option {option} reads back {got!r}, not {want!r}")
+
+
+def _wait_writable(sock, timeout):
+    if hasattr(select, "poll"):
+        poller = select.poll()
+        poller.register(sock, select.POLLOUT)
+        return bool(poller.poll(timeout * 1000))
+    return bool(select.select([], [sock], [], timeout)[1])
+
+
+class _GuardedSocket(socket.socket):
+    __slots__ = ()
+
+    def sendall(self, data, flags=0):
+        if self.gettimeout() is not None:
+            return super().sendall(data, flags)
+        try:
+            self._sendall_by_deadline(data, flags)
+        except OSError as exc:
+            if _timed_out(exc):
+                try:
+                    peer = self.getpeername()
+                except OSError:
+                    peer = None
+                _log(f"dropped client {_describe(peer)}: it read nothing for {SEND_TIMEOUT} s")
+            raise
+
+    # SO_SNDTIMEO alone does not bound a blocking sendall: a send that times out after
+    # copying some bytes returns a partial count and sendall blocks again, and macOS
+    # restarts the wait whenever the peer's receive buffer grows and ignores
+    # MSG_DONTWAIT. Small sends only after a writable poll, against one deadline, keep
+    # the whole call within SEND_TIMEOUT.
+    def _sendall_by_deadline(self, data, flags):
+        view = memoryview(data).cast("B")
+        deadline = time.monotonic() + SEND_TIMEOUT
+        while view:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not _wait_writable(self, remaining):
+                raise TimeoutError(
+                    errno.ETIMEDOUT, f"the peer did not take the data within {SEND_TIMEOUT} s"
+                )
+            try:
+                view = view[self.send(view[:_SEND_CHUNK], flags | _DONTWAIT):]
+            except BlockingIOError:
+                pass
+
+
+def _guarded_accept(self):
+    fd, addr = self._accept()
+    sock = _GuardedSocket(self.family, self.type, self.proto, fileno=fd)
+    if socket.getdefaulttimeout() is None and self.gettimeout():
+        sock.setblocking(True)
+    _set_timeout(sock, socket.SO_SNDTIMEO, SEND_TIMEOUT)
+    return sock, addr
+
+
+def _patch_accept():
+    _check_readback(socket.SO_SNDTIMEO, SEND_TIMEOUT)
+    socket.socket.accept = _guarded_accept
+
+
+def _patch_control_listener():
+    import multiprocessing.connection as connection
+
+    class _GuardedConnection(connection.Connection):
+        def __init__(self, handle, peer):
+            super().__init__(handle)
+            self._peer = peer
+
+        def _recv(self, size, *args):
+            try:
+                return super()._recv(size, *args)
+            except OSError as exc:
+                if _timed_out(exc):
+                    _log(
+                        f"dropped control client {_describe(self._peer)}: "
+                        f"it sent nothing for {CONTROL_RECV_TIMEOUT} s"
+                    )
+                raise
+
+        def _send(self, buf, *args):
+            try:
+                return super()._send(buf, *args)
+            except OSError as exc:
+                if _timed_out(exc):
+                    _log(
+                        f"dropped control client {_describe(self._peer)}: "
+                        f"it read nothing for {SEND_TIMEOUT} s"
+                    )
+                raise
+
+    def accept(self):
+        s, self._last_accepted = self._socket.accept()
+        _set_timeout(s, socket.SO_RCVTIMEO, CONTROL_RECV_TIMEOUT)
+        s.setblocking(True)
+        return _GuardedConnection(s.detach(), self._last_accepted)
+
+    _check_readback(socket.SO_RCVTIMEO, CONTROL_RECV_TIMEOUT)
+    connection.SocketListener.accept = accept
+
+
+def _install(patch):
+    try:
+        patch()
+    except Exception as exc:
+        _log(f"not active: {type(exc).__name__}: {exc}")
+        return False
+    return True
+
+
+def _run_next_sitecustomize():
+    here = os.path.dirname(os.path.abspath(__file__))
+    for entry in sys.path:
+        try:
+            if os.path.samefile(entry or os.curdir, here):
+                continue
+        except OSError:
+            pass
+        spec = importlib.machinery.PathFinder.find_spec("sitecustomize", [entry])
+        if spec is not None:
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return
+
+
+if all([_install(_patch_accept), _install(_patch_control_listener)]):
+    _log(
+        f"on: a client that reads nothing for {SEND_TIMEOUT} s is dropped; "
+        f"a control client that sends nothing for {CONTROL_RECV_TIMEOUT} s is dropped"
+    )
+_run_next_sitecustomize()
+'@
+
 function Write-Usage {
   Write-Output 'coyote mesh relay setup (Windows): install rnsd, the mesh service, write its config, and run it as a Scheduled Task'
   Write-Output ''
@@ -797,7 +1002,13 @@ function Install-Rnsd {
 }
 
 function Get-TaskActionArgument {
-  return "/c set `"PYTHONUNBUFFERED=1`" && `"$script:RnsdCmd`" --config `"$script:RnsDir`" >> `"$script:LogFile`" 2>&1"
+  return "/c set `"PYTHONUNBUFFERED=1`" && set `"PYTHONPATH=$script:GuardDir`" && `"$script:RnsdCmd`" --config `"$script:RnsDir`" >> `"$script:LogFile`" 2>&1"
+}
+
+# The text the guard file holds: LF line ends and one final newline, the bytes
+# mesh-relay.sh writes, even from a CRLF copy of this script.
+function Get-RnsdGuardText {
+  return ($script:RnsdGuardText -replace "`r`n", "`n") + "`n"
 }
 
 function Write-TaskPlan([string]$ActionArgument) {
@@ -895,10 +1106,19 @@ function Install-Service {
     }
   }
   $unchanged = ($registered -eq $desired)
+  $guard = Get-RnsdGuardText
+  $guardDiffers = -not ((Test-Path -LiteralPath $script:GuardFile -PathType Leaf) -and [IO.File]::ReadAllText($script:GuardFile) -ceq $guard)
 
   if ($DryRun) {
+    if ($guardDiffers) {
+      Write-Info "Would write $script:GuardFile"
+    } else {
+      Write-Info "Guard: $script:GuardFile already present with this content"
+    }
     if ($existing) {
-      if ($unchanged) {
+      if ($unchanged -and $guardDiffers) {
+        Write-Info "Service: Scheduled Task '$TaskName' already registered with this action; the new guard takes effect once the mesh service restarts: $(Get-RestartCommand)"
+      } elseif ($unchanged) {
         Write-Info "Service: Scheduled Task '$TaskName' already registered with this action; nothing to do"
       } else {
         Write-Info "Note: the service definition changed; apply it with: Set-ScheduledTask -TaskName '$TaskName' -Action (New-ScheduledTaskAction -Execute 'cmd.exe' -Argument '$actionArgument') -Trigger (New-ScheduledTaskTrigger -AtLogOn -User '$user') -Principal (New-ScheduledTaskPrincipal -UserId '$user' -LogonType Interactive) -Settings (New-ScheduledTaskSettingsSet -Hidden -ExecutionTimeLimit ([TimeSpan]::Zero) -StartWhenAvailable)"
@@ -917,6 +1137,16 @@ function Install-Service {
 
   New-Item -ItemType Directory -Force -Path (Split-Path -Parent $script:LogFile) | Out-Null
   $changed = $false
+  New-Item -ItemType Directory -Force -Path $script:GuardDir | Out-Null
+  if ($guardDiffers) {
+    # Set-ScheduledTask is left alone: the task runs the same command and picks the new
+    # guard up when it next starts.
+    $changed = $true
+    Write-TextFile -Path $script:GuardFile -Text $guard
+    Write-Info "Wrote $script:GuardFile"
+  } else {
+    Write-Info "$script:GuardFile already present with this content"
+  }
   if ($existing) {
     if ($unchanged) {
       Write-Info "Scheduled Task '$TaskName' already registered"
@@ -1058,6 +1288,8 @@ if ($env:COYOTE_CONFIG_DIR) {
   $coyoteConfig = Join-Path $env:APPDATA 'coyote'
 }
 $script:VenvDir = Join-Path $coyoteConfig 'mesh\rns-venv'
+$script:GuardDir = Join-Path $coyoteConfig 'mesh\rnsd-guard'
+$script:GuardFile = Join-Path $script:GuardDir 'sitecustomize.py'
 $script:BinDirResolved = $BinDir
 if (-not $script:BinDirResolved) { $script:BinDirResolved = Join-Path $env:LOCALAPPDATA 'coyote\bin' }
 if (-not [System.IO.Path]::IsPathRooted($script:BinDirResolved)) {
@@ -1083,6 +1315,11 @@ Write-Info "Config dir: $script:RnsDirReason"
 if ($NoService) {
   Write-Info 'Service: skipped (-NoService)'
 } else {
+  # PYTHONPATH splits on `;`, and cmd.exe reads `"`, `%` and `&` in the task's command line as syntax.
+  if ($script:GuardDir -match '[;"%&]') {
+    Write-Failure "the mesh service guard would live in $script:GuardDir, and the Scheduled Task cannot carry a path holding a semicolon, a double quote, a percent sign or an ampersand; set COYOTE_CONFIG_DIR to a directory without them"
+    exit 2
+  }
   Write-Info "Service: Scheduled Task '$TaskName' at logon"
 }
 

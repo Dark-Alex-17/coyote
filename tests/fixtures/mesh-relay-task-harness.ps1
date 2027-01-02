@@ -1,11 +1,13 @@
 <#
 Drives mesh-relay.ps1's Install-Service without Windows: only the relay's function
-definitions are loaded (none of its top-level code runs), and the ScheduledTask
-cmdlets are shadowed by functions over a JSON store under the scenario's temp dir.
+definitions and its embedded guard text are loaded (none of its other top-level code
+runs), and the ScheduledTask cmdlets are shadowed by functions over a JSON store under
+the scenario's temp dir.
 The process table and taskkill are shadowed too. Every shadow appends one line to the
 calls log. A few scenarios drive another of the relay's functions instead (Write-Config
 on a config already there, Invoke-Native, the rnstatus shim). Run by
 tests/mesh_relay_task.rs.
+The dry-run-* scenarios run Install-Service as -DryRun does.
 #>
 
 param(
@@ -26,6 +28,11 @@ $functions = $ast.FindAll({ param($node) $node -is [System.Management.Automation
 foreach ($fn in $functions) {
   . ([scriptblock]::Create($fn.Extent.Text))
 }
+$guardAssignments = @($ast.EndBlock.Statements | Where-Object {
+    $_ -is [System.Management.Automation.Language.AssignmentStatementAst] -and $_.Left.Extent.Text -eq '$script:RnsdGuardText'
+  })
+if ($guardAssignments.Count -ne 1) { throw "expected one `$script:RnsdGuardText assignment in $Script, found $($guardAssignments.Count)" }
+. ([scriptblock]::Create($guardAssignments[0].Extent.Text))
 
 $root = Split-Path -Parent $Store
 # PSScriptAnalyzer counts a parameter as used only at the top level, not inside Add-Call.
@@ -42,6 +49,8 @@ $script:RelayHost = 'relay.example'
 $script:RelayPort = '4242'
 $script:RelayForHandEdit = $false
 $script:RnsConfig = Join-Path $script:RnsDir 'config'
+$script:GuardDir = Join-Path $root 'rnsd-guard'
+$script:GuardFile = Join-Path $script:GuardDir 'sitecustomize.py'
 # The relay's own top-level constants the functions driven here read.
 $script:TrueValue = '(yes|true|on|1)(\s|#|$)'
 $script:StopWaitSeconds = 1
@@ -95,13 +104,20 @@ function Add-RnsdProcessCall {
   Add-Call "rnsd processes: $((Select-RnsdProcessId $script:Processes) -join ' ')"
 }
 
+# A guard file an earlier run left, dated 2000-01-01 so a rewrite shows in its time.
+function Initialize-Guard([string]$Text) {
+  New-Item -ItemType Directory -Force -Path $script:GuardDir | Out-Null
+  [IO.File]::WriteAllText($script:GuardFile, $Text)
+  (Get-Item -LiteralPath $script:GuardFile).LastWriteTimeUtc = [DateTime]::new(2000, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
+}
+
 # The processes the running task left: its cmd.exe, the rnsd launcher and the python it
 # started, each with the task's --config, beside an rnsd of another config and this
 # harness's own process, whose command line names the same config.
 function Initialize-RunningRnsdProcess {
   $config = "--config `"$script:RnsDir`""
   $script:Processes = @(
-    [pscustomobject]@{ ProcessId = 100; ParentProcessId = 50; CommandLine = "cmd.exe /c set `"PYTHONUNBUFFERED=1`" && `"$script:RnsdCmd`" $config >> log 2>&1" },
+    [pscustomobject]@{ ProcessId = 100; ParentProcessId = 50; CommandLine = "cmd.exe /c set `"PYTHONUNBUFFERED=1`" && set `"PYTHONPATH=$script:GuardDir`" && `"$script:RnsdCmd`" $config >> log 2>&1" },
     [pscustomobject]@{ ProcessId = 101; ParentProcessId = 100; CommandLine = "`"C:\venv\Scripts\rnsd.exe`" $config" },
     [pscustomobject]@{ ProcessId = 102; ParentProcessId = 101; CommandLine = "`"C:\Python312\python.exe`" `"C:\venv\Scripts\rnsd.exe`" $config" },
     [pscustomobject]@{ ProcessId = 200; ParentProcessId = 50; CommandLine = '"C:\other\rnsd.exe" --config "C:\other\.reticulum"' },
@@ -275,7 +291,30 @@ if ($Scenario -eq 'rnstatus-shim') {
 $desiredArguments = Get-TaskActionArgument
 switch ($Scenario) {
   'fresh' { }
-  'unchanged-running' { Initialize-Store 'Running' $desiredArguments 'MSFT_TaskLogonTrigger' }
+  'unchanged-running' {
+    Initialize-Store 'Running' $desiredArguments 'MSFT_TaskLogonTrigger'
+    Initialize-Guard (Get-RnsdGuardText)
+  }
+  'unchanged-running-stale-guard' {
+    Initialize-Store 'Running' $desiredArguments 'MSFT_TaskLogonTrigger'
+    Initialize-Guard "# an older guard`n"
+  }
+  'unchanged-running-stale-guard-crlf-script' {
+    # The guard text as a CRLF checkout of the script would carry it.
+    $script:RnsdGuardText = $script:RnsdGuardText -replace "`n", "`r`n"
+    Initialize-Store 'Running' $desiredArguments 'MSFT_TaskLogonTrigger'
+    Initialize-Guard "# an older guard`n"
+  }
+  'dry-run-stale-guard' {
+    Initialize-Store 'Running' $desiredArguments 'MSFT_TaskLogonTrigger'
+    Initialize-Guard "# an older guard`n"
+    $script:DryRun = $true
+  }
+  'dry-run-unchanged-guard' {
+    Initialize-Store 'Running' $desiredArguments 'MSFT_TaskLogonTrigger'
+    Initialize-Guard (Get-RnsdGuardText)
+    $script:DryRun = $true
+  }
   'unchanged-running-relay-added' {
     Initialize-Store 'Running' $desiredArguments 'MSFT_TaskLogonTrigger'
     $script:RelayAdded = $true

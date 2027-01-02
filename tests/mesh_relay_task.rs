@@ -149,7 +149,8 @@ impl Scenario {
         let rns_dir = self.dir.join(".reticulum");
         let log = self.dir.join("logs").join("rnsd.log");
         let arguments = format!(
-            "/c set \"PYTHONUNBUFFERED=1\" && \"{}\" --config \"{}\" >> \"{}\" 2>&1",
+            "/c set \"PYTHONUNBUFFERED=1\" && set \"PYTHONPATH={}\" && \"{}\" --config \"{}\" >> \"{}\" 2>&1",
+            self.guard_dir().display(),
             rnsd.display(),
             rns_dir.display(),
             log.display()
@@ -168,6 +169,14 @@ impl Scenario {
             "{}",
             self.transcript()
         );
+    }
+
+    fn guard_dir(&self) -> PathBuf {
+        self.dir.join("rnsd-guard")
+    }
+
+    fn guard_file(&self) -> PathBuf {
+        self.guard_dir().join("sitecustomize.py")
     }
 }
 
@@ -426,7 +435,19 @@ fn a_fresh_host_registers_the_task_once_starts_it_and_waits_for_the_listener() {
     assert!(!run.stdout.contains("WARNING"), "{out}");
     assert_eq!(run.state(), "Running", "{out}");
     run.assert_store_holds_the_desired_shape();
+    assert_eq!(
+        fs::read_to_string(run.guard_file()).unwrap(),
+        expected_guard(),
+        "{out}"
+    );
 }
+
+const TASK_MUTATING_CMDLETS: [&str; 4] = [
+    "Register-ScheduledTask",
+    "Set-ScheduledTask",
+    "Stop-ScheduledTask",
+    "Start-ScheduledTask",
+];
 
 #[test]
 fn a_task_already_registered_with_this_shape_and_running_is_left_alone() {
@@ -434,11 +455,7 @@ fn a_task_already_registered_with_this_shape_and_running_is_left_alone() {
     let run = Scenario::run(&pwsh, "unchanged-running");
     let out = run.transcript();
     assert_eq!(run.code, 0, "{out}");
-    for cmdlet in [
-        "Register-ScheduledTask",
-        "Set-ScheduledTask",
-        "Start-ScheduledTask",
-    ] {
+    for cmdlet in TASK_MUTATING_CMDLETS {
         assert_eq!(run.call_count(cmdlet), 0, "{cmdlet} was run:\n{out}");
     }
     assert!(
@@ -449,6 +466,170 @@ fn a_task_already_registered_with_this_shape_and_running_is_left_alone() {
     assert!(!run.stdout.contains("Note:"), "{out}");
     assert_eq!(run.state(), "Running", "{out}");
     run.assert_store_holds_the_desired_shape();
+}
+
+/// The guard file mesh-relay.sh writes: its generated-from line, then the canonical file.
+fn expected_guard() -> String {
+    let canonical = fs::read_to_string(
+        repo_root()
+            .join("scripts")
+            .join("rnsd-guard")
+            .join("sitecustomize.py"),
+    )
+    .unwrap();
+    format!(
+        "# generated from scripts/rnsd-guard/sitecustomize.py; edit that file, then UPDATE_GOLDENS=1 cargo test --test scripts_pins\n{canonical}"
+    )
+}
+
+/// A guard file already holding this run's text is neither rewritten nor counted as a
+/// change.
+#[test]
+fn a_guard_file_with_this_content_is_not_rewritten() {
+    let pwsh = pwsh_or_skip!();
+    let run = Scenario::run(&pwsh, "unchanged-running");
+    let out = run.transcript();
+    assert_eq!(run.code, 0, "{out}");
+    let guard = run.guard_file();
+    assert_eq!(
+        fs::read_to_string(&guard).unwrap(),
+        expected_guard(),
+        "{out}"
+    );
+    // The harness dates the guard it writes to 2000-01-01; a rewrite would move that.
+    let modified = fs::metadata(&guard).unwrap().modified().unwrap();
+    assert!(
+        modified < UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000),
+        "the run rewrote the guard: {out}"
+    );
+    assert!(
+        run.stdout.contains(&format!(
+            "{} already present with this content",
+            guard.display()
+        )),
+        "{out}"
+    );
+}
+
+/// A guard that differs is rewritten with the bytes mesh-relay.sh writes, and a running
+/// task whose definition is unchanged is only told how to restart: the task itself is
+/// neither rewritten nor restarted.
+#[test]
+fn a_changed_guard_is_written_and_a_running_task_is_only_told_how_to_restart() {
+    let pwsh = pwsh_or_skip!();
+    let run = Scenario::run(&pwsh, "unchanged-running-stale-guard");
+    let out = run.transcript();
+    assert_eq!(run.code, 0, "{out}");
+    let guard = run.guard_file();
+    assert_eq!(
+        fs::read_to_string(&guard).unwrap(),
+        expected_guard(),
+        "{out}"
+    );
+    assert!(
+        run.stdout.contains(&format!("Wrote {}", guard.display())),
+        "{out}"
+    );
+    for cmdlet in TASK_MUTATING_CMDLETS {
+        assert_eq!(run.call_count(cmdlet), 0, "{cmdlet} was run:\n{out}");
+    }
+    assert!(run.stdout.contains(&changed_note(&run)), "{out}");
+    assert_eq!(run.state(), "Running", "{out}");
+    run.assert_store_holds_the_desired_shape();
+}
+
+/// A CRLF copy of the script still writes the guard with LF line endings and exactly one
+/// trailing newline, the bytes mesh-relay.sh writes.
+#[test]
+fn a_crlf_copy_of_the_script_writes_the_guard_with_lf_line_endings() {
+    let pwsh = pwsh_or_skip!();
+    let run = Scenario::run(&pwsh, "unchanged-running-stale-guard-crlf-script");
+    let out = run.transcript();
+    assert_eq!(run.code, 0, "{out}");
+    let written = fs::read(run.guard_file()).unwrap();
+    assert!(!written.contains(&b'\r'), "{out}");
+    assert_eq!(written, expected_guard().into_bytes(), "{out}");
+}
+
+/// The line a dry run prints when the task already carries this action but the guard
+/// would change.
+fn dry_run_guard_restart_line(run: &Scenario) -> String {
+    format!(
+        "Service: Scheduled Task 'Coyote rnsd' already registered with this action; the new guard takes effect once the mesh service restarts: {}",
+        restart_command(run)
+    )
+}
+
+/// A dry run over a stale guard says it would write the guard and writes nothing: the
+/// stale file keeps its bytes and its time, and the task is not touched. It says the new
+/// guard needs a restart, never that there is nothing to do.
+#[test]
+fn a_dry_run_over_a_stale_guard_says_it_would_write_it_and_writes_nothing() {
+    let pwsh = pwsh_or_skip!();
+    let run = Scenario::run(&pwsh, "dry-run-stale-guard");
+    let out = run.transcript();
+    assert_eq!(run.code, 0, "{out}");
+    let guard = run.guard_file();
+    assert!(
+        run.stdout
+            .contains(&format!("Would write {}", guard.display())),
+        "{out}"
+    );
+    assert_eq!(
+        fs::read_to_string(&guard).unwrap(),
+        "# an older guard\n",
+        "{out}"
+    );
+    // The harness dates the guard it writes to 2000-01-01; a write would move that.
+    let modified = fs::metadata(&guard).unwrap().modified().unwrap();
+    assert!(
+        modified < UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000),
+        "the dry run wrote the guard: {out}"
+    );
+    for cmdlet in TASK_MUTATING_CMDLETS {
+        assert_eq!(run.call_count(cmdlet), 0, "{cmdlet} was run:\n{out}");
+    }
+    assert!(
+        run.stdout.contains(&dry_run_guard_restart_line(&run)),
+        "{out}"
+    );
+    assert!(!run.stdout.contains("nothing to do"), "{out}");
+}
+
+/// A dry run over a guard already holding this run's text says so, plans no write and,
+/// with the task unchanged too, has nothing to do.
+#[test]
+fn a_dry_run_over_a_guard_with_this_content_says_it_is_already_present() {
+    let pwsh = pwsh_or_skip!();
+    let run = Scenario::run(&pwsh, "dry-run-unchanged-guard");
+    let out = run.transcript();
+    assert_eq!(run.code, 0, "{out}");
+    let guard = run.guard_file();
+    assert!(
+        run.stdout.contains(&format!(
+            "Guard: {} already present with this content",
+            guard.display()
+        )),
+        "{out}"
+    );
+    assert!(
+        !run.stdout
+            .contains(&format!("Would write {}", guard.display())),
+        "{out}"
+    );
+    for cmdlet in TASK_MUTATING_CMDLETS {
+        assert_eq!(run.call_count(cmdlet), 0, "{cmdlet} was run:\n{out}");
+    }
+    assert!(
+        run.stdout.contains(
+            "Service: Scheduled Task 'Coyote rnsd' already registered with this action; nothing to do"
+        ),
+        "{out}"
+    );
+    assert!(
+        !run.stdout.contains(&dry_run_guard_restart_line(&run)),
+        "{out}"
+    );
 }
 
 /// A running task whose definition is unchanged is stopped and started once after
