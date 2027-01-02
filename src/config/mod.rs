@@ -375,6 +375,9 @@ pub struct Config {
     #[serde(default)]
     pub runs: RunsConfig,
 
+    #[serde(default)]
+    pub artifacts: ArtifactsConfig,
+
     pub auto_continue: bool,
     pub max_auto_continues: usize,
     pub inject_todo_instructions: bool,
@@ -488,6 +491,8 @@ impl Default for Config {
             mesh: Default::default(),
 
             runs: RunsConfig::default(),
+
+            artifacts: ArtifactsConfig::default(),
 
             auto_continue: false,
             max_auto_continues: 10,
@@ -603,6 +608,20 @@ impl Default for RunsEnvConfig {
             .map(String::from)
             .to_vec(),
         }
+    }
+}
+
+/// The `artifacts:` block of config.yaml.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct ArtifactsConfig {
+    /// Whether top-level sessions are offered the `artifact__*` tools.
+    pub enabled: bool,
+}
+
+impl Default for ArtifactsConfig {
+    fn default() -> Self {
+        Self { enabled: true }
     }
 }
 
@@ -2426,6 +2445,27 @@ clients:
         }
         let cfg = Config::load_from_str(&example).unwrap();
         assert_eq!(cfg.runs, RunsConfig::default());
+    }
+
+    #[test]
+    fn config_template_and_example_document_artifacts_and_it_defaults_on() {
+        let example = include_str!("../../config.example.yaml").replace("\r\n", "\n");
+        for text in [CONFIG_TEMPLATE, example.as_str()] {
+            assert!(text.contains("# ---- Artifacts ----"));
+            assert!(text.contains("\nartifacts:\n  enabled: true "));
+        }
+        assert!(ArtifactsConfig::default().enabled);
+        assert!(Config::load_from_str("{}").unwrap().artifacts.enabled);
+        assert!(
+            Config::load_from_str("artifacts: {}")
+                .unwrap()
+                .artifacts
+                .enabled
+        );
+        let off = Config::load_from_str("artifacts:\n  enabled: false\n").unwrap();
+        assert!(!off.artifacts.enabled);
+        let cfg = Config::load_from_str(&example).unwrap();
+        assert_eq!(cfg.artifacts, ArtifactsConfig::default());
     }
 
     #[test]

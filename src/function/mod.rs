@@ -1,4 +1,5 @@
 pub(crate) mod agents;
+pub(crate) mod artifacts;
 pub(crate) mod envoy_refuse;
 pub(crate) mod jobs;
 pub(crate) mod memory;
@@ -47,6 +48,7 @@ use crate::utils::fs::TempFileGuard;
 use crate::utils::spill::spill;
 use agents::AGENT_FUNCTION_PREFIX;
 use anyhow::{Context, Result, anyhow, bail};
+use artifacts::ARTIFACT_FUNCTION_PREFIX;
 use envoy_refuse::ENVOY_REFUSE_FUNCTION;
 use futures_util::future;
 use indexmap::IndexMap;
@@ -182,6 +184,7 @@ pub(crate) fn is_builtin_agent(agent_name: Option<&str>) -> bool {
 pub(crate) fn is_withheld_from_worker_run(name: &str) -> bool {
     name.starts_with(MEMORY_FUNCTION_PREFIX)
         || name.starts_with(RAG_FUNCTION_PREFIX)
+        || name.starts_with(ARTIFACT_FUNCTION_PREFIX)
         || is_mesh_tool(name)
 }
 
@@ -1662,6 +1665,14 @@ impl Functions {
             .retain(|f| !f.name.starts_with(MEMORY_FUNCTION_PREFIX));
     }
 
+    pub fn append_artifact_functions(&mut self) {
+        if worker_run_exec() {
+            return;
+        }
+        self.declarations
+            .extend(artifacts::artifact_function_declarations());
+    }
+
     pub fn append_skill_functions(&mut self) {
         self.declarations
             .extend(skill::skill_function_declarations());
@@ -2879,6 +2890,18 @@ impl ToolCall {
             _ if cmd_name.starts_with(MEMORY_FUNCTION_PREFIX) => {
                 memory::handle_memory_tool(ctx, &cmd_name, &json_data).unwrap_or_else(|e| {
                     let error_msg = format!("Memory tool failed: {e}");
+                    emit_tool_warning(
+                        ctx.ui.as_ref(),
+                        current_depth,
+                        &format!("⚠️ {error_msg} ⚠️"),
+                        &error_msg,
+                    );
+                    json!({"tool_call_error": error_msg})
+                })
+            }
+            _ if cmd_name.starts_with(ARTIFACT_FUNCTION_PREFIX) => {
+                artifacts::handle_artifact_tool(ctx, &cmd_name, &json_data).unwrap_or_else(|e| {
+                    let error_msg = format!("Artifact tool failed: {e}");
                     emit_tool_warning(
                         ctx.ui.as_ref(),
                         current_depth,
