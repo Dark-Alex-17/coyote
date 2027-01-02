@@ -55,6 +55,8 @@ mod runtime;
 mod sessions;
 mod skills_rag;
 mod steering;
+#[cfg(test)]
+mod test_support;
 mod tool_scope;
 mod tool_toggles;
 mod update;
@@ -80,7 +82,7 @@ pub(crate) use overview_mcp::McpToolDetail;
 pub(crate) use overview_mcp::{McpListing, McpServerDetail, McpServerRow, McpToolAccess};
 pub(crate) use overview_tools::{ToolRow, ToolSource};
 #[cfg(test)]
-pub(crate) use tests::{HelperConfigDirGuard, create_test_ctx};
+pub(crate) use test_support::{HelperConfigDirGuard, create_test_ctx};
 
 pub(crate) fn expand_enabled_mcp_server_ids(
     app: &AppConfig,
@@ -2791,7 +2793,6 @@ mod steer_delivery_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::super::mcp_factory::McpFactory;
     use super::*;
     use crate::client::Message;
     use crate::client::MessageContent;
@@ -2809,7 +2810,6 @@ mod tests {
     use crate::config::MacroState;
     use crate::config::MessageContentToolCalls;
     use crate::config::RESERVED_MACRO_NAMES;
-    use crate::config::ResolvedMacro;
     use crate::config::RoleLike;
     use crate::config::SUMMARY_CONTEXT_PROMPT;
     use crate::config::StateFlags;
@@ -2836,7 +2836,6 @@ mod tests {
     use crate::config::notices::NoticeChange;
     use crate::config::paths;
     use crate::config::prompts;
-    use crate::config::rag_cache::RagCache;
     use crate::config::request_context::chat_turn::CheckpointTrigger;
     use crate::config::request_context::chat_turn::TOOL_LOOP_CHECKPOINT_MIN_TOKENS;
     use crate::config::request_context::chat_turn::chat_agent_mismatch_warning;
@@ -2863,6 +2862,146 @@ mod tests {
     use crate::config::request_context::sessions::copy_children_into;
     use crate::config::request_context::sessions::fork_base_name;
     use crate::config::request_context::sessions::shadow_warning;
+    use crate::config::request_context::test_support::ALL_MESH_TOOLS;
+    use crate::config::request_context::test_support::ECHO_SKILL_BODY;
+    use crate::config::request_context::test_support::GAUNTLET_ADVERSARY_CRASH_STUB;
+    use crate::config::request_context::test_support::GAUNTLET_ADVERSARY_DEGRADED;
+    use crate::config::request_context::test_support::GAUNTLET_ADVERSARY_DEGRADED_COUNTED;
+    use crate::config::request_context::test_support::GAUNTLET_ADVERSARY_DEGRADED_DIED;
+    use crate::config::request_context::test_support::GAUNTLET_ADVERSARY_DIVERGES;
+    use crate::config::request_context::test_support::GAUNTLET_ADVERSARY_FAULT;
+    use crate::config::request_context::test_support::GAUNTLET_ADVERSARY_QUOTED_DEGRADED;
+    use crate::config::request_context::test_support::GAUNTLET_MERGE_READY;
+    use crate::config::request_context::test_support::GRAPH_SESSION_BLOCK;
+    use crate::config::request_context::test_support::StubServers;
+    use crate::config::request_context::test_support::TOGGLE_AGENT;
+    use crate::config::request_context::test_support::add_turn;
+    use crate::config::request_context::test_support::adversary_script_command;
+    use crate::config::request_context::test_support::agent_mcp_toggle_ctx;
+    use crate::config::request_context::test_support::all_tool_names;
+    use crate::config::request_context::test_support::allowlisted_skill_session_ctx;
+    use crate::config::request_context::test_support::app_state_with_mcp_command;
+    use crate::config::request_context::test_support::app_state_with_mcp_config;
+    use crate::config::request_context::test_support::assert_a_share_warning_is_due;
+    use crate::config::request_context::test_support::assert_no_lender_under_the_tui;
+    use crate::config::request_context::test_support::attach_uid_root;
+    use crate::config::request_context::test_support::attach_uid_root_with;
+    use crate::config::request_context::test_support::blocked_mcp_ctx;
+    use crate::config::request_context::test_support::body_copies;
+    use crate::config::request_context::test_support::bootstrap_mcp_servers;
+    use crate::config::request_context::test_support::changed_files;
+    use crate::config::request_context::test_support::checkpoint_ctx;
+    use crate::config::request_context::test_support::child_bytes;
+    use crate::config::request_context::test_support::child_present;
+    use crate::config::request_context::test_support::claude_body;
+    use crate::config::request_context::test_support::clean_loaded_session_ctx;
+    use crate::config::request_context::test_support::cmd_available;
+    use crate::config::request_context::test_support::complete_turn;
+    use crate::config::request_context::test_support::ctx_seating_a_chat_agent_that_requires_tone;
+    use crate::config::request_context::test_support::ctx_with_text_exchanges;
+    use crate::config::request_context::test_support::debris_cli;
+    use crate::config::request_context::test_support::debris_git;
+    use crate::config::request_context::test_support::debris_paths;
+    use crate::config::request_context::test_support::debris_repo;
+    use crate::config::request_context::test_support::declaration_names;
+    use crate::config::request_context::test_support::declare_mesh_tools;
+    use crate::config::request_context::test_support::default_app_state;
+    use crate::config::request_context::test_support::delegating_graph;
+    use crate::config::request_context::test_support::dir_entries;
+    use crate::config::request_context::test_support::diverged_pr_repo;
+    use crate::config::request_context::test_support::enabled_names;
+    use crate::config::request_context::test_support::exchange_counts;
+    use crate::config::request_context::test_support::fc_model;
+    use crate::config::request_context::test_support::fold_requests;
+    use crate::config::request_context::test_support::fork_session;
+    use crate::config::request_context::test_support::gauntlet_lane_ran;
+    use crate::config::request_context::test_support::gh_get_only_map;
+    use crate::config::request_context::test_support::helper_data_dir_env;
+    use crate::config::request_context::test_support::hooks_map_of;
+    use crate::config::request_context::test_support::in_flight_input;
+    use crate::config::request_context::test_support::in_flight_tokens;
+    use crate::config::request_context::test_support::knock_filed;
+    use crate::config::request_context::test_support::lacks_message;
+    use crate::config::request_context::test_support::ledger_lines;
+    use crate::config::request_context::test_support::load_bundled_graph;
+    use crate::config::request_context::test_support::load_echo_skill;
+    use crate::config::request_context::test_support::load_grants_mcp;
+    use crate::config::request_context::test_support::load_skill_tool_result;
+    use crate::config::request_context::test_support::loaded_session_ctx;
+    use crate::config::request_context::test_support::make_running_job;
+    use crate::config::request_context::test_support::marker_captures;
+    use crate::config::request_context::test_support::mcp_app_state;
+    use crate::config::request_context::test_support::mcp_app_state_with_blocked;
+    use crate::config::request_context::test_support::mesh_tool_names;
+    use crate::config::request_context::test_support::now_secs;
+    use crate::config::request_context::test_support::offered_tool_names;
+    use crate::config::request_context::test_support::over_valve_ctx;
+    use crate::config::request_context::test_support::priced_model;
+    use crate::config::request_context::test_support::proc_root_with_dir;
+    use crate::config::request_context::test_support::prompt_too_long_error;
+    use crate::config::request_context::test_support::python_regex_literal;
+    use crate::config::request_context::test_support::resolved;
+    use crate::config::request_context::test_support::retention_root_file;
+    use crate::config::request_context::test_support::retention_time;
+    use crate::config::request_context::test_support::root_uid;
+    use crate::config::request_context::test_support::run_adversary_script;
+    use crate::config::request_context::test_support::run_adversary_script_env;
+    use crate::config::request_context::test_support::run_async;
+    use crate::config::request_context::test_support::run_code_reviewer_script;
+    use crate::config::request_context::test_support::run_code_reviewer_script_env;
+    use crate::config::request_context::test_support::run_code_reviewer_script_raw;
+    use crate::config::request_context::test_support::run_deep_research_script;
+    use crate::config::request_context::test_support::run_deep_research_script_raw;
+    use crate::config::request_context::test_support::run_end_only_graph;
+    use crate::config::request_context::test_support::run_fv_script;
+    use crate::config::request_context::test_support::run_fv_script_raw;
+    use crate::config::request_context::test_support::run_gauntlet_script;
+    use crate::config::request_context::test_support::run_gauntlet_script_env;
+    use crate::config::request_context::test_support::run_step_runner_script;
+    use crate::config::request_context::test_support::running_mcp_servers;
+    use crate::config::request_context::test_support::save_and_resume;
+    use crate::config::request_context::test_support::scope_names;
+    use crate::config::request_context::test_support::seat_session_file;
+    use crate::config::request_context::test_support::selected_mesh_tools;
+    use crate::config::request_context::test_support::selected_mesh_tools_for;
+    use crate::config::request_context::test_support::server_keys;
+    use crate::config::request_context::test_support::session_dirty;
+    use crate::config::request_context::test_support::session_uid;
+    use crate::config::request_context::test_support::share_warning_state;
+    use crate::config::request_context::test_support::skill_grant_ctx;
+    use crate::config::request_context::test_support::skill_mcp_ctx;
+    use crate::config::request_context::test_support::skip_step_runner_bash_harness;
+    use crate::config::request_context::test_support::slice_summarization_chunks;
+    use crate::config::request_context::test_support::sorted_child_names;
+    use crate::config::request_context::test_support::string_set;
+    use crate::config::request_context::test_support::strings;
+    use crate::config::request_context::test_support::stub_budget;
+    use crate::config::request_context::test_support::stub_mcp_connection;
+    use crate::config::request_context::test_support::test_decl;
+    use crate::config::request_context::test_support::text_message;
+    use crate::config::request_context::test_support::todo_updates_bearing;
+    use crate::config::request_context::test_support::toggle_agent;
+    use crate::config::request_context::test_support::toggle_mcp;
+    use crate::config::request_context::test_support::tool_results;
+    use crate::config::request_context::test_support::tools_only_features;
+    use crate::config::request_context::test_support::uid_session_body;
+    use crate::config::request_context::test_support::unique_name;
+    use crate::config::request_context::test_support::usage_call;
+    use crate::config::request_context::test_support::use_session_with_stubs;
+    use crate::config::request_context::test_support::windowed_model;
+    use crate::config::request_context::test_support::with_stub_spawns;
+    use crate::config::request_context::test_support::withheld_families;
+    use crate::config::request_context::test_support::worker_run_scope_ctx;
+    use crate::config::request_context::test_support::write_chat_agent;
+    use crate::config::request_context::test_support::write_child;
+    use crate::config::request_context::test_support::write_global_memory_store;
+    use crate::config::request_context::test_support::write_global_tool_stubs;
+    use crate::config::request_context::test_support::write_grants_mcp_skill;
+    use crate::config::request_context::test_support::write_graph_agent;
+    use crate::config::request_context::test_support::write_paused_todo_session;
+    use crate::config::request_context::test_support::write_session_file;
+    use crate::config::request_context::test_support::write_skill;
+    use crate::config::request_context::test_support::yaml_rag;
     use crate::config::request_context::usage_render::CACHE_MISS_MIN_PROMPT_TOKENS;
     use crate::config::request_context::usage_render::context_label;
     use crate::config::request_context::usage_render::token_usage_log_level;
@@ -2890,7 +3029,6 @@ mod tests {
     use crate::function::ToolResult;
     use crate::function::agents::is_spawn_tool;
     use crate::function::jobs::JOB_FUNCTION_PREFIX;
-    use crate::function::jobs::RingBuf;
     use crate::function::memory::MEMORY_FUNCTION_PREFIX;
     use crate::function::mesh::MESH_FUNCTION_PREFIX;
     use crate::function::rag_query::RAG_FUNCTION_PREFIX;
@@ -2900,12 +3038,10 @@ mod tests {
     use crate::graph;
     use crate::graph::{GraphRunResult, LastRun};
     use crate::hooks::HookEvent;
-    use crate::hooks::{HookDef, HooksMap, test_sink};
+    use crate::hooks::test_sink;
     use crate::mcp::CatalogItem;
+    use crate::mcp::McpServerFeatures;
     use crate::mcp::is_mcp_meta_function;
-    use crate::mcp::{
-        ConnectedServer, McpServer, McpServerFeatures, McpServersConfig, McpTransportType,
-    };
     use crate::mesh::idle::IdleSink;
     use crate::mesh::notify::Source;
     use crate::mesh::test_support::RecordingIdleSink;
@@ -2913,9 +3049,7 @@ mod tests {
     use crate::prompt::PromptAnswer;
     use crate::prompt::PromptRequest;
     use crate::prompt::{ScriptedPrompter, prompt_events};
-    use crate::supervisor::{
-        AgentExitStatus, AgentHandle, AgentResult, JobHandle, JobResult, JobState, JobStatus,
-    };
+    use crate::supervisor::{AgentExitStatus, AgentHandle, AgentResult};
     use crate::testing::{
         AtomicFlagGuard, EnvVarGuard, TempNeedleGuard, TestConfigDirGuard, install_log_collector,
         warn_snapshot,
@@ -2928,16 +3062,14 @@ mod tests {
     use crate::utils::process::ProcessStamp;
     use crate::utils::render_prompt;
     use crate::utils::temp_file;
-    use crate::vault::Vault;
     use anyhow::anyhow;
-    use rmcp::RoleServer;
     use rmcp::model::PromptArgument;
-    use rmcp::service::RunningService;
     use serde_json::json;
     use serial_test::serial;
     use std::borrow::Cow;
     use std::collections::BTreeSet;
     use std::collections::HashMap;
+    use std::env;
     use std::fs;
     use std::fs::read_dir;
     use std::fs::read_to_string;
@@ -2949,7 +3081,6 @@ mod tests {
     use std::slice;
     use std::time::Duration;
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
-    use std::{env, mem};
     use uuid::Uuid;
 
     #[test]
@@ -3026,35 +3157,6 @@ mod tests {
         };
         let _ = list_client_names(&config);
         let _ = list_all_models(&config);
-    }
-
-    /// The shared config dir guard with the `helper` fixture agent's
-    /// `HELPER_DATA_DIR` override cleared too, so that agent's Global-scope
-    /// writes cannot escape into the developer's real sessions dir either.
-    pub(crate) struct HelperConfigDirGuard {
-        config: TestConfigDirGuard,
-        _helper_data_env: EnvVarGuard,
-    }
-
-    impl HelperConfigDirGuard {
-        pub(crate) fn new() -> Self {
-            Self {
-                config: TestConfigDirGuard::new("request-context-tests"),
-                _helper_data_env: EnvVarGuard::unset(helper_data_dir_env()),
-            }
-        }
-    }
-
-    impl std::ops::Deref for HelperConfigDirGuard {
-        type Target = TestConfigDirGuard;
-
-        fn deref(&self) -> &TestConfigDirGuard {
-            &self.config
-        }
-    }
-
-    fn helper_data_dir_env() -> String {
-        format!("{}_DATA_DIR", utils::normalize_env_name("helper"))
     }
 
     #[test]
@@ -3145,14 +3247,6 @@ mod tests {
         assert!(!workspace_root.exists());
     }
 
-    fn default_app_state() -> Arc<AppState> {
-        Arc::new(AppState::test_default())
-    }
-
-    pub(crate) fn create_test_ctx() -> RequestContext {
-        RequestContext::new(default_app_state(), WorkingMode::Cmd)
-    }
-
     #[test]
     fn sysinfo_appends_mesh_section_after_the_flat_rows() {
         let ctx = create_test_ctx();
@@ -3177,15 +3271,6 @@ mod tests {
     /// with separators and rounds once, so the two totals drift by a few
     /// tokens either way.
     const SPLIT_SEPARATOR_SLACK: usize = 3;
-
-    fn priced_model() -> Model {
-        let mut data = ModelData::new("test");
-        data.input_price = Some(10.0);
-        data.output_price = Some(100.0);
-        data.cache_read_price = Some(1.0);
-        data.cache_write_price = Some(20.0);
-        Model::from_config("provider", &[data]).remove(0)
-    }
 
     /// Both review graphs import the lint from `<agents dir>/.shared`, so
     /// the installed tree, not the source tree, is what production runs.
@@ -3568,19 +3653,6 @@ mod tests {
         );
     }
 
-    fn ledger_lines(guard: &TestConfigDirGuard) -> Vec<serde_json::Value> {
-        let files: Vec<PathBuf> = std::fs::read_dir(guard.cache_root().join("usage"))
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .collect();
-        assert_eq!(files.len(), 1, "{files:?}");
-        std::fs::read_to_string(&files[0])
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect()
-    }
-
     #[test]
     #[serial]
     fn a_side_call_adds_to_the_session_cost_and_ledger_without_counting_as_a_turn() {
@@ -3803,17 +3875,6 @@ mod tests {
         assert!(branch.last_prompt_token_usage.is_some());
     }
 
-    /// 100 input tokens at $10/1M plus 10 output tokens at $100/1M on
-    /// `priced_model`: $0.002 a call.
-    fn usage_call(cache_read: u64) -> TokenUsage {
-        TokenUsage {
-            input_tokens: Some(100),
-            output_tokens: Some(10),
-            cache_read_input_tokens: Some(cache_read),
-            ..Default::default()
-        }
-    }
-
     fn root_with_run_stats() -> RequestContext {
         let mut ctx = create_test_ctx();
         ctx.session = Some(Session::default());
@@ -4000,22 +4061,6 @@ mod tests {
         assert_eq!(fresh, 1);
     }
 
-    fn todo_updates_bearing(
-        recording: &crate::events::RecordingSink,
-        desc: &str,
-    ) -> Vec<Vec<crate::config::todo::TodoItem>> {
-        recording
-            .drain()
-            .into_iter()
-            .filter_map(|event| match event {
-                Event::TodoUpdated { list } if list.todos.iter().any(|item| item.desc == desc) => {
-                    Some(list.todos)
-                }
-                _ => None,
-            })
-            .collect()
-    }
-
     #[test]
     #[serial]
     fn edit_todos_publishes_root_list_changes_and_syncs_saved_changes() {
@@ -4161,24 +4206,6 @@ mod tests {
         session.set_name("coyote-tui".to_string());
         ctx.session = Some(session);
         assert_eq!(ctx.context_label(&app).as_deref(), Some("coyote-tui"));
-    }
-
-    fn test_decl(name: &str) -> FunctionDeclaration {
-        FunctionDeclaration {
-            name: name.to_string(),
-            description: String::new(),
-            parameters: Default::default(),
-            agent: false,
-        }
-    }
-
-    fn tools_only_features(name: &str) -> McpServerFeatures {
-        McpServerFeatures {
-            name: name.to_string(),
-            tools: true,
-            resources: false,
-            prompts: false,
-        }
     }
 
     #[test]
@@ -4977,16 +5004,6 @@ mod tests {
         assert_eq!(ctx.envoy_model(), Some("openai:app-model".to_string()));
     }
 
-    fn windowed_model(max_input_tokens: usize) -> Model {
-        let mut data = ModelData::new("test-window");
-        data.max_input_tokens = Some(max_input_tokens);
-        Model::from_config("openai", &[data]).remove(0)
-    }
-
-    fn text_message(role: MessageRole, text: &str) -> Message {
-        Message::new(role, MessageContent::Text(text.to_string()))
-    }
-
     fn unit_messages<'a>(chunk: &[SummaryUnit<'a>]) -> Vec<Message> {
         chunk
             .iter()
@@ -4997,31 +5014,8 @@ mod tests {
             .collect()
     }
 
-    fn tool_results(ids: std::ops::Range<usize>, output_chars: usize) -> Vec<ToolResult> {
-        ids.map(|i| {
-            ToolResult::new(
-                ToolCall::new("t".into(), json!({}), Some(format!("id-{i}"))),
-                json!("x".repeat(output_chars)),
-            )
-        })
-        .collect()
-    }
-
     fn tool_message(tool_calls: MessageContentToolCalls) -> Message {
         Message::new(MessageRole::Tool, MessageContent::ToolCalls(tool_calls))
-    }
-
-    /// `plan_summarization_chunks` without the first-message tags, for tests
-    /// that only care how units are grouped.
-    fn slice_summarization_chunks<'a>(
-        model: &Model,
-        messages: &'a [Message],
-        budget: usize,
-    ) -> Vec<Vec<SummaryUnit<'a>>> {
-        plan_summarization_chunks(model, messages, budget)
-            .into_iter()
-            .map(|(_, units)| units)
-            .collect()
     }
 
     /// `(part, parts, first, last, total, results)` of a `ToolPart` unit.
@@ -5690,40 +5684,6 @@ mod tests {
         assert!(reasoning_summary_text(&serde_json::Value::Null).is_none());
     }
 
-    /// The error a provider returns for a request past its window, as it
-    /// reaches `compress_session_impl` through the client layer.
-    fn prompt_too_long_error() -> anyhow::Error {
-        crate::client::catch_error(
-            &json!({"error": {
-                "type": "invalid_request_error",
-                "message": "prompt is too long: 1018552 tokens > 1000000 maximum",
-            }}),
-            400,
-        )
-        .unwrap_err()
-        .context("Failed to call chat-completions api")
-    }
-
-    /// A context whose session holds `exchanges` user/assistant pairs of
-    /// ~`chars`-character text each, on a 2_000-token model (1_200-token
-    /// chunk budget).
-    fn ctx_with_text_exchanges(exchanges: usize, chars: usize) -> RequestContext {
-        let mut ctx = RequestContext::new(default_app_state(), WorkingMode::Cmd);
-        let mut session = Session::default();
-        session.set_model(windowed_model(2_000));
-        ctx.session = Some(session);
-        for i in 0..exchanges {
-            let text = format!("msg-{i} {}", "u".repeat(chars));
-            let input = Input::from_str(&ctx, &text, Some(Role::new("", ""))).unwrap();
-            ctx.session
-                .as_mut()
-                .unwrap()
-                .add_message(&input, &format!("reply-{i} {}", "a".repeat(chars)))
-                .unwrap();
-        }
-        ctx
-    }
-
     #[test]
     #[serial]
     fn compressing_a_session_writes_a_compression_ledger_line() {
@@ -5808,34 +5768,6 @@ mod tests {
             "the session carries the last folded summary"
         );
         assert!(!session.compressed_messages().is_empty());
-    }
-
-    /// Runs the fold with `fetch` answering every request, returning the
-    /// requests the fold made in order.
-    fn fold_requests(
-        ctx: &mut RequestContext,
-        fetch: impl Fn(&[String]) -> Result<()>,
-    ) -> Result<Vec<String>> {
-        let requests = std::cell::RefCell::new(Vec::new());
-        let requests_ref = &requests;
-        let fetch_ref = &fetch;
-        let outcome = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(
-                ctx.compress_session_impl(Some(0), move |input: Input| async move {
-                    input.prepare_completion_data(input.role().model(), false)?;
-                    let mut requests = requests_ref.borrow_mut();
-                    requests.push(input.text());
-                    fetch_ref(&requests)?;
-                    Ok(ChatText::text_only(format!(
-                        "folded-summary-{}",
-                        requests.len()
-                    )))
-                }),
-            );
-        outcome.map(|()| requests.into_inner())
     }
 
     #[test]
@@ -6328,63 +6260,6 @@ mod tests {
         }
     }
 
-    /// `None` runs without an agent.
-    fn skill_mcp_ctx(agent_servers: Option<&[&str]>) -> (RequestContext, Option<String>) {
-        write_grants_mcp_skill();
-
-        let mut ctx = create_test_ctx();
-        ctx.model = fc_model("agent-model");
-        let app = ctx.app.config.clone();
-        let agent_name = agent_servers.map(|servers| {
-            let agent_name = unique_name("test_skill_mcp_agent");
-            let agent_dir = paths::agent_data_dir(&agent_name);
-            create_dir_all(&agent_dir).unwrap();
-            let mcp_servers: String = servers
-                .iter()
-                .map(|server| format!("  - {server}\n"))
-                .collect();
-            let mcp_block = if servers.is_empty() {
-                String::new()
-            } else {
-                format!("mcp_servers:\n{mcp_servers}")
-            };
-            write(
-                agent_dir.join("config.yaml"),
-                format!("name: {agent_name}\ninstructions: hi\n{mcp_block}"),
-            )
-            .unwrap();
-            run_async(ctx.use_agent(&app, &agent_name, None, utils::create_abort_signal()))
-                .unwrap();
-            agent_name
-        });
-        (ctx, agent_name)
-    }
-
-    fn write_grants_mcp_skill() {
-        let skill_file = paths::skill_file("grants-mcp");
-        create_dir_all(skill_file.parent().unwrap()).unwrap();
-        write(
-            &skill_file,
-            "---\ndescription: D\nenabled_mcp_servers: skillsrv\n---\nUse the server.\n",
-        )
-        .unwrap();
-    }
-
-    fn load_grants_mcp(ctx: &mut RequestContext) -> serde_json::Value {
-        let result = run_async(skill::handle_skill_tool(
-            ctx,
-            "skill__load",
-            &json!({"name": "grants-mcp"}),
-        ))
-        .unwrap();
-        assert_eq!(result["status"], "ok", "{result}");
-        // No MCP config here, so add the meta tools a started server would have.
-        ctx.tool_scope
-            .functions
-            .append_mcp_meta_functions(vec![tools_only_features("skillsrv")]);
-        result
-    }
-
     #[test]
     #[serial]
     fn skill_load_inside_an_agent_withholds_an_undeclared_mcp_server_and_warns() {
@@ -6493,101 +6368,6 @@ mod tests {
                 "MCP server 'othersrv' is not enabled for agent '{agent_name}'. To use it, add othersrv to {agent_name}'s mcp_servers in the agent definition."
             ))
         );
-    }
-
-    const TOGGLE_AGENT: &str = "mcp_toggle_agent";
-
-    /// The server halves of stubbed connections; each must outlive the
-    /// connection the context holds to it.
-    type StubServers = Vec<RunningService<RoleServer, FixtureServer>>;
-
-    fn toggle_agent(declared: &[&str]) -> Agent {
-        let mut agent = Agent::test_new(AgentConfig {
-            name: TOGGLE_AGENT.into(),
-            mcp_servers: declared.iter().map(|server| server.to_string()).collect(),
-            ..Default::default()
-        });
-        // Resuming a session resolves the saved model id, which the bare test agent lacks.
-        agent.set_model(Model::from_config("test-seeded", &[ModelData::new("plain")]).remove(0));
-        agent
-    }
-
-    /// A sessionless context under a hand-built agent declaring `declared`,
-    /// with `configured` in the MCP config.
-    fn agent_mcp_toggle_ctx(declared: &[&str], configured: &[&str]) -> RequestContext {
-        let mut ctx = RequestContext::new(mcp_app_state(configured), WorkingMode::Cmd);
-        ctx.agent = Some(toggle_agent(declared));
-        ctx
-    }
-
-    /// One stubbed connection per configured MCP server covers every server
-    /// a rebuild could start.
-    fn stub_budget(ctx: &RequestContext) -> usize {
-        let budget = ctx
-            .app
-            .mcp_config
-            .as_ref()
-            .map_or(0, |config| config.mcp_servers.len());
-        assert!(
-            budget > 0,
-            "the toggle fixture configures no MCP servers to stub"
-        );
-        budget
-    }
-
-    /// Runs `f` with `budget` stubbed connections queued, so nothing is
-    /// spawned for real.
-    fn with_stub_spawns<T>(
-        servers: &mut StubServers,
-        budget: usize,
-        f: impl Future<Output = T>,
-    ) -> T {
-        run_async(async {
-            let mut stubs = vec![];
-            for _ in 0..budget {
-                let (handle, server) = stub_mcp_connection().await;
-                servers.push(server);
-                stubs.push(StubSpawnsGuard::push(Ok(handle)));
-            }
-            f.await
-        })
-    }
-
-    fn toggle_mcp(
-        ctx: &mut RequestContext,
-        servers: &mut StubServers,
-        action: &str,
-        name: &str,
-    ) -> Result<()> {
-        let budget = stub_budget(ctx);
-        with_stub_spawns(
-            servers,
-            budget,
-            ctx.toggle_mcp_server(action, name, utils::create_abort_signal()),
-        )
-    }
-
-    fn use_session_with_stubs(ctx: &mut RequestContext, servers: &mut StubServers, name: &str) {
-        let app = ctx.app.config.clone();
-        let budget = stub_budget(ctx);
-        with_stub_spawns(
-            servers,
-            budget,
-            ctx.use_session(&app, Some(name), utils::create_abort_signal()),
-        )
-        .unwrap();
-    }
-
-    fn bootstrap_mcp_servers(ctx: &RequestContext) -> Option<Vec<String>> {
-        ctx.enabled_mcp_servers_for_current_scope(&ctx.app.config, true)
-    }
-
-    fn running_mcp_servers(ctx: &RequestContext) -> BTreeSet<String> {
-        server_keys(&ctx.tool_scope.mcp_runtime)
-    }
-
-    fn string_set(items: &[&str]) -> BTreeSet<String> {
-        items.iter().map(|item| item.to_string()).collect()
     }
 
     #[test]
@@ -7813,13 +7593,6 @@ mod tests {
         assert!(err.to_string().contains("comes from the config"), "{err}");
     }
 
-    fn seat_session_file(ctx: &RequestContext, name: &str) -> (Vec<String>, Vec<String>) {
-        let (path, scope) = ctx.resolve_session_file(name);
-        let session = Session::load_from_ctx(ctx, &ctx.app.config, name, &path, scope).unwrap();
-        ctx.seated_session_mcp_additions(&ctx.app.config, &session)
-            .unwrap()
-    }
-
     #[test]
     #[serial]
     fn a_resumed_session_with_additions_names_only_the_ones_it_brought() {
@@ -8464,24 +8237,6 @@ mod tests {
         assert_eq!(printed(), expected);
     }
 
-    /// Snapshot of every side effect the share warning path can leave, so a
-    /// read-only command can be checked against it.
-    fn share_warning_state(ctx: &RequestContext) -> (bool, usize, Option<SystemPromptSplit>) {
-        (
-            system_prompt_share_warning_already_fired(),
-            SYSTEM_PROMPT_SHARE_WARNINGS_PRINTED.load(std::sync::atomic::Ordering::Relaxed),
-            *ctx.system_prompt_split.lock(),
-        )
-    }
-
-    fn assert_a_share_warning_is_due(ctx: &RequestContext, app: &AppConfig) {
-        let split = ctx.extract_role_impl(app, true).unwrap().1.unwrap();
-        assert!(
-            system_prompt_share_warning(&split, Some(100)).is_some(),
-            "{split:?}"
-        );
-    }
-
     #[test]
     #[serial]
     fn memory_info_with_a_role_does_not_store_split_or_warn() {
@@ -8741,34 +8496,6 @@ mod tests {
         );
     }
 
-    /// A ctx holding a session whose model declares `window` as
-    /// `max_input_tokens`, or no window at all for `None`.
-    fn checkpoint_ctx(window: Option<usize>, config: AppConfig) -> RequestContext {
-        let app = AppState::test_with(|app_config| *app_config = config);
-        let mut ctx = RequestContext::new(app, WorkingMode::Cmd);
-        let mut session = Session::default();
-        if let Some(window) = window {
-            session.set_model(windowed_model(window));
-        }
-        ctx.session = Some(session);
-        ctx
-    }
-
-    /// An input bound to `ctx`'s session holding `rounds` tool rounds of ten
-    /// results each, as a live tool loop would.
-    fn in_flight_input(ctx: &RequestContext, rounds: usize, output_chars: usize) -> Input {
-        let mut input = Input::from_str(ctx, "do things", None).unwrap();
-        for round in 0..rounds {
-            let ids = round * 10..(round + 1) * 10;
-            input = input.merge_tool_results(String::new(), tool_results(ids, output_chars));
-        }
-        input
-    }
-
-    fn in_flight_tokens(input: &Input) -> usize {
-        Model::default().tool_calls_tokens(input.tool_calls().as_ref().unwrap())
-    }
-
     #[test]
     fn tool_loop_checkpoint_due_below_min_tokens() {
         // A quarter of a 4_000 window is 1_000 tokens; one ~1_150-token
@@ -8990,25 +8717,6 @@ mod tests {
         let (unchanged, again) = ctx.maybe_checkpoint_tool_loop(next).unwrap();
         assert!(again.is_none(), "nothing in flight, nothing to checkpoint");
         assert!(unchanged.tool_calls().is_none());
-    }
-
-    /// A session at 80% of a 100k window with `last_prompt_token_usage`
-    /// reporting the same, as the REPL would see after a valve-level turn.
-    fn over_valve_ctx() -> RequestContext {
-        let config = AppConfig {
-            compression_safety_valve: 0.8,
-            compression_threshold: 1_000_000,
-            ..AppConfig::default()
-        };
-        let mut ctx = checkpoint_ctx(Some(100_000), config);
-        let filler = Input::from_str(&ctx, &"y".repeat(320_000), None).unwrap();
-        ctx.session
-            .as_mut()
-            .unwrap()
-            .add_message(&filler, "ok")
-            .unwrap();
-        ctx.last_prompt_token_usage = Some(80_000);
-        ctx
     }
 
     #[test]
@@ -10316,14 +10024,6 @@ mod tests {
         assert!(ctx.rag.is_none());
     }
 
-    fn assert_no_lender_under_the_tui(err: anyhow::Error) {
-        assert!(
-            err.to_string()
-                .contains("the TUI is not lending its terminal"),
-            "{err}"
-        );
-    }
-
     /// `.edit session` saves the session before opening it; under the
     /// full-screen UI with nobody lending the terminal the failure comes
     /// first, so the file is never written.
@@ -11592,68 +11292,6 @@ mod tests {
         );
     }
 
-    fn app_state_with_mcp_config(mcp_server_support: bool, server_names: &[&str]) -> Arc<AppState> {
-        app_state_with_mcp_command(mcp_server_support, server_names, "echo")
-    }
-
-    fn app_state_with_mcp_command(
-        mcp_server_support: bool,
-        server_names: &[&str],
-        command: &str,
-    ) -> Arc<AppState> {
-        let app_config = AppConfig {
-            mcp_server_support,
-            ..AppConfig::default()
-        };
-
-        let mcp_config = if server_names.is_empty() {
-            None
-        } else {
-            let mut servers = IndexMap::new();
-            for name in server_names {
-                servers.insert(
-                    name.to_string(),
-                    McpServer {
-                        transport_type: McpTransportType::Stdio,
-                        command: Some(command.to_string()),
-                        args: None,
-                        env: None,
-                        cwd: None,
-                        url: None,
-                        headers: None,
-                        oauth: None,
-                        allowed_tools: None,
-                        initialize_timeout: None,
-                    },
-                );
-            }
-            Some(McpServersConfig {
-                mcp_servers: servers,
-                ..Default::default()
-            })
-        };
-
-        Arc::new(AppState {
-            config: Arc::new(app_config),
-            vault: Arc::new(Vault::default()),
-            mcp_factory: Arc::new(McpFactory::default()),
-            rag_cache: Arc::new(RagCache::default()),
-            mcp_config,
-            mcp_log_path: None,
-            mcp_registry: None,
-            functions: Functions::default(),
-            mesh: Default::default(),
-        })
-    }
-
-    fn run_async<F: Future>(f: F) -> F::Output {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(f)
-    }
-
     #[test]
     #[serial]
     fn rebuild_tool_scope_mcp_disabled_skips_servers() {
@@ -12034,26 +11672,6 @@ mod tests {
         );
     }
 
-    fn yaml_rag(label: &str) -> Arc<Rag> {
-        let dir = std::env::temp_dir().join(format!(
-            "coyote-{label}-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("kb.yaml");
-        std::fs::write(
-            &path,
-            "driver: yaml\nembedding_model: test-seeded:test-embedder\nchunk_size: 1000\nchunk_overlap: 100\ntop_k: 5\n",
-        )
-        .unwrap();
-        let rag = run_async(Rag::load(&AppConfig::default(), "kb", &path)).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-        Arc::new(rag)
-    }
-
     #[test]
     #[serial]
     fn rebuild_tool_scope_withholds_the_rag_tools_from_a_builtin_agent() {
@@ -12077,62 +11695,6 @@ mod tests {
                 .any(|f| f.name.starts_with(RAG_FUNCTION_PREFIX));
             assert_eq!(has_rag, expected, "{name}");
         }
-    }
-
-    /// A context with a memory store, a RAG attached and the mesh enabled, rebuilt and
-    /// then offered the mesh tools, as the scope refreshes do.
-    fn worker_run_scope_ctx() -> RequestContext {
-        let index = paths::global_memory_index_file();
-        create_dir_all(index.parent().unwrap()).unwrap();
-        write(index, "# Memory\n").unwrap();
-        let mut ctx = RequestContext::new(app_state_with_mcp_config(false, &[]), WorkingMode::Cmd);
-        ctx.update_app_config(|app| {
-            app.memory = Some(true);
-            app.mesh.enabled = true;
-        });
-        ctx.rag = Some(yaml_rag("worker-run-scope"));
-        let app = ctx.app.config.clone();
-        run_async(ctx.rebuild_tool_scope(&app, None, utils::create_abort_signal())).unwrap();
-        ctx.tool_scope.functions.append_mesh_functions();
-        ctx
-    }
-
-    fn every_tool_role() -> Role {
-        let mut role = Role::new("r", "p");
-        role.set_enabled_tools(Some(vec!["all".to_string()]));
-        role
-    }
-
-    fn withheld_families(names: impl IntoIterator<Item = String>) -> BTreeSet<&'static str> {
-        let mut families = BTreeSet::new();
-        for name in names {
-            for prefix in [
-                MEMORY_FUNCTION_PREFIX,
-                RAG_FUNCTION_PREFIX,
-                MESH_FUNCTION_PREFIX,
-            ] {
-                if name.starts_with(prefix) {
-                    families.insert(prefix);
-                }
-            }
-        }
-        families
-    }
-
-    fn scope_names(ctx: &RequestContext) -> Vec<String> {
-        ctx.tool_scope
-            .functions
-            .declarations()
-            .iter()
-            .map(|f| f.name.clone())
-            .collect()
-    }
-
-    fn enabled_names(ctx: &RequestContext) -> Vec<String> {
-        ctx.select_enabled_functions(&every_tool_role())
-            .into_iter()
-            .map(|f| f.name)
-            .collect()
     }
 
     #[test]
@@ -13003,52 +12565,6 @@ mod tests {
         assert!(!names.contains(&"skill__unload"));
     }
 
-    /// `None` runs without an agent.
-    fn skill_grant_ctx(agent_global_tools: Option<&[&str]>) -> (RequestContext, Option<String>) {
-        write_global_tool_stubs(&["fs_read", "execute_command"]);
-        let skill_file = paths::skill_file("grants-exec");
-        create_dir_all(skill_file.parent().unwrap()).unwrap();
-        write(
-            &skill_file,
-            "---\ndescription: D\nenabled_tools: fs_read, execute_command\n---\nUse the tools.\n",
-        )
-        .unwrap();
-
-        let mut ctx = create_test_ctx();
-        ctx.model = fc_model("agent-model");
-        let app = ctx.app.config.clone();
-        let agent_name = agent_global_tools.map(|tools| {
-            let agent_name = unique_name("test_skill_grant_agent");
-            let agent_dir = paths::agent_data_dir(&agent_name);
-            create_dir_all(&agent_dir).unwrap();
-            let global_tools: String = tools
-                .iter()
-                .map(|tool| format!("  - {tool}.sh\n"))
-                .collect();
-            write(
-                agent_dir.join("config.yaml"),
-                format!("name: {agent_name}\ninstructions: hi\nglobal_tools:\n{global_tools}"),
-            )
-            .unwrap();
-            run_async(ctx.use_agent(&app, &agent_name, None, utils::create_abort_signal()))
-                .unwrap();
-            agent_name
-        });
-        if agent_name.is_none() {
-            run_async(ctx.refresh_tool_scope(utils::create_abort_signal())).unwrap();
-        }
-        (ctx, agent_name)
-    }
-
-    fn offered_tool_names(ctx: &RequestContext) -> Vec<String> {
-        let role = ctx.extract_role(&ctx.app.config.clone()).unwrap();
-        ctx.select_functions(&role)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|function| function.name)
-            .collect()
-    }
-
     #[test]
     #[serial]
     fn skill_load_inside_an_agent_withholds_an_undeclared_global_tool_and_warns() {
@@ -13881,67 +13397,8 @@ mod tests {
         );
     }
 
-    const ECHO_SKILL_BODY: &str = "Answer through echo_tool every time.";
     const ECHO_SKILL_REFUSAL: &str =
         "tool echo_tool requires skill grants-echo; call skill__load first";
-
-    fn write_skill(name: &str, frontmatter: &str, body: &str) {
-        let skill_file = paths::skill_file(name);
-        create_dir_all(skill_file.parent().unwrap()).unwrap();
-        write(
-            &skill_file,
-            format!("---\ndescription: D\n{frontmatter}\n---\n{body}\n"),
-        )
-        .unwrap();
-    }
-
-    /// A session-backed context whose policy allowlists `grants-echo`, the
-    /// skill that grants `echo_tool`.
-    fn allowlisted_skill_session_ctx() -> RequestContext {
-        write_skill("grants-echo", "enabled_tools: echo_tool", ECHO_SKILL_BODY);
-        let mut app = AppState::test_default();
-        app.config = Arc::new(AppConfig {
-            enabled_skills: Some(vec!["grants-echo".to_string()]),
-            ..(*app.config).clone()
-        });
-        let mut ctx = RequestContext::new(Arc::new(app), WorkingMode::Cmd);
-        ctx.model = fc_model("skill-model");
-        run_async(ctx.refresh_tool_scope(utils::create_abort_signal())).unwrap();
-        ctx.tool_scope
-            .functions
-            .append_declaration(test_decl("echo_tool"));
-        let app = ctx.app.config.clone();
-        ctx.session = Some(Session::new_from_ctx(&ctx, &app, "skills").unwrap());
-        ctx
-    }
-
-    fn claude_body(input: &Input) -> serde_json::Value {
-        let model = input.role().model().clone();
-        let data = input.prepare_completion_data(&model, false).unwrap();
-        crate::client::claude_build_chat_completions_body(data, &model, false).unwrap()
-    }
-
-    fn load_skill_tool_result(ctx: &mut RequestContext, name: &str) -> ToolResult {
-        let args = json!({"name": name});
-        let result = run_async(skill::handle_skill_tool(ctx, "skill__load", &args)).unwrap();
-        let call = crate::function::ToolCall::new(
-            "skill__load".to_string(),
-            args,
-            Some(format!("call-{name}")),
-        );
-        ToolResult::new(call, result)
-    }
-
-    /// Loads `grants-echo` into an `allowlisted_skill_session_ctx`. The load
-    /// rebuilds the tool pool from disk, where `echo_tool` is not installed,
-    /// so its declaration is put back the way an installed tool would be.
-    fn load_echo_skill(ctx: &mut RequestContext) -> ToolResult {
-        let load = load_skill_tool_result(ctx, "grants-echo");
-        ctx.tool_scope
-            .functions
-            .append_declaration(test_decl("echo_tool"));
-        load
-    }
 
     fn echo_tool_call() -> Vec<crate::function::ToolCall> {
         vec![crate::function::ToolCall::new(
@@ -14221,21 +13678,6 @@ mod tests {
         assert!(!role.prompt().contains(ECHO_SKILL_BODY));
     }
 
-    fn body_copies(body: &serde_json::Value) -> usize {
-        body["messages"]
-            .to_string()
-            .matches(ECHO_SKILL_BODY)
-            .count()
-    }
-
-    fn add_turn(ctx: &mut RequestContext, input: &Input) {
-        ctx.session
-            .as_mut()
-            .unwrap()
-            .add_message(input, "reply")
-            .unwrap();
-    }
-
     #[test]
     #[serial]
     fn repl_skill_load_in_a_session_carries_the_body_once_on_the_next_turn() {
@@ -14294,21 +13736,6 @@ mod tests {
 
         let next = Input::from_str(&ctx, "next", None).unwrap();
         assert_eq!(body_copies(&claude_body(&next)), 1);
-    }
-
-    /// Saves the session to a file, leaves it, and resumes it from the file.
-    /// The model line is dropped for the one `write_session_file` writes.
-    fn save_and_resume(ctx: &mut RequestContext) {
-        let yaml = serde_yaml::to_string(ctx.session.as_ref().unwrap())
-            .unwrap()
-            .lines()
-            .filter(|line| !line.starts_with("model: "))
-            .collect::<Vec<_>>()
-            .join("\n");
-        ctx.session = None;
-        write_session_file(ctx, "resumed", SessionScope::Global, &yaml);
-        let app = ctx.app.config.clone();
-        run_async(ctx.use_session(&app, Some("resumed"), utils::create_abort_signal())).unwrap();
     }
 
     #[test]
@@ -14735,20 +14162,6 @@ mod tests {
         assert!(!ctx.graph_chat_fc_warned);
     }
 
-    fn write_session_file(ctx: &RequestContext, name: &str, scope: SessionScope, body: &str) {
-        let path = ctx.session_file_for(name, scope);
-        ensure_parent_exists(&path).unwrap();
-        write(&path, format!("model: test-seeded:test-chat\n{body}")).unwrap();
-    }
-
-    /// The fork is `prepare_fork` + `commit_fork` so the REPL can re-key the mesh node
-    /// between the two; these tests only care about the committed end state.
-    fn fork_session(ctx: &mut RequestContext, fork_name: Option<&str>) -> Result<()> {
-        let pending = ctx.prepare_fork(fork_name)?;
-        ctx.commit_fork(pending);
-        Ok(())
-    }
-
     #[test]
     #[serial]
     fn use_session_prefers_workspace_file_over_global() {
@@ -14865,22 +14278,6 @@ mod tests {
             !ctx.session_file_for("ws-exit", SessionScope::Global)
                 .exists()
         );
-    }
-
-    /// A ctx holding a named session loaded from disk, plus that file's path.
-    fn loaded_session_ctx(name: &str) -> (RequestContext, PathBuf) {
-        let mut ctx = create_test_ctx();
-        write_session_file(&ctx, name, SessionScope::Workspace, "messages: []\n");
-        let app = ctx.app.config.clone();
-        run_async(ctx.use_session(&app, Some(name), utils::create_abort_signal())).unwrap();
-        let path = ctx.session_file_for(name, SessionScope::Workspace);
-        (ctx, path)
-    }
-
-    fn complete_turn(ctx: &mut RequestContext, text: &str, reply: &str) {
-        let app = Arc::clone(&ctx.app.config);
-        let input = Input::from_str(ctx, text, None).unwrap();
-        ctx.after_chat_completion(&app, &input, reply, &[]).unwrap();
     }
 
     #[test]
@@ -15240,24 +14637,6 @@ mod tests {
         );
     }
 
-    /// A REPL-root ctx whose loaded, auto-saving workspace session has just
-    /// been written to disk, so any later dirtying is the test's own doing.
-    fn clean_loaded_session_ctx(name: &str) -> RequestContext {
-        let (mut ctx, _) = loaded_session_ctx(name);
-        ctx.session.as_mut().unwrap().set_save_session(Some(true));
-        ctx.checkpoint_session_to_disk(false).unwrap();
-        assert!(!ctx.session.as_ref().unwrap().dirty());
-        ctx
-    }
-
-    fn session_uid(ctx: &RequestContext) -> Option<Uuid> {
-        ctx.session.as_ref().unwrap().uid()
-    }
-
-    fn session_dirty(ctx: &RequestContext) -> bool {
-        ctx.session.as_ref().unwrap().dirty()
-    }
-
     #[test]
     #[serial]
     fn ensure_child_session_root_mints_a_uid_on_a_persisted_root_session_once() {
@@ -15432,81 +14811,6 @@ mod tests {
             assert!(config.enabled);
             assert_eq!(config.workspace.map(|w| w.dir), expected_dir);
         }
-    }
-
-    fn retention_time() -> chrono::DateTime<chrono::Utc> {
-        use chrono::TimeZone;
-        chrono::Utc.with_ymd_and_hms(2026, 1, 2, 3, 4, 5).unwrap()
-    }
-
-    fn retention_root_file(
-        parent_paths: Vec<PathBuf>,
-        last_saved_at: Option<chrono::DateTime<chrono::Utc>>,
-    ) -> child_sessions::RootFile {
-        child_sessions::RootFile {
-            version: 1,
-            created_at: retention_time(),
-            parent_paths,
-            last_pid: 0,
-            last_pid_start: 0,
-            last_saved_at,
-        }
-    }
-
-    /// Gives `ctx`'s session a uid and a root directory whose identity file
-    /// names `parent` as the saved copy, the way a graph run that spawned
-    /// children would have left it.
-    fn attach_uid_root(
-        ctx: &mut RequestContext,
-        parent: &Path,
-        last_saved_at: Option<chrono::DateTime<chrono::Utc>>,
-    ) -> ChildSessionRoot {
-        let parent = std::fs::canonicalize(parent).unwrap();
-        attach_uid_root_with(ctx, retention_root_file(vec![parent], last_saved_at))
-    }
-
-    fn attach_uid_root_with(
-        ctx: &mut RequestContext,
-        root_file: child_sessions::RootFile,
-    ) -> ChildSessionRoot {
-        let uid = Uuid::new_v4();
-        ctx.session.as_mut().unwrap().set_uid(Some(uid));
-        let root = ChildSessionRoot::Uid(uid);
-        root.ensure_dir(&root_file).unwrap();
-        ctx.child_session_root = Some(Arc::new(root.clone()));
-        root
-    }
-
-    /// A child's sidecar plus a session file with some bytes, so the pair is
-    /// observable on disk.
-    fn write_child(
-        root: &ChildSessionRoot,
-        session_id: &str,
-        created_at: chrono::DateTime<chrono::Utc>,
-    ) {
-        let meta = child_sessions::ChildMeta::new_running_at(
-            created_at,
-            session_id,
-            "coder",
-            "agent_child_1",
-            ProcessStamp::current(),
-            None,
-            None,
-            "do the thing",
-            None,
-        );
-        root.save_child_meta(&meta).unwrap();
-        write(root.child_session_file(session_id), "messages: []\n").unwrap();
-    }
-
-    fn child_present(root: &ChildSessionRoot, session_id: &str) -> bool {
-        let meta = root.child_meta_file(session_id).exists();
-        let session = root.child_session_file(session_id).exists();
-        assert_eq!(
-            meta, session,
-            "{session_id}: sidecar and session file must go together"
-        );
-        meta
     }
 
     /// A non-REPL exit with `save_session` unset declines the save, so a
@@ -15716,10 +15020,6 @@ mod tests {
         assert!(!child_present(&root, "sess_coder_0123456789ab"));
     }
 
-    fn uid_session_body(uid: Uuid) -> String {
-        format!("messages: []\nuid: {uid}\n")
-    }
-
     #[test]
     #[serial]
     fn delete_session_at_retention_follows_the_parent_paths() {
@@ -15810,29 +15110,6 @@ mod tests {
         assert!(unrelated.root_file().is_file());
     }
 
-    fn root_uid(root: &ChildSessionRoot) -> Uuid {
-        match root {
-            ChildSessionRoot::Uid(uid) => *uid,
-            other => panic!("expected a uid root, got {other:?}"),
-        }
-    }
-
-    fn child_bytes(root: &ChildSessionRoot, session_id: &str) -> (Vec<u8>, Vec<u8>) {
-        (
-            std::fs::read(root.child_session_file(session_id)).unwrap(),
-            std::fs::read(root.child_meta_file(session_id)).unwrap(),
-        )
-    }
-
-    fn sorted_child_names(root: &ChildSessionRoot) -> Vec<String> {
-        let mut names: Vec<String> = read_dir(root.children_dir())
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
-            .collect();
-        names.sort();
-        names
-    }
-
     #[test]
     #[serial]
     fn empty_session_removes_the_uid_dir_and_the_next_spawn_recreates_it_under_the_same_uid() {
@@ -15889,13 +15166,6 @@ mod tests {
         drop(held);
         ctx.empty_session().unwrap();
         assert!(!root.dir().exists());
-    }
-
-    fn proc_root_with_dir() -> ChildSessionRoot {
-        let root = ChildSessionRoot::from_stamp(ProcessStamp::current());
-        root.ensure_dir(&RootFile::seed(ProcessStamp::current(), None))
-            .unwrap();
-        root
     }
 
     /// A process root resolved before the session was attached goes with
@@ -17142,26 +16412,6 @@ mod tests {
         assert!(unrelated.root_file().is_file());
     }
 
-    /// Runs a one-node graph through `GraphExecutor` under `ctx`, the way a
-    /// graph agent's dispatch does.
-    fn run_end_only_graph(config: &HelperConfigDirGuard, ctx: &mut RequestContext) {
-        use crate::graph::{GraphExecutor, GraphParser};
-
-        let dir = config.path.join("agents").join("uid-probe");
-        create_dir_all(&dir).unwrap();
-        let graph_path = dir.join("graph.yaml");
-        write(
-            &graph_path,
-            "name: uid-probe\ninitial_state:\n  initial_prompt: \"\"\nstart: done\nnodes:\n  done:\n    type: end\n    output: \"ok\"\n",
-        )
-        .unwrap();
-        let graph = GraphParser::new(&dir).load_from_file(&graph_path).unwrap();
-        run_async(
-            GraphExecutor::new(graph, &dir).execute_with_trace(ctx, utils::create_abort_signal()),
-        )
-        .unwrap();
-    }
-
     #[test]
     #[serial]
     fn a_graph_run_mints_the_session_uid_without_creating_a_sessions_dir() {
@@ -17303,29 +16553,6 @@ mod tests {
                 .unwrap()
                 .contains(INTERRUPTED_RESPONSE_TEXT)
         );
-    }
-
-    /// Names of the entries directly under the session's directory, so a
-    /// test can pin "exactly the session file, nothing else" (no stray temp
-    /// file from the atomic write, no second session minted elsewhere).
-    fn dir_entries(dir: &Path) -> Vec<String> {
-        let mut names: Vec<String> = read_dir(dir)
-            .map(|entries| {
-                entries
-                    .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-                    .collect()
-            })
-            .unwrap_or_default();
-        names.sort();
-        names
-    }
-
-    /// `(user, assistant)` message counts of a session, ignoring the system
-    /// message a role prompt adds at the front.
-    fn exchange_counts(session: &Session) -> (usize, usize) {
-        let count =
-            |role: MessageRole| session.messages().iter().filter(|m| m.role == role).count();
-        (count(MessageRole::User), count(MessageRole::Assistant))
     }
 
     #[test]
@@ -19078,27 +18305,6 @@ mod tests {
         assert!(ctx.session.is_none());
     }
 
-    fn hooks_map_of(events: &[&str], marker: &str) -> HooksMap {
-        let mut map = HooksMap::default();
-        for event in events {
-            map.insert(
-                event.to_string(),
-                vec![HookDef {
-                    name: format!("{marker}-{event}"),
-                    command: "true".to_string(),
-                }],
-            );
-        }
-        map
-    }
-
-    fn marker_captures(marker: &str) -> Vec<test_sink::Capture> {
-        test_sink::snapshot()
-            .into_iter()
-            .filter(|capture| capture.hook_name.starts_with(marker))
-            .collect()
-    }
-
     /// Writes an agent whose config carries agent-scoped hooks for every
     /// `agent.*` event, named `<marker>-<event>`.
     fn seed_agent_with_hooks(agent_name: &str, marker: &str) {
@@ -19116,16 +18322,6 @@ mod tests {
             ));
         }
         write(agent_dir.join("config.yaml"), config).unwrap();
-    }
-
-    fn unique_name(prefix: &str) -> String {
-        format!(
-            "{prefix}_{}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        )
     }
 
     #[test]
@@ -19896,16 +19092,6 @@ mod tests {
         assert_eq!(resolved[0].name, "resume-role-probe");
     }
 
-    fn write_paused_todo_session(ctx: &RequestContext, name: &str) {
-        let session_path = ctx.session_file(name);
-        ensure_parent_exists(&session_path).unwrap();
-        write(
-            &session_path,
-            "model: test-seeded:test-chat\nmessages: []\ntodo_list:\n  goal: Ship feature\n  todos:\n    - id: 1\n      desc: Write code\n      done: false\nauto_continue_paused: Which database?\n",
-        )
-        .unwrap();
-    }
-
     #[test]
     fn todo_mutators_eagerly_sync_to_session() {
         let mut ctx = create_test_ctx();
@@ -20068,16 +19254,6 @@ mod tests {
         assert!(ctx.session.is_none());
         assert_eq!(*ctx.todo().list(), TodoList::default());
         assert!(ctx.todo().paused().is_none());
-    }
-
-    fn knock_filed() -> NoticeChange {
-        NoticeChange::Filed(crate::config::notices::Notice::new(
-            crate::config::notices::NoticeSource::Knock,
-            "Jo",
-            "Jo wants to message you",
-            "",
-            1,
-        ))
     }
 
     #[test]
@@ -20737,50 +19913,6 @@ mod tests {
         assert!(!err.contains(".mesh off"), "{err}");
     }
 
-    fn mesh_tool_names(ctx: &RequestContext) -> Vec<&str> {
-        ctx.tool_scope
-            .functions
-            .declarations()
-            .iter()
-            .map(|f| f.name.as_str())
-            .filter(|name| name.starts_with("mesh__"))
-            .collect()
-    }
-
-    const ALL_MESH_TOOLS: [&str; 11] = [
-        "mesh__peers",
-        "mesh__send",
-        "mesh__ask",
-        "mesh__collect",
-        "mesh__wait",
-        "mesh__check_inbox",
-        "mesh__broadcast",
-        "mesh__list",
-        "mesh__fetch",
-        "mesh__request_access",
-        "mesh__whoami",
-    ];
-
-    /// Puts the mesh declarations in the pool the way an installed node would, with no
-    /// node: the tests of what the pool does with them need only the names.
-    fn declare_mesh_tools(ctx: &mut RequestContext) {
-        for declaration in crate::function::mesh::mesh_function_declarations() {
-            ctx.tool_scope.functions.append_declaration(declaration);
-        }
-    }
-
-    fn selected_mesh_tools(ctx: &RequestContext) -> Vec<String> {
-        selected_mesh_tools_for(ctx, &Role::new("r", "p"))
-    }
-
-    fn selected_mesh_tools_for(ctx: &RequestContext, role: &Role) -> Vec<String> {
-        ctx.select_enabled_functions(role)
-            .into_iter()
-            .map(|f| f.name)
-            .filter(|name| name.starts_with("mesh__"))
-            .collect()
-    }
-
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
@@ -20862,15 +19994,6 @@ mod tests {
 
         assert!(mesh_tool_names(&child).is_empty());
         assert!(selected_mesh_tools(&child).is_empty());
-    }
-
-    fn all_tool_names(ctx: &RequestContext) -> Vec<String> {
-        ctx.tool_scope
-            .functions
-            .declarations()
-            .iter()
-            .map(|f| f.name.clone())
-            .collect()
     }
 
     #[test]
@@ -21658,24 +20781,8 @@ mod tests {
         );
     }
 
-    const GRAPH_SESSION_BLOCK: &str =
-        "session:\n  chat:\n    instructions: Answer about the last run.\n";
     /// An agent gates the global hooks; this admits them all.
     const ADMIT_GLOBAL_HOOKS: &str = "global_hooks:\n  - \"*\"\n";
-
-    /// A graph agent whose end node echoes `initial_prompt`, carrying
-    /// `extra` (a session block, hook admission) verbatim.
-    fn write_graph_agent(name: &str, extra: &str) {
-        let agent_dir = paths::agent_data_dir(name);
-        create_dir_all(&agent_dir).unwrap();
-        write(
-            agent_dir.join("graph.yaml"),
-            format!(
-                "name: {name}\n{extra}initial_state:\n  initial_prompt: \"\"\nstart: done\nnodes:\n  done:\n    type: end\n    output: \"{{{{initial_prompt}}}}\"\n"
-            ),
-        )
-        .unwrap();
-    }
 
     #[test]
     #[serial]
@@ -21743,18 +20850,6 @@ mod tests {
         );
     }
 
-    fn fc_model(name: &str) -> Model {
-        let mut data = ModelData::new(name);
-        data.supports_function_calling = true;
-        Model::from_config("openai", &[data]).remove(0)
-    }
-
-    fn write_global_memory_store() {
-        let index = paths::global_memory_index_file();
-        create_dir_all(index.parent().unwrap()).unwrap();
-        write(index, "# Memory\n").unwrap();
-    }
-
     #[test]
     #[serial]
     fn use_agent_refuses_a_block_graph_agent_whose_chat_tools_are_denied() {
@@ -21792,20 +20887,6 @@ mod tests {
             "{text}"
         );
         assert!(ctx.agent.is_none());
-    }
-
-    /// Argc stubs for global tools, one `<name>.sh` each; the body only has
-    /// to parse for the declaration to enter the agent's pool.
-    fn write_global_tool_stubs(names: &[&str]) {
-        let tools_dir = paths::global_tools_dir();
-        create_dir_all(&tools_dir).unwrap();
-        for name in names {
-            write(
-                tools_dir.join(format!("{name}.sh")),
-                "#!/usr/bin/env bash\n# @describe Stub.\n# @option --path! The file\nmain() { cat \"$argc_path\"; }\n",
-            )
-            .unwrap();
-        }
     }
 
     #[test]
@@ -22314,49 +21395,6 @@ mod tests {
             ctx.chat_agent().unwrap(),
             ctx.agent.as_ref().unwrap()
         ));
-    }
-
-    /// A config agent a graph agent's session block can delegate its chat
-    /// turns to, on a chat model without function calling, carrying `body`
-    /// verbatim after the name and model.
-    fn write_chat_agent(name: &str, body: &str) {
-        let agent_dir = paths::agent_data_dir(name);
-        create_dir_all(&agent_dir).unwrap();
-        write(
-            agent_dir.join("config.yaml"),
-            format!("name: {name}\nmodel: test-seeded:plain\n{body}"),
-        )
-        .unwrap();
-    }
-
-    /// `write_graph_agent` extra that delegates the chat turns to `chat_agent`,
-    /// preceded by `prefix` (top-level graph keys) and followed by
-    /// `chat_extra` (keys under `session.chat`, four-space indented).
-    fn delegating_graph(prefix: &str, chat_agent: &str, chat_extra: &str) -> String {
-        format!("{prefix}session:\n  chat:\n    agent: {chat_agent}\n{chat_extra}")
-    }
-
-    /// A stubbed MCP connection for the factory to hand out on its next
-    /// acquire. The server half must outlive the handle; both live on the
-    /// runtime this is awaited on, so engage on that same runtime.
-    async fn stub_mcp_connection() -> (
-        Arc<ConnectedServer>,
-        RunningService<RoleServer, FixtureServer>,
-    ) {
-        let (mut runtime, server) = fixture_runtime(FixtureServer::default()).await;
-        (runtime.servers.remove("fixture").unwrap(), server)
-    }
-
-    fn declaration_names(functions: &Functions) -> BTreeSet<String> {
-        functions
-            .declarations()
-            .iter()
-            .map(|d| d.name.clone())
-            .collect()
-    }
-
-    fn server_keys(runtime: &McpRuntime) -> BTreeSet<String> {
-        runtime.servers.keys().cloned().collect()
     }
 
     /// Records one exchange and marks the session for saving, so `exit_agent`
@@ -23596,61 +22634,6 @@ mod tests {
         assert!(ctx.agent.is_some());
         assert!(ctx.session.is_some());
         assert!(ctx.delegate.is_none());
-    }
-
-    /// A graph agent whose block seeds `tone`, or nothing, parked over a chat
-    /// agent that requires `tone` without a default; the session is fresh so
-    /// seating must seed the shared variables.
-    fn ctx_seating_a_chat_agent_that_requires_tone(
-        block_variables: &[(&str, &str)],
-        interactive: bool,
-    ) -> RequestContext {
-        use crate::config::AgentVariable;
-        use crate::graph::types::{ChatBlock, SessionBlock};
-
-        let mut ctx = create_test_ctx();
-        let mut graph_agent = Agent::test_new(AgentConfig {
-            name: "graph-agent".to_string(),
-            ..AgentConfig::default()
-        });
-        graph_agent.set_graph_session(Some(SessionBlock {
-            expose: Vec::new(),
-            route: None,
-            chat: ChatBlock {
-                model: None,
-                instructions: None,
-                memory: false,
-                tools: Vec::new(),
-                agent: Some("helper".to_string()),
-                variables: block_variables
-                    .iter()
-                    .map(|(k, v)| (k.to_string(), v.to_string()))
-                    .collect(),
-            },
-        }));
-        ctx.agent = Some(graph_agent);
-        ctx.delegate = Some(Delegate {
-            name: "helper".to_string(),
-            agent: Agent::test_new(AgentConfig {
-                name: "helper".to_string(),
-                instructions: "Speak {{tone}}.".to_string(),
-                variables: vec![AgentVariable {
-                    name: "tone".to_string(),
-                    description: "t".to_string(),
-                    default: None,
-                    value: String::new(),
-                }],
-                ..AgentConfig::default()
-            }),
-            functions: Functions::default(),
-            mcp_runtime: McpRuntime::default(),
-            rag: None,
-            rag_key: None,
-            parked: None,
-            interactive,
-        });
-        ctx.session = Some(Session::default());
-        ctx
     }
 
     /// The mechanism behind the seating-failure test above, pinned without
@@ -26591,115 +25574,6 @@ mod tests {
     // contract the graph's script executor uses. Guarded on python3 being
     // available, mirroring src/graph/script.rs's local helper.
 
-    fn cmd_available(name: &str) -> bool {
-        which::which(name).is_ok()
-    }
-
-    fn run_adversary_script(script: &str, state: &serde_json::Value) -> serde_json::Value {
-        run_adversary_script_env(script, state, &[])
-    }
-
-    // Scripts' load_state() prefers GRAPH_STATE_FILE over GRAPH_STATE, so an
-    // inherited live state file (adversary verifying this repo) must not win.
-    // run_checks.py's review-stack flock defaults to ONE system-wide path;
-    // concurrent tests (or a real review running on this machine) would
-    // contend on it, and the losers' 5s-sleep retry loop burns the tight
-    // test deadlines. Every spawned script gets its own throwaway lock path.
-    fn adversary_script_command(script: &str, state: &serde_json::Value) -> Command {
-        static STACK_LOCK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("assets/agents/adversary/scripts")
-            .join(script);
-        let lock_path = env::temp_dir().join(format!(
-            "coyote-adversary-test-stack-{}-{}.lock",
-            std::process::id(),
-            STACK_LOCK_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        let mut cmd = Command::new("python3");
-        cmd.arg(&path)
-            .env("GRAPH_STATE", state.to_string())
-            .env("ADVERSARY_STACK_LOCK_PATH", &lock_path)
-            .env_remove("GRAPH_STATE_FILE");
-        cmd
-    }
-
-    fn run_adversary_script_env(
-        script: &str,
-        state: &serde_json::Value,
-        envs: &[(&str, &str)],
-    ) -> serde_json::Value {
-        let mut cmd = adversary_script_command(script, state);
-        for (k, v) in envs {
-            cmd.env(k, v);
-        }
-        let out = cmd
-            .output()
-            .unwrap_or_else(|e| panic!("failed to invoke python3 {script}: {e}"));
-        assert!(
-            out.status.success(),
-            "{script} exited nonzero: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
-            panic!(
-                "{script} stdout is not JSON ({e}): {}",
-                String::from_utf8_lossy(&out.stdout)
-            )
-        })
-    }
-
-    /// A repo checked out on `pr` whose base `main` advanced past the fork
-    /// point. A two-dot `git diff main` here reports main_only.txt as a
-    /// phantom deletion; merge-base semantics report only pr.txt.
-    fn diverged_pr_repo() -> PathBuf {
-        let dir = temp_file("-diverged-pr-", "");
-        create_dir_all(&dir).unwrap();
-        let git = |args: &[&str]| {
-            let out = Command::new("git")
-                .arg("-C")
-                .arg(&dir)
-                .args([
-                    "-c",
-                    "user.name=t",
-                    "-c",
-                    "user.email=t@t",
-                    "-c",
-                    "commit.gpgsign=false",
-                ])
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "git {args:?} failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        };
-        git(&["init", "-q", "-b", "main"]);
-        write(dir.join("base.txt"), "a\n").unwrap();
-        git(&["add", "."]);
-        git(&["commit", "-qm", "A"]);
-        git(&["checkout", "-qb", "pr"]);
-        write(dir.join("pr.txt"), "p\n").unwrap();
-        git(&["add", "."]);
-        git(&["commit", "-qm", "pr"]);
-        git(&["checkout", "-q", "main"]);
-        write(dir.join("main_only.txt"), "m\n").unwrap();
-        git(&["add", "."]);
-        git(&["commit", "-qm", "main_only"]);
-        git(&["checkout", "-q", "pr"]);
-        dir
-    }
-
-    fn changed_files(out: &serde_json::Value) -> Vec<&str> {
-        out["changed_files"]
-            .as_array()
-            .unwrap_or_else(|| panic!("changed_files missing: {out}"))
-            .iter()
-            .filter_map(|v| v.as_str())
-            .collect()
-    }
-
     #[test]
     fn adversary_diff_facts_bare_ref_diffs_from_merge_base() {
         if !cmd_available("python3") || !cmd_available("git") {
@@ -28569,16 +27443,6 @@ mod tests {
         "librarian",
     ];
 
-    fn load_bundled_graph(name: &str) -> crate::graph::Graph {
-        use crate::graph::GraphParser;
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("assets/agents")
-            .join(name);
-        GraphParser::new(&dir)
-            .load_from_file(dir.join("graph.yaml"))
-            .unwrap_or_else(|e| panic!("{name} graph.yaml must parse: {e}"))
-    }
-
     fn node_fallback(node_type: &crate::graph::NodeType) -> Option<&str> {
         use crate::graph::NodeType;
         match node_type {
@@ -29054,39 +27918,6 @@ if (argc_repo="$OWNER/other" oss_clone 2>&1); then echo accepted; else echo refu
     // Degradation paths of the gauntlet's lane/builder/gate scripts,
     // exercised the same way as the adversary suite above: `python3 <script>`
     // with a synthetic GRAPH_STATE env.
-
-    fn run_gauntlet_script(script: &str, state: &serde_json::Value) -> serde_json::Value {
-        run_gauntlet_script_env(script, state, &[])
-    }
-
-    fn run_gauntlet_script_env(
-        script: &str,
-        state: &serde_json::Value,
-        envs: &[(&str, &str)],
-    ) -> serde_json::Value {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("assets/agents/review-gauntlet/scripts")
-            .join(script);
-        let mut cmd = Command::new("python3");
-        cmd.arg(&path)
-            .env("GRAPH_STATE", state.to_string())
-            .env_remove("GRAPH_STATE_FILE")
-            .envs(envs.iter().copied());
-        let out = cmd
-            .output()
-            .unwrap_or_else(|e| panic!("failed to invoke python3 {script}: {e}"));
-        assert!(
-            out.status.success(),
-            "{script} exited nonzero: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
-            panic!(
-                "{script} stdout is not JSON ({e}): {}",
-                String::from_utf8_lossy(&out.stdout)
-            )
-        })
-    }
 
     #[test]
     fn gauntlet_verdict_gate_blocks_lane_fault_distinctly() {
@@ -30695,33 +29526,6 @@ if (argc_repo="$OWNER/other" oss_clone 2>&1); then echo accepted; else echo refu
         );
     }
 
-    fn now_secs() -> f64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs_f64()
-    }
-
-    /// State for a single gauntlet lane whose map ran one item and collected
-    /// `report`, stamped with a fresh start so the retry budget is open.
-    fn gauntlet_lane_ran(lane: &str, report: &str) -> serde_json::Value {
-        let key = lane.replace('-', "_");
-        let mut state = json!({ "gauntlet_started_at": now_secs() });
-        state[format!("{key}_items").as_str()] = json!([{ "lane": lane }]);
-        state[format!("{key}_results").as_str()] = json!([report]);
-        state
-    }
-
-    const GAUNTLET_MERGE_READY: &str = "# Review\n\n**Verdict: MERGE-READY**\n";
-    const GAUNTLET_ADVERSARY_FAULT: &str =
-        "PIPELINE-FAULT: adversary lane failed after retries — Agent node failed: boom";
-    const GAUNTLET_ADVERSARY_DEGRADED: &str = "ADVERSARIAL_REVIEW: DIVERGES\nCriteria: none verified — degraded run: pipeline fault recorded (fail-closed).\nComplaints:\n1. PIPELINE-FAULT: run_checks died";
-    const GAUNTLET_ADVERSARY_DEGRADED_COUNTED: &str = "ADVERSARIAL_REVIEW: DIVERGES\nCriteria: 2/3 met, 0 partial, 1 unmet/diverged — degraded run: pipeline fault recorded (fail-closed).\nComplaints:\n1. PIPELINE-FAULT: run_checks died";
-    const GAUNTLET_ADVERSARY_DEGRADED_DIED: &str = "ADVERSARIAL_REVIEW: DIVERGES\nCriteria: 2/3 met, 0 partial, 1 unmet/diverged — degraded run: 1 criterion check(s) died (fail-closed).\nComplaints:\n1. c3: check died — boom";
-    const GAUNTLET_ADVERSARY_CRASH_STUB: &str = "ADVERSARIAL_REVIEW: DIVERGES\nCriteria: verdict computation error: boom — treat as failed, not as conforming.";
-    const GAUNTLET_ADVERSARY_DIVERGES: &str = "ADVERSARIAL_REVIEW: DIVERGES\nCriteria: 2/3 met, 0 partial, 1 unmet/diverged.\nComplaints:\n1. c3: nothing in the diff does Z";
-    const GAUNTLET_ADVERSARY_QUOTED_DEGRADED: &str = "ADVERSARIAL_REVIEW: CONFORMS\nCriteria: 3/3 met, 0 partial, 0 unmet/diverged.\nComplaints:\n- none\n\nObservations:\n- an earlier run printed 'Criteria: none verified — degraded run: pipeline fault recorded' but this one is clean";
-
     #[test]
     fn gauntlet_retry_gate_stashes_and_restores_reports() {
         if !cmd_available("python3") {
@@ -31699,28 +30503,6 @@ if (argc_repo="$OWNER/other" oss_clone 2>&1); then echo accepted; else echo refu
         );
     }
 
-    /// The regex a Python script assigns to `name`: the raw-string pieces of
-    /// its `NAME = r"..."` line or parenthesised multi-line form, joined the
-    /// way Python's adjacent-literal concatenation joins them.
-    fn python_regex_literal(source: &str, name: &str) -> String {
-        let head = format!("\n{name} = ");
-        let start = source
-            .find(&head)
-            .unwrap_or_else(|| panic!("{name} is not assigned"))
-            + head.len();
-        let rest = &source[start..];
-        let statement = if rest.starts_with('(') {
-            &rest[..rest.find("\n)").unwrap()]
-        } else {
-            &rest[..rest.find('\n').unwrap()]
-        };
-        statement
-            .split("r\"")
-            .skip(1)
-            .map(|piece| piece.split('"').next().unwrap())
-            .collect()
-    }
-
     /// The sentinel contract is stated the same way everywhere it is read:
     /// the lane selector's settled-lanes line names its source, the README
     /// states the whole-line and last-wins rules and where the line is split,
@@ -32395,50 +31177,6 @@ if (argc_repo="$OWNER/other" oss_clone 2>&1); then echo accepted; else echo refu
     // Fail-closed fault paths of the code-reviewer's verdict/fault/render
     // scripts, exercised the same way as the suites above: `python3 <script>`
     // with a synthetic GRAPH_STATE env.
-
-    fn run_code_reviewer_script(script: &str, state: &serde_json::Value) -> serde_json::Value {
-        run_code_reviewer_script_raw(script, &state.to_string())
-    }
-
-    fn run_code_reviewer_script_raw(script: &str, raw_state: &str) -> serde_json::Value {
-        run_code_reviewer_script_raw_env(script, raw_state, &[])
-    }
-
-    fn run_code_reviewer_script_env(
-        script: &str,
-        state: &serde_json::Value,
-        envs: &[(&str, &str)],
-    ) -> serde_json::Value {
-        run_code_reviewer_script_raw_env(script, &state.to_string(), envs)
-    }
-
-    fn run_code_reviewer_script_raw_env(
-        script: &str,
-        raw_state: &str,
-        envs: &[(&str, &str)],
-    ) -> serde_json::Value {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("assets/agents/code-reviewer/scripts")
-            .join(script);
-        let out = Command::new("python3")
-            .arg(&path)
-            .env("GRAPH_STATE", raw_state)
-            .env_remove("GRAPH_STATE_FILE")
-            .envs(envs.iter().copied())
-            .output()
-            .unwrap_or_else(|e| panic!("failed to invoke python3 {script}: {e}"));
-        assert!(
-            out.status.success(),
-            "{script} exited nonzero: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
-            panic!(
-                "{script} stdout is not JSON ({e}): {}",
-                String::from_utf8_lossy(&out.stdout)
-            )
-        })
-    }
 
     #[test]
     fn code_reviewer_facts_bare_ref_diffs_from_merge_base() {
@@ -33593,33 +32331,6 @@ if (argc_repo="$OWNER/other" oss_clone 2>&1); then echo accepted; else echo refu
     // exercised the same way as the suites above: `python3 <script>` with a
     // synthetic GRAPH_STATE env.
 
-    fn run_fv_script(script: &str, state: &serde_json::Value) -> serde_json::Value {
-        run_fv_script_raw(script, &state.to_string())
-    }
-
-    fn run_fv_script_raw(script: &str, raw_state: &str) -> serde_json::Value {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("assets/agents/finding-verifier/scripts")
-            .join(script);
-        let out = Command::new("python3")
-            .arg(&path)
-            .env("GRAPH_STATE", raw_state)
-            .env_remove("GRAPH_STATE_FILE")
-            .output()
-            .unwrap_or_else(|e| panic!("failed to invoke python3 {script}: {e}"));
-        assert!(
-            out.status.success(),
-            "{script} exited nonzero: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
-            panic!(
-                "{script} stdout is not JSON ({e}): {}",
-                String::from_utf8_lossy(&out.stdout)
-            )
-        })
-    }
-
     #[test]
     fn finding_verifier_parse_fault_emits_unverifiable_entry() {
         if !cmd_available("python3") {
@@ -33898,51 +32609,6 @@ if (argc_repo="$OWNER/other" oss_clone 2>&1); then echo accepted; else echo refu
     // `.sh` scripts through bash with the same GRAPH_STATE env contract, so
     // it is exercised the same way as the python suites above (guarded on
     // bash + jq, which the script requires).
-
-    fn run_step_runner_script(script: &str, state: &serde_json::Value) -> serde_json::Value {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("assets/agents/step-runner/scripts")
-            .join(script);
-        let bash = crate::testing::bash_program().expect("bash resolved by the harness guard");
-        let out = Command::new(bash)
-            .arg(&path)
-            .env("GRAPH_STATE", state.to_string())
-            .env_remove("GRAPH_STATE_FILE")
-            .output()
-            .unwrap_or_else(|e| panic!("failed to invoke bash {script}: {e}"));
-        assert!(
-            out.status.success(),
-            "{script} exited nonzero: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
-            panic!(
-                "{script} stdout is not JSON ({e}): {}",
-                String::from_utf8_lossy(&out.stdout)
-            )
-        })
-    }
-
-    /// Gate for the bash-harness tests below. The spawn side uses the same
-    /// resolver, so a bash found here is the bash that runs (on Windows a
-    /// bare `bash` would instead hit the WSL launcher in System32).
-    fn skip_step_runner_bash_harness() -> bool {
-        if cfg!(unix) {
-            assert!(
-                crate::testing::bash_program().is_some(),
-                "bash must resolve on unix; a silent skip would hide the harness"
-            );
-            assert!(
-                cmd_available("jq"),
-                "jq must be on PATH on unix; a silent skip would hide the harness"
-            );
-        }
-        if crate::testing::bash_program().is_none() || !cmd_available("jq") {
-            eprintln!("skipping: bash/jq not available");
-            return true;
-        }
-        false
-    }
 
     #[test]
     fn step_runner_route_review_fault_text_skips_fix_loop() {
@@ -34450,33 +33116,6 @@ if (argc_repo="$OWNER/other" oss_clone 2>&1); then echo accepted; else echo refu
     // invoking `python3 <script>` with a synthetic GRAPH_STATE env. The raw
     // runner feeds deliberately malformed JSON to prove every guarded script
     // emits a sane degraded output instead of crashing the node.
-
-    fn run_deep_research_script(script: &str, state: &serde_json::Value) -> serde_json::Value {
-        run_deep_research_script_raw(script, &state.to_string())
-    }
-
-    fn run_deep_research_script_raw(script: &str, raw_state: &str) -> serde_json::Value {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("assets/agents/deep-research/scripts")
-            .join(script);
-        let out = Command::new("python3")
-            .arg(&path)
-            .env("GRAPH_STATE", raw_state)
-            .env_remove("GRAPH_STATE_FILE")
-            .output()
-            .unwrap_or_else(|e| panic!("failed to invoke python3 {script}: {e}"));
-        assert!(
-            out.status.success(),
-            "{script} exited nonzero: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
-            panic!(
-                "{script} stdout is not JSON ({e}): {}",
-                String::from_utf8_lossy(&out.stdout)
-            )
-        })
-    }
 
     #[test]
     fn deep_research_scripts_survive_malformed_state() {
@@ -35232,10 +33871,6 @@ if (argc_repo="$OWNER/other" oss_clone 2>&1); then echo accepted; else echo refu
         );
     }
 
-    fn strings(names: &[&str]) -> Vec<String> {
-        names.iter().map(|s| s.to_string()).collect()
-    }
-
     #[test]
     fn toggled_enabled_macros_covers_all_transitions() {
         let all_active = strings(&["a", "b", "c"]);
@@ -35259,17 +33894,6 @@ if (argc_repo="$OWNER/other" oss_clone 2>&1); then echo accepted; else echo refu
                 result, expected,
                 "current={current:?} name={name} enable={enable}"
             );
-        }
-    }
-
-    fn resolved(state: MacroState) -> ResolvedMacro {
-        ResolvedMacro {
-            name: "m".to_string(),
-            source: Some(MacroSource::Global),
-            description: None,
-            isolated: None,
-            shadowed_by_workspace: false,
-            state,
         }
     }
 
@@ -35568,37 +34192,6 @@ if (argc_repo="$OWNER/other" oss_clone 2>&1); then echo accepted; else echo refu
         }
     }
 
-    fn make_running_job(abort_signal: utils::AbortSignal) -> JobHandle {
-        // Leak the runtime so the spawned task is never polled and the job
-        // stays running for the duration of the test.
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let join_handle = rt.spawn(async {
-            Ok(JobResult {
-                output: serde_json::Value::Null,
-                exit_code: Some(0),
-                output_bytes_captured: 0,
-            })
-        });
-        mem::forget(rt);
-        JobHandle {
-            id: "j1".to_string(),
-            tool: "execute_command".to_string(),
-            started_at: Instant::now(),
-            join_handle,
-            abort_signal,
-            state: Arc::new(parking_lot::Mutex::new(JobState {
-                status: JobStatus::Running,
-                pgid: None,
-            })),
-            output_buf: Arc::new(parking_lot::Mutex::new(RingBuf::default())),
-            no_change_checks: 0,
-            last_check_state: None,
-        }
-    }
-
     #[test]
     #[serial]
     fn use_agent_cancels_running_jobs_of_previous_supervisor() {
@@ -35729,56 +34322,6 @@ if (argc_repo="$OWNER/other" oss_clone 2>&1); then echo accepted; else echo refu
                 "expected job__start to be rejected on {action}, got: {err}"
             );
         }
-    }
-
-    fn mcp_app_state(servers: &[&str]) -> Arc<AppState> {
-        mcp_app_state_with_blocked(servers, &[])
-    }
-
-    /// `servers` start normally; each `blocked` entry is a server left out
-    /// for the listed missing secrets.
-    fn mcp_app_state_with_blocked(servers: &[&str], blocked: &[(&str, &[&str])]) -> Arc<AppState> {
-        let mcp_servers = servers
-            .iter()
-            .map(|name| {
-                (
-                    name.to_string(),
-                    McpServer {
-                        transport_type: McpTransportType::Stdio,
-                        command: Some("echo".to_string()),
-                        args: None,
-                        env: None,
-                        cwd: None,
-                        url: None,
-                        headers: None,
-                        oauth: None,
-                        allowed_tools: None,
-                        initialize_timeout: None,
-                    },
-                )
-            })
-            .collect();
-        Arc::new(AppState {
-            config: Arc::new(AppConfig::default()),
-            vault: Arc::new(Vault::default()),
-            mcp_factory: Arc::new(McpFactory::default()),
-            rag_cache: Arc::new(RagCache::default()),
-            mcp_config: Some(McpServersConfig {
-                mcp_servers,
-                blocked: blocked
-                    .iter()
-                    .map(|(name, secrets)| (name.to_string(), strings(secrets)))
-                    .collect(),
-            }),
-            mcp_log_path: None,
-            mcp_registry: None,
-            functions: Functions::default(),
-            mesh: Default::default(),
-        })
-    }
-
-    fn gh_get_only_map() -> IndexMap<String, Vec<String>> {
-        IndexMap::from([("gh".to_string(), vec!["get_*".to_string()])])
     }
 
     #[test]
@@ -36271,28 +34814,6 @@ if (argc_repo="$OWNER/other" oss_clone 2>&1); then echo accepted; else echo refu
 
         let hub_line = listing.lines().find(|line| line.contains("hub")).unwrap();
         assert!(hub_line.contains("[filtered]"), "got:\n{listing}");
-    }
-
-    /// `gh` starts; `lacks` and `twice` are blocked; the alias `hub` maps
-    /// to `gh` and `lacks`. MCP support is off so no toggle spawns `gh`.
-    fn blocked_mcp_ctx() -> RequestContext {
-        let mut ctx = RequestContext::new(
-            mcp_app_state_with_blocked(
-                &["gh"],
-                &[("lacks", &["LACKS_TOKEN"]), ("twice", &["KEY_A", "KEY_B"])],
-            ),
-            WorkingMode::Cmd,
-        );
-        ctx.update_app_config(|app| {
-            app.mcp_server_support = false;
-            app.mapping_mcp_servers
-                .insert("hub".to_string(), "gh,lacks".to_string());
-        });
-        ctx
-    }
-
-    fn lacks_message(ctx: &RequestContext) -> String {
-        ctx.mcp_missing_secrets_message("lacks", &strings(&["LACKS_TOKEN"]))
     }
 
     #[test]
@@ -36974,43 +35495,6 @@ if (argc_repo="$OWNER/other" oss_clone 2>&1); then echo accepted; else echo refu
             !excerpt.ends_with('\r'),
             "one trailing CR must be stripped: {excerpt:?}"
         );
-    }
-
-    fn debris_repo() -> PathBuf {
-        let dir = utils::temp_file("-debris-repo-", "");
-        create_dir_all(&dir).unwrap();
-        let git = |args: &[&str]| {
-            let out = Command::new("git")
-                .arg("-C")
-                .arg(&dir)
-                .args([
-                    "-c",
-                    "user.name=t",
-                    "-c",
-                    "user.email=t@t",
-                    "-c",
-                    "commit.gpgsign=false",
-                ])
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "git {args:?} failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        };
-        git(&["init", "-q", "-b", "main"]);
-        write(dir.join("notes.md"), "clean\n").unwrap();
-        git(&["add", "."]);
-        git(&["commit", "-qm", "base"]);
-        write(
-            dir.join("notes.md"),
-            format!("clean\nstill clean\nbad {} here\n", '\u{2014}'),
-        )
-        .unwrap();
-        git(&["add", "."]);
-        dir
     }
 
     /// The directories the debris importers can leave bytecode in: the
@@ -38173,20 +36657,6 @@ if (argc_repo="$OWNER/other" oss_clone 2>&1); then echo accepted; else echo refu
         dir
     }
 
-    fn debris_paths(out: &serde_json::Value) -> Vec<(String, u64)> {
-        out["debris_findings"]
-            .as_array()
-            .unwrap_or_else(|| panic!("debris_findings missing: {out}"))
-            .iter()
-            .map(|f| {
-                (
-                    f["path"].as_str().unwrap().to_string(),
-                    f["line"].as_u64().unwrap(),
-                )
-            })
-            .collect()
-    }
-
     #[test]
     fn usage_probe_signals_resolved_spec_drives_the_lint_over_the_gauntlet_diff() {
         if !cmd_available("python3") || !cmd_available("git") {
@@ -38412,38 +36882,6 @@ if (argc_repo="$OWNER/other" oss_clone 2>&1); then echo accepted; else echo refu
             complaints[2],
             "3. Implementation debris -- src/b.rs:2 -- non-ascii-punctuation: a -- b -- fix: use --"
         );
-    }
-
-    fn debris_git(dir: &Path, args: &[&str]) -> String {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args([
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@t",
-                "-c",
-                "commit.gpgsign=false",
-            ])
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {args:?} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
-    }
-
-    fn debris_cli(args: &[&str]) -> std::process::Output {
-        let cli = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/agents/.shared/debris.py");
-        Command::new("python3")
-            .arg(&cli)
-            .args(args)
-            .output()
-            .unwrap()
     }
 
     #[test]
