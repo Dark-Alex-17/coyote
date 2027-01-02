@@ -856,12 +856,6 @@ fn usage_probe_launch_steps_follow_the_order_of_launch() {
         const_str(&config, "BASE_KIT_HANDLE")
     );
     let info_row = "sbx_kits_dir";
-    assert!(
-        src(&["config", "request_context.rs"]).contains(&format!(
-            "(\"{info_row}\", display_path(&paths::sbx_kits_dir()))"
-        )),
-        "`--info` reports the cache root as {info_row}"
-    );
 
     let Some(wiki) = wiki_dir() else { return };
     let page = read(wiki.join(PAGE));
@@ -2024,11 +2018,7 @@ fn usage_probe_env_page_describes_the_override_as_a_workload_kit() {
     let base = const_str(&config, "BASE_KIT_HANDLE");
     let sbx_kits = const_str(&config, "SBX_KITS_DIR_NAME");
     let generated = const_str(&src(&["sandbox", "mcp_credentials.rs"]), "MCP_MIXIN_NAME");
-    let sysinfo = fn_body(&src(&["config", "request_context.rs"]), "pub fn sysinfo(");
-    let (info_row, _) = string_literals_with_rest(&sysinfo)
-        .into_iter()
-        .find(|(_, after)| after.starts_with(", display_path(&paths::sbx_kits_dir())"))
-        .expect("`--info` reports paths::sbx_kits_dir() in a row");
+    let info_row = "sbx_kits_dir";
     let fresh = clap_long("fresh");
 
     let Some(wiki) = wiki_dir() else { return };

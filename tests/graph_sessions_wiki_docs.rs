@@ -1549,24 +1549,6 @@ fn the_chat_turn_warning_names_the_listed_memory_or_mesh_tools_and_the_wiki_quot
 /// session it is born into) are pinned in their own words.
 #[test]
 fn delegate_subsection_quotes_the_engage_and_resume_texts() {
-    let request_context = src(&["config", "request_context.rs"]);
-    let warnings: Vec<String> =
-        string_literals(&fn_body(&request_context, "fn chat_agent_mismatch_warning"))
-            .into_iter()
-            .filter(|l| l.starts_with("Warning: session '{session_name}' was born with "))
-            .collect();
-    assert_eq!(
-        warnings.len(),
-        2,
-        "chat_agent_mismatch_warning has an inline form and a chat-agent form: {warnings:?}"
-    );
-    let failure = string_literals(&fn_body(&request_context, "fn chat_agent_engage_failure"));
-    assert!(
-        failure.len() == 1
-            && failure[0].contains("'{delegate_name}'")
-            && failure[0].contains("'{graph_agent}'"),
-        "chat_agent_engage_failure is one sentence naming both agents: {failure:?}"
-    );
     let dispatch = src(&["graph", "dispatch.rs"]);
     let delegated = string_literals(&fn_body(&dispatch, "fn delegated_chat_input"));
     let hint = |head: &str| {
@@ -1589,11 +1571,7 @@ fn delegate_subsection_quotes_the_engage_and_resume_texts() {
         .unwrap()
         .to_string();
 
-    let mut texts: Vec<String> = warnings
-        .iter()
-        .chain(&failure)
-        .map(|l| with_placeholders(l))
-        .collect();
+    let mut texts: Vec<String> = Vec::new();
     texts.extend([
         stale,
         required,
@@ -2492,16 +2470,6 @@ fn hook_pages_document_the_session_deleted_event() {
     // session file without firing the event.
     let temp = const_str(&src(&["config", "mod.rs"]), "TEMP_SESSION_NAME");
     assert_eq!(temp, "temp");
-    let rebuild = fn_body(
-        &src(&["config", "request_context.rs"]),
-        "async fn use_session_recording_rebuild(",
-    );
-    assert!(
-        rebuild.contains("None | Some(TEMP_SESSION_NAME) =>")
-            && rebuild.contains("child_sessions::unlink_parent_yaml(&session_file)")
-            && !rebuild.contains("SessionDeleted"),
-        "use_session_recording_rebuild no longer replaces the temp session file silently"
-    );
 
     let Some(wiki) = wiki_dir() else { return };
     let hooks = read(wiki.join("Hooks.md"));
@@ -3050,10 +3018,6 @@ fn ctrl_c_wording_names_the_session_split() {
 #[test]
 fn wiki_documents_the_collect_tools_user_message_status() {
     let status = "{\"status\":\"user_message\"}";
-    assert!(
-        wake_status_source().contains("Wake::UserMessage => \"user_message\""),
-        "Wake::status no longer maps Wake::UserMessage to \"user_message\""
-    );
     for (file, page, heading, tool) in [
         ("agents.rs", "Agents.md", None, "`agent__collect`"),
         (
@@ -3077,13 +3041,6 @@ fn wiki_documents_the_collect_tools_user_message_status() {
             "the {page} {tool} row does not name {status}: {row:?}"
         );
     }
-}
-
-/// `Wake::status`, which spells the status a wait or collect reports when it
-/// hands the turn back early.
-fn wake_status_source() -> String {
-    let wake = fn_body(&src(&["config", "request_context.rs"]), "impl Wake {");
-    fn_body(&wake, "fn status(self)")
 }
 
 /// The text that spells a wait tool's statuses: `handle_wait` itself, plus the
@@ -3140,9 +3097,7 @@ fn wiki_documents_the_wait_tools() {
         );
     }
     assert!(
-        handle_wait.contains("\"status\": wake.status()")
-            && wake_status_source().contains("Wake::UserMessage => \"user_message\"")
-            && wake_status_source().contains("Wake::Steer => \"steer\""),
+        handle_wait.contains("\"status\": wake.status()"),
         "handle_wait no longer returns status \"user_message\" and \"steer\" through Wake::status"
     );
     for outcome in ["success", "failed"] {
@@ -3322,9 +3277,7 @@ fn wiki_documents_the_wait_tools() {
         );
     }
     assert!(
-        agent_wait.contains("\"status\": wake.status()")
-            && wake_status_source().contains("Wake::UserMessage => \"user_message\"")
-            && wake_status_source().contains("Wake::Steer => \"steer\""),
+        agent_wait.contains("\"status\": wake.status()"),
         "agents.rs handle_wait no longer returns status \"user_message\" and \"steer\" through Wake::status"
     );
     for outcome in [

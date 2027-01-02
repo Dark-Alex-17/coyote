@@ -755,14 +755,14 @@ mod tests {
             derivations,
             BTreeMap::from([
                 ("client/common.rs".to_string(), 1),
-                ("config/request_context.rs".to_string(), 1),
+                ("config/request_context/tool_scope.rs".to_string(), 1),
                 ("graph/rag.rs".to_string(), 1),
             ])
         );
         assert_eq!(
             not_owned_literals,
             BTreeMap::from([
-                ("config/request_context.rs".to_string(), 1),
+                ("config/request_context/runtime.rs".to_string(), 1),
                 ("utils/spinner.rs".to_string(), 2),
             ])
         );
