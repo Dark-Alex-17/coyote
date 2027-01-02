@@ -448,3 +448,6 @@ pub(super) struct AgentDataDeleteCandidates {
 pub(super) fn session_delete_label(name: &str, scope: SessionScope) -> String {
     format!("{} ({scope})", sanitize_display_text(name))
 }
+
+#[cfg(test)]
+mod tests;
