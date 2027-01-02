@@ -741,11 +741,11 @@ mod live {
         fx.stop().await;
     }
 
-    /// The notice that says where the answer goes is printed while the core runs, before
-    /// the send; the line it ends with comes back as its text.
+    /// The notice that says where the answer goes is progress, so a captured run drops
+    /// it; the line the core ends with comes back as its text.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
-    async fn answer_core_prints_its_progress_and_returns_the_answered_line() {
+    async fn answer_core_drops_its_progress_and_returns_the_answered_line() {
         let _guard = TestConfigDirGuard::new("messaging-core-answer");
         let fx = Stubbed::new("messaging-core-answer").await;
         let to = fx.stub.destination_hex();
@@ -770,8 +770,7 @@ mod live {
 
         let text = outcome.unwrap().text.plain();
         assert!(text.contains("q1"), "{text}");
-        assert!(!printed.is_empty());
-        assert!(!printed.contains(&text), "{printed}");
+        assert!(printed.is_empty(), "{printed}");
         assert!(open_ids(&fx.app).is_empty());
         fx.stop().await;
     }
@@ -802,9 +801,8 @@ mod live {
         ))
         .await;
 
-        let text = outcome.unwrap().text.plain();
-        assert!(!printed.is_empty());
-        assert!(!printed.contains(&text), "{printed}");
+        outcome.unwrap();
+        assert!(printed.is_empty(), "{printed}");
         let seen = fx.stub.seen();
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].kind, PeerKind::Reply);
@@ -844,9 +842,8 @@ mod live {
         ))
         .await;
 
-        let text = outcome.unwrap().text.plain();
-        assert!(!printed.is_empty());
-        assert!(!printed.contains(&text), "{printed}");
+        outcome.unwrap();
+        assert!(printed.is_empty(), "{printed}");
         let seen = fx.stub.seen();
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].kind, PeerKind::Message);

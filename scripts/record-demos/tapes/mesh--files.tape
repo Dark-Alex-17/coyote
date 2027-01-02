@@ -23,6 +23,12 @@ Type '.mesh status "Fix the flaky parser CI"'
 Enter
 Wait+Screen /Objective set/
 Wait+Screen /mesh 1 online/
+# ben trusts ada and rejoins twice, then leaves a mark beside his working dir.
+# A link ada opens to him before his last rejoin dies with that rejoin, so she
+# waits for the mark before she trusts him.
+Type `!until [ -e ../.demo/peer/rejoined ]; do sleep 1; done; printf 'ben %s\n' back`
+Enter
+Wait+Screen /ben back/
 Ctrl+]
 Type "m"
 Wait+Screen /Received/
@@ -45,8 +51,6 @@ Enter
 Wait+Screen /is now Ben/
 Ctrl+]
 Type "m"
-# ben rejoins once more about ten seconds after his first rejoin.
-Sleep 15s
 Type ".mesh files fetch Ben docs/plan.md"
 Enter
 Wait+Screen /Staged `docs\/plan\.md`/
@@ -61,7 +65,8 @@ Sleep 500ms
 Show
 
 Sleep 1500ms
-# Their files: the sessions that trust you. Enter lists what Ben shares.
+# Their files: the sessions that trust you. Enter lists what Ben shares in the
+# Result dialog; Esc closes it, and Esc again clears the status line.
 Down
 Sleep 600ms
 Down
@@ -71,6 +76,8 @@ Sleep 1500ms
 Enter
 Wait+Screen /rollout\.md/
 Sleep 3s
+Escape
+Sleep 1s
 Escape
 Sleep 1s
 # v steps to what you downloaded, then to what you share.

@@ -1,0 +1,28 @@
+---
+source: src/tui/popups/kit/form.rs
+expression: text(&terminal)
+---
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"  ┌ Mesh settings ───────────────────────────────────────────────────────────┐  "
+"  │ Which rnsd should Coyote use?                                            │  "
+"  │  ●  The default one                               rnsd.instance: default │  "
+"  │  ○  One with its own name                                  rnsd.instance │  "
+"  │  ○  One listening on a local TCP port                          rnsd.port │  "
+"  │▸ ■  Join the mesh whenever Coyote starts?                                │  "
+"  │  □  Leave the mesh when Coyote quits?                                    │  "
+"  └ Esc cancel ──────────────────────────────────────────────────────────────┘  "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "

@@ -38,7 +38,7 @@ pub(crate) enum RestartCheck {
 }
 
 impl RestartCheck {
-    #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1952: a screen runs it"))]
+    #[cfg(test)]
     pub(crate) fn offer(&self) -> Option<&RestartOffer> {
         match self {
             RestartCheck::Offer(offer) => Some(offer),
@@ -135,7 +135,6 @@ pub(super) async fn restart_with(
 
 /// Runs the restart `offer` names through the system's service manager. Being called is
 /// the agreement, so any consent will do.
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1952: a screen runs it"))]
 pub(crate) async fn restart_core(
     cx: &CoreCx<'_>,
     offer: &RestartOffer,

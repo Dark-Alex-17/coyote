@@ -19,7 +19,7 @@ use crate::mesh::service_restart::{
 
 use log::{Level, log, warn};
 
-const LOOKING_UP: &str = "Looking up public entries...";
+pub(crate) const LOOKING_UP: &str = "Looking up public entries...";
 const LIVE_LIST: &str = "Public entries from directory.rns.recipes, fetched just now.";
 pub(crate) const EMPTY_LIST: &str =
     "No public entry in the list works on this machine. Nothing was changed.";
@@ -65,7 +65,6 @@ pub(super) async fn network_find(ctx: &mut RequestContext, rest: Option<&str>) -
 
 /// The public entries `.mesh network find` offers and how to choose among them. Prints the
 /// lookup line while the directory is asked.
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1952: a screen runs it"))]
 pub(crate) async fn network_find_candidates(cx: &CoreCx<'_>) -> Result<Candidates> {
     let rnsd = &cx.app.config.mesh.rnsd;
     let probe = ConfigProbe::new(RnsdLocator::default(), rnsd);
@@ -75,7 +74,6 @@ pub(crate) async fn network_find_candidates(cx: &CoreCx<'_>) -> Result<Candidate
 
 /// What writing `choice` asks first: the preview of the change and its question, `None`
 /// when the config has every pick already, or the refusal that ends the command.
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1952: a screen runs it"))]
 pub(crate) async fn network_find_confirm(
     cx: &CoreCx<'_>,
     choice: &FindChoice,
@@ -90,7 +88,6 @@ pub(crate) async fn network_find_confirm(
 /// or the line said instead. `consent` must be the token of the preview as it is now.
 /// Another service's config and a private address are refused by `network_find_confirm`,
 /// so a caller asks it first and passes its token.
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1952: a screen runs it"))]
 pub(crate) async fn network_find_core(
     cx: &CoreCx<'_>,
     choice: FindChoice,
@@ -354,7 +351,6 @@ pub(super) async fn network_list(ctx: &mut RequestContext, rest: Option<&str>) -
 }
 
 /// The public entries Coyote added with what the running mesh service shows of each.
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1952: a screen runs it"))]
 pub(crate) async fn network_list_core(cx: &CoreCx<'_>) -> Result<NetworkList> {
     let rnsd = &cx.app.config.mesh.rnsd;
     let probe = ConfigProbe::new(RnsdLocator::default(), rnsd);
@@ -508,7 +504,6 @@ pub(super) async fn network_remove(ctx: &mut RequestContext, rest: Option<&str>)
 /// What removing `choice` asks first: the discovery question when it is the last entry
 /// Coyote added and discovery is on, else the preview of the change and its question, or
 /// the refusal that ends the command.
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1952: a screen runs it"))]
 pub(crate) async fn network_remove_confirm(
     cx: &CoreCx<'_>,
     choice: &RemoveChoice,
@@ -522,7 +517,6 @@ pub(crate) async fn network_remove_confirm(
 /// Removes `choice` from the mesh service config and finds what follows: a restart to
 /// offer or the line said instead. `consent` must be the token of the preview as it is
 /// now, which `network_remove_confirm` asks with after checking the service.
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1952: a screen runs it"))]
 pub(crate) async fn network_remove_core(
     cx: &CoreCx<'_>,
     choice: RemoveChoice,

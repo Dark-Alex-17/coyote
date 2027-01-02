@@ -4,7 +4,7 @@ use super::glyphs;
 use super::tabs::{Rows, TabSpec};
 use super::view::{
     DownloadId, MeshView, MessageId, Person, Presence, RequestKey, RequestKind, Session, SessionId,
-    Standing, UserId,
+    Standing, UserId, WIDER_NETWORK, WiderNetwork, wider_network,
 };
 use crate::tui::fold::FoldTree;
 use std::collections::HashSet;
@@ -23,6 +23,8 @@ const OTHER_SESSION: &str = "your other session";
 const THIS_SESSION: &str = "this session";
 const EVERY_SESSION: &str = "every session";
 const ASKS_FOR_TRUST: &str = "asks for trust";
+/// The tag of a session that has not yet accepted the reply code you sent it.
+const AWAITING: &str = "waiting for them to accept";
 /// The tag of a person who may steer the user's sessions.
 const STEERS: &str = "steers";
 /// The tag of a session kept out of steering the user's.
@@ -405,10 +407,10 @@ fn user_tag(view: &MeshView, person: &Person, standing: Standing, sessions: usiz
     }
 }
 
-/// Whether a session waits on the user's trust and since when, else when it
-/// left or was last heard, after whether it is kept out of steering; nothing
-/// for the user's own. A session asking for trust shows that in place of the
-/// steering tag.
+/// Whether a session waits on the user's trust or on accepting the user's reply
+/// code and since when, else when it left or was last heard, after whether it is
+/// kept out of steering; nothing for the user's own. A session asking for trust
+/// or awaited shows that in place of the steering tag.
 fn session_tag(view: &MeshView, session: &Session, now: SystemTime) -> Vec<Segment> {
     if session.standing == Standing::Me {
         return Vec::new();
@@ -420,6 +422,12 @@ fn session_tag(view: &MeshView, session: &Session, now: SystemTime) -> Vec<Segme
         return spaced(vec![
             (ASKS_FOR_TRUST.to_string(), Tone::Attention),
             (age(knock.at, now), Tone::Faded),
+        ]);
+    }
+    if let Some(&since) = view.awaiting.get(&session.id) {
+        return spaced(vec![
+            (AWAITING.to_string(), Tone::Attention),
+            (age(since, now), Tone::Faded),
         ]);
     }
     let seen = match (session.left_at, session.last_heard) {
@@ -436,6 +444,39 @@ fn session_tag(view: &MeshView, session: &Session, now: SystemTime) -> Vec<Segme
                 .collect(),
         ),
         None => seen,
+    }
+}
+
+/// How many invites are open; nothing when there are none or the store could not
+/// be read.
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1949: the Invites row"))]
+pub(super) fn invites_tag(view: &MeshView) -> Vec<Segment> {
+    if view.invites.is_empty() || view.invites_refusal.is_some() {
+        return Vec::new();
+    }
+    vec![(format!("{} open", view.invites.len()), Tone::Faded)]
+}
+
+/// Says the wider network is reached while an added public entry is connected;
+/// nothing otherwise, or when the entries could not be read.
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1952: the Network row"))]
+pub(super) fn network_tag(view: &MeshView) -> Vec<Segment> {
+    if view.network_refusal.is_some() {
+        return Vec::new();
+    }
+    let (entries, states): (Vec<_>, Vec<_>) = view
+        .network
+        .entries
+        .iter()
+        .map(|added| (added.entry.clone(), added.state))
+        .unzip();
+    match wider_network(&entries, &states) {
+        WiderNetwork::Connected(_) => {
+            vec![(WIDER_NETWORK.to_string(), Tone::Presence(Presence::Online))]
+        }
+        WiderNetwork::OnlyThis | WiderNetwork::NoneConnected { .. } | WiderNetwork::NotKnown => {
+            Vec::new()
+        }
     }
 }
 
@@ -737,10 +778,16 @@ fn tag(c: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::super::fixtures::{self, now, session_id, user_id};
+    use super::super::test_support::{open_on, press, select, state_of};
     use super::super::view::KeptOut;
     use super::super::{Tab, tabs};
     use super::*;
     use crate::tui::fold::{fold, unfold};
+    use crate::tui::tests::Harness;
+    use crate::tui::tests::grid::{dark_truecolor_theme, token_grid};
+    use crossterm::event::KeyCode;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
 
     fn build(view: &MeshView, tab: Tab, now: SystemTime) -> Tree {
         super::build(view, tabs::spec(tab), now)
@@ -959,6 +1006,104 @@ mod tests {
     fn plain_options_show_no_steering_tags() {
         let tree = people(&fixtures::steer_view(), &[], false, now());
         assert!(tree.0.iter().all(|row| row.tag.is_empty()));
+    }
+
+    #[test]
+    fn a_session_awaited_on_your_reply_code_says_so_and_since_when_on_contacts() {
+        let view = fixtures::awaiting_view();
+        let main = view.awaiting.keys().next().unwrap().clone();
+        let tree = build(&view, Tab::Contacts, now());
+        let row = tree.row(tree.position(&RowKey::Session(main)).unwrap());
+        assert_eq!(row.tag[0], (AWAITING.to_string(), Tone::Attention));
+        assert_eq!(row.tag.last(), Some(&("3m".to_string(), Tone::Faded)));
+        assert_eq!(tag_text(row), "waiting for them to accept 3m");
+    }
+
+    #[test]
+    fn the_awaiting_tag_is_the_start_of_the_commands_wording() {
+        assert!(
+            super::super::view::AWAITING_REPLY.starts_with(AWAITING),
+            "{}",
+            super::super::view::AWAITING_REPLY
+        );
+    }
+
+    /// The area open on `view` with the Contacts tab shown.
+    fn on_contacts(width: u16, height: u16, view: MeshView) -> Harness {
+        let mut harness = open_on(width, height, view);
+        press(&mut harness, KeyCode::Tab);
+        press(&mut harness, KeyCode::Tab);
+        harness.draw();
+        assert_eq!(state_of(&mut harness).tab, Tab::Contacts);
+        harness
+    }
+
+    /// The whole terminal as a grid of colour tokens, drawn in the theme
+    /// whose tokens are all told apart.
+    fn token_screen(harness: &mut Harness, width: u16, height: u16) -> String {
+        let theme = dark_truecolor_theme();
+        harness.app.set_no_color(false);
+        harness.app.set_theme(dark_truecolor_theme());
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| harness.app.render(frame)).unwrap();
+        token_grid(terminal.backend().buffer(), &theme)
+    }
+
+    #[test]
+    fn an_awaited_session_on_contacts_snapshots() {
+        let view = fixtures::awaiting_view();
+        let main = RowKey::Session(view.awaiting.keys().next().unwrap().clone());
+        for (width, height) in [(120, 36), (80, 24), (160, 48)] {
+            let mut harness = on_contacts(width, height, view.clone());
+            let state = state_of(&mut harness);
+            state.folds.insert(user(Standing::Trusted, "Maki"));
+            state.folds.insert(user(Standing::Trusted, "Bea"));
+            state.folds.insert(RowKey::Group(Standing::Known));
+            state.folds.insert(RowKey::Group(Standing::Untrusted));
+            select(state, &main);
+            let text = harness.draw();
+            assert!(text.contains(AWAITING), "{text}");
+            insta::assert_snapshot!(format!("contacts_awaiting_{width}x{height}"), text);
+            if width == 120 {
+                insta::assert_snapshot!(
+                    format!("contacts_awaiting_tokens_{width}x{height}"),
+                    token_screen(&mut harness, width, height)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_invites_tag_counts_the_open_invites_and_is_empty_without_any() {
+        assert!(invites_tag(&fixtures::view()).is_empty());
+        let open = vec![("2 open".to_string(), Tone::Faded)];
+        assert_eq!(invites_tag(&fixtures::invites_view()), open);
+        let mut refused = fixtures::invites_view();
+        refused.invites_refusal = fixtures::refused_view().invites_refusal;
+        assert!(invites_tag(&refused).is_empty());
+    }
+
+    #[test]
+    fn the_network_tag_shows_only_while_an_added_entry_is_connected() {
+        use super::super::view::EntryState;
+
+        let connected = fixtures::network_view();
+        let want = vec![(
+            "wider network".to_string(),
+            Tone::Presence(Presence::Online),
+        )];
+        assert_eq!(network_tag(&connected), want);
+        assert!(network_tag(&fixtures::view()).is_empty());
+        for state in [EntryState::NotConnected, EntryState::NotKnown] {
+            let mut view = connected.clone();
+            for added in &mut view.network.entries {
+                added.state = state;
+            }
+            assert!(network_tag(&view).is_empty(), "{state:?}");
+        }
+        let mut refused = connected;
+        refused.network_refusal = fixtures::refused_view().network_refusal;
+        assert!(network_tag(&refused).is_empty());
     }
 
     #[test]

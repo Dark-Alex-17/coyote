@@ -137,13 +137,13 @@ impl Working {
     }
 
     fn view(&self) -> MeshView {
-        let peers = self.node.runtime.listed_peers();
+        let runtime = &self.node.runtime;
+        let rows = listing(runtime, runtime.listed_peers(), &HashMap::new());
         on_view(
             &self.app.mesh,
-            &self.node.runtime,
+            runtime,
             &self.app.config,
-            &peers,
-            &HashMap::new(),
+            rows,
             SystemTime::now(),
         )
         .unwrap()

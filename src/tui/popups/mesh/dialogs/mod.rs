@@ -4,6 +4,11 @@ pub(super) mod answer;
 pub(super) mod compose;
 pub(super) mod confirm;
 pub(super) mod grant;
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1953/1983/1982 open it"))]
+pub(super) mod health;
+pub(super) mod invite;
+pub(super) mod network;
+pub(super) mod settings;
 pub(super) mod steer;
 
 use super::DIALOG_HINTS;
@@ -33,6 +38,19 @@ pub(super) enum Modal {
     SteerGrant,
     /// Keeping one session out of steering.
     KeepOut,
+    /// Checking one person or session from this session.
+    Health,
+    /// Choosing public entries to add to the mesh service config.
+    NetworkFind,
+    /// Removing a public entry Coyote added.
+    NetworkRemove,
+    /// What `.mesh invite` takes, then the code it makes and the reply code
+    /// that trusts who answered it.
+    InviteCreate,
+    /// The reply code that trusts who answered an invite.
+    InviteAccept,
+    /// Editing the `mesh:` settings of config.yaml.
+    Settings,
 }
 
 impl Modal {
@@ -45,6 +63,12 @@ impl Modal {
             Modal::Grant => "Grant files",
             Modal::SteerGrant => "Grant steering",
             Modal::KeepOut => "Keep out of steering",
+            Modal::Health => health::LOCAL_TITLE,
+            Modal::NetworkFind => "Find public nodes",
+            Modal::NetworkRemove => "Remove a public entry",
+            Modal::InviteCreate => "Invite someone",
+            Modal::InviteAccept => "Accept a reply code",
+            Modal::Settings => "Edit settings",
         }
     }
 
@@ -57,6 +81,10 @@ impl Modal {
             Modal::Grant => &grant::SPEC,
             Modal::SteerGrant => &steer::GRANT,
             Modal::KeepOut => &steer::KEEP_OUT,
+            Modal::Health => &health::SPEC,
+            Modal::NetworkFind | Modal::NetworkRemove => &network::SPEC,
+            Modal::InviteCreate | Modal::InviteAccept => &invite::FLOW,
+            Modal::Settings => &settings::SPEC,
         }
     }
 
@@ -70,7 +98,13 @@ impl Modal {
             | Modal::Untrusted
             | Modal::Confirm
             | Modal::Grant
-            | Modal::KeepOut => None,
+            | Modal::KeepOut
+            | Modal::Health
+            | Modal::NetworkFind
+            | Modal::NetworkRemove
+            | Modal::InviteCreate
+            | Modal::InviteAccept
+            | Modal::Settings => None,
         }
     }
 }
@@ -112,7 +146,6 @@ pub(super) enum Body {
     Choice(Dialog),
     Typed(Box<TypedConfirm>),
     Form(Box<FormDialog>),
-    #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1952: network dialogs"))]
     Flow(Box<dyn FlowBody>),
 }
 
@@ -146,7 +179,6 @@ pub(super) trait FlowBody: Send {
 }
 
 /// What a flow dialog does after a key or a result.
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1952: network dialogs"))]
 pub(super) enum FlowStep {
     /// Stays open. For a result, the body took it and the area shows no
     /// status for it.

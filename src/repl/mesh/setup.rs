@@ -28,9 +28,9 @@ const SERVICE_QUESTION: &str = "Which mesh service on this machine should Coyote
 const NAMED_SERVICE: &str = "One with its own name";
 const TCP_SERVICE: &str = "One listening on a local TCP port";
 const INSTANCE_QUESTION: &str = "The name the mesh service runs under:";
-const BLANK_INSTANCE: &str = "The name cannot be blank.";
+pub(crate) const BLANK_INSTANCE: &str = "The name cannot be blank.";
 const PORT_QUESTION: &str = "The local TCP port the mesh service listens on:";
-const BAD_PORT: &str = "That is not a port; use 1-65535.";
+pub(crate) const BAD_PORT: &str = "That is not a port; use 1-65535.";
 
 const JOIN_QUESTION: &str = "Join the mesh whenever Coyote starts?";
 
@@ -51,18 +51,22 @@ const BRIEF_OPTIONS: [(MeshBrief, &str); 3] = [
 const MAILBOX_QUESTION: &str = "Add a mailbox server, where messages wait while you are away?";
 const ADD_MAILBOX: &str = "Add one by its address";
 const MAILBOX_ADDRESS_QUESTION: &str = "The mailbox server's address:";
-const BAD_MAILBOX_ADDRESS: &str =
+pub(crate) const BAD_MAILBOX_ADDRESS: &str =
     "That is not a mailbox server address; use the 32 hex characters of the server's full address.";
 
 const WIDER_NETWORK_QUESTION: &str = "Reach sessions beyond this network?";
 const ONLY_THIS_NETWORK: &str = "No, only this network";
 const THROUGH_A_PUBLIC_ENTRY: &str = "Yes, through a public entry";
 
-const CONFIRM_QUESTION: &str = "Write these settings to config.yaml?";
-const WROTE: &str = "Wrote the mesh settings to config.yaml; the old file is config.yaml.bak.";
-const ALREADY_MATCH: &str = "The mesh settings already match; config.yaml was not changed.";
-const NOT_SET: &str = "not set";
-const SETTINGS_CHANGED: &str =
+pub(crate) const CONFIRM_QUESTION: &str = "Write these settings to config.yaml?";
+pub(crate) const WROTE: &str =
+    "Wrote the mesh settings to config.yaml; the old file is config.yaml.bak.";
+pub(crate) const ALREADY_MATCH: &str =
+    "The mesh settings already match; config.yaml was not changed.";
+pub(crate) const NOT_SET: &str = "not set";
+/// The columns of the table of what the settings change.
+pub(crate) const CHANGE_COLUMNS: [&str; 3] = ["setting", "now", "after"];
+pub(crate) const SETTINGS_CHANGED: &str =
     "config.yaml changed while the settings were open; nothing was written. Open them again.";
 
 const FIRST_RUN_HELP: &str =
@@ -454,7 +458,7 @@ async fn service_seen(live: Option<&SessionMesh>, rnsd: &MeshRnsd) -> ServiceSee
 }
 
 fn render_changes(changes: &[SettingChange]) -> String {
-    let mut table = mesh_table(&["setting", "now", "after"]);
+    let mut table = mesh_table(&CHANGE_COLUMNS);
     table.add_rows(changes.iter().map(|change| {
         [
             change.key,
@@ -523,7 +527,6 @@ async fn install_service(
 }
 
 /// The questions and options the settings form asks, worded as `.mesh setup` words them.
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1951: settings form"))]
 pub(crate) struct SettingsQuestions {
     pub(crate) display_name: &'static str,
     pub(crate) person_name: &'static str,
@@ -556,7 +559,6 @@ const SETTINGS_QUESTIONS: SettingsQuestions = SettingsQuestions {
 };
 
 /// The `mesh:` settings as config.yaml holds them, with the questions that edit them.
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1951: settings form"))]
 pub(crate) struct SettingsForm {
     /// Answers that change nothing.
     pub(crate) now: SettingsAnswers,
@@ -572,8 +574,14 @@ pub(crate) struct SettingsPlan {
     changes: Vec<SettingChange>,
 }
 
+impl SettingsPlan {
+    /// What saving the plan changes, in the order the change table lists it.
+    pub(crate) fn changes(&self) -> &[SettingChange] {
+        &self.changes
+    }
+}
+
 /// What saving the settings form did.
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1951: settings form"))]
 pub(crate) struct SettingsSaved {
     pub(crate) outcome: CoreOutcome,
     /// The settings written, for the session to take up; `None` when nothing was written.
@@ -583,8 +591,7 @@ pub(crate) struct SettingsSaved {
 
 /// The settings form's current values and questions, refused where `.mesh setup` refuses
 /// before it asks.
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1951: settings form"))]
-pub(crate) fn settings_form(_app: &AppState) -> Result<SettingsForm> {
+pub(crate) fn settings_form() -> Result<SettingsForm> {
     let (_, current) = read_settings()?;
     let now = mesh_setup::effective(&current)?;
     Ok(SettingsForm {
@@ -595,8 +602,7 @@ pub(crate) fn settings_form(_app: &AppState) -> Result<SettingsForm> {
 }
 
 /// What saving `answers` would change, refusing an answer `.mesh setup` would ask again.
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1951: settings form"))]
-pub(crate) fn settings_plan(_app: &AppState, answers: SettingsAnswers) -> Result<SettingsPlan> {
+pub(crate) fn settings_plan(answers: SettingsAnswers) -> Result<SettingsPlan> {
     refuse_settings_answers(&answers)?;
     let (original, current) = read_settings()?;
     let edit = mesh_setup::settings_edit(&current, &answers)?;
@@ -609,7 +615,6 @@ pub(crate) fn settings_plan(_app: &AppState, answers: SettingsAnswers) -> Result
 
 /// The table of what changes and the question, with a token naming config.yaml as the
 /// plan read it.
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1951: settings form"))]
 pub(crate) fn settings_confirm(plan: &SettingsPlan) -> Confirm {
     Confirm::Preview {
         token: config_token(&plan.original),
@@ -622,7 +627,6 @@ pub(crate) fn settings_confirm(plan: &SettingsPlan) -> Confirm {
 /// Writes the plan's `mesh:` block when config.yaml is still the text the plan read and
 /// `consent` carries its token; otherwise writes nothing. `.mesh off` then `.mesh on` is
 /// named only when the mesh is on and a written key waits for it.
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1951: settings form"))]
 pub(crate) async fn settings_core(
     cx: &CoreCx<'_>,
     plan: SettingsPlan,
@@ -1669,8 +1673,8 @@ clients:
         Wizard::new(body, prompt_script::install_answers(&[], &[], &[]))
     }
 
-    fn settings_now(app: &AppState) -> SettingsAnswers {
-        settings_form(app).unwrap().now
+    fn settings_now() -> SettingsAnswers {
+        settings_form().unwrap().now
     }
 
     fn consent_for(confirm: &Confirm) -> Consent {
@@ -1701,7 +1705,7 @@ clients:
             "  display_name: old\n  enabled: true\n  brief: manual\n  rnsd:\n    port: 4242\n  propagation_nodes: [{SERVER}]\n  peer_max_concurrent: 3\n  peer_max_cost_usd_per_hour: 2.5\n  fetch:\n    inbox_dir: /srv/inbox\n"
         ));
 
-        let form = settings_form(&ctx().app).unwrap();
+        let form = settings_form().unwrap();
 
         let defaults = MeshConfig::default();
         assert_eq!(
@@ -1784,18 +1788,17 @@ clients:
         let _script = prompt_script::install_answers(&[], &[], &[]);
         let _config = TestConfigDirGuard::new("mesh-settings-missing");
         let _sandbox = EnvVarGuard::unset(SANDBOX_ENV_FLAG);
-        let app = ctx().app;
-        let err = settings_form(&app).err().unwrap().to_string();
+        let err = settings_form().err().unwrap().to_string();
         assert!(err.starts_with("There is no config file at "), "{err}");
 
         {
             let _sandbox = EnvVarGuard::set(SANDBOX_ENV_FLAG, "1");
-            let err = settings_form(&app).err().unwrap().to_string();
+            let err = settings_form().err().unwrap().to_string();
             assert_eq!(err, SANDBOX_REFUSAL);
         }
 
         let wizard = settings_wizard("  {display_name: old}\n");
-        let err = settings_form(&app).err().unwrap().to_string();
+        let err = settings_form().err().unwrap().to_string();
         assert!(err.contains("flow mapping"), "{err}");
         wizard.assert_untouched();
     }
@@ -1804,15 +1807,14 @@ clients:
     #[serial]
     async fn the_settings_plan_lists_the_setup_rows_then_the_limits_and_inbox_dir() {
         let _wizard = settings_wizard(SETTINGS_BODY);
-        let app = ctx().app;
-        let mut answers = settings_now(&app);
+        let mut answers = settings_now();
         answers.person_name = Some("Ada".to_string());
         answers.brief = MeshBrief::Off;
         answers.limits.concurrency = 3;
         answers.limits.cost_usd_per_hour = 2.5;
         answers.inbox_dir = Some(PathBuf::from("/srv/inbox"));
 
-        let plan = settings_plan(&app, answers).unwrap();
+        let plan = settings_plan(answers).unwrap();
 
         let defaults = MeshConfig::default();
         let concurrent = defaults.peer_max_concurrent.to_string();
@@ -1833,8 +1835,7 @@ clients:
     #[serial]
     async fn the_settings_plan_refuses_what_the_wizard_asks_again_and_what_validation_refuses() {
         let wizard = settings_wizard(SETTINGS_BODY);
-        let app = ctx().app;
-        let now = settings_now(&app);
+        let now = settings_now();
         let rnsd = |instance: Option<&str>, port: Option<u16>| SettingsAnswers {
             rnsd: MeshRnsd {
                 instance: instance.map(str::to_string),
@@ -1875,7 +1876,7 @@ clients:
             ),
         ];
         for (answers, refusal) in cases {
-            let err = settings_plan(&app, answers).err().unwrap();
+            let err = settings_plan(answers).err().unwrap();
             assert_eq!(err.to_string(), refusal);
         }
         wizard.assert_untouched();
@@ -1885,10 +1886,9 @@ clients:
     #[serial]
     async fn the_settings_confirm_shows_the_table_and_asks_to_write() {
         let wizard = settings_wizard(SETTINGS_BODY);
-        let app = ctx().app;
-        let mut answers = settings_now(&app);
+        let mut answers = settings_now();
         answers.person_name = Some("Ada".to_string());
-        let plan = settings_plan(&app, answers).unwrap();
+        let plan = settings_plan(answers).unwrap();
 
         let confirm = settings_confirm(&plan);
 
@@ -1912,11 +1912,11 @@ clients:
     async fn saving_the_settings_writes_the_block_keeping_the_rest_of_the_file() {
         let wizard = settings_wizard(SETTINGS_BODY);
         let ctx = ctx();
-        let mut answers = settings_now(&ctx.app);
+        let mut answers = settings_now();
         answers.brief = MeshBrief::Off;
         answers.limits.concurrency = 3;
         answers.inbox_dir = Some(PathBuf::from("/srv/inbox"));
-        let plan = settings_plan(&ctx.app, answers).unwrap();
+        let plan = settings_plan(answers).unwrap();
         let consent = consent_for(&settings_confirm(&plan));
 
         let saved = save(&ctx, plan, consent).await.unwrap();
@@ -1966,7 +1966,7 @@ clients:
     async fn settings_that_already_match_write_nothing() {
         let wizard = settings_wizard(SETTINGS_BODY);
         let ctx = ctx();
-        let plan = settings_plan(&ctx.app, settings_now(&ctx.app)).unwrap();
+        let plan = settings_plan(settings_now()).unwrap();
         let consent = consent_for(&settings_confirm(&plan));
 
         let saved = save(&ctx, plan, consent).await.unwrap();
@@ -1983,9 +1983,9 @@ clients:
     async fn a_config_changed_since_the_confirm_is_refused_and_left_alone() {
         let wizard = settings_wizard(SETTINGS_BODY);
         let ctx = ctx();
-        let mut answers = settings_now(&ctx.app);
+        let mut answers = settings_now();
         answers.person_name = Some("Ada".to_string());
-        let plan = settings_plan(&ctx.app, answers.clone()).unwrap();
+        let plan = settings_plan(answers.clone()).unwrap();
         let consent = consent_for(&settings_confirm(&plan));
         let edited = format!("{}# edited\n", wizard.original);
         fs::write(paths::config_file(), &edited).unwrap();
@@ -1997,7 +1997,7 @@ clients:
         assert!(!wizard.backup().exists());
 
         fs::write(paths::config_file(), &wizard.original).unwrap();
-        let plan = settings_plan(&ctx.app, answers).unwrap();
+        let plan = settings_plan(answers).unwrap();
         let err = save(&ctx, plan, Consent::Yes).await.err().unwrap();
         assert_eq!(err.to_string(), SETTINGS_CHANGED);
         wizard.assert_untouched();
@@ -2009,12 +2009,12 @@ clients:
     async fn a_stale_plan_with_the_token_of_a_fresh_plan_is_refused_and_left_alone() {
         let wizard = settings_wizard(SETTINGS_BODY);
         let ctx = ctx();
-        let mut answers = settings_now(&ctx.app);
+        let mut answers = settings_now();
         answers.person_name = Some("Ada".to_string());
-        let stale = settings_plan(&ctx.app, answers.clone()).unwrap();
+        let stale = settings_plan(answers.clone()).unwrap();
         let edited = format!("{}# edited\n", wizard.original);
         fs::write(paths::config_file(), &edited).unwrap();
-        let fresh = settings_plan(&ctx.app, answers).unwrap();
+        let fresh = settings_plan(answers).unwrap();
         let consent = consent_for(&settings_confirm(&fresh));
 
         let err = save(&ctx, stale, consent).await.err().unwrap();
@@ -2029,11 +2029,11 @@ clients:
     async fn saving_the_settings_refuses_in_a_sandbox_or_without_a_config_file() {
         let wizard = settings_wizard(SETTINGS_BODY);
         let ctx = ctx();
-        let mut answers = settings_now(&ctx.app);
+        let mut answers = settings_now();
         answers.person_name = Some("Ada".to_string());
 
         {
-            let plan = settings_plan(&ctx.app, answers.clone()).unwrap();
+            let plan = settings_plan(answers.clone()).unwrap();
             let consent = consent_for(&settings_confirm(&plan));
             let _sandbox = EnvVarGuard::set(SANDBOX_ENV_FLAG, "1");
             let err = save(&ctx, plan, consent).await.err().unwrap();
@@ -2041,7 +2041,7 @@ clients:
         }
         wizard.assert_untouched();
 
-        let plan = settings_plan(&ctx.app, answers).unwrap();
+        let plan = settings_plan(answers).unwrap();
         let consent = consent_for(&settings_confirm(&plan));
         fs::remove_file(paths::config_file()).unwrap();
         let err = save(&ctx, plan, consent).await.err().unwrap().to_string();
@@ -2058,10 +2058,10 @@ clients:
         let ctx = ctx();
         let started = crate::mesh::test_support::started_runtime("settings-rejoin").await;
         ctx.app.mesh.install(started.runtime.clone()).unwrap();
-        let mut answers = settings_now(&ctx.app);
+        let mut answers = settings_now();
         answers.person_name = Some("Ada".to_string());
         answers.limits.concurrency = 3;
-        let plan = settings_plan(&ctx.app, answers).unwrap();
+        let plan = settings_plan(answers).unwrap();
         let consent = consent_for(&settings_confirm(&plan));
 
         let saved = save(&ctx, plan, consent).await.unwrap();
@@ -2097,9 +2097,9 @@ clients:
         let ctx = ctx();
         let started = crate::mesh::test_support::started_runtime("settings-live").await;
         ctx.app.mesh.install(started.runtime.clone()).unwrap();
-        let mut answers = settings_now(&ctx.app);
+        let mut answers = settings_now();
         answers.brief = MeshBrief::Off;
-        let plan = settings_plan(&ctx.app, answers).unwrap();
+        let plan = settings_plan(answers).unwrap();
         let consent = consent_for(&settings_confirm(&plan));
 
         let saved = save(&ctx, plan, consent).await.unwrap();

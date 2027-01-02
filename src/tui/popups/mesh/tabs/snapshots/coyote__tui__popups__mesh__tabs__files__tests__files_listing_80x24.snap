@@ -1,0 +1,28 @@
+---
+source: src/tui/popups/mesh/tabs/files.rs
+expression: harness.draw()
+---
+"> ┌ Result ──────────────────────────────────────────────────────────────────┐  "
+"  │ ephemeris shares 24 files with you:                                      │  "
+"I │ docs/chapter-01.md  2 KB                                                 │  "
+"  │ docs/chapter-02.md  2 KB                                                 │  "
+"P │ docs/chapter-03.md  2 KB                                                 │  "
+"• │ docs/chapter-04.md  2 KB                                                 │  "
+"• │ docs/chapter-05.md  2 KB                                                 │  "
+"  │ docs/chapter-06.md  2 KB                                                 │  "
+"  │ docs/chapter-07.md  2 KB                                                 │  "
+"  │ docs/chapter-08.md  2 KB                                                 │  "
+"R │ docs/chapter-09.md  2 KB                                                 │  "
+"  │ docs/chapter-10.md  2 KB                                                 │  "
+"  │ Lines 1-11 of 26, PgDn for more                                          │  "
+"  └ Esc close ───────────────────────────────────────────────────────────────┘  "
+" └ ↑↓ scroll  d details  Esc back to the list ────────────────────────────────┘ "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"Alt+M = close mesh  ? = keys  Alt+A = notifications                             "
+"───────────────────────────────────────────────────────────────────── your turn "
+" Type a prompt or a .command; Enter sends                                       "
+"                                                                                "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"openai:test-model . no session . agents 0 . jobs 0                              "

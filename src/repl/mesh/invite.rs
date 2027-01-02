@@ -7,9 +7,17 @@ use crate::mesh::invites::{InviteRecord, InviteScope, InviteStore, LabelOrIdCanc
 use crate::mesh::span_text_nearest;
 use crate::utils::create_abort_signal;
 
-pub(super) const INVITE_MAX_USES: u32 = 100;
-pub(super) const INVITE_MAX_LIFETIME: Duration = Duration::from_secs(30 * 86_400);
-const INVITE_DEFAULT_LIFETIME: Duration = Duration::from_secs(24 * 3_600);
+pub(crate) const INVITE_MAX_USES: u32 = 100;
+pub(crate) const INVITE_MAX_LIFETIME: Duration = Duration::from_secs(30 * 86_400);
+pub(crate) const INVITE_DEFAULT_LIFETIME: Duration = Duration::from_secs(24 * 3_600);
+pub(crate) const SESSION_INVITE_TRUSTS: &str = "the one session that answered";
+pub(crate) const USER_INVITE_TRUSTS: &str = "every session of the user who answered";
+/// How `.mesh invite` tells whom to send the code to and what comes back,
+/// up to where its sentence goes on to the accept command.
+pub(crate) const INVITE_EXCHANGE: &str =
+    "Send it to them yourself. They answer it from their Coyote and send you back a reply code";
+pub(crate) const ADDRESS_UNREADABLE: &str =
+    "This session's address could not be read; run `.mesh off` and `.mesh on`, then try again.";
 
 pub(super) const INVITE_NOT_FOUND: &str =
     "That code does not match an open invite. Invites expire, get used up and can be cancelled.";
@@ -89,11 +97,7 @@ pub(crate) fn invite_create_core(cx: &CoreCx<'_>, invite: NewInvite) -> Result<C
 fn own_address(runtime: &MeshRuntime) -> Result<[u8; 16]> {
     decode_hex(&runtime.current_destination_hash())
         .and_then(|bytes| <[u8; 16]>::try_from(bytes).ok())
-        .ok_or_else(|| {
-            anyhow!(
-                "This session's address could not be read; run `.mesh off` and `.mesh on`, then try again."
-            )
-        })
+        .ok_or_else(|| anyhow!(ADDRESS_UNREADABLE))
 }
 
 /// What `.mesh invite` prints: the code alone on an indented line, then who it is for,
@@ -117,8 +121,8 @@ pub(super) fn created_text(
         lifetime_text(lifetime)
     );
     let trusts = match scope {
-        InviteScope::Session => "the one session that answered",
-        InviteScope::User => "every session of the user who answered",
+        InviteScope::Session => SESSION_INVITE_TRUSTS,
+        InviteScope::User => USER_INVITE_TRUSTS,
     };
     let code = code.to_string();
     let head = match label {
@@ -127,7 +131,7 @@ pub(super) fn created_text(
     };
     NoticeText::from_template(
         &format!(
-            "{head}\n\n  {{code}}\n\nSend it to them yourself. They answer it from their Coyote and send you back a reply code; accepting that reply with `.mesh invite accept <reply-code>` trusts {{trusts}}.\nAnyone holding this code can answer it, so share it only with them and accept only a reply code they sent you.\nIt names this session's address: after `.mesh on --fresh` it no longer reaches you. `.mesh invite list` shows your open invites."
+            "{head}\n\n  {{code}}\n\n{INVITE_EXCHANGE}; accepting that reply with `.mesh invite accept <reply-code>` trusts {{trusts}}.\nAnyone holding this code can answer it, so share it only with them and accept only a reply code they sent you.\nIt names this session's address: after `.mesh on --fresh` it no longer reaches you. `.mesh invite list` shows your open invites."
         ),
         &[("terms", &terms), ("trusts", trusts)],
         &[("label", label.unwrap_or_default()), ("code", &code)],
@@ -136,7 +140,7 @@ pub(super) fn created_text(
 
 /// `older_than_text`, except that a lifetime under two days reads in hours, so the
 /// default reads `24h` as the help says.
-fn lifetime_text(lifetime: Duration) -> String {
+pub(crate) fn lifetime_text(lifetime: Duration) -> String {
     let secs = lifetime.as_secs();
     if secs < 2 * 86_400 && secs.is_multiple_of(3_600) {
         format!("{}h", secs / 3_600)

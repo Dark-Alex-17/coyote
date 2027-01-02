@@ -43,11 +43,12 @@ use super::run::{PopupJob, core_job, result_banner};
 use super::{OpenOpts, PopupCx, PopupFocus, PopupKey, PopupOutcome, RunResult};
 use crate::config::{AppState, RequestContext};
 use crate::prompt::{PromptAnswer, PromptRequest};
-use crate::repl::mesh::{ShareMatches, share_matches};
+use crate::repl::mesh::{CoreCx, ShareMatches, network_list_core, share_matches};
 use crate::tui::fold::{fold, toggle, unfold};
 use crate::tui::keys::PopupPane;
 use crate::tui::notice_center::side_by_side;
 use crate::tui::theme::Theme;
+use crate::utils::create_abort_signal;
 use actions::{ActionSpec, Target};
 use dialogs::{Answer, Body, FlowStep, Modal, OpenModal};
 use ratatui::Frame;
@@ -160,8 +161,20 @@ pub(crate) struct Detail {
 }
 
 pub(crate) async fn load(ctx: &RequestContext) -> anyhow::Result<Data> {
+    let mut view = view::load(&ctx.app).await?;
+    // The context's value wins because `.mesh off` rewrites the in-memory config.
+    view.enabled_in_config = ctx.mesh_enabled_in_config;
+    if view.on {
+        let abort = create_abort_signal();
+        let cx = CoreCx {
+            app: &ctx.app,
+            abort: &abort,
+            prompter: ctx.prompter.as_ref(),
+        };
+        (view.network, view.network_refusal) = view::network_of(network_list_core(&cx).await);
+    }
     Ok(Data {
-        view: Box::new(view::load(&ctx.app).await?),
+        view: Box::new(view),
         read_at: SystemTime::now(),
         app: Some(Arc::clone(&ctx.app)),
     })
@@ -232,8 +245,8 @@ pub(crate) struct State {
     chosen: Option<menu::Chosen>,
     /// The last action's result, which the status line shows.
     banner: Option<Banner>,
-    /// Whether the status line's whole text is open in a dialog.
-    status_open: bool,
+    /// The status line's whole text, while it is open in a dialog.
+    status_dialog: Option<Box<super::kit::dialog::Dialog>>,
     /// The actions of the dialog open, else of the tab, as of the last
     /// context the area was told of.
     actions: ActionList,
@@ -281,7 +294,7 @@ impl State {
             menu: false,
             chosen: None,
             banner: None,
-            status_open: false,
+            status_dialog: None,
             actions: ActionList::default(),
             recount: false,
             #[cfg(test)]
@@ -475,7 +488,8 @@ impl State {
     /// A result that printed nothing and failed with nothing shows no status.
     /// The shown tab drops what the job may have made stale, and its panes
     /// count afresh when it says so. An open flow dialog is handed the
-    /// result first and decides what the status line shows.
+    /// result first and decides what the status line shows. A tab that
+    /// opens its results shows a successful one whole in a dialog.
     pub(crate) fn on_result(&mut self, result: RunResult) {
         self.back_to_menu_if_cancelled();
         self.run_line = None;
@@ -499,7 +513,14 @@ impl State {
             },
             _ => result_banner(&result),
         };
+        let opens = self.spec().opens_result
+            && banner
+                .as_ref()
+                .is_some_and(|banner| banner.kind == BannerKind::Ok);
         self.show_status(banner);
+        if opens {
+            self.open_status();
+        }
     }
 
     /// Shows the warnings a core job raised on the screen's status line,
@@ -523,7 +544,7 @@ impl State {
                 Body::Choice(_) => PopupPane::Dialog,
                 Body::Flow(flow) => flow.pane(),
             }
-        } else if self.status_open {
+        } else if self.status_dialog.is_some() {
             PopupPane::Dialog
         } else if self.view.as_ref().is_some_and(|data| !data.view.on) {
             PopupPane::Page
@@ -636,12 +657,8 @@ impl State {
             }
             .render(self.actions.boxed_area(body), buf);
         }
-        if let Some(banner) = self.banner.as_ref().filter(|_| self.status_open) {
-            DialogView {
-                dialog: &status::status_dialog(banner),
-                theme,
-            }
-            .render(area, buf);
+        if let Some(dialog) = &self.status_dialog {
+            DialogView { dialog, theme }.render(area, buf);
         }
         let shown_under = self.under.as_deref().filter(|_| self.asked.is_some());
         for open in shown_under.into_iter().chain(self.modal.as_deref()) {

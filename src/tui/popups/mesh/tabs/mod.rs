@@ -61,6 +61,9 @@ pub(super) struct TabSpec {
     /// Drops what a finished job may have made stale in the view; true when
     /// the panes must count afresh.
     pub(super) after_result: fn(&mut MeshView) -> bool,
+    /// A job's successful result opens whole in the status dialog at once,
+    /// for a tab whose jobs exist to show what they return.
+    pub(super) opens_result: bool,
 }
 
 /// How a tab's action menu is drawn for the highlighted row.
@@ -123,6 +126,7 @@ impl TabSpec {
         filters: &[],
         badge: |_| 0,
         after_result: |_| false,
+        opens_result: false,
     };
 }
 

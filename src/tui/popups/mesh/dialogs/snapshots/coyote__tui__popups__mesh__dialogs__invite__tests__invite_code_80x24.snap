@@ -1,0 +1,28 @@
+---
+source: src/tui/popups/mesh/dialogs/invite.rs
+expression: screen
+---
+"> make the parser tests deterministic                                           "
+"  ┌ Invite ready ────────────────────────────────────────────────────────────┐  "
+"I │ Invite code for Sam (one use, expires in 24h at 2026-12-31 16:40 UTC):   │  "
+"  │ mesh-04Y3-RF1W-7GY3-RF1W-7GY3-RF1W-7GY5-MPJT-B9D5-MPJT-B9D0-TP           │  "
+"P │                                                                          │  "
+"• │ Send it to them yourself. They answer it from their Coyote and send you  │  "
+"• │ back a reply code; accepting that reply with .mesh invite accept <reply- │  "
+"  │ code> trusts the one session that answered.                              │  "
+"  │ ! Anyone holding this code can answer it, so share it only with them and │  "
+"  │ ! accept only a reply code they sent you.                                │  "
+"R │   It names this session's address: after .mesh on --fresh it no longer   │  "
+"  │   reaches you. .mesh invite list shows your open invites.                │  "
+"  │ ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄ │  "
+"  │ Reply code                                                     optional  │  "
+"  └ y copy  Tab reply code  Enter accept reply  Esc done ────────────────────┘  "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"Alt+M = close mesh  ? = keys  Alt+A = notifications                             "
+"───────────────────────────────────────────────────────────────────── your turn "
+" Type a prompt or a .command; Enter sends                                       "
+"                                                                                "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"openai:test-model . no session . agents 0 . jobs 0                              "

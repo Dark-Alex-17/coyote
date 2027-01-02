@@ -25,21 +25,84 @@ pub(crate) use config::*;
 pub(crate) use envoy::*;
 pub(crate) use files::*;
 pub(crate) use help::*;
+pub(crate) use invite::InviteRow;
+pub(crate) use invite::invite_list_rows;
 pub(crate) use messaging::*;
+pub(crate) use network::NetworkList;
+#[cfg(test)]
+pub(crate) use network::NetworkRow;
+pub(crate) use network::network_list_core;
 pub(crate) use output::*;
 pub(crate) use overview::*;
 pub(crate) use people::*;
+#[cfg(test)]
+pub(crate) use setup::ALREADY_MATCH;
+pub(crate) use setup::BAD_MAILBOX_ADDRESS;
+pub(crate) use setup::BAD_PORT;
+pub(crate) use setup::BLANK_INSTANCE;
+pub(crate) use setup::CHANGE_COLUMNS;
+pub(crate) use setup::CONFIRM_QUESTION;
+pub(crate) use setup::NOT_SET;
+pub(crate) use setup::SETTINGS_CHANGED;
+pub(crate) use setup::SettingsPlan;
+pub(crate) use setup::SettingsQuestions;
+#[cfg(test)]
+pub(crate) use setup::WROTE;
 pub(crate) use setup::first_run_offer;
+pub(crate) use setup::settings_confirm;
+pub(crate) use setup::settings_core;
+pub(crate) use setup::settings_form;
+pub(crate) use setup::settings_plan;
 pub(crate) use steering::*;
 
 pub(crate) use args::ForgetScope;
 pub(crate) use args::parse_duration_text;
 use args::*;
+pub(crate) use args::{parse_invite_lifetime, parse_invite_uses};
+#[cfg(test)]
+pub(crate) use doctor::Check;
+pub(crate) use doctor::CheckStatus;
+pub(crate) use doctor::DoctorReport;
+pub(crate) use doctor::LOCAL_HEADING;
+pub(crate) use doctor::NEXT_STEP;
+pub(crate) use doctor::PERSON_HEADING;
+pub(crate) use doctor::doctor_local;
+pub(crate) use doctor::doctor_person;
+pub(crate) use doctor::step_for;
+pub(crate) use doctor::summary_line;
+#[cfg(test)]
+pub(crate) use invite::ADDRESS_UNREADABLE;
+pub(crate) use invite::INVITE_EXCHANGE;
+pub(crate) use invite::lifetime_text;
 use invite::*;
+pub(crate) use invite::{INVITE_DEFAULT_LIFETIME, INVITE_MAX_LIFETIME, INVITE_MAX_USES};
+pub(crate) use invite::{SESSION_INVITE_TRUSTS, USER_INVITE_TRUSTS};
+pub(crate) use invite::{invite_accept_confirm, invite_accept_core, invite_create_core};
+pub(crate) use network::{
+    CHOOSE_QUESTION, Candidates, EMPTY_LIST, FindChoice, LOOKING_UP, MAX_PICKS, PICK_FOR_ME,
+    PICK_FROM_ALL, PICK_UP_TO_THREE, PRIVACY_NOTICE, RemoveAsk, RemoveChoice, WRITE_QUESTION,
+    network_find_candidates, network_find_confirm, network_find_core, network_remove_confirm,
+    network_remove_core, option_text, pick_question,
+};
+pub(crate) use service_restart::{
+    RESTART_QUESTION, RestartCheck, RestartOffer, declined_text, restart_core,
+};
 use task::*;
 pub(crate) use work::WorkFacts;
 pub(crate) use work::work_facts;
 use work::*;
+
+#[cfg(test)]
+pub(crate) use crate::mesh::invite::{AcceptRefusal, InviteCode, ReplyCode};
+pub(crate) use crate::mesh::invite::{CodeKind, code_check};
+#[cfg(test)]
+pub(crate) use crate::mesh::invites::InviteStore;
+pub(crate) use crate::mesh::invites::{INVITE_LABEL_MAX_CHARS, InviteScope, NewInvite};
+pub(crate) use crate::mesh::public_nodes::{Candidate, offerable};
+#[cfg(test)]
+pub(crate) use crate::mesh::public_nodes::{Hidden, Kind, Network};
+#[cfg(all(test, unix))]
+pub(crate) use crate::mesh::test_support::{StartedRuntime, derived_sighting};
 
 use crate::config::mesh_config::{MeshBrief, mesh_settings_rows};
 use crate::config::{AppState, CommandPrefix, MeshConfig, RequestContext, live_prefix, paths};
@@ -1113,7 +1176,7 @@ fn verb_spec(group: &str, verb: &str) -> Option<&'static VerbSpec> {
 }
 
 pub(crate) const MESH_OFF: &str = "Mesh is off. Run `.mesh on` first.";
-const NOTHING_CHANGED: &str = "Nothing was changed.";
+pub(crate) const NOTHING_CHANGED: &str = "Nothing was changed.";
 const DRY_RUN_NOTHING_CHANGED: &str = "This was a dry run; nothing changed.";
 const SHARE_ROOT_UNKNOWN: &str =
     "The share root is unknown until a turn completes in this session; run one, then try again.";
@@ -3981,10 +4044,11 @@ fn follow_up_notice(who: &str, destination: &str) -> NoticeText {
 pub(crate) const FOLLOW_UP_PROGRESS_TEMPLATE: &str =
     "Sending your follow-up to {who}{hash} over the mesh...";
 
-/// The blank line between a verb's progress line and whatever comes next (the result, a
-/// refusal or the interruption notice), so the two read apart on a terminal.
+/// Ends a verb's progress lines: on a terminal a blank line sets them apart from what
+/// comes next (the result, a refusal or the interruption notice); a captured core drops
+/// them.
 fn result_follows() {
-    out_text("");
+    progress_done();
 }
 
 #[cfg(test)]

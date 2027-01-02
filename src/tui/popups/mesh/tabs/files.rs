@@ -30,6 +30,7 @@ pub(super) static SPEC: TabSpec = TabSpec {
     detail,
     on_enter,
     empty: "No trusted sessions yet.",
+    opens_result: true,
     ..TabSpec::EMPTY
 };
 
@@ -175,8 +176,8 @@ fn listable(session: &Session) -> bool {
     matches!(session.presence, Presence::Online | Presence::Quiet)
 }
 
-/// Enter on a session that can answer asks it for its listing, which shows
-/// as the pane's banner.
+/// Enter on a session that can answer asks it for its listing, which opens
+/// in the Result dialog.
 fn on_enter(target: &Target<'_>) -> Option<Enter> {
     let (_, session) = trusted_session(target).filter(|(_, session)| listable(session))?;
     Some(Enter::Run(list(session)))
@@ -390,7 +391,7 @@ mod tests {
     use crate::tui::keys::{HelpContext, KEY_HELP, OverlayKind, PopupPane};
     use crate::tui::popups::kit::detail::DetailView;
     use crate::tui::popups::run::PopupJob;
-    use crate::tui::popups::{PopupKey, PopupOutcome};
+    use crate::tui::popups::{PopupId, PopupKey, PopupOutcome, RunResult};
     use crate::tui::tests::Harness;
     use crate::tui::tests::grid::{dark_truecolor_theme, token_grid};
     use crate::tui::theme::Theme;
@@ -638,6 +639,98 @@ mod tests {
         }
         let target = target(&view, &RowKey::Group(Standing::Trusted));
         assert!(detail(&target, &|_| Style::new()).is_none());
+    }
+
+    const LISTING_SIZES: [(u16, u16); 3] = [(80, 24), (120, 36), (160, 48)];
+    const LISTING_HEAD: &str = "ephemeris shares 24 files with you:";
+    const LAST_PATH: &str = "rollout.md";
+
+    /// More lines than the dialog holds at 80x24, the last a path wider than the box.
+    fn listing() -> String {
+        let mut lines = vec![LISTING_HEAD.to_string()];
+        lines.extend((1..=23).map(|n| format!("docs/chapter-{n:02}.md  2 KB")));
+        lines.push(format!(
+            "notes/{}{LAST_PATH}  1 KB",
+            "a-folder-with-a-long-name/".repeat(4)
+        ));
+        lines.join("\n")
+    }
+
+    /// The Files tab at `width` by `height` after Enter on ephemeris ran its
+    /// listing and the listing came back.
+    fn listed(width: u16, height: u16) -> Harness {
+        let mut harness = their_files_on(width, height, fixtures::view(), &session("ephemeris"));
+        assert!(matches!(
+            send(&mut harness, KeyCode::Enter),
+            Some(Command::RunPopup(_))
+        ));
+        state_of(&mut harness).on_result(RunResult {
+            output: listing(),
+            error: None,
+            cancelled: false,
+        });
+        harness
+    }
+
+    #[test]
+    fn a_listing_opens_whole_in_the_result_dialog() {
+        for (width, height) in LISTING_SIZES {
+            let mut harness = listed(width, height);
+            assert_eq!(state_of(&mut harness).pane(), PopupPane::Dialog);
+            insta::assert_snapshot!(format!("files_listing_{width}x{height}"), harness.draw());
+        }
+    }
+
+    #[test]
+    fn a_long_listing_pages_to_its_last_line() {
+        let mut harness = listed(80, 24);
+        let first = harness.draw();
+        assert!(first.contains(LISTING_HEAD), "{first}");
+        assert!(first.contains("Lines 1-"), "{first}");
+        assert!(!first.contains(LAST_PATH), "{first}");
+        send(&mut harness, KeyCode::PageDown);
+        let paged = harness.draw();
+        assert!(!paged.contains("Lines 1-"), "{paged}");
+        assert!(!paged.contains(LISTING_HEAD), "{paged}");
+        for _ in 0..listing().lines().count() {
+            if harness.draw().contains(LAST_PATH) {
+                break;
+            }
+            send(&mut harness, KeyCode::PageDown);
+        }
+        let last = harness.draw();
+        assert!(last.contains(LAST_PATH), "{last}");
+        send(&mut harness, KeyCode::PageUp);
+        assert!(!harness.draw().contains(LAST_PATH));
+    }
+
+    #[test]
+    fn esc_closes_the_listing_and_leaves_the_status_line() {
+        for (width, height) in LISTING_SIZES {
+            let mut harness = listed(width, height);
+            assert_eq!(send(&mut harness, KeyCode::Esc), None);
+            assert_eq!(harness.app.top_popup(), Some(PopupId::Mesh));
+            let state = state_of(&mut harness);
+            assert_eq!(state.pane(), PopupPane::Detail);
+            assert!(state.banner.is_some());
+            let screen = harness.draw();
+            assert!(screen.contains(LISTING_HEAD), "{screen}");
+            assert!(!screen.contains("docs/chapter-02.md"), "{screen}");
+        }
+    }
+
+    #[test]
+    fn a_failed_listing_stays_on_the_status_line() {
+        let mut harness = their_files_on(120, 36, fixtures::view(), &session("ephemeris"));
+        send(&mut harness, KeyCode::Enter);
+        let state = state_of(&mut harness);
+        state.on_result(RunResult {
+            output: String::new(),
+            error: Some("ephemeris did not list its files".to_string()),
+            cancelled: false,
+        });
+        assert_eq!(state.pane(), PopupPane::Detail);
+        assert!(state.banner.is_some());
     }
 
     #[test]

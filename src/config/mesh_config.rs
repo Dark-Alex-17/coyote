@@ -69,6 +69,9 @@ pub(crate) const LOCAL_EMPTY_INSTANCE: &str =
     "mesh.rnsd.instance is blank; name the mesh service instance or leave it unset for the default";
 /// The refusal for `mesh.rnsd.port: 0`.
 pub(crate) const RNSD_PORT_ZERO: &str = "mesh.rnsd.port 0 is out of range; use 1-65535";
+pub(crate) const UNLIMITED_BUDGET: &str = "0 (unlimited)";
+pub(crate) const NO_COST_CEILING: &str = "0 (no ceiling)";
+pub(crate) const USE_ABSOLUTE_PATH: &str = "use an absolute path";
 /// Width of the label column in the `mesh:` section of `.info`: the longest key,
 /// `envoy_memory.prune_unused_after_days`, and the two spaces after it, so every value
 /// starts in one column.
@@ -852,7 +855,7 @@ impl MeshConfig {
         let cost = self.peer_max_cost_usd_per_hour;
         if !cost.is_finite() || cost < 0.0 {
             bail!(
-                "mesh.peer_max_cost_usd_per_hour is {cost}, which is out of range; use 0 (no ceiling) or a positive amount"
+                "mesh.peer_max_cost_usd_per_hour is {cost}, which is out of range; use {NO_COST_CEILING} or a positive amount"
             );
         }
         for (name, value, floor) in [
@@ -905,7 +908,7 @@ impl MeshConfig {
             && !dir.is_absolute()
         {
             bail!(
-                "mesh.fetch.inbox_dir is '{}', which is not absolute; use an absolute path",
+                "mesh.fetch.inbox_dir is '{}', which is not absolute; {USE_ABSOLUTE_PATH}",
                 dir.display()
             );
         }
@@ -1005,7 +1008,7 @@ pub fn mesh_settings_rows(mesh: &MeshConfig) -> Vec<(String, String)> {
     );
     let budget = |value: u64| {
         if value == 0 {
-            "0 (unlimited)".to_string()
+            UNLIMITED_BUDGET.to_string()
         } else {
             value.to_string()
         }

@@ -1,13 +1,14 @@
 //! Made-up mesh states for the area's screen tests.
 
 use super::view::{
-    Activity, AnsweredBy, BudgetOverrides, Card, Disposition, DownloadId, Downloaded, Envoy,
-    EnvoyMemory, GrantFacts, KeptOut, Me, MeshView, MessageId, MessageKind, ParamDescriptor,
-    ParamType, Person, PersonWork, Presence, ProfileDescriptor, ProfileScope, Received, Repo,
-    Request, RequestKey, RequestKind, Sent, SentBy, SentKind, SentState, Session, SessionId,
-    ShareKind, ShareLayer, ShareRule, ShareWith, Shares, Standing, SteerProgress, SteerReview,
-    Steering, SteeringView, ThisSession, Todo, UserId, Why, WorkGrant, WorkOffer, WorkView, Worker,
-    builtin_denies, parse_hash, settings_of,
+    Activity, AddedEntry, AnsweredBy, BudgetOverrides, Card, Disposition, DownloadId, Downloaded,
+    EntryState, Envoy, EnvoyMemory, GrantFacts, Invite, InviteScope, KeptOut, Me, MeshView,
+    MessageId, MessageKind, Network, NetworkEntry, ParamDescriptor, ParamType, Person, PersonWork,
+    Presence, ProfileDescriptor, ProfileScope, Received, Repo, Request, RequestKey, RequestKind,
+    Sent, SentBy, SentKind, SentState, Session, SessionId, ShareKind, ShareLayer, ShareRule,
+    ShareWith, Shares, Standing, SteerProgress, SteerReview, Steering, SteeringView, ThisSession,
+    Todo, UserId, Why, WorkGrant, WorkOffer, WorkView, Worker, builtin_denies, parse_hash,
+    settings_of,
 };
 use crate::config::SteeringSource;
 use crate::config::mesh_config::{MeshBrief, MeshConfig};
@@ -23,17 +24,18 @@ pub(crate) const NOW_SECS: u64 = 1_797_948_000;
 
 /// Each user's identity hash; one shown in full on a screen is used whole, the rest
 /// repeat the eight characters the screens show.
-const USERS: [(&str, &str); 6] = [
+const USERS: [(&str, &str); 7] = [
     ("you", "6d3e8a14"),
     ("Maki", "3f9a1c2e"),
     ("Bea", "c41d77a0e9b3f21c6d08a5b7e4c19d32"),
     ("Jo", "7d20e5a1c0ffee12ab34cd56ef7890a1"),
     ("9e04b1f7", "9e04b1f7"),
     ("b10c4ed0", "b10c4ed0"),
+    ("Alex", "7d1a08e3"),
 ];
 
 /// Each session's destination hash, padded the same way.
-const SESSIONS: [(&str, &str); 8] = [
+const SESSIONS: [(&str, &str); 9] = [
     ("parser-fix", "f0c3b7a2"),
     ("docs-rewrite", "d0c5e7b1"),
     ("ephemeris", "a71c04d2"),
@@ -42,6 +44,7 @@ const SESSIONS: [(&str, &str); 8] = [
     ("build-bot", "e2c9f3105a7c19be04d27f33aa01c9d8"),
     ("2d6c88e1", "2d6c88e1"),
     ("0bad5e55", "0bad5e55"),
+    ("main", "9c2e51a7"),
 ];
 
 pub(crate) fn now() -> SystemTime {
@@ -350,6 +353,114 @@ pub(crate) fn work_view() -> MeshView {
                 });
             }
         }
+    })
+}
+
+/// `off()` with the config set to start the mesh, as after `.mesh off`.
+pub(crate) fn off_enabled() -> MeshView {
+    MeshView {
+        enabled_in_config: true,
+        ..off()
+    }
+}
+
+/// The friend's side of an invite: Alex's `main` session, online and named by
+/// Alex's display name, was sent your reply code three minutes ago. Maki and Bea
+/// keep one session each, and neither your own sessions nor anyone blocked is
+/// listed, so Contacts shows no ME or BLOCKED group.
+pub(crate) fn awaiting_view() -> MeshView {
+    view_with(|view| {
+        let shown = [
+            user_id("Maki"),
+            user_id("Bea"),
+            user_id("Jo"),
+            user_id("9e04b1f7"),
+        ];
+        view.people.retain(|person| shown.contains(&person.id));
+        for person in &mut view.people {
+            person.sessions.truncate(1);
+        }
+        let alex = Person {
+            id: user_id("Alex"),
+            name: "\"Alex\"".to_string(),
+            every_session: false,
+            sessions: vec![Session {
+                last_heard: Some(now() - Duration::from_secs(40)),
+                ..session("main", Standing::Trusted, Presence::Online, None)
+            }],
+        };
+        view.people.insert(0, alex);
+        view.awaiting = [(session_id("main"), ago(3))].into();
+        view.enabled_in_config = true;
+    })
+}
+
+/// An invite labelled for Sam and one with no label.
+pub(crate) fn invites_view() -> MeshView {
+    view_with(|view| {
+        let hours = |n: u64| Some(Duration::from_secs(n * 3_600));
+        view.invites = vec![
+            Invite {
+                label: Some("Sam".to_string()),
+                trusts: InviteScope::Session,
+                uses_left: 1,
+                expires_in: hours(23),
+                made_ago: hours(1),
+                id: "3fa9c1".to_string(),
+            },
+            Invite {
+                label: None,
+                trusts: InviteScope::User,
+                uses_left: 3,
+                expires_in: hours(6 * 24),
+                made_ago: hours(24),
+                id: "b27e04".to_string(),
+            },
+        ];
+        view.enabled_in_config = true;
+    })
+}
+
+/// Two added public entries, one connected, with discovery on.
+pub(crate) fn network_view() -> MeshView {
+    view_with(|view| {
+        let added = |name: &str, host: &str, keep, state| NetworkEntry {
+            entry: AddedEntry {
+                name: name.to_string(),
+                host: host.to_string(),
+                port: Some(4242),
+                keep,
+            },
+            state,
+        };
+        view.network = Network {
+            path: PathBuf::from("~/.reticulum/config"),
+            entries: vec![
+                added(
+                    "Air Barcelona Node",
+                    "airbarcelona.strangled.net",
+                    false,
+                    EntryState::Connected,
+                ),
+                added(
+                    "Arborisis Belgium",
+                    "rns.arborisis.com",
+                    true,
+                    EntryState::NotConnected,
+                ),
+            ],
+            discovery: true,
+        };
+        view.enabled_in_config = true;
+    })
+}
+
+/// Neither the invite store nor the public entries could be read.
+pub(crate) fn refused_view() -> MeshView {
+    view_with(|view| {
+        view.invites_refusal = Some("invites.jsonl: permission denied".to_string());
+        view.network_refusal = Some("~/.reticulum/config: permission denied".to_string());
+        view.enabled_in_config = true;
     })
 }
 

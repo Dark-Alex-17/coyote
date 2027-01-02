@@ -600,7 +600,7 @@ pub(crate) fn parse_duration_text(text: &str) -> Result<Duration> {
 }
 
 /// A `parse_duration_text` duration no longer than `INVITE_MAX_LIFETIME`.
-fn parse_invite_lifetime(text: &str) -> Result<Duration> {
+pub(crate) fn parse_invite_lifetime(text: &str) -> Result<Duration> {
     let lifetime = parse_duration_text(text)?;
     if lifetime > INVITE_MAX_LIFETIME {
         bail!(
@@ -611,7 +611,7 @@ fn parse_invite_lifetime(text: &str) -> Result<Duration> {
     Ok(lifetime)
 }
 
-fn parse_invite_uses(text: &str) -> Result<u32> {
+pub(crate) fn parse_invite_uses(text: &str) -> Result<u32> {
     text.parse()
         .ok()
         .filter(|uses| (1..=INVITE_MAX_USES).contains(uses))
