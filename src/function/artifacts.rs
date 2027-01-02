@@ -584,6 +584,72 @@ mod tests {
         ctx.update_app_config(|app| app.artifacts.enabled = false);
         let disabled = call(&mut ctx, "list", json!({})).unwrap_err().to_string();
         assert!(disabled.contains("artifacts.enabled: true"), "{disabled}");
+    }
+
+    #[test]
+    #[serial]
+    fn an_update_replaces_the_file_set_and_a_read_refuses_a_bad_version() {
+        let _guard = TestConfigDirGuard::new("artifact-tools-update");
+        let mut ctx = create_test_ctx();
+        let created = call(
+            &mut ctx,
+            "create",
+            json!({
+                "title": "Page",
+                "kind": "html",
+                "entry": "index.html",
+                "files": [
+                    {"name": "index.html", "content": "<p>one</p>"},
+                    {"name": "style.css", "content": "p{}"},
+                ],
+            }),
+        )
+        .unwrap();
+        let id = created["id"].as_str().unwrap().to_string();
+
+        call(
+            &mut ctx,
+            "update",
+            json!({"id": id, "files": [{"name": "index.html", "content": "<p>two</p>"}]}),
+        )
+        .unwrap();
+        let dropped = call(&mut ctx, "read", json!({"id": id, "name": "style.css"}));
+        assert!(dropped.is_err(), "{dropped:?}");
+        let kept = call(
+            &mut ctx,
+            "read",
+            json!({"id": id, "version": 1, "name": "style.css"}),
+        )
+        .unwrap();
+        assert_eq!(kept["content"], "p{}");
+        let (manifest, _) = Store::new(Store::default_root())
+            .own(&ArtifactId::parse(&id).unwrap())
+            .unwrap();
+        assert_eq!(manifest.kind(), Kind::Html);
+
+        for version in [json!("x"), json!(-1), json!(1.5)] {
+            let refused = call(&mut ctx, "read", json!({"id": id, "version": version}))
+                .unwrap_err()
+                .to_string();
+            assert!(refused.contains("whole number"), "{version}: {refused}");
+        }
+        assert!(call(&mut ctx, "read", json!({"id": id, "version": 0})).is_err());
+        assert!(call(&mut ctx, "read", json!({"id": id, "version": 9})).is_err());
+    }
+
+    #[test]
+    #[serial]
+    fn the_tools_refuse_without_function_calling_in_a_graph_node_or_an_agent() {
+        let _guard = TestConfigDirGuard::new("artifact-tools-gate");
+        let mut ctx = create_test_ctx();
+        ctx.update_app_config(|app| app.function_calling_support = false);
+        let no_calling = call(&mut ctx, "list", json!({})).unwrap_err().to_string();
+        assert!(no_calling.contains("function calling"), "{no_calling}");
+
+        let mut ctx = create_test_ctx();
+        ctx.in_graph_llm_node = true;
+        let in_node = call(&mut ctx, "list", json!({})).unwrap_err().to_string();
+        assert!(in_node.contains("top-level session"), "{in_node}");
 
         let mut ctx = create_test_ctx();
         ctx.agent = Some(Agent::test_new(AgentConfig {

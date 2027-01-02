@@ -21580,6 +21580,24 @@ mod tests {
     }
 
     #[test]
+    fn bootstrap_declares_the_artifact_tools_only_while_enabled() {
+        let on = RequestContext::bootstrap(default_app_state(), WorkingMode::Repl, true).unwrap();
+        assert_eq!(
+            selected_artifact_tools(&on, &Role::new("r", "p")),
+            artifact_tool_names()
+        );
+
+        let mut state = AppState::test_default();
+        state.config = Arc::new(AppConfig {
+            artifacts: crate::config::ArtifactsConfig { enabled: false },
+            ..(*state.config).clone()
+        });
+        let off = RequestContext::bootstrap(Arc::new(state), WorkingMode::Repl, true).unwrap();
+        assert!(!off.tool_scope.functions.contains("artifact__create"));
+        assert!(selected_artifact_tools(&off, &every_tool_role()).is_empty());
+    }
+
+    #[test]
     fn before_chat_completion_refreshes_declared_function_names() {
         let mut ctx = create_test_ctx();
         ctx.tool_scope.functions.append_job_functions();
