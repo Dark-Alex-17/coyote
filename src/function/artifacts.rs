@@ -578,8 +578,8 @@ mod tests {
 
     #[test]
     #[serial]
-    fn the_tools_refuse_when_disabled_or_inside_an_agent() {
-        let _guard = TestConfigDirGuard::new("artifact-tools-gate");
+    fn the_tools_refuse_when_disabled() {
+        let _guard = TestConfigDirGuard::new("artifact-tools-disabled");
         let mut ctx = create_test_ctx();
         ctx.update_app_config(|app| app.artifacts.enabled = false);
         let disabled = call(&mut ctx, "list", json!({})).unwrap_err().to_string();
