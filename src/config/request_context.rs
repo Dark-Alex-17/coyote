@@ -1021,163 +1021,64 @@ fn tool_loop_checkpoint_tokens(window: Option<usize>) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::client::Message;
-    use crate::client::MessageRole;
-    use crate::client::ModelData;
-    use crate::config::AssetCategory;
-    use crate::config::ChatText;
-    use crate::config::CommandPrefix;
-    use crate::config::Input;
-    use crate::config::RoleLike;
-    use crate::config::SUMMARY_CONTEXT_PROMPT;
+    use crate::client::{Message, MessageRole, ModelData};
     use crate::config::agent::AgentConfig;
     use crate::config::child_sessions::RootFile;
     use crate::config::conflict::InstallMode;
-    use crate::config::ensure_parent_exists;
     use crate::config::input::TOOL_LOOP_CHECKPOINT_TEXT;
-    use crate::config::memory;
-    use crate::config::memory::DEFAULT_MEMORY_DRILL_CAP;
-    use crate::config::memory::DEFAULT_MEMORY_FACTS_CAP;
-    use crate::config::memory::MemoryStore;
-    use crate::config::paths;
-    use crate::config::prompts;
-    use crate::config::request_context::chat_turn::CheckpointTrigger;
-    use crate::config::request_context::chat_turn::TOOL_LOOP_CHECKPOINT_MIN_TOKENS;
+    use crate::config::memory::{
+        self, DEFAULT_MEMORY_DRILL_CAP, DEFAULT_MEMORY_FACTS_CAP, MemoryStore,
+    };
+    use crate::config::request_context::chat_turn::{
+        CheckpointTrigger, TOOL_LOOP_CHECKPOINT_MIN_TOKENS,
+    };
     use crate::config::request_context::completion::SET_COMPLETION_KEYS;
     use crate::config::request_context::compression::SummaryUnit;
     use crate::config::request_context::listings::macro_state_display;
     use crate::config::request_context::roles_model::MemoryConfig;
-    use crate::config::request_context::test_support::ADMIT_GLOBAL_HOOKS;
-    use crate::config::request_context::test_support::ALL_MESH_TOOLS;
-    use crate::config::request_context::test_support::ECHO_SKILL_BODY;
-    use crate::config::request_context::test_support::GAUNTLET_ADVERSARY_CRASH_STUB;
-    use crate::config::request_context::test_support::GAUNTLET_ADVERSARY_DEGRADED;
-    use crate::config::request_context::test_support::GAUNTLET_ADVERSARY_DEGRADED_COUNTED;
-    use crate::config::request_context::test_support::GAUNTLET_ADVERSARY_DEGRADED_DIED;
-    use crate::config::request_context::test_support::GAUNTLET_ADVERSARY_DIVERGES;
-    use crate::config::request_context::test_support::GAUNTLET_ADVERSARY_FAULT;
-    use crate::config::request_context::test_support::GAUNTLET_ADVERSARY_QUOTED_DEGRADED;
-    use crate::config::request_context::test_support::GAUNTLET_MERGE_READY;
-    use crate::config::request_context::test_support::GRAPH_SESSION_BLOCK;
-    use crate::config::request_context::test_support::REVIEW_DIFF_FLAGS;
-    use crate::config::request_context::test_support::StubServers;
-    use crate::config::request_context::test_support::TOGGLE_AGENT;
-    use crate::config::request_context::test_support::add_turn;
-    use crate::config::request_context::test_support::adversary_script_command;
-    use crate::config::request_context::test_support::agent_mcp_toggle_ctx;
-    use crate::config::request_context::test_support::all_tool_names;
-    use crate::config::request_context::test_support::allowlisted_skill_session_ctx;
-    use crate::config::request_context::test_support::app_state_with_mcp_config;
-    use crate::config::request_context::test_support::assert_no_lender_under_the_tui;
-    use crate::config::request_context::test_support::attach_uid_root;
-    use crate::config::request_context::test_support::blocked_mcp_ctx;
-    use crate::config::request_context::test_support::body_copies;
-    use crate::config::request_context::test_support::bootstrap_mcp_servers;
-    use crate::config::request_context::test_support::changed_files;
-    use crate::config::request_context::test_support::child_bytes;
-    use crate::config::request_context::test_support::claude_body;
-    use crate::config::request_context::test_support::clean_loaded_session_ctx;
-    use crate::config::request_context::test_support::cmd_available;
-    use crate::config::request_context::test_support::complete_turn;
-    use crate::config::request_context::test_support::ctx_seating_a_chat_agent_that_requires_tone;
-    use crate::config::request_context::test_support::ctx_with_text_exchanges;
-    use crate::config::request_context::test_support::debris_cli;
-    use crate::config::request_context::test_support::debris_git;
-    use crate::config::request_context::test_support::debris_paths;
-    use crate::config::request_context::test_support::debris_repo;
-    use crate::config::request_context::test_support::declaration_names;
-    use crate::config::request_context::test_support::default_app_state;
-    use crate::config::request_context::test_support::delegating_graph;
-    use crate::config::request_context::test_support::dir_entries;
-    use crate::config::request_context::test_support::diverged_pr_repo;
-    use crate::config::request_context::test_support::enabled_names;
-    use crate::config::request_context::test_support::exchange_counts;
-    use crate::config::request_context::test_support::fc_model;
-    use crate::config::request_context::test_support::fold_requests;
-    use crate::config::request_context::test_support::fork_session;
-    use crate::config::request_context::test_support::gauntlet_lane_ran;
-    use crate::config::request_context::test_support::gh_get_only_map;
-    use crate::config::request_context::test_support::helper_data_dir_env;
-    use crate::config::request_context::test_support::hooks_map_of;
-    use crate::config::request_context::test_support::in_flight_input;
-    use crate::config::request_context::test_support::in_flight_tokens;
-    use crate::config::request_context::test_support::knock_filed;
-    use crate::config::request_context::test_support::lacks_message;
-    use crate::config::request_context::test_support::load_bundled_graph;
-    use crate::config::request_context::test_support::load_echo_skill;
-    use crate::config::request_context::test_support::load_grants_mcp;
-    use crate::config::request_context::test_support::load_skill_tool_result;
-    use crate::config::request_context::test_support::loaded_session_ctx;
-    use crate::config::request_context::test_support::marker_captures;
-    use crate::config::request_context::test_support::mcp_app_state;
-    use crate::config::request_context::test_support::mcp_app_state_with_blocked;
-    use crate::config::request_context::test_support::now_secs;
-    use crate::config::request_context::test_support::offered_tool_names;
-    use crate::config::request_context::test_support::over_valve_ctx;
-    use crate::config::request_context::test_support::proc_root_with_dir;
-    use crate::config::request_context::test_support::prompt_too_long_error;
-    use crate::config::request_context::test_support::python_regex_literal;
-    use crate::config::request_context::test_support::retention_time;
-    use crate::config::request_context::test_support::root_uid;
-    use crate::config::request_context::test_support::run_adversary_script;
-    use crate::config::request_context::test_support::run_adversary_script_env;
-    use crate::config::request_context::test_support::run_async;
-    use crate::config::request_context::test_support::run_code_reviewer_script;
-    use crate::config::request_context::test_support::run_code_reviewer_script_env;
-    use crate::config::request_context::test_support::run_code_reviewer_script_raw;
-    use crate::config::request_context::test_support::run_deep_research_script;
-    use crate::config::request_context::test_support::run_deep_research_script_raw;
-    use crate::config::request_context::test_support::run_end_only_graph;
-    use crate::config::request_context::test_support::run_fv_script;
-    use crate::config::request_context::test_support::run_fv_script_raw;
-    use crate::config::request_context::test_support::run_gauntlet_script;
-    use crate::config::request_context::test_support::run_gauntlet_script_env;
-    use crate::config::request_context::test_support::run_step_runner_script;
-    use crate::config::request_context::test_support::running_mcp_servers;
-    use crate::config::request_context::test_support::scope_names;
-    use crate::config::request_context::test_support::seat_session_file;
-    use crate::config::request_context::test_support::selected_mesh_tools;
-    use crate::config::request_context::test_support::server_keys;
-    use crate::config::request_context::test_support::session_dirty;
-    use crate::config::request_context::test_support::session_uid;
-    use crate::config::request_context::test_support::skill_grant_ctx;
-    use crate::config::request_context::test_support::skill_mcp_ctx;
-    use crate::config::request_context::test_support::skip_step_runner_bash_harness;
-    use crate::config::request_context::test_support::slice_summarization_chunks;
-    use crate::config::request_context::test_support::sorted_child_names;
-    use crate::config::request_context::test_support::string_set;
-    use crate::config::request_context::test_support::strings;
-    use crate::config::request_context::test_support::stub_budget;
-    use crate::config::request_context::test_support::stub_mcp_connection;
-    use crate::config::request_context::test_support::test_decl;
-    use crate::config::request_context::test_support::text_message;
-    use crate::config::request_context::test_support::toggle_agent;
-    use crate::config::request_context::test_support::toggle_mcp;
-    use crate::config::request_context::test_support::tool_results;
-    use crate::config::request_context::test_support::unique_name;
-    use crate::config::request_context::test_support::use_session_with_stubs;
-    use crate::config::request_context::test_support::windowed_model;
-    use crate::config::request_context::test_support::with_stub_spawns;
-    use crate::config::request_context::test_support::withheld_families;
-    use crate::config::request_context::test_support::worker_run_scope_ctx;
-    use crate::config::request_context::test_support::write_chat_agent;
-    use crate::config::request_context::test_support::write_child;
-    use crate::config::request_context::test_support::write_global_memory_store;
-    use crate::config::request_context::test_support::write_global_tool_stubs;
-    use crate::config::request_context::test_support::write_grants_mcp_skill;
-    use crate::config::request_context::test_support::write_graph_agent;
-    use crate::config::request_context::test_support::write_paused_todo_session;
-    use crate::config::request_context::test_support::write_session_file;
-    use crate::config::request_context::test_support::write_skill;
+    use crate::config::request_context::test_support::{
+        ADMIT_GLOBAL_HOOKS, ALL_MESH_TOOLS, ECHO_SKILL_BODY, GAUNTLET_ADVERSARY_CRASH_STUB,
+        GAUNTLET_ADVERSARY_DEGRADED, GAUNTLET_ADVERSARY_DEGRADED_COUNTED,
+        GAUNTLET_ADVERSARY_DEGRADED_DIED, GAUNTLET_ADVERSARY_DIVERGES, GAUNTLET_ADVERSARY_FAULT,
+        GAUNTLET_ADVERSARY_QUOTED_DEGRADED, GAUNTLET_MERGE_READY, GRAPH_SESSION_BLOCK,
+        REVIEW_DIFF_FLAGS, StubServers, TOGGLE_AGENT, add_turn, adversary_script_command,
+        agent_mcp_toggle_ctx, all_tool_names, allowlisted_skill_session_ctx,
+        app_state_with_mcp_config, assert_no_lender_under_the_tui, attach_uid_root,
+        blocked_mcp_ctx, body_copies, bootstrap_mcp_servers, changed_files, child_bytes,
+        claude_body, clean_loaded_session_ctx, cmd_available, complete_turn,
+        ctx_seating_a_chat_agent_that_requires_tone, ctx_with_text_exchanges, debris_cli,
+        debris_git, debris_paths, debris_repo, declaration_names, default_app_state,
+        delegating_graph, dir_entries, diverged_pr_repo, enabled_names, exchange_counts, fc_model,
+        fold_requests, fork_session, gauntlet_lane_ran, gh_get_only_map, helper_data_dir_env,
+        hooks_map_of, in_flight_input, in_flight_tokens, knock_filed, lacks_message,
+        load_bundled_graph, load_echo_skill, load_grants_mcp, load_skill_tool_result,
+        loaded_session_ctx, marker_captures, mcp_app_state, mcp_app_state_with_blocked, now_secs,
+        offered_tool_names, over_valve_ctx, proc_root_with_dir, prompt_too_long_error,
+        python_regex_literal, retention_time, root_uid, run_adversary_script,
+        run_adversary_script_env, run_async, run_code_reviewer_script,
+        run_code_reviewer_script_env, run_code_reviewer_script_raw, run_deep_research_script,
+        run_deep_research_script_raw, run_end_only_graph, run_fv_script, run_fv_script_raw,
+        run_gauntlet_script, run_gauntlet_script_env, run_step_runner_script, running_mcp_servers,
+        scope_names, seat_session_file, selected_mesh_tools, server_keys, session_dirty,
+        session_uid, skill_grant_ctx, skill_mcp_ctx, skip_step_runner_bash_harness,
+        slice_summarization_chunks, sorted_child_names, string_set, strings, stub_budget,
+        stub_mcp_connection, test_decl, text_message, toggle_agent, toggle_mcp, tool_results,
+        unique_name, use_session_with_stubs, windowed_model, with_stub_spawns, withheld_families,
+        worker_run_scope_ctx, write_chat_agent, write_child, write_global_memory_store,
+        write_global_tool_stubs, write_grants_mcp_skill, write_graph_agent,
+        write_paused_todo_session, write_session_file, write_skill,
+    };
     use crate::config::request_context::use_switch::incorporate_last_exchange;
-    use crate::config::session::AUTONAME_LABEL_PREFIX;
-    use crate::config::session::AUTONAME_PLACEHOLDER;
-    use crate::config::session::INTERRUPTED_RESPONSE_TEXT;
-    use crate::config::session::SessionScope;
+    use crate::config::session::{
+        AUTONAME_LABEL_PREFIX, AUTONAME_PLACEHOLDER, INTERRUPTED_RESPONSE_TEXT, SessionScope,
+    };
     use crate::config::skill::Skill;
     use crate::config::skill_registry::AgentToolGate;
     use crate::config::todo::TodoList;
-    use crate::config::{AppState, StubSpawnsGuard};
+    use crate::config::{
+        AppState, AssetCategory, ChatText, CommandPrefix, Input, RoleLike, SUMMARY_CONTEXT_PROMPT,
+        StubSpawnsGuard, ensure_parent_exists, paths, prompts,
+    };
     use crate::events::Event;
     use crate::function::agents::is_spawn_tool;
     use crate::function::memory::MEMORY_FUNCTION_PREFIX;
@@ -1185,31 +1086,22 @@ mod tests {
     use crate::function::rag_query::RAG_FUNCTION_PREFIX;
     use crate::function::user_interaction::WorkerRunGuard;
     use crate::function::{ToolCall, skill};
-    use crate::graph;
-    use crate::graph::LastRun;
-    use crate::hooks::HookEvent;
-    use crate::hooks::test_sink;
+    use crate::graph::{self, LastRun};
+    use crate::hooks::{HookEvent, test_sink};
     use crate::mcp::is_mcp_meta_function;
-    use crate::prompt::PromptAction;
-    use crate::prompt::PromptRequest;
-    use crate::prompt::ScriptedPrompter;
+    use crate::prompt::{PromptAction, PromptRequest, ScriptedPrompter};
     use crate::testing::{AtomicFlagGuard, EnvVarGuard, TestConfigDirGuard};
     use crate::turn::SilentSink;
-    use crate::utils;
-    use crate::utils::estimate_token_length;
-    use crate::utils::get_env_name;
     use crate::utils::process::ProcessStamp;
-    use crate::utils::temp_file;
+    use crate::utils::{self, estimate_token_length, get_env_name, temp_file};
     use anyhow::anyhow;
     use serde_json::json;
     use serial_test::serial;
     use std::collections::BTreeSet;
     use std::env;
-    use std::fs;
-    use std::fs::read_dir;
-    use std::fs::read_to_string;
-    use std::fs::remove_file;
-    use std::fs::{create_dir_all, remove_dir_all, write};
+    use std::fs::{
+        self, create_dir_all, read_dir, read_to_string, remove_dir_all, remove_file, write,
+    };
     use std::io::Write;
     use std::path::PathBuf;
     use std::process::Command;
