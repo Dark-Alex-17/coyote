@@ -2,10 +2,6 @@
 //! on macOS and `ss` on Linux. Only an accepted connection counts: clients still waiting
 //! in the listener's backlog are not holding rnsd. The tool is chosen from `Platform` at
 //! run time, so both parsers build and are tested on every host.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the mesh doctor will call find_holder")
-)]
 
 use crate::mesh::platform::Platform;
 use crate::mesh::service_restart::ServiceTools;
@@ -41,13 +37,26 @@ pub(crate) async fn find_holder(
             let stdout = run(tools, "lsof", &args).await?;
             parse_lsof(&stdout, port, own_pid)
         }
-        #[cfg(unix)]
-        (Platform::Linux, RpcEndpoint::Unix(LocalUnixEndpoint::Abstract(name))) => {
+        (Platform::Linux, endpoint) => {
+            let name = abstract_socket(endpoint)?;
             let stdout = run(tools, "ss", &["-xpn"]).await?;
             parse_ss(&stdout, name, own_pid)
         }
         _ => None,
     }
+}
+
+#[cfg(unix)]
+fn abstract_socket(endpoint: &RpcEndpoint) -> Option<&str> {
+    match endpoint {
+        RpcEndpoint::Unix(LocalUnixEndpoint::Abstract(name)) => Some(name),
+        _ => None,
+    }
+}
+
+#[cfg(not(unix))]
+fn abstract_socket(_endpoint: &RpcEndpoint) -> Option<&str> {
+    None
 }
 
 /// The tool's stdout when it exits 0 within `HOLDER_TOOL_TIMEOUT`. lsof exits 1 when

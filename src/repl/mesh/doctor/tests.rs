@@ -211,8 +211,20 @@ fn rendered_reports_keep_to_the_glossary() {
         enabled_in_config: true,
         node: None,
     });
+    let silent = DoctorReport {
+        checks: vec![Check {
+            command: Some("launchctl kickstart -k gui/501/com.coyote.rnsd".to_string()),
+            ..check(
+                CheckStatus::Fail,
+                "mesh service answers",
+                "the mesh service is running but did not answer within 4 s",
+                Some("restart the mesh service with the command below"),
+            )
+        }],
+    };
     for text in [
         render_report(NoticeText::from(LOCAL_HEADING), &off, None).plain(),
+        render_report(NoticeText::from(LOCAL_HEADING), &silent, None).plain(),
         render_report(
             person_heading("Ann / laptop"),
             &person_report(),
@@ -220,7 +232,13 @@ fn rendered_reports_keep_to_the_glossary() {
         )
         .plain(),
     ] {
-        assert_eq!(retired_terms(&text), Vec::<&str>::new(), "{text}");
+        // A pasteable `run:` command must name programs exactly, so it is not held to the glossary.
+        let prose = text
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("run: "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(retired_terms(&prose), Vec::<&str>::new(), "{text}");
     }
 }
 

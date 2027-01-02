@@ -381,7 +381,7 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         refused_flags: &[],
         summary: "Check this session's mesh, or what stands between you and one session",
         note: Some(
-            "`.mesh doctor` checks this session's connection to the mesh service, the sessions seen and your mailbox server; `.mesh doctor ann/laptop` checks trust, when it was last seen, a route to it and the last connection, each problem with one next step, and nothing is sent to anyone.",
+            "`.mesh doctor` checks this session's connection to the mesh service, whether the mesh service answers, the sessions seen and your mailbox server; `.mesh doctor ann/laptop` checks trust, when it was last seen, a route to it and the last connection, each problem with one next step, and nothing is sent to anyone.",
         ),
     },
     VerbSpec {

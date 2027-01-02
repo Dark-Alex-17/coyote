@@ -66,8 +66,8 @@ pub(crate) enum QuickRead {
 }
 
 /// What one fresh call to rnsd's RPC said about the service: it answered, it went
-/// silent (a timeout or a dropped connection), or it was not asked because there is no
-/// usable target or the call failed some other way.
+/// silent (a timeout or a dropped connection), or neither: no usable answer, and no sign
+/// of silence (no usable target, or the call failed some other way).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Probe {
     Answered,
@@ -568,7 +568,6 @@ impl RnsdLanReader {
 
     /// Whether rnsd's RPC answers one fresh call on `QUICK_RPC_BUDGET` now. Leaves the
     /// LAN reading and the resolved target alone, so a refused key is not told here.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the doctor will call this"))]
     pub(crate) async fn answer_probe(&self) -> Probe {
         match self.fresh_interface_hosts().await {
             Ok(_) => Probe::Answered,
@@ -588,7 +587,6 @@ impl RnsdLanReader {
     }
 
     /// The rnsd config dir this reader resolves its target from.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the doctor will call this"))]
     pub(crate) fn config_dir(&self) -> Option<PathBuf> {
         self.locator.config_dir()
     }

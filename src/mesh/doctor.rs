@@ -1,22 +1,29 @@
 //! A mesh health check from what this session already holds: `local_facts` and `diagnose`
 //! for its own mesh, `person_facts` and `diagnose_person` for one other session. Nothing
-//! here sends anything to anyone; the facts are copied out of the runtime, with at most one
-//! question to the local mesh service, and the rules are tested from literal facts.
+//! here sends anything to anyone; the facts are copied out of the runtime, with two
+//! questions to the local mesh service (a quick read, and whether its RPC answers at all),
+//! and the rules are tested from literal facts.
 
+use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use rns_transport::hash::AddressHash;
+use rns_transport::transport::shared_instance_rpc::RpcEndpoint;
+use tokio::time::{sleep, timeout};
 
 use crate::mesh::canonical_hash;
 use crate::mesh::format::{elapsed_text, quoted_names, rfc3339_utc};
 use crate::mesh::idle::plural;
-use crate::mesh::lan_count::{LanReading, ReadEffort, RnsdReading};
+use crate::mesh::lan_count::{LanReading, Probe, QUICK_RPC_BUDGET, ReadEffort, RnsdReading};
 use crate::mesh::node::{
     DialAdvice, DialFailure, FailedContact, InterfaceState, InterfaceStatus, MeshRuntime,
 };
+use crate::mesh::platform::Platform;
 use crate::mesh::protocol::{Compatibility, MESH_PROTOCOL_MIN_SUPPORTED, MESH_PROTOCOL_VERSION};
 use crate::mesh::public_nodes::{WiderNetwork, bundled_fetched_at};
+use crate::mesh::rnsd_holder::{Holder, find_holder};
 use crate::mesh::routes::PATH_READ_BUDGET;
+use crate::mesh::service_restart::{Detection, ServiceTools, SystemTools, detect};
 use crate::mesh::trust::{Decision, IdentityStanding, Rule, Verdict, decode_name_hash, parse_hash};
 
 /// How one check came out. A renderer picks its mark from this, so it is a closed set.
@@ -91,6 +98,22 @@ pub(crate) struct NodeFacts {
     pub wider: WiderNetwork,
     /// When the list shipped with Coyote was fetched, and how many whole days ago.
     pub bundled_list: Option<(SystemTime, u64)>,
+    pub answers: ServiceAnswer,
+}
+
+/// Whether the local mesh service's RPC answered a fresh question.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ServiceAnswer {
+    /// Not connected, no reader, or no usable answer and no sign of silence.
+    NotAsked,
+    Answered,
+    /// Silent twice in a row. `restart` is the restart line of a service found running
+    /// this session's config, never text a process supplied.
+    Silent {
+        waited_secs: u64,
+        holder: Option<Holder>,
+        restart: Option<String>,
+    },
 }
 
 /// The mailbox servers the owner chose in `mesh.propagation_nodes` and the ones seen.
@@ -103,26 +126,113 @@ pub(crate) struct MailboxFacts {
     pub seen_current: usize,
 }
 
-/// The facts `diagnose` reads, taken now from `runtime`'s state. One quick question goes
-/// to the local mesh service: the reading is fresh when it answers, else the last one
-/// that did. `wider` is read by the caller, `None` counting as no entry added.
+/// The facts `diagnose` reads, taken now from `runtime`'s state. A quick read goes to the
+/// local mesh service, the reading fresh when it answers, else the last one that did; an
+/// answer probe runs beside it. `wider` is read by the caller, `None` counting as no entry
+/// added.
 pub(crate) async fn local_facts(
     runtime: Option<&MeshRuntime>,
     enabled_in_config: bool,
     wider: Option<WiderNetwork>,
 ) -> LocalFacts {
-    if let Some(runtime) = runtime {
-        runtime.lan_reading(ReadEffort::Quick).await;
-    }
+    let answers = match runtime {
+        Some(runtime) => {
+            let (_, answers) = tokio::join!(
+                runtime.lan_reading(ReadEffort::Quick),
+                service_answer(runtime)
+            );
+            answers
+        }
+        None => ServiceAnswer::NotAsked,
+    };
     let now = SystemTime::now();
     let wider = wider.unwrap_or(WiderNetwork::OnlyThis);
     LocalFacts {
         enabled_in_config,
-        node: runtime.map(|runtime| node_facts(runtime, now, wider)),
+        node: runtime.map(|runtime| node_facts(runtime, now, wider, answers)),
     }
 }
 
-fn node_facts(runtime: &MeshRuntime, now: SystemTime, wider: WiderNetwork) -> NodeFacts {
+/// Between the two probes, so one reset under normal load is not reported as silence.
+const RETRY_WAIT: Duration = Duration::from_millis(500);
+/// `detect` bounds each tool run at 45 s; the doctor waits this long in all.
+const DETECT_BUDGET: Duration = Duration::from_secs(3);
+
+async fn service_answer(runtime: &MeshRuntime) -> ServiceAnswer {
+    let connected = runtime
+        .interface_states()
+        .iter()
+        .any(|status| status.state == InterfaceState::Connected);
+    let Some(reader) = runtime.rnsd_reader().filter(|_| connected) else {
+        return ServiceAnswer::NotAsked;
+    };
+    match probe_with_retry(|| reader.answer_probe()).await {
+        Probe::Answered => ServiceAnswer::Answered,
+        Probe::NotAsked => ServiceAnswer::NotAsked,
+        Probe::Silent => {
+            let endpoint = reader.rpc_target().await.map(|(endpoint, _)| endpoint);
+            silent_service(
+                &SystemTools,
+                Platform::current(),
+                endpoint.as_ref(),
+                reader.config_dir().as_deref(),
+            )
+            .await
+        }
+    }
+}
+
+/// Only a second silence counts.
+async fn probe_with_retry<F: Future<Output = Probe>>(mut probe: impl FnMut() -> F) -> Probe {
+    match probe().await {
+        Probe::Silent => {
+            sleep(RETRY_WAIT).await;
+            probe().await
+        }
+        answered_or_not_asked => answered_or_not_asked,
+    }
+}
+
+/// Looks up who holds the silent service and how to restart it, both at once so the
+/// doctor stays quick. Only a service found running `config_dir` gives a restart line.
+async fn silent_service(
+    tools: &dyn ServiceTools,
+    platform: Platform,
+    endpoint: Option<&RpcEndpoint>,
+    config_dir: Option<&Path>,
+) -> ServiceAnswer {
+    let holder = async {
+        match endpoint {
+            Some(endpoint) => find_holder(tools, platform, endpoint, std::process::id()).await,
+            None => None,
+        }
+    };
+    let restart = async {
+        let config_dir = config_dir?;
+        match timeout(
+            DETECT_BUDGET,
+            detect(tools, platform, &config_dir.join("config")),
+        )
+        .await
+        {
+            Ok(Detection::Found(service)) => Some(service.restart_command()),
+            Ok(Detection::NotFound(_)) | Err(_) => None,
+        }
+    };
+    let (holder, restart) = tokio::join!(holder, restart);
+    ServiceAnswer::Silent {
+        waited_secs: (QUICK_RPC_BUDGET * 2 + RETRY_WAIT).as_secs(),
+        holder,
+        restart,
+    }
+}
+
+fn node_facts(
+    runtime: &MeshRuntime,
+    now: SystemTime,
+    wider: WiderNetwork,
+    answers: ServiceAnswer,
+) -> NodeFacts {
     let current = runtime.propagation_nodes().current(now);
     let configured = runtime.configured_propagation_nodes();
     let bundled_list = bundled_fetched_at().map(|fetched| {
@@ -144,6 +254,7 @@ fn node_facts(runtime: &MeshRuntime, now: SystemTime, wider: WiderNetwork) -> No
         },
         wider,
         bundled_list,
+        answers,
     }
 }
 
@@ -153,12 +264,17 @@ pub(crate) fn diagnose(facts: &LocalFacts) -> DoctorReport {
             checks: vec![mesh_off(facts.enabled_in_config)],
         };
     };
+    let connection = connection(&node.interfaces);
+    let connected = connection.status == CheckStatus::Ok;
     let mut checks = vec![
         ok("mesh on", "the mesh is on in this session".to_string()),
-        connection(&node.interfaces),
-        service_report(node.service_reading),
-        wider_network(&node.wider),
+        connection,
     ];
+    if connected {
+        checks.extend(service_answers(&node.answers));
+    }
+    checks.push(service_report(node.service_reading));
+    checks.push(wider_network(&node.wider));
     checks.extend(old_bundled_list(node.bundled_list));
     checks.push(sessions_seen(node.sessions_seen));
     checks.push(mailbox(node.mailbox));
@@ -229,6 +345,39 @@ fn connection(interfaces: &[InterfaceStatus]) -> Check {
         )
     };
     Check::new(status, CONNECTION, detail.to_string(), Some(next_step))
+}
+
+const SERVICE_ANSWERS: &str = "mesh service answers";
+
+fn service_answers(answers: &ServiceAnswer) -> Option<Check> {
+    let (waited_secs, holder, restart) = match answers {
+        ServiceAnswer::NotAsked => return None,
+        ServiceAnswer::Answered => {
+            return Some(ok(SERVICE_ANSWERS, "the mesh service answers".to_string()));
+        }
+        ServiceAnswer::Silent {
+            waited_secs,
+            holder,
+            restart,
+        } => (waited_secs, holder, restart),
+    };
+    let mut detail = format!(
+        "the mesh service is running but did not answer within {waited_secs} s; sessions on this machine may not reach each other"
+    );
+    if let Some(Holder { pid, program }) = holder {
+        detail.push_str(&format!(
+            "; it is waiting on `{program}` (process {pid}), which stopped talking to it"
+        ));
+    }
+    let next_step = if restart.is_some() {
+        "restart the mesh service with the command below; sessions reconnect by themselves"
+    } else {
+        "restart the mesh service the way you started it"
+    };
+    Some(Check {
+        command: restart.clone(),
+        ..Check::new(CheckStatus::Fail, SERVICE_ANSWERS, detail, Some(next_step))
+    })
 }
 
 const SERVICE_REPORT: &str = "what the mesh service last reported";
@@ -773,6 +922,7 @@ fn awaiting_reply(with_step: bool) -> Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mesh::service_restart::{ToolOutput, Unidentified};
     use crate::mesh::vocabulary::retired_terms;
 
     fn interface(state: InterfaceState) -> InterfaceStatus {
@@ -818,6 +968,7 @@ mod tests {
             mailbox: mailbox_facts(1, 0, 1),
             wider: WiderNetwork::Connected(vec!["Hub".to_string()]),
             bundled_list: Some((SystemTime::UNIX_EPOCH, 30)),
+            answers: ServiceAnswer::Answered,
         }
     }
 
@@ -964,7 +1115,46 @@ mod tests {
                 ..healthy()
             }));
         }
+        for answers in answer_shapes() {
+            facts.push(running(NodeFacts {
+                answers: answers.clone(),
+                ..healthy()
+            }));
+            facts.push(running(NodeFacts {
+                interfaces: vec![interface(lost())],
+                answers,
+                ..healthy()
+            }));
+        }
         facts
+    }
+
+    const LAUNCHD_RESTART: &str = "launchctl kickstart -k gui/501/com.coyote.rnsd";
+
+    fn silent(holder: Option<Holder>, restart: Option<&str>) -> ServiceAnswer {
+        ServiceAnswer::Silent {
+            waited_secs: 4,
+            holder,
+            restart: restart.map(str::to_string),
+        }
+    }
+
+    fn lxmd() -> Option<Holder> {
+        Some(Holder {
+            pid: 4242,
+            program: "lxmd".to_string(),
+        })
+    }
+
+    fn answer_shapes() -> [ServiceAnswer; 6] {
+        [
+            ServiceAnswer::NotAsked,
+            ServiceAnswer::Answered,
+            silent(None, None),
+            silent(lxmd(), None),
+            silent(None, Some(LAUNCHD_RESTART)),
+            silent(lxmd(), Some(LAUNCHD_RESTART)),
+        ]
     }
 
     fn verdict(decision: Decision, rule: Rule) -> Verdict {
@@ -1164,6 +1354,7 @@ mod tests {
             [
                 "mesh on",
                 CONNECTION,
+                SERVICE_ANSWERS,
                 SERVICE_REPORT,
                 WIDER_NETWORK,
                 SESSIONS,
@@ -1218,6 +1409,211 @@ mod tests {
     fn no_connection_at_all_fails() {
         let check = connection_with(Vec::new());
         assert_eq!(check.status, CheckStatus::Fail);
+    }
+
+    #[test]
+    fn a_mesh_service_that_answers_passes() {
+        assert_eq!(
+            check(healthy(), SERVICE_ANSWERS),
+            ok(SERVICE_ANSWERS, "the mesh service answers".to_string())
+        );
+    }
+
+    #[test]
+    fn a_silent_mesh_service_fails_naming_the_holder_and_the_restart_line() {
+        let answers = |answers| {
+            check(
+                NodeFacts {
+                    answers,
+                    ..healthy()
+                },
+                SERVICE_ANSWERS,
+            )
+        };
+        let silent_detail = "the mesh service is running but did not answer within 4 s; sessions on this machine may not reach each other";
+        let held = format!(
+            "{silent_detail}; it is waiting on `lxmd` (process 4242), which stopped talking to it"
+        );
+        assert_eq!(
+            answers(silent(lxmd(), Some(LAUNCHD_RESTART))),
+            Check {
+                command: Some(LAUNCHD_RESTART.to_string()),
+                ..Check::new(
+                    CheckStatus::Fail,
+                    SERVICE_ANSWERS,
+                    held.clone(),
+                    Some(
+                        "restart the mesh service with the command below; sessions reconnect by themselves"
+                    ),
+                )
+            }
+        );
+        assert_eq!(
+            answers(silent(lxmd(), None)),
+            Check::new(
+                CheckStatus::Fail,
+                SERVICE_ANSWERS,
+                held,
+                Some("restart the mesh service the way you started it"),
+            )
+        );
+        assert_eq!(
+            answers(silent(None, None)),
+            Check::new(
+                CheckStatus::Fail,
+                SERVICE_ANSWERS,
+                silent_detail.to_string(),
+                Some("restart the mesh service the way you started it"),
+            )
+        );
+    }
+
+    #[test]
+    fn the_answer_check_shows_only_when_asked_after_a_passing_connection() {
+        let has_answer_check = |node| {
+            diagnose(&running(node))
+                .checks
+                .iter()
+                .any(|check| check.what == SERVICE_ANSWERS)
+        };
+        assert!(!has_answer_check(NodeFacts {
+            answers: ServiceAnswer::NotAsked,
+            ..healthy()
+        }));
+        for states in [
+            vec![],
+            vec![connecting(Some(DialAdvice::StartRnsd))],
+            vec![connecting(Some(DialAdvice::Redialing))],
+            vec![lost()],
+        ] {
+            assert!(
+                !has_answer_check(NodeFacts {
+                    interfaces: states.iter().cloned().map(interface).collect(),
+                    answers: silent(lxmd(), Some(LAUNCHD_RESTART)),
+                    ..healthy()
+                }),
+                "{states:?}"
+            );
+        }
+    }
+
+    const AGENT_DIR: &str = "/Users/ada/.reticulum";
+
+    /// lsof sees lxmd holding the control port; launchd runs the agent with `agent_dir`,
+    /// answering `launchctl print` after `delay`.
+    struct LaunchdWithHolder {
+        agent_dir: &'static str,
+        delay: Duration,
+    }
+
+    #[async_trait::async_trait]
+    impl ServiceTools for LaunchdWithHolder {
+        async fn run(
+            &self,
+            program: &str,
+            _args: &[&str],
+            _env: &[(&str, &str)],
+        ) -> std::io::Result<ToolOutput> {
+            let stdout = match program {
+                "id" => "501\n".to_string(),
+                "lsof" => "p69060\ncPython\nf9\nn127.0.0.1:37429->127.0.0.1:50001\np4242\nclxmd\nf5\nn127.0.0.1:50001->127.0.0.1:37429\n".to_string(),
+                "launchctl" => {
+                    sleep(self.delay).await;
+                    format!(
+                        "gui/501/com.coyote.rnsd = {{\n\tstate = running\n\targuments = {{\n\t\t/usr/local/bin/rnsd\n\t\t--config\n\t\t{}\n\t}}\n}}\n",
+                        self.agent_dir
+                    )
+                }
+                other => panic!("unscripted tool: {other}"),
+            };
+            Ok(ToolOutput {
+                code: Some(0),
+                stdout,
+                stderr: String::new(),
+            })
+        }
+    }
+
+    async fn silent_facts(delay: Duration, agent_dir: &'static str) -> ServiceAnswer {
+        let tools = LaunchdWithHolder { agent_dir, delay };
+        let endpoint = RpcEndpoint::Tcp(([127, 0, 0, 1], 37429).into());
+        silent_service(
+            &tools,
+            Platform::MacOs,
+            Some(&endpoint),
+            Some(Path::new(AGENT_DIR)),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_silent_service_run_by_the_agent_for_this_config_gets_its_restart_line() {
+        assert_eq!(
+            silent_facts(Duration::ZERO, AGENT_DIR).await,
+            silent(lxmd(), Some(LAUNCHD_RESTART))
+        );
+    }
+
+    async fn probed(script: &[Probe]) -> (Probe, usize) {
+        let mut calls = 0;
+        let probe = probe_with_retry(|| {
+            calls += 1;
+            std::future::ready(script[calls - 1])
+        })
+        .await;
+        (probe, calls)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_second_silence_is_silent() {
+        assert_eq!(probed(&[Probe::Answered]).await, (Probe::Answered, 1));
+        assert_eq!(probed(&[Probe::NotAsked]).await, (Probe::NotAsked, 1));
+        let started = tokio::time::Instant::now();
+        assert_eq!(
+            probed(&[Probe::Silent, Probe::Answered]).await,
+            (Probe::Answered, 2)
+        );
+        assert_eq!(started.elapsed(), RETRY_WAIT);
+        assert_eq!(
+            probed(&[Probe::Silent, Probe::NotAsked]).await,
+            (Probe::NotAsked, 2)
+        );
+        assert_eq!(
+            probed(&[Probe::Silent, Probe::Silent]).await,
+            (Probe::Silent, 2)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_agent_running_another_config_gives_no_command() {
+        let tools = LaunchdWithHolder {
+            agent_dir: "/Users/ada/other/.reticulum",
+            delay: Duration::ZERO,
+        };
+        assert!(matches!(
+            detect(
+                &tools,
+                Platform::MacOs,
+                &Path::new(AGENT_DIR).join("config")
+            )
+            .await,
+            Detection::NotFound(Unidentified::OtherConfig(_))
+        ));
+        assert_eq!(
+            silent_facts(Duration::ZERO, "/Users/ada/other/.reticulum").await,
+            silent(lxmd(), None)
+        );
+    }
+
+    /// The probes and the lookup together keep the doctor under 10 s.
+    #[tokio::test(start_paused = true)]
+    async fn a_service_manager_slower_than_the_detect_budget_gives_no_command() {
+        let started = tokio::time::Instant::now();
+        let answer = silent_facts(Duration::from_secs(5), AGENT_DIR).await;
+        let took = started.elapsed();
+        assert_eq!(answer, silent(lxmd(), None));
+        let probes = QUICK_RPC_BUDGET * 2 + RETRY_WAIT;
+        assert!(probes + took < Duration::from_secs(10), "{took:?}");
     }
 
     #[test]
@@ -1911,7 +2307,7 @@ mod tests {
         }
         let checks = report(Some((fetched, 181)));
         assert_eq!(
-            checks[4],
+            checks[5],
             Check::new(
                 CheckStatus::Warn,
                 BUNDLED_LIST,
@@ -1919,7 +2315,7 @@ mod tests {
                 Some("update Coyote for a newer list"),
             )
         );
-        assert_eq!(checks[3].what, WIDER_NETWORK);
+        assert_eq!(checks[4].what, WIDER_NETWORK);
     }
 }
 
@@ -1977,7 +2373,12 @@ mod node_facts_tests {
             .await;
 
         let now = SystemTime::now();
-        let facts = node_facts(&node.runtime, now, WiderNetwork::NotKnown);
+        let facts = node_facts(
+            &node.runtime,
+            now,
+            WiderNetwork::NotKnown,
+            ServiceAnswer::NotAsked,
+        );
 
         assert!(
             facts
@@ -1993,6 +2394,27 @@ mod node_facts_tests {
         let fetched = bundled_fetched_at().unwrap();
         let days = now.duration_since(fetched).unwrap().as_secs() / 86_400;
         assert_eq!(facts.bundled_list, Some((fetched, days)));
+        stop(&node.runtime).await;
+        relay.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_mesh_service_that_answers_the_probe_is_answered() {
+        let (addr, relay, _) = loopback_relay().await;
+        let rnsd = FakeRnsd::holding(Vec::new()).await;
+        let rnsd_dir = TempDir::new("doctor-answers-rnsd");
+        let node = TestNode::new("doctor-answers")
+            .rnsd_port(addr.port())
+            .options(NodeOptions {
+                rnsd: rnsd.locator(&rnsd_dir),
+                ..NodeOptions::default()
+            })
+            .start()
+            .await;
+
+        let facts = local_facts(Some(&node.runtime), true, None).await;
+
+        assert_eq!(facts.node.unwrap().answers, ServiceAnswer::Answered);
         stop(&node.runtime).await;
         relay.abort();
     }
@@ -2020,7 +2442,13 @@ mod node_facts_tests {
         assert_eq!(node.runtime.listed_peers().len(), 3);
 
         assert_eq!(
-            node_facts(&node.runtime, now, WiderNetwork::OnlyThis).sessions_seen,
+            node_facts(
+                &node.runtime,
+                now,
+                WiderNetwork::OnlyThis,
+                ServiceAnswer::NotAsked
+            )
+            .sessions_seen,
             2
         );
         stop(&node.runtime).await;
