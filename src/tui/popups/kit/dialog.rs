@@ -38,6 +38,11 @@ const CHROME: u16 = 4;
 const DETAIL_INDENT: &str = "    ";
 /// The rows the highlighted option's note takes: a rule and the note.
 const OPTION_NOTE_ROWS: usize = 2;
+/// A menu's options a digit chooses and its numbers mark: the first nine.
+const KEYED_OPTIONS: usize = 9;
+/// The option rows a menu past `KEYED_OPTIONS` keeps above its option
+/// note, scrolling the rest, before the note makes way for them.
+const SCROLLED_OPTION_ROWS: usize = 3;
 /// Where a name set by `Dialog::title_names` goes in the title.
 const TITLE_SLOT: &str = "{}";
 
@@ -256,8 +261,9 @@ impl Dialog {
         self
     }
 
-    /// The dialog drawn as a menu: its options numbered from 1, each its
-    /// digit's key, with no blank rows inside the border.
+    /// The dialog drawn as a menu: its first nine options numbered from 1,
+    /// each its digit's key, any further one chosen by arrows and Enter
+    /// alone, with no blank rows inside the border.
     pub(crate) fn menu(mut self) -> Self {
         self.drawn_as_menu();
         self
@@ -291,7 +297,8 @@ impl Dialog {
     /// A line under a dashed rule after the options, shown while the option
     /// at `index` is highlighted: `lead` faded, then `text` in the accent,
     /// such as the command line the option stands for. Only a menu shows
-    /// it, and only with room left once every option is shown.
+    /// it, and only with room left once every option is shown, or past nine
+    /// options once a few of them are.
     pub(crate) fn option_note(
         mut self,
         index: usize,
@@ -312,7 +319,8 @@ impl Dialog {
     }
 
     /// The menu's options marked as radio buttons, the highlighted one
-    /// filled, in place of their numbers; their digits still choose them.
+    /// filled, in place of their numbers; the first nine's digits still
+    /// choose them.
     pub(crate) fn radio(mut self) -> Self {
         self.drawn_as_menu().radio = true;
         self
@@ -328,7 +336,6 @@ impl Dialog {
 
     fn drawn_as_menu(&mut self) -> &mut Menu {
         let options = self.options.len();
-        debug_assert!(options <= 9, "a menu's options are keyed by one digit each");
         self.menu.get_or_insert_with(|| {
             Box::new(Menu {
                 details: vec![None; options],
@@ -783,6 +790,14 @@ struct Framing<'a> {
 }
 
 impl Framing<'_> {
+    /// The option's number from 1, whichever rows the window shows.
+    fn number(&self, option: &DialogOption) -> usize {
+        self.options
+            .iter()
+            .position(|shown| std::ptr::eq(shown, option))
+            .map_or(0, |index| index + 1)
+    }
+
     fn aside(&self, option: &DialogOption) -> Option<&str> {
         let index = self
             .options
@@ -794,7 +809,8 @@ impl Framing<'_> {
 
 /// Centres a box at most `framing.width` wide in `upper` and draws the
 /// rows `rows` lays out for the text width and the rows that fit, then the
-/// option note while every option still fits above it.
+/// option note while every option, or past nine a few of them, still fits
+/// above it.
 fn render_frame<'a>(
     upper: Rect,
     buf: &mut Buffer,
@@ -823,8 +839,12 @@ fn render_frame<'a>(
     } else {
         OPTION_NOTE_ROWS
     };
-    let noted = framing.option_notes.iter().any(Option::is_some)
-        && fits >= framing.options.len() + note_rows;
+    let options_above_note = match framing.options.len() {
+        options if options > KEYED_OPTIONS => SCROLLED_OPTION_ROWS,
+        options => options,
+    };
+    let noted =
+        framing.option_notes.iter().any(Option::is_some) && fits >= options_above_note + note_rows;
     let note_rows = if noted { note_rows } else { 0 };
     let rows = rows(text_width, fits - note_rows);
     let height = u16::try_from(rows.len() + note_rows).unwrap_or(u16::MAX) + chrome_rows;
@@ -866,7 +886,6 @@ fn render_frame<'a>(
     block.render(area, buf);
     let x = area.x + 2;
     let room = usize::from(text_width);
-    let mut number = 0;
     let mut bold = framing.bold_span;
     for (y, row) in (area.y + 1 + inset..area.bottom() - 1).zip(&rows) {
         let line = Rect::new(x, y, text_width, 1);
@@ -892,10 +911,9 @@ fn render_frame<'a>(
                 buf.set_stringn(x, y, cut(text, room), room, style);
             }
             Row::Option(option, selected) if framing.menu => {
-                number += 1;
                 let inner = Rect::new(area.x + 1, y, area.width - 2, 1);
                 let marks = OptionMarks {
-                    number,
+                    number: framing.number(option),
                     selected: *selected,
                     radio: framing.radio,
                     aside: framing.aside(option),
@@ -1028,7 +1046,8 @@ fn draw_menu_option(
     let room = |x: u16| usize::from(inner.right().saturating_sub(x));
     let number_x = inner.x + 2;
     let mark = match (radio, selected) {
-        (false, _) => number.to_string(),
+        (false, _) if number <= KEYED_OPTIONS => number.to_string(),
+        (false, _) => String::new(),
         (true, true) => RADIO_ON.to_string(),
         (true, false) => RADIO_OFF.to_string(),
     };
@@ -1644,6 +1663,112 @@ mod tests {
             assert!(found(&buf, label).is_some(), "{label}");
         }
         assert!(found(&buf, "Same as").is_none());
+    }
+
+    const TWELVE: [&str; 12] = [
+        "Ann", "Ben", "Cat", "Dan", "Eve", "Fay", "Gus", "Hal", "Ivy", "Jon", "Kim", "Lou",
+    ];
+
+    fn twelve_way_menu() -> Dialog {
+        let options = TWELVE
+            .iter()
+            .map(|label| DialogOption {
+                label: (*label).to_string(),
+                danger: false,
+            })
+            .collect();
+        let mut menu = Dialog::new(
+            "Pick one",
+            vec!["Whose?".to_string()],
+            options,
+            DIALOG_HINTS,
+        )
+        .menu();
+        for (index, label) in TWELVE.iter().enumerate() {
+            menu = menu.option_note(index, "Same as ", format!("/pick {label}"));
+        }
+        menu
+    }
+
+    fn drawn_at(dialog: &Dialog, theme: &Theme, height: u16) -> Buffer {
+        let area = Rect::new(0, 0, 80, height);
+        let mut buf = Buffer::empty(area);
+        DialogView { dialog, theme }.render(area, &mut buf);
+        buf
+    }
+
+    #[test]
+    fn a_menu_past_nine_numbers_only_its_first_nine() {
+        let theme = dark_truecolor_theme();
+        let buf = drawn_at(&twelve_way_menu(), &theme, 30);
+        for (index, label) in TWELVE.iter().enumerate() {
+            let (x, y) = found(&buf, label).unwrap_or_else(|| panic!("{label} is not drawn"));
+            let number = buf[(x - 3, y)].symbol().to_string() + buf[(x - 2, y)].symbol();
+            let expected = if index < 9 {
+                format!("{} ", index + 1)
+            } else {
+                "  ".to_string()
+            };
+            assert_eq!(number, expected, "{label}");
+        }
+        assert!(found(&buf, "Same as /pick Ann").is_some());
+    }
+
+    #[test]
+    fn a_menu_past_nine_takes_digits_for_the_first_nine_only() {
+        for digit in 1..=9 {
+            let mut menu = twelve_way_menu();
+            let key = PopupKey::Act(char::from_digit(digit, 10).unwrap());
+            let index = usize::try_from(digit).unwrap() - 1;
+            assert_eq!(menu.on_key(key), Some(DialogAnswer::Chose(index)));
+        }
+        let mut menu = twelve_way_menu().selected(9);
+        assert_eq!(menu.on_key(PopupKey::Act('0')), None);
+        assert_eq!(menu.on_key(PopupKey::Enter), Some(DialogAnswer::Chose(9)));
+    }
+
+    #[test]
+    fn arrows_and_enter_reach_a_menus_options_past_nine() {
+        let mut menu = twelve_way_menu();
+        for _ in 0..20 {
+            assert_eq!(menu.on_key(PopupKey::Down), None);
+        }
+        assert_eq!(menu.on_key(PopupKey::Enter), Some(DialogAnswer::Chose(11)));
+        assert_eq!(menu.on_key(PopupKey::Up), None);
+        assert_eq!(menu.on_key(PopupKey::Enter), Some(DialogAnswer::Chose(10)));
+    }
+
+    #[test]
+    fn a_short_menu_past_nine_scrolls_to_keep_the_highlight_and_its_note() {
+        let theme = dark_truecolor_theme();
+        let mut menu = twelve_way_menu();
+        for _ in 0..TWELVE.len() {
+            let buf = drawn_at(&menu, &theme, 12);
+            let label = TWELVE[menu.highlighted()];
+            let (x, y) = found(&buf, label).unwrap_or_else(|| panic!("{label} is not drawn"));
+            assert_eq!(buf[(x - 5, y)].symbol(), SELECTED_MARK, "{label}");
+            let note = format!("Same as /pick {label}");
+            assert!(found(&buf, &note).is_some(), "{note}");
+            menu.on_key(PopupKey::Down);
+        }
+        let buf = drawn_at(&menu, &theme, 12);
+        assert!(found(&buf, "Ann").is_none());
+    }
+
+    #[test]
+    fn a_menus_note_past_nine_follows_the_highlight_in_a_box_that_keeps_its_rows() {
+        let theme = dark_truecolor_theme();
+        let mut menu = twelve_way_menu().selected(9);
+        let buf = drawn_at(&menu, &theme, 30);
+        let (x, y) = found(&buf, "/pick Jon").expect("the tenth option's note");
+        assert_eq!(buf[(x, y)].fg, theme.your_turn.fg.unwrap());
+        let noted_box = box_rows(&buf);
+
+        menu.on_key(PopupKey::Down);
+        let buf = drawn_at(&menu, &theme, 30);
+        assert!(found(&buf, "/pick Kim").is_some());
+        assert!(found(&buf, "/pick Jon").is_none());
+        assert_eq!(box_rows(&buf), noted_box);
     }
 
     #[test]

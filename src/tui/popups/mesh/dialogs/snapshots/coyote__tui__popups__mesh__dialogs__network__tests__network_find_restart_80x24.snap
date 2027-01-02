@@ -14,7 +14,7 @@ expression: screen
 "  │ While it restarts, every program using the mesh service, Coyote's mesh   │  "
 "R │ included, loses it for a few seconds.                                    │  "
 "  └ y yes, restart  n no, later  ↑↓ scroll ──────────────────────────────────┘  "
-" │                                                                            │ "
+" │   User ID                                                                  │ "
 " │                                                                            │ "
 " └ Tab next tab  ↑↓ move  Enter open  Space actions  ? keys  Esc close ───────┘ "
 "                                                                                "

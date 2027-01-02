@@ -133,19 +133,19 @@ fn exclusion(verb: Verb) -> Option<Excluded> {
         | Verb::SteeringInclude
         | Verb::SteeringOn
         | Verb::SteeringOff
-        | Verb::SteeringAutonomous => None,
+        | Verb::SteeringAutonomous
+        | Verb::InviteCreate
+        | Verb::InviteCancel
+        | Verb::InviteAccept => None,
         Verb::On => Some(Excluded::OffPage),
         Verb::Session => Some(Excluded::NotOnScreen),
         Verb::Setup
         | Verb::Connect
         | Verb::Doctor
-        | Verb::InviteCreate
-        | Verb::InviteList
-        | Verb::InviteCancel
-        | Verb::InviteAccept
         | Verb::NetworkFind
         | Verb::NetworkList
         | Verb::NetworkRemove => Some(Excluded::NotOnScreen),
+        Verb::InviteList => Some(Excluded::ShownAs(Tab::Me)),
         Verb::Help => Some(Excluded::ReplOnly(
             "it lists the commands; the screen's ? lists the screen's keys",
         )),

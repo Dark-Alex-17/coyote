@@ -1,0 +1,28 @@
+---
+source: src/tui/popups/mesh/tabs/me.rs
+expression: screen
+---
+"> ┌ Cancel this invite? ─────────────────────────────────────────────────────┐  "
+"  │▸ ●  guest0                                                               │  "
+"I │  ○  guest1                                                               │  "
+"  │  ○  guest2                                                               │  "
+"P │  ○  guest3                                                               │  "
+"• │  ○  guest4                                                               │  "
+"• │  ○  guest5                                                               │  "
+"  │  ○  guest6                                                               │  "
+"  │  ○  guest7                                                               │  "
+"  │  ○  guest8                                                               │  "
+"R │  ○  guest9                                                               │  "
+"  │ ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄ │  "
+"  │ Same as .mesh invite cancel guest0                                       │  "
+"  └ ↑↓ choose  Enter this one  c command to composer  Esc keep them ─────────┘  "
+" └ Tab next tab  ↑↓ move  Enter open  Space actions  ? keys  Esc close ───────┘ "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"Alt+M = close mesh  ? = keys  Alt+A = notifications                             "
+"───────────────────────────────────────────────────────────────────── your turn "
+" Type a prompt or a .command; Enter sends                                       "
+"                                                                                "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"openai:test-model . no session . agents 0 . jobs 0                              "
