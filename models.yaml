@@ -927,7 +927,7 @@
     max_input_tokens: 262144
     input_price: 0.0
     output_price: 0.0
-    cache_read_price: 0.0092
+    cache_read_price: 0.012
     max_output_tokens: 32768
     supports_vision: true
     supports_function_calling: true
@@ -937,7 +937,7 @@
     max_input_tokens: 262144
     input_price: 0.0
     output_price: 0.0
-    cache_read_price: 0.029
+    cache_read_price: 0.039
     max_output_tokens: 32768
     supports_vision: true
     supports_function_calling: true
@@ -8991,9 +8991,9 @@
   - name: deepseek/deepseek-v4.1-flash
     type: chat
     max_input_tokens: 1048576
-    input_price: 0.13
-    output_price: 0.59
-    cache_read_price: 0.002
+    input_price: 0.05
+    output_price: 0.24
+    cache_read_price: 0.024
     max_output_tokens: 943718
     supports_vision: true
     supports_function_calling: true
@@ -9529,10 +9529,10 @@
   - name: google/gemma-4-26b-a4b-it
     type: chat
     max_input_tokens: 262144
-    input_price: 0.0329
-    output_price: 0.1206
-    cache_read_price: 0.0092
-    max_output_tokens: 235929
+    input_price: 0.024
+    output_price: 0.086
+    cache_read_price: 0.012
+    max_output_tokens: 32768
     supports_vision: true
     supports_function_calling: true
     supports_structured_output: true
@@ -9557,9 +9557,9 @@
   - name: google/gemma-4-31b-it
     type: chat
     max_input_tokens: 262144
-    input_price: 0.059
-    output_price: 0.098
-    cache_read_price: 0.029
+    input_price: 0.079
+    output_price: 0.132
+    cache_read_price: 0.039
     max_output_tokens: 16384
     supports_vision: true
     supports_function_calling: true
@@ -9724,9 +9724,10 @@
   - name: meta-llama/llama-3.1-8b-instruct
     type: chat
     max_input_tokens: 131072
-    input_price: 0.02
-    output_price: 0.04
-    max_output_tokens: 16384
+    input_price: 0.05
+    output_price: 0.08
+    cache_read_price: 0.025
+    max_output_tokens: 117964
     supports_function_calling: true
     supports_structured_output: true
   - name: meta-llama/llama-3.2-3b-instruct
@@ -9787,7 +9788,7 @@
     input_price: 0.07
     output_price: 0.35
     cache_read_price: 0.002
-    max_output_tokens: 943718
+    max_output_tokens: 524288
     supports_vision: true
     supports_function_calling: true
     supports_structured_output: true
@@ -9910,9 +9911,9 @@
   - name: minimax/minimax-m3.1-flash
     type: chat
     max_input_tokens: 1048576
-    input_price: 0.15
-    output_price: 0.6
-    cache_read_price: 0.015
+    input_price: 0.075
+    output_price: 0.3
+    cache_read_price: 0.0075
     max_output_tokens: 524288
     supports_vision: true
     supports_function_calling: true
@@ -9979,9 +9980,9 @@
   - name: mistralai/mistral-5-flash
     type: chat
     max_input_tokens: 1048576
-    input_price: 0.084
-    output_price: 0.24
-    cache_read_price: 0.01
+    input_price: 0.168
+    output_price: 0.48
+    cache_read_price: 0.02
     max_output_tokens: 262144
     supports_vision: true
     supports_function_calling: true
@@ -9989,9 +9990,9 @@
   - name: mistralai/mistral-5-nano
     type: chat
     max_input_tokens: 1048576
-    input_price: 0.042
-    output_price: 0.12
-    cache_read_price: 0.005
+    input_price: 0.084
+    output_price: 0.24
+    cache_read_price: 0.01
     max_output_tokens: 262144
     supports_vision: true
     supports_function_calling: true
@@ -10001,6 +10002,7 @@
     max_input_tokens: 262144
     input_price: 0.5
     output_price: 1.5
+    cache_read_price: 0.05
     max_output_tokens: 209715
     supports_vision: true
     supports_function_calling: true
@@ -10030,6 +10032,7 @@
     max_input_tokens: 262144
     input_price: 1.5
     output_price: 7.5
+    cache_read_price: 0.15
     max_output_tokens: 209715
     supports_vision: true
     supports_function_calling: true
@@ -10039,6 +10042,7 @@
     max_input_tokens: 262144
     input_price: 0.75
     output_price: 3.75
+    cache_read_price: 0.075
     max_output_tokens: 209715
     supports_vision: true
     supports_function_calling: true
@@ -11697,8 +11701,8 @@
   - name: qwen/qwen3-coder-30b-a3b-instruct
     type: chat
     max_input_tokens: 262144
-    input_price: 0.07
-    output_price: 0.28
+    input_price: 0.15
+    output_price: 0.6
     max_output_tokens: 235929
     supports_function_calling: true
     supports_structured_output: true
@@ -12147,6 +12151,13 @@
     cache_read_price: 0.02
     max_output_tokens: 117964
     supports_structured_output: true
+  - name: river/river-1-base
+    type: chat
+    max_input_tokens: 1048576
+    input_price: 0.5
+    output_price: 2.5
+    cache_read_price: 0.05
+    max_output_tokens: 131072
   - name: sakana/fugu-max
     type: chat
     max_input_tokens: 1000000
@@ -12623,10 +12634,10 @@
   - name: z-ai/glm-5.1
     type: chat
     max_input_tokens: 204800
-    input_price: 1.95
-    output_price: 6.2
-    cache_read_price: 0.312
-    max_output_tokens: 65535
+    input_price: 1.19
+    output_price: 3.74
+    cache_read_price: 0.6
+    max_output_tokens: 131072
     supports_function_calling: true
     supports_structured_output: true
   - name: z-ai/glm-5.1:tee
@@ -13701,14 +13712,6 @@
     supports_vision: true
     supports_function_calling: true
     supports_structured_output: true
-  - name: google/gemma-4-31B-it-Ultra
-    type: chat
-    max_input_tokens: 131072
-    input_price: 0.27
-    output_price: 0.76
-    max_output_tokens: 8192
-    supports_vision: true
-    supports_function_calling: true
   - name: google/gemma-4-31B-it-turbo
     type: chat
     max_input_tokens: 262144
@@ -13873,17 +13876,6 @@
     - low
     - medium
     - high
-  - name: openai/gpt-oss-120b-Ultra
-    type: chat
-    max_input_tokens: 131072
-    input_price: 0.2
-    output_price: 0.95
-    max_output_tokens: 131072
-    supports_function_calling: true
-    reasoning_levels:
-    - low
-    - medium
-    - high
   - name: openai/gpt-oss-20b
     type: chat
     max_input_tokens: 131072
@@ -14012,13 +14004,6 @@
     output_price: 0.89
     max_output_tokens: 8192
     supports_function_calling: true
-  - name: microsoft/phi-4
-    type: chat
-    max_input_tokens: 16384
-    input_price: 0.07
-    output_price: 0.14
-    max_output_tokens: 16384
-    supports_structured_output: true
   - name: meta-llama/Llama-3.3-70B-Instruct-Turbo
     type: chat
     max_input_tokens: 131072
