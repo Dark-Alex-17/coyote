@@ -403,3 +403,8 @@ impl RequestContext {
         input.attach_steers(steers);
     }
 }
+
+/// The routes that hand a steer to the model, on a steering-capable top-level context
+/// over a live mesh node.
+#[cfg(all(test, unix))]
+mod steer_delivery_tests;
