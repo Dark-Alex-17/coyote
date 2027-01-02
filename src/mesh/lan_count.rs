@@ -20,7 +20,7 @@ use tokio::time::sleep;
 /// Budget for one stats call, connect and handshake included.
 const RPC_BUDGET: Duration = Duration::from_secs(5);
 /// Budget for the one call a command waiting on the count makes.
-const QUICK_RPC_BUDGET: Duration = Duration::from_secs(2);
+pub(crate) const QUICK_RPC_BUDGET: Duration = Duration::from_secs(2);
 /// Calls one read makes before it leaves the count unknown for that read.
 const RPC_ATTEMPTS: u32 = 3;
 const RPC_RETRY_WAIT: Duration = Duration::from_secs(1);
@@ -63,6 +63,16 @@ pub(crate) enum QuickRead {
     Skipped,
     Reached,
     Failed,
+}
+
+/// What one fresh call to rnsd's RPC said about the service: it answered, it went
+/// silent (a timeout or a dropped connection), or it was not asked because there is no
+/// usable target or the call failed some other way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Probe {
+    Answered,
+    Silent,
+    NotAsked,
 }
 
 /// One read of the local rnsd: its AutoInterfaces' summed count, `None` when it runs
@@ -543,21 +553,44 @@ impl RnsdLanReader {
     /// call on `QUICK_RPC_BUDGET`, for a route check a failed link waits on. `None` when
     /// the call did not reach rnsd. Leaves the LAN reading alone.
     pub(crate) async fn interface_states(&self) -> Option<Vec<InterfaceHosts>> {
-        let (endpoint, key) = self.rpc_target().await?;
-        match self
-            .source
-            .interface_hosts(&endpoint, &key, QUICK_RPC_BUDGET)
-            .await
-        {
+        match self.fresh_interface_hosts().await {
             Ok(entries) => Some(entries),
-            Err(err) => {
+            Err(Some(err)) => {
                 debug!(
                     "Mesh could not read rnsd's interface states for a route check: {}",
                     redact_hashes(&err.to_string())
                 );
                 None
             }
+            Err(None) => None,
         }
+    }
+
+    /// Whether rnsd's RPC answers one fresh call on `QUICK_RPC_BUDGET` now. Leaves the
+    /// LAN reading and the resolved target alone, so a refused key is not told here.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the doctor will call this"))]
+    pub(crate) async fn answer_probe(&self) -> Probe {
+        match self.fresh_interface_hosts().await {
+            Ok(_) => Probe::Answered,
+            Err(None) => Probe::NotAsked,
+            Err(Some(err)) => classify(&err),
+        }
+    }
+
+    /// One call on `QUICK_RPC_BUDGET` that no read counts; `Err(None)` when there is no
+    /// target to call.
+    async fn fresh_interface_hosts(&self) -> Result<Vec<InterfaceHosts>, Option<RpcError>> {
+        let (endpoint, key) = self.rpc_target().await.ok_or(None)?;
+        self.source
+            .interface_hosts(&endpoint, &key, QUICK_RPC_BUDGET)
+            .await
+            .map_err(Some)
+    }
+
+    /// The rnsd config dir this reader resolves its target from.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the doctor will call this"))]
+    pub(crate) fn config_dir(&self) -> Option<PathBuf> {
+        self.locator.config_dir()
     }
 
     /// One patient read for the upstream watch: rnsd's TCP client interfaces and whether
@@ -627,6 +660,16 @@ fn refuses_for_the_run(err: &RpcError) -> bool {
         err,
         RpcError::Authentication | RpcError::InvalidKeyMaterial | RpcError::UnsupportedDigest(_)
     )
+}
+
+/// Only a transient silence counts as the service not answering; a refused dial, a
+/// refused key or a malformed reply says nothing about whether it would.
+fn classify(err: &RpcError) -> Probe {
+    if retryable(err) {
+        Probe::Silent
+    } else {
+        Probe::NotAsked
+    }
 }
 
 /// The hosts rnsd's AutoInterfaces hold together: `None` without an AutoInterface,
@@ -1562,5 +1605,92 @@ mod tests {
             lan_reading(None, ReadEffort::Patient).await,
             RnsdReading::default()
         );
+    }
+
+    /// Only a timeout or a dropped connection reads as rnsd not answering; a refused
+    /// dial, a refused key and a malformed reply leave the probe not asked.
+    #[test]
+    fn a_probe_is_silent_only_for_a_transient_failure() {
+        use std::io::{Error, ErrorKind};
+        for err in [
+            RpcError::Timeout,
+            RpcError::Io(Error::from(ErrorKind::ConnectionReset)),
+            RpcError::Io(Error::from(ErrorKind::UnexpectedEof)),
+            RpcError::Connect(Error::from(ErrorKind::ConnectionReset)),
+        ] {
+            assert_eq!(classify(&err), Probe::Silent, "{err:?}");
+        }
+        for err in [
+            refused(),
+            RpcError::Authentication,
+            RpcError::InvalidKeyMaterial,
+            RpcError::Protocol("bad frame".into()),
+            RpcError::Decode("not a map".into()),
+            RpcError::Io(Error::from(ErrorKind::PermissionDenied)),
+        ] {
+            assert_eq!(classify(&err), Probe::NotAsked, "{err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_probe_makes_one_quick_call_and_leaves_the_reading_alone() {
+        let dir = keyed_dir("lan-count-probe");
+        let source = Scripted::new([
+            Ok(vec![auto(2), tcp_client(true)]),
+            Err(RpcError::Timeout),
+            Err(RpcError::Authentication),
+        ]);
+        let reader = reader_at(&dir.path, source.clone());
+        assert_eq!(reader.answer_probe().await, Probe::Answered);
+        assert_eq!(reader.answer_probe().await, Probe::Silent);
+        assert_eq!(reader.answer_probe().await, Probe::NotAsked);
+        assert_eq!(*source.budgets.lock(), [QUICK_RPC_BUDGET; 3]);
+        assert_eq!(reader.reads_answered(), 0);
+        assert_eq!(reader.reading_seen(), None);
+        assert_eq!(reader.tcp_interfaces_seen(), None);
+        assert!(!reader.unavailable().await);
+    }
+
+    #[tokio::test]
+    async fn a_probe_after_a_read_leaves_that_read_standing() {
+        let dir = keyed_dir("lan-count-probe-after-read");
+        let source = Scripted::new([
+            Ok(vec![auto(2), tcp_client(true)]),
+            Ok(vec![auto(5), tcp_client(false)]),
+            Err(RpcError::Io(std::io::Error::from(
+                std::io::ErrorKind::ConnectionReset,
+            ))),
+        ]);
+        let reader = reader_at(&dir.path, source.clone());
+        let reading = reader.read().await;
+        let tcp = reader.tcp_interfaces_seen();
+        assert_eq!(reader.answer_probe().await, Probe::Answered);
+        assert_eq!(reader.answer_probe().await, Probe::Silent);
+        assert_eq!(source.calls(), 3);
+        assert_eq!(reader.reads_answered(), 1);
+        assert_eq!(reader.reading_seen(), Some(reading));
+        assert_eq!(reader.tcp_interfaces_seen(), tcp);
+    }
+
+    #[tokio::test]
+    async fn a_probe_without_a_usable_target_is_not_asked_and_makes_no_call() {
+        let no_identity = rnsd_dir(
+            "lan-count-probe-no-identity",
+            "[reticulum]\n  share_instance = Yes\n",
+        );
+        let root = TempDir::new("lan-count-probe-missing-dir");
+        for dir in [no_identity.path.clone(), root.path.join("reticulum")] {
+            let source = Scripted::new([]);
+            let reader = reader_at(&dir, source.clone());
+            assert_eq!(reader.answer_probe().await, Probe::NotAsked, "{dir:?}");
+            assert_eq!(source.calls(), 0, "{dir:?}");
+        }
+    }
+
+    #[test]
+    fn the_config_dir_is_the_locators() {
+        let dir = TempDir::new("lan-count-config-dir");
+        let reader = reader_at(&dir.path, Scripted::new([]));
+        assert_eq!(reader.config_dir(), Some(dir.path.clone()));
     }
 }
