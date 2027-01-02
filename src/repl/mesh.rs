@@ -88,8 +88,19 @@ pub(crate) use service_restart::{
     RESTART_QUESTION, RestartCheck, RestartOffer, declined_text, restart_core,
 };
 use task::*;
+pub(crate) use work::GrantOutcome;
 pub(crate) use work::WorkFacts;
+pub(crate) use work::check_private_text;
+pub(crate) use work::grant_command_line;
+pub(crate) use work::grant_covers_line;
+pub(crate) use work::grant_flag_value;
+pub(crate) use work::grant_question;
+pub(crate) use work::grant_replaces_line;
+pub(crate) use work::limits_text;
+pub(crate) use work::profiles_text;
+pub(crate) use work::without_verb_help;
 pub(crate) use work::work_facts;
+pub(crate) use work::work_grant_core;
 use work::*;
 
 #[cfg(test)]
@@ -103,6 +114,11 @@ pub(crate) use crate::mesh::public_nodes::{Candidate, offerable};
 pub(crate) use crate::mesh::public_nodes::{Hidden, Kind, Network};
 #[cfg(all(test, unix))]
 pub(crate) use crate::mesh::test_support::{StartedRuntime, derived_sighting};
+#[cfg(test)]
+pub(crate) use crate::mesh::trust::TRUST_TEXT_MAX_CHARS;
+pub(crate) use crate::mesh::work::grant::{
+    BudgetOverrides, ProfileScope, WORK_GRANT_WARNING, WorkGrant,
+};
 
 use crate::config::mesh_config::{MeshBrief, mesh_settings_rows};
 use crate::config::{AppState, CommandPrefix, MeshConfig, RequestContext, live_prefix, paths};

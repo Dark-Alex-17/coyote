@@ -1,0 +1,28 @@
+---
+source: src/tui/popups/mesh/dialogs/work_grant.rs
+expression: harness.draw()
+---
+"> make the parser tests deterministic                                           "
+"  ┌ Grant Maki work on this machine? ────────────────────────────────────────┐  "
+"I │ ! Their sessions, whatever model drives them and however it was          │  "
+"  │ ! prompted, will have their instructions run on this machine under the   │  "
+"P │ ! profiles this grant covers, inside the sandbox each task runs in.      │  "
+"• │                                                                          │  "
+"• │ Profiles                                                                 │  "
+"  │  ○  all profiles                                          --all-profiles │  "
+"  │  ●  only these:                                               --profiles │  "
+"  │  [x] review-pr                                                   default │  "
+"R │  [x] run-tests                                                           │  "
+"  │  [ ] docs-build                                                          │  "
+"  │ Runs at once        2▏               now 3 (runs screen) · 0 = no limit  │  "
+"  │ Queued              the worker's (4)                       --max-queued  │  "
+"  └ Tab next field  Enter grant  c command to composer  Esc cancel ──────────┘  "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"Alt+M = close mesh  ? = keys  Alt+A = notifications                             "
+"───────────────────────────────────────────────────────────────────── your turn "
+" Type a prompt or a .command; Enter sends                                       "
+"                                                                                "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"openai:test-model . no session . agents 0 . jobs 0                              "

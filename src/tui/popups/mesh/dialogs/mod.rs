@@ -10,6 +10,7 @@ pub(super) mod invite;
 pub(super) mod network;
 pub(super) mod settings;
 pub(super) mod steer;
+pub(super) mod work_grant;
 
 use super::DIALOG_HINTS;
 use super::actions::{ActionSpec, Target};
@@ -51,6 +52,8 @@ pub(super) enum Modal {
     InviteAccept,
     /// Editing the `mesh:` settings of config.yaml.
     Settings,
+    /// Letting a person's sessions send this machine work.
+    WorkGrant,
 }
 
 impl Modal {
@@ -69,6 +72,7 @@ impl Modal {
             Modal::InviteCreate => "Invite someone",
             Modal::InviteAccept => "Accept a reply code",
             Modal::Settings => "Edit settings",
+            Modal::WorkGrant => "Grant work",
         }
     }
 
@@ -85,6 +89,7 @@ impl Modal {
             Modal::NetworkFind | Modal::NetworkRemove => &network::SPEC,
             Modal::InviteCreate | Modal::InviteAccept => &invite::FLOW,
             Modal::Settings => &settings::SPEC,
+            Modal::WorkGrant => &work_grant::SPEC,
         }
     }
 
@@ -104,7 +109,8 @@ impl Modal {
             | Modal::NetworkRemove
             | Modal::InviteCreate
             | Modal::InviteAccept
-            | Modal::Settings => None,
+            | Modal::Settings
+            | Modal::WorkGrant => None,
         }
     }
 }

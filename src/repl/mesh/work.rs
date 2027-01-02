@@ -49,16 +49,10 @@ pub(super) async fn work_grant(ctx: &RequestContext, rest: Option<&str>) -> Resu
     let runtime = live(ctx)?;
     let (identity, _) = user_target(ctx, who)?;
     let store = runtime.trust();
+    let overrides = budget_overrides(&args);
     let scope = match args.profiles {
         Some(names) => ProfileScope::Named(names),
         None => ProfileScope::All,
-    };
-    let overrides = BudgetOverrides {
-        concurrency: args.concurrency,
-        max_queued: args.max_queued,
-        max_tokens_per_day: args.max_tokens_per_day,
-        max_cost_usd_per_day: args.max_cost_usd_per_day,
-        run_timeout_secs: args.run_timeout_secs,
     };
     let grant = WorkGrant::new(scope, overrides, args.label, args.note, SystemTime::now());
     let Ask { confirm, question } = work_grant_confirm(&ctx.app, &store, &identity, &grant)?;
@@ -90,6 +84,32 @@ pub(super) async fn work_grant(ctx: &RequestContext, rest: Option<&str>) -> Resu
     }
 }
 
+fn budget_overrides(args: &MutationArgs) -> BudgetOverrides {
+    BudgetOverrides {
+        concurrency: args.concurrency,
+        max_queued: args.max_queued,
+        max_tokens_per_day: args.max_tokens_per_day,
+        max_cost_usd_per_day: args.max_cost_usd_per_day,
+        run_timeout_secs: args.run_timeout_secs,
+    }
+}
+
+/// The limit `.mesh work grant` reads from `flag` given `text`, or its refusal in the
+/// verb's words, so a form field refuses a value as the command line would.
+pub(crate) fn grant_flag_value(flag: &str, text: &str) -> Result<BudgetOverrides> {
+    let value = quoted_pattern(text).unwrap_or_else(|| text.to_string());
+    let args = parse_mutation_args(&format!("{flag} {value}"), "work", "grant")?;
+    Ok(budget_overrides(&args))
+}
+
+/// A grant refusal without the verb help that ends it, for a screen that shows the
+/// refusal beside the value it refuses.
+pub(crate) fn without_verb_help(err: &anyhow::Error) -> String {
+    let text = err.to_string();
+    let help = format!(" {}", render_verb_help("work", "grant"));
+    text.strip_suffix(&help).unwrap_or(&text).to_string()
+}
+
 /// The disclosure and question put before a grant is stored. Label and note are refused
 /// here as the verb refuses them, since the disclosure shows them.
 pub(crate) fn work_grant_confirm(
@@ -105,8 +125,12 @@ pub(crate) fn work_grant_confirm(
     let user = runtime.namer().user(Some(identity));
     Ok(Ask {
         confirm: Confirm::YesNo(grant_disclosure(grant, &user, existed).into()),
-        question: format!("Grant {user} work on this machine?"),
+        question: grant_question(&user),
     })
+}
+
+pub(crate) fn grant_question(user: &str) -> String {
+    format!("Grant {user} work on this machine?")
 }
 
 /// What storing a grant came to. The grant is stored before the run group limit is set,
@@ -177,7 +201,7 @@ pub(crate) async fn work_grant_core(
 
 /// The trust list refuses the same text at write; refusing it here keeps it out of the
 /// preview too.
-fn check_private_text(flag: &str, text: Option<&str>) -> Result<()> {
+pub(crate) fn check_private_text(flag: &str, text: Option<&str>) -> Result<()> {
     let Some(text) = text else {
         return Ok(());
     };
@@ -208,11 +232,15 @@ fn grant_disclosure(grant: &WorkGrant, user: &str, existed: bool) -> String {
         lines.push(format!("Note: {note}"));
     }
     if existed {
-        lines.push(format!(
-            "It replaces the work grant {user} holds now and every limit stored in it; their run group keeps its current limit unless `--concurrency` is given."
-        ));
+        lines.push(grant_replaces_line(user));
     }
     lines.join("\n")
+}
+
+pub(crate) fn grant_replaces_line(user: &str) -> String {
+    format!(
+        "It replaces the work grant {user} holds now and every limit stored in it; their run group keeps its current limit unless `--concurrency` is given."
+    )
 }
 
 pub(crate) fn grant_covers_line(grant: &WorkGrant) -> String {
@@ -226,10 +254,6 @@ pub(crate) fn grant_covers_line(grant: &WorkGrant) -> String {
 /// The `.mesh work grant` line that gives `user` this grant, with only the flags the
 /// grant sets, in the order the usage lists them. A label or note the parser cannot read
 /// back (one holding a double quote or starting with `--`) is quoted as it stands.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "TASK-2004: the work grant dialog draws it")
-)]
 pub(crate) fn grant_command_line(user: &str, grant: &WorkGrant) -> String {
     let mut line = format!(".mesh work grant {user}");
     match &grant.profiles {
