@@ -37,7 +37,9 @@ const CHROME: u16 = 4;
 /// the tab strip: a heading over a rule, what being off means, the ways on
 /// and where first-time setup lives. With `enabled_in_config` the first
 /// line is the health check's instead, since config.yaml starts the mesh.
-/// When the rows run short the blank rows between the parts go first.
+/// When the rows run short the blank rows between the parts go first, then
+/// the trailing parenthetical of the bullet wrapped to the most rows, one
+/// at a time, so the setup line stays; past that the bottom is cut.
 pub(super) fn render(inner: Rect, buf: &mut Buffer, enabled_in_config: bool, theme: &Theme) {
     let x = inner.x + 2;
     let room = inner.right().saturating_sub(x);
@@ -45,27 +47,33 @@ pub(super) fn render(inner: Rect, buf: &mut Buffer, enabled_in_config: bool, the
     let code = theme.your_turn.remove_modifier(Modifier::BOLD);
     let spans = |text: &str, style| code_spans(text, style, code);
     let bullet = format!("{} ", glyphs::BULLET);
-    let mut lines = hanging(
+    let first = hanging(
         Vec::new(),
         &spans(&lead(enabled_in_config), Style::new()),
         room,
     );
-    lines.push(Line::default());
-    for (key, text) in ways_on() {
+    let bullet_lines = |key: &'static str, text: &str| {
         let lead = vec![
             Span::styled(bullet.clone(), theme.your_turn),
             Span::styled(key, bold),
             Span::raw(" "),
         ];
-        lines.extend(hanging(lead, &spans(&text, Style::new()), room));
-    }
-    lines.push(Line::default());
+        hanging(lead, &spans(text, Style::new()), room)
+    };
+    let mut ways: Vec<Way> = ways_on()
+        .into_iter()
+        .map(|(key, text)| Way {
+            key,
+            lines: bullet_lines(key, &text),
+            shorter: without_aside(&text).map(str::to_string),
+        })
+        .collect();
     let setup = format!(
         "First time? `{}` walks you through it.",
         command_words("", "setup")
     );
-    let under_keys = vec![Span::raw(" ".repeat(Span::raw(bullet).width()))];
-    lines.extend(hanging(under_keys, &spans(&setup, theme.faded), room));
+    let under_keys = vec![Span::raw(" ".repeat(Span::raw(bullet.as_str()).width()))];
+    let last = hanging(under_keys, &spans(&setup, theme.faded), room);
     let heading = Line::styled(format!("{OFF_LINE_LEAD}{OFF_LINE_OFF}"), bold);
     buf.set_line(x, inner.y, &heading, room);
     if inner.height > 1 {
@@ -73,12 +81,49 @@ pub(super) fn render(inner: Rect, buf: &mut Buffer, enabled_in_config: bool, the
         buf.set_string(inner.x, inner.y + 1, rule, theme.separator);
     }
     let top = inner.y.saturating_add(2).min(inner.bottom());
-    if lines.len() > usize::from(inner.bottom() - top) {
-        lines.retain(|line| line.width() > 0);
+    let rows = usize::from(inner.bottom() - top);
+    let filled = |ways: &[Way]| {
+        first.len() + ways.iter().map(|way| way.lines.len()).sum::<usize>() + last.len()
+    };
+    while filled(&ways) > rows {
+        // `max_by_key` keeps the last of equals, so walking backwards picks
+        // the first bullet on a tie.
+        let Some(longest) = ways
+            .iter_mut()
+            .rev()
+            .filter(|way| way.shorter.is_some())
+            .max_by_key(|way| way.lines.len())
+        else {
+            break;
+        };
+        if let Some(body) = longest.shorter.take() {
+            longest.lines = bullet_lines(longest.key, &body);
+        }
     }
+    let blank = filled(&ways) + 2 <= rows;
+    let mut lines = first;
+    lines.extend(blank.then(Line::default));
+    lines.extend(ways.into_iter().flat_map(|way| way.lines));
+    lines.extend(blank.then(Line::default));
+    lines.extend(last);
     for (y, line) in (top..inner.bottom()).zip(&lines) {
         buf.set_line(x, y, line, room);
     }
+}
+
+/// One key's bullet as drawn, and its text without the trailing
+/// parenthetical while that can still go.
+struct Way {
+    key: &'static str,
+    lines: Vec<Line<'static>>,
+    shorter: Option<String>,
+}
+
+/// `text` without a closing ` (...)`, when it ends in one.
+fn without_aside(text: &str) -> Option<&str> {
+    text.strip_suffix(')')
+        .and_then(|open| open.rfind(" ("))
+        .map(|at| &text[..at])
 }
 
 /// What `.mesh off` says of this session, or, while config.yaml starts the

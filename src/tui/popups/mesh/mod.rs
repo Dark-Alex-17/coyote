@@ -1294,7 +1294,9 @@ mod tests {
     use super::view::RequestKind;
     use super::*;
     use crate::config::{AppConfig, AppState, CommandPrefix, WorkingMode, paths};
-    use crate::repl::mesh::{CoreOutcome, OFF_LINE_LEAD, OFF_LINE_OFF, OFF_LINE_TAIL};
+    use crate::repl::mesh::{
+        CoreOutcome, LOCAL_HEADING, OFF_LINE_LEAD, OFF_LINE_OFF, OFF_LINE_TAIL,
+    };
     use crate::sandbox::SANDBOX_ENV_FLAG;
     use crate::testing::{EnvVarGuard, TestConfigDirGuard};
     use crate::tui::FooterInfo;
@@ -2634,12 +2636,17 @@ mod tests {
     }
 
     /// At every size the off page keeps its heading, its first line, each
-    /// key's bullet and every hint key. While config.yaml starts the mesh,
-    /// the first line is the health check's finding and its next step.
+    /// key's bullet, the setup line and every hint key. While config.yaml
+    /// starts the mesh, the first line is the health check's finding and its
+    /// next step.
     #[test]
     fn the_off_page_keeps_its_heading_first_line_and_keys_at_every_size() {
         let heading = format!("{OFF_LINE_LEAD}{OFF_LINE_OFF}");
         let joins = OFF_LINE_TAIL.replace('`', "");
+        let setup = format!(
+            "First time? {} walks you through it.",
+            command_line(".mesh setup")
+        );
         for (width, height) in OFF_SIZES {
             for enabled in [false, true] {
                 let at = format!("{width}x{height}, enabled {enabled}");
@@ -2647,6 +2654,7 @@ mod tests {
                 let screen = harness.draw();
                 let words = framed_words(&screen);
                 assert!(words.contains(&heading), "{at}: {screen}");
+                assert!(words.contains(&setup), "{at}: {screen}");
                 let set_to_start = words.contains("is set to start but is not running")
                     && words.contains("run .mesh on");
                 assert_eq!(words.contains(&joins), !enabled, "{at}: {screen}");
@@ -2732,6 +2740,61 @@ mod tests {
                 state.on_key(PopupKey::Act('r'), &CX),
                 PopupOutcome::Run(_)
             ));
+        }
+    }
+
+    /// Once the check `h` starts on the off page finishes, its box over the
+    /// page shows the report: the mesh-off failure, its next step and the
+    /// summary, at every size.
+    #[tokio::test]
+    #[serial]
+    async fn the_off_page_health_check_shows_the_finished_report() {
+        let app = AppState::test_with(|config| config.mesh.enabled = false);
+        let failed = format!("{} mesh on: the mesh is off", BannerKind::Error.glyph());
+        for (width, height) in OFF_SIZES {
+            let at = format!("{width}x{height}");
+            let mut harness = open_on(width, height, fixtures::off());
+            let command = harness
+                .app
+                .handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+            let Some(crate::tui::Command::RunPopup(run)) = command else {
+                panic!("{at}: h starts no run");
+            };
+            let PopupJob::Core(core) = run.job else {
+                panic!("{at}: the check runs no core");
+            };
+            let abort = create_abort_signal();
+            let prompter = crate::prompt::ScriptedPrompter::refusing();
+            core(CoreCx {
+                app: &app,
+                abort: &abort,
+                prompter: &prompter,
+            })
+            .await
+            .unwrap();
+            state_of(&mut harness).on_result(RunResult {
+                output: String::new(),
+                error: None,
+                cancelled: false,
+            });
+            let screen = harness.draw();
+            assert_eq!(opened(state_of(&mut harness)), Some(Modal::Health), "{at}");
+            let words = screen.split_whitespace().collect::<Vec<_>>().join(" ");
+            for shown in [
+                LOCAL_HEADING,
+                &failed,
+                "! next step: join with .mesh on",
+                "Summary: 1 failed",
+            ] {
+                assert!(words.contains(shown), "{at} {shown}: {screen}");
+            }
+            assert!(!words.contains("Checking..."), "{at}: {screen}");
+            if (width, height) == (120, 36) {
+                let filters = vec![(r"checked \d+s ago", "checked Ns ago")];
+                insta::with_settings!({ filters => filters }, {
+                    insta::assert_snapshot!("mesh_off_dialog_health_report_120x36", screen);
+                });
+            }
         }
     }
 
