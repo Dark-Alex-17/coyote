@@ -307,10 +307,6 @@ pub(crate) fn work_acceptance(
 
 /// Each grant holder, by the name the owner knows them by, beside the profiles its grant
 /// names. An `all` grant names none, so it never holds a profile in use.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "TASK-2007: Me > Work opens the editors")
-)]
 pub(crate) fn granted_profile_names(store: &TrustStore) -> Vec<(String, Vec<String>)> {
     store
         .work_grants()

@@ -9,29 +9,13 @@ use crate::config::mesh_config::{ProfileConfig, WorkerConfig};
 use crate::mesh::work::grant::granted_profile_names;
 use crate::mesh::work::profile_edit::{self, DiffLine, EditPlan, WorkerKey};
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "TASK-2007: Me > Work opens the editors")
-)]
 pub(crate) const WORKER_CONFIRM_QUESTION: &str = "Write this mesh.worker change to config.yaml?";
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "TASK-2007: Me > Work opens the editors")
-)]
 pub(crate) const WORKER_WROTE: &str =
     "Wrote the mesh.worker change to config.yaml; the old file is config.yaml.bak.";
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "TASK-2007: Me > Work opens the editors")
-)]
 pub(crate) const WORKER_RESTART: &str = "A running worker reads these when it starts again.";
 
 /// config.yaml as read for an edit, its `mesh.worker`, and the profiles the work grants
 /// name, which a rename or remove must leave alone.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "TASK-2007: Me > Work opens the editors")
-)]
 pub(crate) struct WorkerEdit {
     pub(crate) path: PathBuf,
     pub(crate) original: String,
@@ -134,10 +118,6 @@ pub(crate) fn worker_key_set(
 }
 
 /// One line per diff line, each ending in a newline, marked `  `, `- ` or `+ `.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "TASK-2007: Me > Work opens the editors")
-)]
 pub(crate) fn diff_text(diff: &[DiffLine]) -> String {
     diff.iter()
         .map(|line| match line {
@@ -360,7 +340,10 @@ mesh:
             "mesh.worker.profiles has no profile named 'c'; list the profiles for the names in use"
         );
         assert_eq!(
-            default_profile_set(&edit, Some("a")).unwrap().after.default_profile,
+            default_profile_set(&edit, Some("a"))
+                .unwrap()
+                .after
+                .default_profile,
             Some("a".to_string())
         );
     }
@@ -472,10 +455,7 @@ mesh:
             edit.current,
             Config::load_from_str(&file.original).unwrap().mesh.worker
         );
-        assert_eq!(
-            edit.grants,
-            [("alice".to_string(), vec!["b".to_string()])]
-        );
+        assert_eq!(edit.grants, [("alice".to_string(), vec!["b".to_string()])]);
         assert_eq!(
             profile_remove(&edit, "b").unwrap_err(),
             "profile 'b' is named by the work grants of alice; take it out of those grants first"
