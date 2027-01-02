@@ -412,3 +412,6 @@ impl RequestContext {
         format!("Prompts:\n{table}\n")
     }
 }
+
+#[cfg(test)]
+mod tests;
