@@ -408,3 +408,6 @@ impl RequestContext {
 /// over a live mesh node.
 #[cfg(all(test, unix))]
 mod steer_delivery_tests;
+
+#[cfg(test)]
+mod tests;
