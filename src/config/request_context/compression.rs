@@ -950,3 +950,6 @@ pub(super) fn compose_summarization_request(
         format!("{SUMMARY_CONTEXT_PROMPT}{prior_summary}\n\n{chunk}\n\n{prompt}")
     }
 }
+
+#[cfg(test)]
+mod tests;
