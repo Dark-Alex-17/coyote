@@ -719,3 +719,6 @@ impl RequestContext {
         Some(warning)
     }
 }
+
+#[cfg(test)]
+mod tests;
