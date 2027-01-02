@@ -81,6 +81,9 @@ pub(super) fn render_report(
             };
             lines.push(format!("        next step: {step}").into());
         }
+        if let Some(cmd) = &check.command {
+            lines.push(format!("        run: {cmd}").into());
+        }
     }
     lines.push(format!("Summary: {failed} failed, {warned} to look at, {passed} passed.").into());
     joined_text(lines, "\n")
