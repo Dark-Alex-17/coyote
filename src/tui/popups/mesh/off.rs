@@ -142,8 +142,11 @@ fn lead(enabled_in_config: bool) -> String {
         .into_iter()
         .next()
         .map_or_else(off, |check| {
-            let step = check.next_step.unwrap_or_default();
-            format!("{}; {step}.", capitalized(&check.detail))
+            let detail = capitalized(&check.detail);
+            match check.next_step {
+                Some(step) => format!("{detail}; {step}."),
+                None => format!("{detail}."),
+            }
         })
 }
 
