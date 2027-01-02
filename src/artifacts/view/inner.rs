@@ -5,7 +5,7 @@ use super::shell::{escape_html, inner_document_prefix};
 use crate::artifacts::Kind;
 use crate::artifacts::manifest::VerifiedArtifact;
 use crate::render::MarkdownRender;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use comrak::adapters::{SyntaxHighlightMeta, SyntaxHighlighterAdapter};
@@ -45,9 +45,12 @@ const STYLE_PROPERTIES: [&str; 5] = [
 
 pub(super) fn document(artifact: &VerifiedArtifact) -> Result<String> {
     let manifest = artifact.manifest();
-    let entry = artifact
-        .file(manifest.entry())
-        .expect("a checked manifest lists its entry among its files");
+    let entry = artifact.file(manifest.entry()).with_context(|| {
+        format!(
+            "The artifact lists no file named its entry '{}'. Delete it and try again.",
+            manifest.entry()
+        )
+    })?;
     let body = match artifact.kind() {
         Kind::Markdown => page(&markdown(&String::from_utf8_lossy(entry))),
         Kind::Code => {
