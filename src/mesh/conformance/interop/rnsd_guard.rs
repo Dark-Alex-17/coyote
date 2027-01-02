@@ -232,7 +232,7 @@ async fn stalled_client(port: u16) -> TcpStream {
 /// announced after the flood does not reach the observer. Once the client goes, the
 /// marker gets through. Should a newer RNS stop wedging, this fails, and the guard can go.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs COYOTE_MESH_INTEROP=1 and scripts/mesh-interop/setup.sh"]
+#[ignore = "needs COYOTE_MESH_INTEROP=1 and scripts/mesh-interop/setup.sh"] // owned by the Mesh Interop CI job (ci.yaml)
 async fn an_unguarded_rnsd_wedges_on_a_client_that_never_reads() {
     let Some(mut flooded) = Flooded::spawn(
         "interop-rnsd-unguarded",
@@ -263,7 +263,7 @@ async fn an_unguarded_rnsd_wedges_on_a_client_that_never_reads() {
 /// client that reads nothing for the send timeout, logs it by its port, and relays the
 /// marker announced after the flood.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs COYOTE_MESH_INTEROP=1 and scripts/mesh-interop/setup.sh"]
+#[ignore = "needs COYOTE_MESH_INTEROP=1 and scripts/mesh-interop/setup.sh"] // owned by the Mesh Interop CI job (ci.yaml)
 async fn the_guard_drops_a_client_that_never_reads() {
     let Some(mut flooded) = Flooded::spawn(
         "interop-rnsd-guarded",
