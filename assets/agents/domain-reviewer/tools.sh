@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -eo pipefail
+# shellcheck disable=SC1090
+source "$LLM_ROOT_DIR/agents/.shared/utils.sh"
 
 # @env LLM_OUTPUT=/dev/stdout
 # @env LLM_AGENT_VAR_PROJECT_DIR=.
@@ -8,20 +10,6 @@ set -eo pipefail
 _project_dir() {
   local dir="${LLM_AGENT_VAR_PROJECT_DIR:-.}"
   (cd "${dir}" 2>/dev/null && pwd) || echo "${dir}"
-}
-
-# Bare refs are diffed from their merge-base with HEAD (three-dot semantics) so
-# commits that landed on the base after branching never surface as changes.
-# Explicit `..` ranges pass through. Returns nonzero when no merge-base exists.
-_resolve_base() {
-  local project_dir="$1" base="$2" mb
-  case "${base}" in *..*) printf '%s' "${base}"; return ;; esac
-  if mb=$(cd "${project_dir}" && git merge-base "${base}" HEAD 2>/dev/null) && [[ -n "${mb}" ]]; then
-    printf '%s' "${mb}"
-  else
-    printf '%s' "${base}"
-    return 1
-  fi
 }
 
 # @cmd Get the git diff for this domain's file slice. Defaults to staged changes, falls back to unstaged, then HEAD~1. Pass --base for a ref or range (e.g. "main...HEAD").
@@ -47,22 +35,39 @@ get_diff() {
 
   _diff() {
     if ((${#path_args[@]})); then
-      (cd "${project_dir}" && git diff "$@" -- "${path_args[@]}" 2>&1) || true
+      _git "${project_dir}" diff --no-ext-diff --no-textconv "$@" -- "${path_args[@]}"
     else
-      (cd "${project_dir}" && git diff "$@" 2>&1) || true
+      _git "${project_dir}" diff --no-ext-diff --no-textconv "$@" --
     fi
   }
 
   local diff_output=""
   if [[ -n "${base}" ]]; then
-    local resolved
-    resolved=$(_resolve_base "${project_dir}" "${base}") ||
+    local resolved rc=0
+    resolved=$(resolve_diff_base "${project_dir}" "${base}" 2>&1) || rc=$?
+    if ((rc == 2)); then
+      echo "${resolved}" >> "$LLM_OUTPUT"
+      return 1
+    elif ((rc)); then
       echo "No merge-base between '${base}' and HEAD; diffing against '${base}' directly." >> "$LLM_OUTPUT"
-    diff_output=$(_diff "${resolved}")
+    fi
+    if ! diff_output=$(_diff "${resolved}"); then
+      echo "${diff_output}" >> "$LLM_OUTPUT"
+      return 1
+    fi
   else
-    diff_output=$(_diff --cached)
-    [[ -z "${diff_output}" ]] && diff_output=$(_diff)
-    [[ -z "${diff_output}" ]] && diff_output=$(_diff HEAD~1)
+    if ! diff_output=$(_diff --cached); then
+      echo "${diff_output}" >> "$LLM_OUTPUT"
+      return 1
+    fi
+    if [[ -z "${diff_output}" ]] && ! diff_output=$(_diff); then
+      echo "${diff_output}" >> "$LLM_OUTPUT"
+      return 1
+    fi
+    if [[ -z "${diff_output}" ]] && ! diff_output=$(_diff HEAD~1); then
+      echo "${diff_output}" >> "$LLM_OUTPUT"
+      return 1
+    fi
   fi
 
   if [[ -z "${diff_output}" ]]; then

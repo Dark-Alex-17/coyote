@@ -2610,10 +2610,15 @@ mod binary_menus {
             let secrets = walk(&dir)
                 .into_iter()
                 .filter(|p| {
-                    let text = p.to_string_lossy().to_ascii_lowercase();
-                    text.contains("vault")
-                        || text.contains("pass")
-                        || text.starts_with(&format!("{}/home/", dir.display()))
+                    // File names only: the bundled agent assets carry names
+                    // like `pass_condition.py` that are no secret.
+                    let name = p
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                        .unwrap_or_default();
+                    name.contains("vault")
+                        || name.contains("password")
+                        || p.starts_with(dir.join("home"))
                 })
                 .collect::<Vec<_>>();
             assert!(

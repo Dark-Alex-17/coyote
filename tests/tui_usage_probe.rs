@@ -1104,7 +1104,7 @@ mod agent_listings_read_no_session_file {
     use super::common::pty::Pty;
     use super::common::tui_harness::*;
 
-    const ROWS: u16 = 40;
+    const ROWS: u16 = 50;
     const COLS: u16 = 130;
     const ALT_O: &[u8] = b"\x1bo";
     const AGENTS: &str = "\u{250c}Agents";

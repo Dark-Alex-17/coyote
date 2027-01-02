@@ -24,9 +24,8 @@ directory layout to mirror, what commands verify the work — or at least where 
 
 Driven by the [`plan-gatekeeping`](../../skills/plan-gatekeeping/SKILL.md) skill:
 
-1. Walks a 10-category manifest: code placement, infrastructure, data layer, interfaces/contracts,
-   conventions/tooling, testing/verification, dependencies/ordering, config/secrets, scope
-   boundaries, settled decisions.
+1. Walks the category manifest in `plan-gatekeeping`, which is the source of truth for the
+   categories it audits.
 2. For each category: answered inline, delegated via pointer, or **missing**.
 3. **Verifies every pointer** with read-only tools — the path exists AND actually covers the claimed
    topic. A pointer to a file that never mentions the topic is a leak wearing a pointer costume.

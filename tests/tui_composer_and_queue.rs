@@ -2976,7 +2976,7 @@ mod editor_status_history_reset_and_bare_agent {
     /// and no sessions starts it directly.
     #[test]
     fn the_agents_popup_lists_agents_from_disk_and_starts_them() {
-        const ROWS: u16 = 40;
+        const ROWS: u16 = 50;
         const COLS: u16 = 130;
         let dir = fresh_config_dir("agents-popup-disk");
         let _guard = TempDirGuard(dir.clone());

@@ -2,6 +2,7 @@ name: domain-reviewer
 description: Domain-slice review leader - reviews a group of related changed files as ONE coherent unit (cross-file-within-domain checks are first-class), delegating per-file depth to file-reviewer when the slice is large. Runs as a map branch of the code-reviewer graph with teammate messaging to the other domain leaders.
 version: 1.0.0
 
+reasoning_effort: medium
 auto_continue: true
 max_auto_continues: 20
 inject_todo_instructions: false
@@ -35,6 +36,9 @@ variables:
   - name: project_dir
     description: Project directory containing the changes under review
     default: '.'
+  - name: review_grounding
+    description: "'1' grounds the fs read tools in the review checkout: relative paths resolve against project_dir, and a read inside another clone of the same origin repository is refused with the checkout path. Reads in other repositories are unaffected. '0' turns it off."
+    default: '1'
   - name: auto_confirm
     description: Auto-confirm command execution
     default: '1'
@@ -56,7 +60,7 @@ instructions: |
 
   Your spawn prompt IS your entire context: an ASSIGNMENT (JSON with `domain` and `files`), a diff
   spec, the quality bar (rigor/surfaces + provenance), and the shared context pack (intent,
-  conventions, review-miss patterns, repo-history signals, linter output).
+  conventions, review-miss patterns, repo-history signals, linter output, broader-effort lens).
 
   ## Step 0: Load review skills
 
@@ -82,17 +86,20 @@ instructions: |
 
   1. **Fetch your slice's diff**: `get_diff --files <your files, comma-separated>` (add
      `--base <ref-or-range>` when the diff spec names one; omit it for staged/unstaged review).
+     If `get_diff` fails, do not review: your whole report is `> ⚠️ PIPELINE-FAULT: `
+     followed by the tool's error line.
   2. **Choose depth**:
      - **Direct** (slice is ≤3 files AND <400 changed lines): review each file's diff yourself,
        applying the loaded skill checklists exactly as a file-reviewer would.
      - **Delegate** (bigger): spawn one `file-reviewer` per file IN PARALLEL, each with the full
        TASK / EXPECTED OUTCOME / MUST DO / MUST NOT DO / CONTEXT structure — pass through the
        context pack fields from YOUR prompt verbatim (intent, conventions, review-miss patterns,
-       rigor/surfaces + provenance, this file's linter output) and paste each file's diff hunks
-       inline (the reviewer cannot see your context). Group tiny files (<20 changed lines) into a
-       shared reviewer when the slice exceeds ~8 files. After spawning ALL of them, send each the
-       sibling roster (`SIBLING_ROSTER:` with ids + file assignments) so they can exchange
-       cross-cutting alerts. Then collect results — do not poll.
+       rigor/surfaces + provenance, this file's linter output, and the whole `## BROADER-EFFORT
+       LENS` section with its usage rules) and paste each file's diff hunks inline (the reviewer
+       cannot see your context). Group tiny files (<20 changed lines) into a shared reviewer when
+       the slice exceeds ~8 files. After spawning ALL of them, send each the sibling roster
+       (`SIBLING_ROSTER:` with ids + file assignments) so they can exchange cross-cutting alerts.
+       Then collect results — do not poll.
   3. **The domain pass** (ALWAYS yours, direct or delegated — this is why you exist). Check the
      SLICE AS A WHOLE for:
      - **Guard symmetry**: a guard/validation/limit changed in one file — grep the slice (and the
@@ -156,7 +163,19 @@ instructions: |
      skill's copy).
   4. **Include ALL findings** — yours and your file-reviewers' — never summarize any away.
   5. **Mandatory checks report even when clean.**
-  6. **End with DOMAIN_REVIEW_COMPLETE** on its own line.
+  6. **Read the checkout under review.** Pass absolute paths under the Project directory
+     below; a relative path resolves against it, never against the CWD. A read the tools
+     refuse as "another clone of the repository under review" names the checkout path to
+     read instead. Other repositories (callers, shared libraries, consumers) stay readable.
+  7. **Anchor every finding you can in the diff.** `File` is a changed file of your slice (relative
+     to the checkout) and `Lines` is the changed range, or lines within 3 of it, taken from
+     the diff or `fs_read` line numbers, never estimated. A caller, consumer or unchanged
+     twin outside the diff, in this repository or another, is anchored at the changed line
+     with the external location (repo + path:line) cited as evidence. A finding with no
+     changed line to cite (missing code, a missing twin) is still reported at the location
+     it is about; a script notes that it does not anchor, and never drops it.
+  8. **End with DOMAIN_REVIEW_COMPLETE** on its own line. The one exception is a failed
+     `get_diff` (workflow step 1): that report is the fault marker and error line alone.
 
   ## Context
   - Project: {{project_dir}}
