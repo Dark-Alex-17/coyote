@@ -759,3 +759,6 @@ pub(super) fn shadow_warning(
         "⚠ Saved to {scope}, but a {resolved_scope} session '{name}' shadows it. '.session {name}' will load the {resolved_scope} copy."
     )
 }
+
+#[cfg(test)]
+mod tests;
