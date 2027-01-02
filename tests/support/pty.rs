@@ -28,6 +28,15 @@ use super::bin::Dirs;
 #[cfg(unix)]
 pub const EXPECT_TIMEOUT: Duration = Duration::from_secs(90);
 
+/// Upper bound on the wait for a mesh join line (`Joined the mesh as ...`). The join
+/// waits on the local Reticulum transport and its first announce, which on a loaded
+/// macOS CI runner has run past [`EXPECT_TIMEOUT`].
+#[cfg(unix)]
+pub const JOIN_TIMEOUT: Duration = Duration::from_secs(180);
+
+#[cfg(unix)]
+const JOIN_LINE: &str = "Joined the mesh as";
+
 #[cfg(unix)]
 pub const TERMINAL_COLUMNS: u16 = 160;
 #[cfg(unix)]
@@ -192,10 +201,14 @@ pub fn wait_for_row(session: &mut Target, pattern: &str) -> String {
 /// on one machine and missing rows on another.
 ///
 /// A timeout panics with what the REPL printed instead and whether it is still
-/// running.
+/// running. A pattern naming the mesh join line waits up to [`JOIN_TIMEOUT`].
 #[cfg(unix)]
 pub fn wait_for_match(session: &mut Target, pattern: &str) -> (Vec<u8>, Vec<u8>) {
     let mut before = Vec::new();
+    let join = pattern.contains(JOIN_LINE);
+    if join {
+        session.set_expect_timeout(Some(JOIN_TIMEOUT));
+    }
     loop {
         let captures = session
             .expect(Any([Regex(pattern), Regex(CURSOR_POSITION_QUERY)]))
@@ -230,6 +243,9 @@ pub fn wait_for_match(session: &mut Target, pattern: &str) -> (Vec<u8>, Vec<u8>)
             continue;
         }
         before.extend_from_slice(&involved[..split]);
+        if join {
+            session.set_expect_timeout(Some(EXPECT_TIMEOUT));
+        }
         return (before, involved[split..].to_vec());
     }
 }

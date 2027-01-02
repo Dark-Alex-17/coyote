@@ -47,8 +47,6 @@ use support::pty::{
     EXPECT_TIMEOUT, Probe, Target, answer_cursor_queries, spawn_repl, strip_escapes, wait_for_text,
 };
 
-/// How long a node may take to join the relay.
-const JOIN_TIMEOUT: Duration = Duration::from_secs(150);
 const DOWN: &str = "\x1b[B";
 const MENU_READY: &str = "type to filter";
 const OPTIONS: [&str; 4] = ["Grant once", "Grant standing", "Refuse", "Skip"];
@@ -139,14 +137,10 @@ impl Node {
             .env_remove("NO_COLOR")
             .current_dir(&probe.home_dir);
         let mut session = spawn_repl(cmd);
-        // Joining mines a stamp, which on a loaded CI runner can take longer than the
-        // default wait.
-        session.set_expect_timeout(Some(JOIN_TIMEOUT));
         let joined = wait_for_text(
             &mut session,
             &format!(r"Joined the mesh as you / {name} \([0-9a-f]{{8}}\)"),
         );
-        session.set_expect_timeout(Some(EXPECT_TIMEOUT));
         let at = joined.rfind('(').unwrap();
         let addr8 = joined[at + 1..at + 9].to_string();
         let mut node = Self {
