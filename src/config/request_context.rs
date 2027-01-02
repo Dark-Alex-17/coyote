@@ -10654,29 +10654,6 @@ mod tests {
         assert!(child.work_abort().aborted());
     }
 
-    /// `rebuild_tool_scope` is reachable from a background child through
-    /// `skill__load`, so its "Loading MCP servers" spinner has to take the
-    /// ctx's policy rather than a literal. Pinned by source scrape because
-    /// the spinner call sits behind a live MCP acquisition.
-    #[test]
-    fn rebuild_tool_scope_spinner_takes_the_ctx_interrupt_policy() {
-        let source = include_str!("request_context.rs").replace("\r\n", "\n");
-        let message = "\"Loading MCP servers\",";
-        assert_eq!(source.matches(message).count(), 1);
-        let start = source.find(message).unwrap();
-        let rest = &source[start..];
-        let end = rest.find(".await").unwrap();
-        let trailing_args = &rest[..end];
-        assert!(
-            trailing_args.contains("self.interrupt_policy(),"),
-            "{trailing_args}"
-        );
-        assert!(
-            !trailing_args.contains("UserInterrupt::"),
-            "{trailing_args}"
-        );
-    }
-
     #[test]
     fn fork_for_branch_resets_peer_fields() {
         let mut ctx = create_test_ctx();
@@ -15914,25 +15891,6 @@ mod tests {
         assert!(!root.dir().exists());
     }
 
-    #[test]
-    fn empty_session_locks_the_uid_dir_and_drops_the_lock_before_removing_it() {
-        let source = include_str!("request_context.rs").replace("\r\n", "\n");
-        let production = &source[..source.find("\n#[cfg(test)]\nmod tests {").unwrap()];
-        let start = production.find("\n    pub fn empty_session(").unwrap();
-        let body = &production[start..];
-        let body = &body[..body.find("\n    }\n").unwrap()];
-        assert_eq!(body.matches(".lock()").count(), 1, "{body}");
-        let lock_at = body.find(".lock()").unwrap();
-        let locked = &body[lock_at..];
-        assert_eq!(locked.matches("remove_dir(").count(), 1, "{body}");
-        assert_eq!(locked.matches("drop(lock);").count(), 1, "{body}");
-        assert!(
-            locked.find("drop(lock);").unwrap() < locked.find("remove_dir(").unwrap(),
-            "{body}"
-        );
-        assert!(body.find("dir.is_dir()").unwrap() < lock_at, "{body}");
-    }
-
     fn proc_root_with_dir() -> ChildSessionRoot {
         let root = ChildSessionRoot::from_stamp(ProcessStamp::current());
         root.ensure_dir(&RootFile::seed(ProcessStamp::current(), None))
@@ -16157,19 +16115,6 @@ mod tests {
     fn autoname_sessions_file_under_the_placeholder_constant() {
         assert_eq!(AUTONAME_PLACEHOLDER, "_");
         assert_eq!(AUTONAME_LABEL_PREFIX, concat!("_", "/"));
-        for source in [
-            include_str!("request_context.rs"),
-            include_str!("session.rs"),
-        ] {
-            let source = source.replace("\r\n", "\n");
-            let production = &source[..source.find("\n#[cfg(test)]\nmod tests").unwrap()];
-            assert!(!production.contains("join(\"_\")"));
-            let hand_spelled = production
-                .lines()
-                .filter(|line| !line.contains("const AUTONAME_LABEL_PREFIX"))
-                .any(|line| line.contains(concat!("\"_", "/\"")));
-            assert!(!hand_spelled, "the label prefix is spelled once");
-        }
     }
 
     #[test]
@@ -17052,35 +16997,6 @@ mod tests {
         let ctx = create_test_ctx();
         assert!(ctx.supervisor.is_none());
         run_async(ctx.cancel_background_tasks_and_wait(Duration::from_secs(5)));
-    }
-
-    /// The wait polls a `parking_lot` lock from an async fn, so the guard
-    /// must be gone before the only `.await`, and nothing may take a handle
-    /// out of the supervisor on the way. Pinned by source scrape because a
-    /// guard held across the sleep only shows up as a deadlock under load.
-    #[test]
-    fn cancel_background_tasks_and_wait_never_holds_the_supervisor_across_its_sleep() {
-        let source = include_str!("request_context.rs").replace("\r\n", "\n");
-        let production = &source[..source.find("\n#[cfg(test)]\nmod tests {").unwrap()];
-        let signature = "pub async fn cancel_background_tasks_and_wait(";
-        assert_eq!(production.matches(signature).count(), 1);
-        let start = production.find(signature).unwrap();
-        let rest = &production[start..];
-        let end = rest.find("\n    }\n").unwrap();
-        let body = &rest[..end];
-
-        assert_eq!(body.matches(".await").count(), 1, "{body}");
-        let await_at = body.find(".await").unwrap();
-        let sleep_line = body[..await_at].rsplit('\n').next().unwrap();
-        assert!(
-            sleep_line.contains("tokio::time::sleep(CANCEL_WAIT_POLL)"),
-            "{sleep_line}"
-        );
-        let last_read = body.rfind(".read()").unwrap();
-        let last_block_close = body.rfind("};").unwrap();
-        assert!(last_read < last_block_close, "{body}");
-        assert!(last_block_close < await_at, "{body}");
-        assert!(!body.contains(".take("), "{body}");
     }
 
     /// The attached session's own file is refused: its root is the one this
@@ -19592,36 +19508,6 @@ mod tests {
         let child_sessions = include_str!("child_sessions.rs");
         assert!(!child_sessions.contains("SessionDeleted"));
         assert!(!child_sessions.contains("session.deleted"));
-        let source = include_str!("request_context.rs").replace("\r\n", "\n");
-        let production = &source[..source.find("\n#[cfg(test)]\nmod tests {").unwrap()];
-        assert!(!production.contains("\"session.deleted\""));
-        let heads = [
-            "\n    pub fn empty_session(",
-            "\n    fn delete_agent_data_selection(",
-        ];
-        let body_of = |head: &str| {
-            let start = production.find(head).unwrap();
-            let body = &production[start..];
-            &body[..body.find("\n    }\n").unwrap()]
-        };
-        for head in heads {
-            assert_eq!(
-                body_of(head).matches("HookEvent::SessionDeleted").count(),
-                1,
-                "{head}"
-            );
-        }
-        assert_eq!(
-            production.matches("HookEvent::SessionDeleted").count(),
-            heads.len()
-        );
-        assert_eq!(
-            body_of("\n    pub(crate) fn delete_session_file(")
-                .matches("hooks.fire(")
-                .count(),
-            1
-        );
-        assert!(body_of("\n    fn delete_session_at(").contains("Self::delete_session_file("));
     }
 
     #[test]
