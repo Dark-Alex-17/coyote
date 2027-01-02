@@ -830,3 +830,6 @@ impl RequestContext {
         self.rebuild_tool_scope(&app, base_mcps, abort_signal).await
     }
 }
+
+#[cfg(test)]
+mod tests;
